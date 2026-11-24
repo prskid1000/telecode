@@ -104,10 +104,20 @@ def _set_nested(root: dict, path: str, value: Any) -> None:
                     path, type(node).__name__)
 
 
+def _reload_from_disk(app_config) -> None:
+    """Re-read settings.json before a tray write: the in-memory copy is from the last reload, and writing it back would
+    silently drop every change made to the file since (by hand, by another tool, by a script)."""
+    try:
+        app_config.reload()
+    except Exception as exc:  # a broken file: keep the in-memory copy rather than lose the user's edit
+        log.warning("settings reload before write failed, writing the in-memory copy: %s", exc)
+
+
 def patch_settings(path: str, value: Any) -> None:
     """Atomic write + config.reload(). Safe to call from the Qt thread."""
     import config as app_config
     sp = settings_path()
+    _reload_from_disk(app_config)
     raw = app_config.raw()
     _set_nested(raw, path, value)
     app_config.write_settings_file(sp, raw)
@@ -122,6 +132,7 @@ def remove_path(path: str) -> None:
     """Delete a dotted key from settings.json (atomic write + reload)."""
     import config as app_config
     sp = settings_path()
+    _reload_from_disk(app_config)
     raw = app_config.raw()
     keys = _split_path(path)
     node: Any = raw
