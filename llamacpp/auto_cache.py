@@ -89,6 +89,10 @@ def plan(model_name: str, scale: float = 1.0) -> Optional[dict]:
     limit = budget if budget > 0 else ceiling
     if limit > 0:
         free = min(free, max(0, limit - overhead))
+    # Windows: the per-process WDDM budget (shrinks as other apps take GPU memory) is the real limit, not NVML's free memory
+    wddm = vram.wddm_budget_mib()
+    if wddm:
+        free = min(free, max(0, wddm - overhead))
 
     headroom = headroom_mib(model_name)
     ubatch = cfg.as_int(mcfg.get("ubatch_size")) or cfg.as_int(app_config.get_nested("llamacpp.ubatch_size")) or 512
@@ -126,14 +130,19 @@ def plan(model_name: str, scale: float = 1.0) -> Optional[dict]:
         avail -= max(0, n_moe - n_cpu) * float(s["expert_bytes_total"]) / n_moe / (1 << 20)
     factor = 0.88 if mcfg.get("moe_hybrid") else 0.7
     mib = int(max(0.0, avail) * factor * max(0.05, min(1.0, scale)))
+    measured = measured_other_mib(model_name)
+    if measured:
+        # what this setup really used besides the slots, measured on an earlier run
+        mib = min(mib, int(max(0, free - measured - _CALIB_MARGIN_MIB) * max(0.05, min(1.0, scale))))
     mib = (mib // 64) * 64
     cap = cfg.as_int(mcfg.get(key))
     if cap > 0:
         mib = min(mib, cap)
     if mib < 256:
         mib = 0
-    _LOG.info("auto cache: %d MiB free, ctx %d, headroom %d, scale %.2f -> %s %d%s",
-              free, sg["ctx_size"], headroom, scale, key, mib, f" (ceiling {cap})" if cap > 0 else "")
+    _LOG.info("auto cache: %d MiB free, ctx %d, headroom %d, scale %.2f -> %s %d%s%s",
+              free, sg["ctx_size"], headroom, scale, key, mib, f" (ceiling {cap})" if cap > 0 else "",
+              f" (measured {measured} MiB besides the slots)" if measured else "")
     return {key: mib}
 
 
@@ -152,3 +161,57 @@ def log_says_oom(log_path: str, tail_bytes: int = 96 * 1024) -> bool:
     if marker >= 0:
         text = text[marker:]
     return bool(_OOM.search(text))
+
+
+# ---- measured calibration --------------------------------------------------------------------------------------------
+# The GGUF-based plan underestimates what a model needs besides its slots (measured on the 35B at 200k: ~1.5 GB low), so
+# the supervisor records peak used VRAM minus the slot memory of every run, per model and setup (context, ubatch, slots),
+# and plan() keeps the slots below free - that measured figure - a margin. Kept as the maximum seen: one prompt that
+# ran a big batch sets it. data/moe-auto-calib.json; delete an entry to measure again.
+_CALIB_MARGIN_MIB = 256
+
+
+def _calib_path() -> Path:
+    return Path(cfg.resolve_path("./data/moe-auto-calib.json"))
+
+
+def _calib_key(model_name: str) -> str:
+    m = cfg.model_cfg(model_name)
+    ub = cfg.as_int(m.get("ubatch_size")) or cfg.as_int(app_config.get_nested("llamacpp.ubatch_size")) or 512
+    return f"{model_name}|ctx={cfg.effective_ctx_size(model_name)}|ub={ub}|np={cfg.as_int(m.get('parallel')) or 1}"
+
+
+def _calib_load() -> dict:
+    import json
+    try:
+        return json.loads(_calib_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def measured_other_mib(model_name: str) -> Optional[int]:
+    v = _calib_load().get(_calib_key(model_name))
+    return int(v["other_mib"]) if isinstance(v, dict) and v.get("other_mib") else None
+
+
+def record_peak(model_name: str, peak_used_mib: int, slots_mib: int) -> None:
+    """Called by the supervisor with a new peak of a running server; keeps the largest peak - slots per setup."""
+    import json
+    import os
+    if not model_name or not enabled(model_name) or peak_used_mib <= 0 or slots_mib <= 0:
+        return
+    other = peak_used_mib - slots_mib
+    data = _calib_load()
+    key = _calib_key(model_name)
+    old = data.get(key) if isinstance(data.get(key), dict) else {}
+    if other <= int(old.get("other_mib") or 0):
+        return
+    data[key] = {"other_mib": other, "peak_mib": peak_used_mib, "slots_mib": slots_mib, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    p = _calib_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError as exc:
+        _LOG.debug("auto cache calibration: %s", exc)

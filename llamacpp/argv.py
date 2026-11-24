@@ -134,6 +134,8 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("cache_ram",                  "--cache-ram",                 "value"),
     ("ctx_checkpoints",            "--ctx-checkpoints",           "value"),
     ("checkpoint_min_step",        "--checkpoint-min-step",       "value"),
+    # patch 0009: also checkpoint while generating, before the reasoning end and the first tool call (agent turns on Qwen3.x)
+    ("ctx_checkpoint_tool_call",   "--ctx-checkpoint-tool-call",  "flag"),
     ("swa_full",                   "--swa-full",                  "flag"),
     ("slot_save_path",             "--slot-save-path",            "path"),
     ("sleep_idle_seconds",         "--sleep-idle-seconds",        "value_nz"),
@@ -366,6 +368,11 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("moe_hybrid_skip_weight",          "--moe-hybrid-skip-weight",          "value"),
     ("moe_hybrid_tail_skip",            "--moe-hybrid-tail-skip",            "value"),
     ("moe_hybrid_gpu_only",             "--moe-hybrid-gpu-only",             "flag"),
+    ("moe_hybrid_fill",                 "--moe-hybrid-fill",                 "value_nz"),
+    ("moe_hybrid_prompt_max",           "--moe-hybrid-prompt-max",           "value_nz"),
+    ("moe_hybrid_prefetch",             "--moe-hybrid-prefetch",             "value_nz"),
+    ("moe_hybrid_fused_cpu",            "--moe-hybrid-fused-cpu",            "flag"),
+    ("moe_hybrid_state",                "--moe-hybrid-state",                "path"),
     ("head_subset",                     "--head-subset",                     "value_nz"),
     ("head_subset_ids",                 "--head-subset-ids",                 "path"),
     ("spec_draft_head_subset",          "--spec-draft-head-subset",          "value_nz"),
@@ -602,6 +609,9 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     hybrid = bool(mcfg.get("moe_hybrid"))
     if hybrid:
         mcfg = {**mcfg, "cpu_moe": True}
+        # Remember Slots: the slot contents survive restarts in data/moe-hybrid/<model>.state (an explicit moe_hybrid_state path wins)
+        if mcfg.get("moe_hybrid_remember") and not mcfg.get("moe_hybrid_state"):
+            mcfg = {**mcfg, "moe_hybrid_state": str(moe_hybrid_state_path(resolved))}
     model_path = mcfg.get("path")
     if not model_path:
         raise KeyError(f"llamacpp.models.{resolved}.path is required")
@@ -691,7 +701,12 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         suppressed_model.update({"n_cpu_moe", "moe_cache_mib"})   # all layers on the CPU; the MoE cache excludes the hybrid mode
     else:
         suppressed_model.update({"moe_hybrid_mib", "moe_hybrid_max_tokens", "moe_hybrid_swap_every", "moe_hybrid_swap_max",
-                                 "moe_hybrid_skip_weight", "moe_hybrid_tail_skip", "moe_hybrid_gpu_only"})
+                                 "moe_hybrid_skip_weight", "moe_hybrid_tail_skip", "moe_hybrid_gpu_only",
+                                 "moe_hybrid_fill", "moe_hybrid_prompt_max", "moe_hybrid_prefetch", "moe_hybrid_fused_cpu",
+                                 "moe_hybrid_state"})
+    if hybrid and mcfg.get("moe_hybrid_gpu_only"):
+        # no CPU branch: nothing to fuse, nothing missed to fill
+        suppressed_model.update({"moe_hybrid_fused_cpu", "moe_hybrid_fill"})
     # rope_scale and rope_freq_scale are the same lever; the older key wins.
     if cfg.as_float(mcfg.get("rope_freq_scale")) != 0.0:
         suppressed_model.add("rope_scale")
@@ -717,8 +732,21 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     return _drop_unsupported(argv)
 
 
+def moe_hybrid_state_path(model_name: str):
+    """Where Remember Slots keeps a model's MoE hybrid slot state (patch 0002 --moe-hybrid-state); the folder is created here."""
+    from pathlib import Path
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in model_name)
+    d = Path(cfg.resolve_path("./data/moe-hybrid"))
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return d / f"{safe}.state"
+
+
 # flags that only a patched llama.cpp (llamacpp/patcher.py) or a recent build has: a binary that does not list them in --help refuses to start
-_PATCHED_PREFIXES = ("--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset")
+_PATCHED_PREFIXES = ("--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
+                     "--ctx-checkpoint-tool-call")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}
 
 

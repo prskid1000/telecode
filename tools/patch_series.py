@@ -76,10 +76,15 @@ def regen(series_dir: Path) -> int:
     if spec.get("new_files"):
         run(["git", "add", "-N", *spec["new_files"]], repo)
     exact = [series_dir / p["file"] for p in spec["patches"] if p.get("exact")]
+    taken: list[Path] = []
     for f in reversed(exact):  # out of the tree while the others are regenerated
         r = apply(repo, f, reverse=True)
         if r.returncode != 0:
-            raise SystemExit(f"cannot take {f.name} out of the tree: {r.stderr.decode('utf-8', 'replace')[:300]}")
+            # put back the ones already taken out, so a failed regen leaves the tree as it was
+            for g in reversed(taken):
+                apply(repo, g)
+            raise SystemExit(f"cannot take {f.name} out of the tree (the tree is unchanged): {r.stderr.decode('utf-8', 'replace')[:300]}")
+        taken.append(f)
     try:
         for p in spec["patches"]:
             if p.get("exact"):

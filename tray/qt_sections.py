@@ -2559,6 +2559,21 @@ def _llama(window) -> QWidget:
                                     "--slot-save-path: directory for /slots/save & /slots/restore."))
     layout.addWidget(cache_card)
 
+    # Generation checkpoints (patch 0009): both MoE and dense models with a recurrent state (Qwen3.5-3.8) or SWA
+    gck_card, gck_body = _card("Agent Turn Checkpoints",
+                               "--ctx-checkpoint-tool-call: checkpoint while generating, so the next agent request resumes after the reply",
+                               patch="0009-server-checkpoint")
+    gck_body.addWidget(_dependent(
+        _toggle_row("llamacpp.ctx_checkpoint_tool_call", "Checkpoint at Tool Calls",
+                    "--ctx-checkpoint-tool-call: also make a context checkpoint just before the token that ends the reasoning "
+                    "(</think>) and before the first tool-call token of a reply. An agent sends the reply back in its next request; "
+                    "a model whose state cannot be cut back (Qwen3.5-3.8 DeltaNet, SWA) otherwise resumes from the last prompt "
+                    "checkpoint and processes the whole reply, reasoning included, again on every tool turn. Costs RAM only: one "
+                    "checkpoint each (~60-150 MiB on Qwen3.x), counted in Ctx Checkpoints above. No effect on other models.",
+                    default=False),
+        ["llamacpp.ctx_checkpoints"], lambda n: int(n or 0) > 0))
+    layout.addWidget(gck_card)
+
     # LMCache card (patched build) — pure speed acceleration & CacheBlend
     lmcache_card, lmcache_body = _card("LMCache: Saved Conversations",
                                        "--lmcache: keep finished conversations and continue new prompts from them, across slots and restarts",
@@ -5600,6 +5615,50 @@ def _models(window) -> QWidget:
                         "--moe-hybrid-gpu-only: only compute resident experts on GPU and skip host CPU fallback entirely. "
                         "Eliminates CPU OpenMP thread bottleneck and achieves 45+ tok/s throughput during parallel generation.", default=False),
             [f"{p}.moe_hybrid"], _hy_on))
+        # additions of 2026-11-24 (inferzero / FreeToken ideas): all off by default, none adds VRAM
+        _hy_cpu = lambda on, gpu_only: bool(on) and not bool(gpu_only)
+        _sl_hy.addWidget(_dependent(
+            _number_row(f"{p}.moe_hybrid_fill", "Fill on Miss", 0, 64, 1, 0, "experts",
+                        help_text="--moe-hybrid-fill: after every generated token, up to N of the experts it computed on the CPU (highest "
+                                  "router weight first) take the slot of their layer's coldest expert at once (only when they score at least as high), "
+                                  "instead of waiting for the next rebalance. Each move is one expert over PCIe (~1.8 MB on Qwen3.6-35B-A3B Q4). Try 4-16; "
+                                  "0 = rebalances only (default).", default=0),
+            [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], _hy_cpu))
+        _sl_hy.addWidget(_dependent(
+            _number_row(f"{p}.moe_hybrid_prompt_max", "Short Prompts in Hybrid", 0, 8192, 64, 0, "tok",
+                        help_text="--moe-hybrid-prompt-max: prompt batches above Max Batch and up to this many tokens (tool results, "
+                                  "short follow-ups) also run in the hybrid form - resident experts on the GPU, the others on the CPU, exact "
+                                  "(no tail skip) - instead of copying every expert of every layer to the GPU. Try 512-2048; "
+                                  "0 = off (default).", default=0),
+            [f"{p}.moe_hybrid"], _hy_on))
+        _sl_hy.addWidget(_dependent(
+            _number_row(f"{p}.moe_hybrid_prefetch", "Prefetch Prompt Experts", 0, 65536, 256, 0, "tok",
+                        help_text="--moe-hybrid-prefetch: prompt batches of at least this many tokens copy the next layer's experts on a "
+                                  "second GPU stream while the current layer computes, and read the routing back without stopping the GPU. "
+                                  "Its staging buffer (~220 MiB on Qwen3.6-35B-A3B) is taken from Slot Memory, so VRAM use does not grow. "
+                                  "Try 1024; 0 = off (default).", default=0),
+            [f"{p}.moe_hybrid"], _hy_on))
+        _sl_hy.addWidget(_dependent(
+            _toggle_row(f"{p}.moe_hybrid_fused_cpu", "Fused CPU Experts",
+                        "--moe-hybrid-fused-cpu: the CPU experts of a generated token run as two fused CPU steps (gate+up+activation, "
+                        "then down+weights+sum) instead of a chain of ops: fewer thread barriers per layer, the same output. Needs a "
+                        "build with the CPU backend linked in (telecode's patched build is).", default=False),
+            [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], _hy_cpu))
+        _sl_hy.addWidget(_dependent(
+            _toggle_row(f"{p}.moe_hybrid_remember", "Remember Slots",
+                        "--moe-hybrid-state: keep which experts sit in the GPU slots (and their routing counts) in "
+                        "data/moe-hybrid/<model>.state, written at most every 30 s, so the next start begins with the experts this "
+                        "model used last instead of the first ones of each layer.", default=False),
+            [f"{p}.moe_hybrid"], _hy_on))
+        _sl_hy.addWidget(_dependent(
+            _line_row(f"{p}.moe_hybrid_state", "Slot State File", "data/moe-hybrid/<model>.state",
+                      "--moe-hybrid-state: a file of your own for the slot state instead of Remember Slots' default path; "
+                      "set = used even with Remember Slots off. Empty = Remember Slots decides."),
+            [f"{p}.moe_hybrid"], _hy_on))
+        _sl_hy.addWidget(_toggle_row(f"{p}.mmq_tile_map", "Prompt Matmul Tile Map",
+                                     "GGML_CUDA_MMQ_TILE_MAP: MoE prompt matmuls launch only the tiles that hold tokens instead of a grid "
+                                     "sized as if every expert got every token (most blocks found nothing to do). Same results; a few "
+                                     "percent of prompt time. Works with or without the hybrid mode (MoE models, CUDA).", default=False))
 
         _c_ec, _sl_ec = _sec_card("MoE Expert Cache",
                                   "llama.cpp --moe-cache-mib + telecode's automatic sizing — keep the hottest experts of CPU-resident layers in VRAM (MoE only)")

@@ -595,3 +595,45 @@ measured; nothing new has run on a GPU yet.
 **Net:** for your use (Qwen3.6, no MTP) the new series is expected to be faster at decoding, about as fast at prompts, correct where the
 old LMCache was not, gentler on the SSD, and much smaller to maintain. What you give up: the lossy speed options, prewarm across
 restarts, the MTP-only tools, a little RAM/SSD per saved conversation, and (until Step 8 is done) measured proof.
+
+## 8. Additions of 2026-11-24 (ideas from inferzero and FreeToken)
+
+Research: inferzero (github.com/rizagp/inferzero, Intel iGPU engine with an SSD expert cache) and FreeToken
+(github.com/FlashML-org/FreeToken, CPU/GPU MoE engine). Their kernels do not port (Level Zero / PyTorch); these ideas did. Every one is
+**off by default**, none adds VRAM, and the patched build without the flags behaves exactly as before.
+
+| Setting (model page, MoE Hybrid card) | Flag | What it does | From |
+|---|---|---|---|
+| Fill on Miss | `--moe-hybrid-fill N` | after each generated token, up to N missed experts (highest router weight first) take a slot at once: victim = the layer's lowest-score expert the last token did not use, admitted only if the miss scores at least as high | inferzero (its hit rate fell 90% -> 38% without fill) |
+| Short Prompts in Hybrid | `--moe-hybrid-prompt-max N` | batches above Max Batch up to N tokens (tool results) run hybrid, exact (no tail skip), each branch weighs + sums its own experts | inferzero QUEUE.md, FreeToken q* |
+| Prefetch Prompt Experts | `--moe-hybrid-prefetch N` | prompt batches of N+ tokens: a second CUDA stream copies the next expert tensor into one staging buffer while the current split computes; routing read back asynchronously (no per-layer GPU drain); staging (~220 MiB on the 35B) is taken out of Slot Memory | FreeToken `offload_cache.py` |
+| Fused CPU Experts | `--moe-hybrid-fused-cpu` | the CPU branch of a generated token as two ops (gate+up+SiLU-GLU, down+weights+sum), ggml-cpu's own quantization and dot products; 2 barriers instead of a chain | FreeToken `cpu_moe_ext.cpp` |
+| Remember Slots | `--moe-hybrid-state data/moe-hybrid/<model>.state` | slot contents + scores saved after rebalances (at most every 30 s; telecode kills the server on Windows, so not only at exit) and loaded at start | inferzero (first prompt 3.4 -> ~1 s) |
+| Prompt Matmul Tile Map | env `GGML_CUDA_MMQ_TILE_MAP=1` | MUL_MAT_ID via MMQ launches only an upper bound of the tiles that hold rows (rows/J + n_expert), a device-built map gives each block its tile | FreeToken `mmid.cu` |
+| Agent Turn Checkpoints (llama.cpp page, patch 0009) | `--ctx-checkpoint-tool-call` | a context checkpoint while generating, before `</think>` and the first tool-call token, so the next agent request resumes after the reply instead of re-processing it (Qwen3.x DeltaNet / SWA; RAM only). Works for the dense 27B too | FreeToken agent checkpoints |
+
+New log lines: `llama_moe_hybrid: last tokens, N generated tokens: X% of the selected experts resident; per token Y on the CPU, Z skipped`
+(every 4096 tokens and at exit), `prefetch: N expert tensors copied ahead, M not` (at exit), `created generation checkpoint before the
+tool-call token`.
+
+### Verified without a model (2026-11-24)
+
+- `tests/test-moe-hybrid-fused.cpp` (CPU only): the fused ops against the ggml chain, Q4_K / Q5_K / Q8_0 / IQ4_XS gate-up, Q6_K / Q4_K
+  down, split and merged gate_up, 1 / 3 / 17 tokens: 48/48, difference 0 at 1-3 tokens, <= 1.2e-6 at 17 (summation order).
+- `test-backend-ops -o MUL_MAT_ID -b CUDA0` with `GGML_CUDA_MMQ_TILE_MAP=1`: 931/931, plus 256-expert Q4_K / Q6_K and 128-expert IQ4_XS
+  cases at 77 / 512 / 4096 tokens. Kernel time on the 128-expert 512-token perf cases: Q4_K -2 to -10%, IQ4_XS -8 to -20%, Q6_K / Q8_0 flat.
+- `tools/moe_route_sim.py` on a synthetic skewed dump: plain LRU fill 64.3% -> 58.7% hit (why the fill uses score admission), score
+  admission 64.3% -> 65.1% with 0.34 moves per token.
+- `tools/patch_series.py verify`: 0001-0009 apply in order to a clean checkout and reproduce the working tree.
+
+### Still to measure on the real models (needs a free machine: 35B load = ~23 GB RAM + the GPU)
+
+1. A dump of one real 35B session (`LLAMA_MOE_HYBRID_DUMP=...`), then `python tools/moe_route_sim.py dump --slots <from the log>` to pick
+   Fill on Miss / Rebalance Every / Moves per Rebalance.
+2. Decode tok/s with Fused CPU Experts on/off (same config, same session).
+3. Prefill of a 4096-token prompt with Prefetch Prompt Experts 1024 on/off; 300 / 1000 / 2000-token prompts with Short Prompts in Hybrid
+   0 / 2048 (moe_cache_bench.py `--pad`).
+4. A two-turn tool-call conversation with Agent Turn Checkpoints on: the second request's log should restore the generation checkpoint.
+5. Note: at the saved 5120 MiB of slots the 35B sits at the WDDM budget (11,330 MiB peak); a newly built binary failed its first
+   flash-attention launch there ("shared object initialization failed", CUDA's lazy module load) while the older one paged (0.55 tok/s on
+   the first prompt). Keep Auto Slot Memory on, or about 4096 MiB, for tests.

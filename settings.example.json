@@ -209,6 +209,8 @@
     "swa_full": false,
     "ctx_checkpoints": 64,
     "checkpoint_min_step": 4096,
+    "_comment_ctx_checkpoint_tool_call": "patched build (0009): also checkpoint while generating, before </think> and the first tool call, so an agent's next request resumes after the reply (Qwen3.5-3.8 / SWA models; RAM only).",
+    "ctx_checkpoint_tool_call": false,
     "sleep_idle_seconds": 0,
     "slot_save_path": "",
 
@@ -272,6 +274,13 @@
         "moe_hybrid_swap_max": 32,
         "moe_hybrid_skip_weight": 0.05,
         "moe_hybrid_tail_skip": 5,
+        "_comment_moe_hybrid_extra": "patched build (0002), all off by default and no extra VRAM: fill = missed experts per token moved into the slots at once; prompt_max = short prompt batches up to N tokens run hybrid (exact); prefetch = prompt batches of N+ tokens copy the next layer's experts on a second stream (staging taken from moe_hybrid_mib); fused_cpu = CPU experts as two fused ops; remember = keep the slot contents in data/moe-hybrid/<model>.state; mmq_tile_map = MoE prompt matmuls launch only tiles with tokens.",
+        "moe_hybrid_fill": 0,
+        "moe_hybrid_prompt_max": 0,
+        "moe_hybrid_prefetch": 0,
+        "moe_hybrid_fused_cpu": false,
+        "moe_hybrid_remember": false,
+        "mmq_tile_map": false,
 
         "rope_scaling": "",
         "rope_freq_base": 0,

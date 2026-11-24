@@ -709,8 +709,9 @@ class LlamaSupervisor:
 
         Started at the spawn, so the model load is covered. It does not take the supervisor lock (a spawn holds it until the
         server is ready): it kills the process, the spawn then fails with 'server exited' and the next request starts it again."""
-        from llamacpp import vram
+        from llamacpp import vram, auto_cache
         loop = asyncio.get_running_loop()
+        peak, peak_proc = 0, None
         while True:
             await asyncio.sleep(0.5)
             proc = self._proc
@@ -720,6 +721,15 @@ class LlamaSupervisor:
             if ceiling <= 0:
                 return
             used = await loop.run_in_executor(None, vram.used_vram_mib)
+            if proc is not peak_proc:
+                peak, peak_proc = 0, proc
+            # calibrate the automatic slot size: the real peak of this server minus its slots (auto_cache.record_peak)
+            if used is not None and used > peak + 32 and self._planned_mib and self._active_model and self.alive():
+                peak = used
+                try:
+                    await loop.run_in_executor(None, auto_cache.record_peak, self._active_model, used, self._planned_mib)
+                except Exception:  # noqa: BLE001
+                    pass
             if used is not None and used > ceiling:
                 _LLAMA_LOG.error("llama.cpp: GPU memory in use %d MiB passed llamacpp.vram_ceiling_mib %d MiB, killing llama-server (pid %d)",
                                  used, ceiling, proc.pid)

@@ -200,3 +200,84 @@ def is_blackwell_gpu() -> bool:
         except ValueError:
             pass
     return False
+
+
+# ---- Windows (WDDM) per-process video-memory budget -------------------------------------------------------------
+# WDDM gives a process a budget below the card's free memory (DXGI QueryVideoMemoryInfo; ~11,176 of 11,944 MiB measured
+# here), and it shrinks as other apps take GPU memory. A process over it is paged to system RAM (0.5 tok/s instead of
+# tens) or has allocations refused. NVML's free memory does not show it, so sizing from NVML alone can overshoot.
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("d1", ctypes.c_ulong), ("d2", ctypes.c_ushort), ("d3", ctypes.c_ushort), ("d4", ctypes.c_ubyte * 8)]
+
+
+def _guid(s: str) -> "_GUID":
+    import uuid
+    u = uuid.UUID(s)
+    g = _GUID()
+    g.d1, g.d2, g.d3 = u.fields[0], u.fields[1], u.fields[2]
+    g.d4[:] = list(u.bytes[8:])
+    return g
+
+
+class _AdapterDesc1(ctypes.Structure):
+    _fields_ = [("Description", ctypes.c_wchar * 128), ("VendorId", ctypes.c_uint), ("DeviceId", ctypes.c_uint),
+                ("SubSysId", ctypes.c_uint), ("Revision", ctypes.c_uint), ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t), ("SharedSystemMemory", ctypes.c_size_t),
+                ("LuidLow", ctypes.c_ulong), ("LuidHigh", ctypes.c_long), ("Flags", ctypes.c_uint)]
+
+
+class _VideoMemoryInfo(ctypes.Structure):
+    _fields_ = [("Budget", ctypes.c_ulonglong), ("CurrentUsage", ctypes.c_ulonglong),
+                ("AvailableForReservation", ctypes.c_ulonglong), ("CurrentReservation", ctypes.c_ulonglong)]
+
+
+def _com_call(obj, index: int, restype, *argtypes):
+    vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
+
+
+def wddm_budget_mib() -> Optional[int]:
+    """The WDDM video-memory budget a process gets on the NVIDIA adapter right now (MiB), or None (not Windows,
+    no NVIDIA adapter, any failure). Read from this process; a new process (llama-server) gets about the same."""
+    if sys.platform != "win32":
+        return None
+    try:
+        dxgi = ctypes.WinDLL("dxgi")
+        factory = ctypes.c_void_p()
+        if dxgi.CreateDXGIFactory1(ctypes.byref(_guid("770aae78-f26f-4dba-a829-253c83d1b387")), ctypes.byref(factory)) != 0:
+            return None
+        release = lambda o: _com_call(o, 2, ctypes.c_ulong)(o)  # noqa: E731
+        try:
+            enum1 = _com_call(factory, 12, ctypes.c_long, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
+            i = 0
+            while True:
+                adapter = ctypes.c_void_p()
+                if enum1(factory, i, ctypes.byref(adapter)) != 0:
+                    return None  # DXGI_ERROR_NOT_FOUND: no NVIDIA adapter
+                i += 1
+                try:
+                    desc = _AdapterDesc1()
+                    if _com_call(adapter, 10, ctypes.c_long, ctypes.POINTER(_AdapterDesc1))(adapter, ctypes.byref(desc)) != 0:
+                        continue
+                    if desc.VendorId != 0x10DE:
+                        continue
+                    a3 = ctypes.c_void_p()
+                    if _com_call(adapter, 0, ctypes.c_long, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))(
+                            adapter, ctypes.byref(_guid("645967a4-1392-4310-a798-8053ce3e93fd")), ctypes.byref(a3)) != 0:
+                        return None
+                    try:
+                        info = _VideoMemoryInfo()
+                        if _com_call(a3, 14, ctypes.c_long, ctypes.c_uint, ctypes.c_int, ctypes.POINTER(_VideoMemoryInfo))(
+                                a3, 0, 0, ctypes.byref(info)) != 0:  # node 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL
+                            return None
+                        return int(info.Budget // (1 << 20))
+                    finally:
+                        release(a3)
+                finally:
+                    release(adapter)
+        finally:
+            release(factory)
+    except Exception as exc:  # noqa: BLE001
+        _LOG.debug("wddm budget: %s", exc)
+        return None

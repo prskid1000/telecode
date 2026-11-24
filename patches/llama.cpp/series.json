@@ -2,7 +2,9 @@
   "repo": "build/llama.cpp",
   "new_files": [
     "src/llama-moe-hybrid.cpp",
-    "src/llama-moe-hybrid.h"
+    "src/llama-moe-hybrid.h",
+    "src/llama-moe-hybrid-cpu.h",
+    "tests/test-moe-hybrid-fused.cpp"
   ],
   "patches": [
     {
@@ -34,7 +36,11 @@
         "src/llama-graph.h",
         "src/llama-moe-hybrid.cpp",
         "src/llama-moe-hybrid.h",
-        "src/models/qwen35moe.cpp"
+        "src/models/qwen35moe.cpp",
+        "src/llama-moe-hybrid-cpu.h",
+        "tests/test-moe-hybrid-fused.cpp",
+        "tests/CMakeLists.txt",
+        "ggml/src/ggml-cuda/mmq.cuh"
       ],
       "header": "keep"
     },
@@ -60,6 +66,10 @@
     },
     {
       "file": "0008-cuda-disable-vmm-switch.patch",
+      "exact": true
+    },
+    {
+      "file": "0009-server-checkpoint-at-tool-call.patch",
       "exact": true
     }
   ]

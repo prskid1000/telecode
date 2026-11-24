@@ -337,6 +337,13 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    (2/4/8 readers x 16/32/64 MiB, top 2 again) and stores the best: a file-only stand-in mispredicted the loader, so only real loads are used.
    Results + the last real load per model: `data/load-bench.json`. The patch is generated as an exact diff against the 0001-0006 tree (it shares
    `ggml-cuda.cu` / `src/CMakeLists.txt` with 0002, which regen keeps clean because exact patches are reversed first).
+   **2026-11-24 additions** (ideas from inferzero / FreeToken; every one off by default, no extra VRAM; [docs/moe-hybrid.md](docs/moe-hybrid.md) section 8):
+   in 0002 `--moe-hybrid-fill` (missed experts enter the slots at once, score-admitted), `--moe-hybrid-prompt-max` (short prompts run hybrid,
+   exact), `--moe-hybrid-prefetch` (second CUDA stream copies the next expert tensor; staging taken from the slot memory), `--moe-hybrid-fused-cpu`
+   (`src/llama-moe-hybrid-cpu.h`, tested by `tests/test-moe-hybrid-fused.cpp`), `--moe-hybrid-state` (tray "Remember Slots" ->
+   `data/moe-hybrid/<model>.state`), `GGML_CUDA_MMQ_TILE_MAP=1` (setting `mmq_tile_map`), hit-rate log lines and `LLAMA_MOE_HYBRID_DUMP` for
+   `tools/moe_route_sim.py`; **`0009`** `--ctx-checkpoint-tool-call` (setting `llamacpp.ctx_checkpoint_tool_call`, tray card "Agent Turn
+   Checkpoints"): a checkpoint while generating, before `</think>` and the first tool call, so agent turns on Qwen3.x stop re-processing the reply.
    **`0008` VMM switch** (exact, off unless `GGML_CUDA_DISABLE_VMM=1`, which `llamacpp/config.extra_env` sets on Windows): WDDM gives a
    process a video-memory budget below the card's free memory (DXGI QueryVideoMemoryInfo: 11,176 of 11,944 MiB here); the VMM pool's
    `cuMemSetAccess` returns NOT_READY ("device not ready", the server aborts) once the process is over it, `cudaMalloc` does not. The 27B at
