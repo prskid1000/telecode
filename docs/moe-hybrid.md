@@ -650,3 +650,14 @@ the slots move, not the policy. Real runs, alternating, three pairs: 8 / 32 beat
 Checked and dropped: message-boundary checkpoints (upstream b12723 already cuts and checkpoints at the last user message), sign-mask
 lookup tables in the IQ CUDA dot products (exact, 2,724 + 1,077 op tests passed, but 10% slower on every IQ type here), fused
 add + norm + q8_1 quantize (upstream fuses norm + mul / add / rope already; the rest is ~1%).
+
+**Router lookahead (tried 2026-11-26, not kept).** The next hybrid layer's router run on the current layer's input, its predicted experts
+uploaded on a second stream while the current layer computes (`--moe-hybrid-lookahead N`, built and measured, then removed). The prediction
+is good (66-75% of the uploaded experts were then selected) and residency rose from 62% to 81 / 86 / 88% at N = 1 / 2 / 4, CPU experts per
+token 82 -> 34 / 25 / 20. Decode still got 3-8% slower in every pairing (lossy and exact): 29-58 uploads per token (55-110 MB over PCIe)
+plus the stream wait cost more than the CPU work saved.
+
+**Exact mode costs nothing now.** Same session, 4,400 generated tokens per run: skip weight 0.04 / tail skip 6 61.4-66.6 tok/s, no
+skipping at all 62.0-62.9 tok/s (118 experts per token on the CPU instead of 82). With the four-row CPU kernels and the 8-token rebalance
+the CPU branch is no longer what a token waits for, so the profile runs the 35B exact: `moe_hybrid_skip_weight` 0, `moe_hybrid_tail_skip` 0.
+Measured with one request at a time; several concurrent slots put more work on the CPU and were not re-measured.
