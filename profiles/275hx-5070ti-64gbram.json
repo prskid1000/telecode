@@ -150,7 +150,7 @@
         "reasoning_preserve": true,
         "moe_hybrid": true,
         "moe_hybrid_auto": true,
-        "moe_hybrid_mib": 5120,
+        "moe_hybrid_mib": 4096,
         "env": "GGML_OP_OFFLOAD_MIN_BATCH=64",
         "moe_hybrid_max_tokens": 64,
         "moe_hybrid_swap_every": 32,
@@ -165,7 +165,11 @@
         "parallel": 3,
         "kv_unified": true,
         "moe_hybrid_gpu_only": false,
-        "moe_threshold": 0
+        "moe_threshold": 0,
+        "moe_hybrid_prefetch": 1024,
+        "moe_hybrid_cache_bias": 0,
+        "load_readers": 4,
+        "load_chunk_mb": 64
       },
       "qwen3.8-27b": {
         "path": "D:/.models/qwen3.8/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",
@@ -221,7 +225,9 @@
         "spec_type": "none",
         "head_subset": 32768,
         "parallel": 1,
-        "kv_unified": true
+        "kv_unified": true,
+        "load_readers": 4,
+        "load_chunk_mb": 64
       }
     },
     "inference": {
@@ -281,12 +287,16 @@
     "load_mode": "mlock",
     "custom_build": {
       "source_dir": "",
-      "tag": "b11923",
+      "tag": "b12723",
       "cuda": true
     },
     "vram_budget_mib": 11400,
     "vram_ceiling_mib": 11700,
-    "preflight_vram": true
+    "preflight_vram": true,
+    "preflight_overhead_mib": 450,
+    "win_power_throttle_off": true,
+    "win_process_priority": "high",
+    "prevent_sleep": true
   },
   "heartbeat": {
     "enabled": false,
