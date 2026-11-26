@@ -369,6 +369,8 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    `bench_matrix.py` (a JSON list of configurations, hashes compared with an earlier run = regression check), `compare_runs.py` (texts / token probabilities
    against a reference), `patch_series.py regen|verify|upgrade-check TAG` (maintain `patches/llama.cpp`, config in `patches/llama.cpp/series.json`),
    `build_llama.ps1`, `sanitize_server.py`, `parallel_download.py`, the settings audits and the planner fuzzer.
+   **Laptop power before benchmarks:** [docs/laptop-power-tuning.md](docs/laptop-power-tuning.md) - Legion Custom mode with "GPU to CPU
+   Dynamic Boost" > 0 held the GPU at ~95 W (decode in P4, memory 9001 MHz); check `nvidia-smi` power (130-141 W) before comparing speeds.
    **GPU safety on this 12 GB laptop:** dedicated GPU memory of about 11.7 GB (Task Manager GiB) hard-crashes the machine; stay at or below 11.5 GiB
    (11776 MiB) including the desktop and the Android emulator (~3.4 GB), one server at a time, plan first, speeds only compare inside one session.
    Rules for this series: the options travel as ONE `llama_moe_cache_params` pointer (`llama_context_params::moe_cache_params`); upstream's
