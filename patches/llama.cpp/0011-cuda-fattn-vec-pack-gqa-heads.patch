@@ -16,10 +16,11 @@ Measured (best of 3, us per layer, q4_0, 27B shapes): 32k 368 -> 184, 64k 740 ->
 q8_0 64k 1252 -> 407. test-backend-ops FLASH_ATTN_EXT: 4478/4478 including 48 new cases for the
 packed path (128/256, q4_0/q8_0, 2/4/6/8 heads, plus sinks / ALiBi / two-token / 2-sequence cases).
 
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+Rebased onto upstream b12767 (2026-11-26).
 ---
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
-index 09a46187d10564650aa51bc3ba544dccd901ab9f..f5bcd0b5da1df5dd67fb37cad593e297a1121201 100644
+index 978a2a038e32d1491cc07058ef3044d9486bf28b..b1243748982fcd5da4b37526a2b006f47cfeb097 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
 @@ -16,7 +16,10 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
@@ -33,7 +34,7 @@ index 09a46187d10564650aa51bc3ba544dccd901ab9f..f5bcd0b5da1df5dd67fb37cad593e297
 +template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, int ncols2 = 1> // D == head size
  __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
  static __global__ void flash_attn_ext_vec(
-         const char * Q_ptr,
+         const float2 * Q_ptr,
 @@ -103,11 +106,25 @@ static __global__ void flash_attn_ext_vec(
      constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, float, V_rows_per_thread>();
  #endif // V_DOT2_F32_F16_AVAILABLE
@@ -59,10 +60,10 @@ index 09a46187d10564650aa51bc3ba544dccd901ab9f..f5bcd0b5da1df5dd67fb37cad593e297
 +        head = blockIdx.z - sequence*ne02;
 +    }
 +    // column j: the next token, or with pack_heads the next head of the same token
-+    const int nb_col = pack_heads ? nb02 : nb01;
-     Q += nb03*sequence + nb02* head              + nb01*ic0;
-     K += nb13*sequence + nb12*(head / gqa_ratio);
-     V += nb23*sequence + nb22*(head / gqa_ratio);
++    const int s_col = pack_heads ? s02 : s01;
+     Q += s03*sequence + s02* head              + s01*ic0;
+     K += s13*sequence + s12*(head / gqa_ratio);
+     V += s23*sequence + s22*(head / gqa_ratio);
 @@ -163,7 +180,7 @@ static __global__ void flash_attn_ext_vec(
              float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + D/sizeof(int));
  
@@ -76,8 +77,8 @@ index 09a46187d10564650aa51bc3ba544dccd901ab9f..f5bcd0b5da1df5dd67fb37cad593e297
                      tmp_q_ds[threadIdx.x] = make_float2(0.0f, 0.0f);
                  }
              } else {
--                const float * Q_f = (const float *) (Q + j*nb01);
-+                const float * Q_f = (const float *) (Q + j*nb_col);
+-                const float * Q_f = (const float *) (Q + j*s01);
++                const float * Q_f = (const float *) (Q + j*s_col);
                  constexpr int nthreads_quantize = D/sizeof(int) < WARP_SIZE ? D/sizeof(int) : WARP_SIZE;
  #pragma unroll
                  for (int i0 = 0; i0 < int(D/sizeof(int)); i0 += nthreads_quantize) {
@@ -85,8 +86,8 @@ index 09a46187d10564650aa51bc3ba544dccd901ab9f..f5bcd0b5da1df5dd67fb37cad593e297
      } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
  #pragma unroll
          for (int j = 0; j < ncols; ++j) {
--            const float * Q_j = (const float *) (Q + j*nb01);
-+            const float * Q_j = (const float *) (Q + j*nb_col);
+-            const float * Q_j = (const float *) (Q + j*s01);
++            const float * Q_j = (const float *) (Q + j*s_col);
  #pragma unroll
              for (int i0 = 0; i0 < D; i0 += nthreads_KQ*4) {
                  const int i = i0 + (threadIdx.x % nthreads_KQ)*4;
@@ -100,8 +101,8 @@ index 09a46187d10564650aa51bc3ba544dccd901ab9f..f5bcd0b5da1df5dd67fb37cad593e297
          const half2 scale_h2 = make_half2(scale, scale);
  #pragma unroll
          for (int j = 0; j < ncols; ++j) {
--            const float2 * Q_j = (const float2 *) (Q + j*nb01);
-+            const float2 * Q_j = (const float2 *) (Q + j*nb_col);
+-            const float2 * Q_j = Q + j*s01;
++            const float2 * Q_j = Q + j*s_col;
  #pragma unroll
              for (int i0 = 0; i0 < D/2; i0 += nthreads_KQ*cpy_ne) {
                  const int i = i0 + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ)*cpy_ne;
@@ -116,8 +117,8 @@ index 09a46187d10564650aa51bc3ba544dccd901ab9f..f5bcd0b5da1df5dd67fb37cad593e297
  #else
  #pragma unroll
          for (int j = 0; j < ncols; ++j) {
--            const float2 * Q_j = (const float2 *) (Q + j*nb01);
-+            const float2 * Q_j = (const float2 *) (Q + j*nb_col);
+-            const float2 * Q_j = Q + j*s01;
++            const float2 * Q_j = Q + j*s_col;
  #pragma unroll
              for (int i0 = 0; i0 < D/2; i0 += nthreads_KQ*cpy_ne) {
                  const int i = i0 + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ)*cpy_ne;
@@ -183,8 +184,8 @@ index 09a46187d10564650aa51bc3ba544dccd901ab9f..f5bcd0b5da1df5dd67fb37cad593e297
      const bool need_f16_K = type_K == GGML_TYPE_F16;
      const bool need_f16_V = type_V == GGML_TYPE_F16;
      constexpr size_t nbytes_shared = 0;
--    launch_fattn<D, cols_per_block, 1>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
-+    launch_fattn<D, cols_per_block, ncols2>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
+-    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
++    launch_fattn<D, cols_per_block, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
 +}
 +
 +// heads of one K/V head packed into a block for single-token decode (see flash_attn_ext_vec), 0 = not applicable.
@@ -236,10 +237,10 @@ index 09a46187d10564650aa51bc3ba544dccd901ab9f..f5bcd0b5da1df5dd67fb37cad593e297
          constexpr int cols_per_block = 1;
          if (logit_softcap == 0.0f) {
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 772c9f02d8ff7c34b19938b00a4c0e920157acd8..f9d227bf922e7b5412737e061ec98f7d518ce526 100644
+index a2a7c9a950647d6c86cd376d8390d93a0ecf7b4b..0f32eb0de26d74caf6d1d243085718523153ebe5 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -13748,6 +13748,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13758,6 +13758,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  

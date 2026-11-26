@@ -25,10 +25,13 @@ Related upstream work: ggml-org/llama.cpp#26014, #26542 (Windows unbuffered / po
 direct I/O), #31825 (pinned allocation cost with MoE offload).
 
 
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+
+
+Rebased onto upstream b12767 (2026-11-26).
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 21779ea758e2c88c755713b4c3981fe2e5889b25..099a46d330d9259096543c280dc961235f08acea 100644
+index a6dd28ac376523f64787454d0699a89f80ee44ae..4f7d34ab6b77cfeec75743d663a3c40f0c9add6f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -96,7 +96,12 @@
@@ -755,10 +758,10 @@ index ed59079a4eadd8a310c013de20a87d782d490377..7b26a457c7d6c5867842f084fd338d1c
      llama_fver  fver;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index aa97ef8201c62bbef74e54900a24da8edcdfbc74..3543d16b94186e42325e7c723888131c60275493 100644
+index 393824e11b6d8d3e75bc1a67266088eb32fe5ac3..e3307f46898ff75b5bc76e289a8352dbb0a09615 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2247,6 +2247,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2256,6 +2256,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      }
                  }
                  for (ggml_backend_buffer_t lock_buf : lock_bufs) {
@@ -775,7 +778,7 @@ index aa97ef8201c62bbef74e54900a24da8edcdfbc74..3543d16b94186e42325e7c723888131c
                      auto & mlock_buf = pimpl->mlock_bufs.back();
                      mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
-index 97dc47598ccc9c7d45f594bbd91315fa6cacb09f..7e8ffa6f8deb9c21d6bccc041efa047f8460e8e6 100644
+index 508dfbe94d81289b14925de592d1b5519e8e5c65..5353e92898b5d981d1077ec4de9836f2e50e9a0a 100644
 --- a/tools/mtmd/mtmd-model.cpp
 +++ b/tools/mtmd/mtmd-model.cpp
 @@ -7,6 +7,7 @@
@@ -786,7 +789,7 @@ index 97dc47598ccc9c7d45f594bbd91315fa6cacb09f..7e8ffa6f8deb9c21d6bccc041efa047f
  
  #include <algorithm>
  #include <cassert>
-@@ -4414,7 +4415,57 @@ struct mtmd_model_loader {
+@@ -4444,7 +4445,57 @@ struct mtmd_model_loader {
              model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
              ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
              // read the weight from file
@@ -845,7 +848,7 @@ index 97dc47598ccc9c7d45f594bbd91315fa6cacb09f..7e8ffa6f8deb9c21d6bccc041efa047f
                  size_t data_loaded = 0;
                  for (auto & t : tensors_to_load) {
                      ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
-@@ -4445,7 +4496,7 @@ struct mtmd_model_loader {
+@@ -4475,7 +4526,7 @@ struct mtmd_model_loader {
                      }
                  }
                  LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());

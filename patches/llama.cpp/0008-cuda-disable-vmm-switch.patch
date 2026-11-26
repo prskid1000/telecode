@@ -9,10 +9,13 @@ batch: with VMM every prompt above a few hundred tokens aborted the server; with
 503 vs 505 tok/s prompt, 14.9 vs 15.6 tok/s generation).
 
 
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+
+
+Rebased onto upstream b12767 (2026-11-26).
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 099a46d330d9259096543c280dc961235f08acea..f6de3618506552bb754b708d0e0b55d4398cc6fb 100644
+index 4f7d34ab6b77cfeec75743d663a3c40f0c9add6f..c2dc2bb021253564701648c74c5730508a5ff36c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -398,7 +398,16 @@ static ggml_cuda_device_info ggml_cuda_init() {

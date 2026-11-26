@@ -8,7 +8,8 @@ activation: the activation and bsums loads are shared, each row keeps the instru
 single-row kernel, so the results are bit-identical (checked: 400 dot products, 50 seeds, both types;
 test-moe-hybrid-fused unchanged). Idea from PolyStrata's four-row CPU expert kernels.
 
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+Rebased onto upstream b12767 (2026-11-26).
 ---
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
 index 594da268380b25c5cbca5336c629f5c37624dcfb..2c44e13fcf14fc320b84be7c6a0b42f1d6e8c4a5 100644

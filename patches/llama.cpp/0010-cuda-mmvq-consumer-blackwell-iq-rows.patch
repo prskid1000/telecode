@@ -15,7 +15,8 @@ per block for IQ2_S / IQ3_S at one column. Exact: only the launch shape changes.
 Measured (test-backend-ops perf MUL_MAT m=4096 n=1 k=14336, us/run), b11923+GB10 vs
 this: IQ3_S 45.9 / 46.1, IQ2_S 41.7 / 42.7, Q4_K 55.4 / 47.5, Q2_K 37.8 / 32.3.
 
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+Rebased onto upstream b12767 (2026-11-26).
 ---
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
 index ef0ecccfb31a1c15076b0361c4b10c5fcaef4945..7b9eccdb07614b29be106868ffd562525236cd25 100644

@@ -287,7 +287,7 @@
     "load_mode": "mlock",
     "custom_build": {
       "source_dir": "",
-      "tag": "b12723",
+      "tag": "b12767",
       "cuda": true
     },
     "vram_budget_mib": 11400,

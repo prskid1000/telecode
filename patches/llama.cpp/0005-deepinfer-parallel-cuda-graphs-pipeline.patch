@@ -6,7 +6,8 @@ Subject: [PATCH] DeepInfer Multi-Stream Parallelism & Asynchronous Pipeline
 2. Zero-overhead asynchronous pipeline (ZOS) deferring GPU-blocking synchronization from the task yield
    loop into sampling, letting the CPU worker process task queues concurrently with GPU forward pass.
 
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+Rebased onto upstream b12767 (2026-11-26).
 ---
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 index 5b3c32858c4a99ea32c1cf3b70423fa486b93a42..f80082db37d051ecd11db458abfb793c53a9a750 100644
@@ -63,7 +64,7 @@ index 5b3c32858c4a99ea32c1cf3b70423fa486b93a42..f80082db37d051ecd11db458abfb793c
      // Check if any CUDA graph is enabled for this context (used by kernels that need to know
      // if graphs are in use without having access to the specific graph key)
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 81f3563079671adfe59e662200906dcc10c51cfa..21779ea758e2c88c755713b4c3981fe2e5889b25 100644
+index 990d0fb8ce684fa41bbc5ecb1d74e4c9805c0afd..a6dd28ac376523f64787454d0699a89f80ee44ae 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -870,7 +870,7 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
@@ -96,7 +97,7 @@ index 81f3563079671adfe59e662200906dcc10c51cfa..21779ea758e2c88c755713b4c3981fe2
      }
      it->second->last_used_time = time_now;
      return it->second.get();
-@@ -3388,14 +3388,29 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+@@ -3396,14 +3396,29 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
      return use_cuda_graph;
  }
  
@@ -129,7 +130,7 @@ index 81f3563079671adfe59e662200906dcc10c51cfa..21779ea758e2c88c755713b4c3981fe2
      ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
  
      if (cgraph->uid != 0 &&
-@@ -5405,7 +5420,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -5413,7 +5428,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
      return 0;
  }
  
@@ -138,7 +139,7 @@ index 81f3563079671adfe59e662200906dcc10c51cfa..21779ea758e2c88c755713b4c3981fe2
      bool graph_evaluated_or_captured = false;
  
      // flag used to determine whether it is an integrated_gpu
-@@ -5635,7 +5650,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -5643,7 +5658,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
  }
  
  #ifdef USE_CUDA_GRAPH
@@ -147,7 +148,7 @@ index 81f3563079671adfe59e662200906dcc10c51cfa..21779ea758e2c88c755713b4c3981fe2
      ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
  
      if (graph->instances.empty()) {
-@@ -5658,7 +5673,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -5666,7 +5681,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  
      bool use_cuda_graph             = false;
      bool cuda_graph_update_required = false;
@@ -156,7 +157,7 @@ index 81f3563079671adfe59e662200906dcc10c51cfa..21779ea758e2c88c755713b4c3981fe2
  
  #ifdef USE_CUDA_GRAPH
      graph_key = ggml_cuda_graph_get_key(cgraph);
-@@ -5895,7 +5910,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -5903,7 +5918,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  
  #ifdef USE_CUDA_GRAPH
@@ -166,7 +167,7 @@ index 81f3563079671adfe59e662200906dcc10c51cfa..21779ea758e2c88c755713b4c3981fe2
  #else
      const bool use_cuda_graph = false;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index f087391739546eb468d131b4ed98ed00b285fcb1..68f66459cf1f8f0bb86c8a1ae64b7bb3250d91f0 100644
+index f3b55a13fc9ef4ad47e5693e2f863265847cc8d5..a19ea9a14e0610b743c147bb1903c19d1c0b7263 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -4716,7 +4716,17 @@ private:

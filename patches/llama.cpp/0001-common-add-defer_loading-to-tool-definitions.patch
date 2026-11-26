@@ -24,7 +24,8 @@ and tool_reference through.
 Ref: #28179
 
 Assisted-by: Claude Opus 5.5
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+Rebased onto upstream b12767 (2026-11-26).
 ---
 diff --git a/common/chat-auto-parser.h b/common/chat-auto-parser.h
 index 696b9e5e66b5434ce2b69248b864e23c95b66d08..efe7d96c612f93bf7adec17232b45bc142f020e5 100644
@@ -40,10 +41,10 @@ index 696b9e5e66b5434ce2b69248b864e23c95b66d08..efe7d96c612f93bf7adec17232b45bc1
      json                                  json_schema;
      bool                                  parallel_tool_calls = true;
 diff --git a/common/chat.cpp b/common/chat.cpp
-index b6eac61f87ed289aa83108b515a0eca0c7cdfaad..92620252a9db73bf82724b3ad733e9152fae96ad 100644
+index 9e810d6d098b3990a21b8e9aa6e3a8122b65720c..3b73ac5cafce8f3103538d013664f69bd3c80514 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
-@@ -517,7 +517,8 @@ struct messages_inp_normalizer {
+@@ -568,7 +568,8 @@ struct messages_inp_normalizer {
                              {"text", it.get<std::string>()},
                          }
                      });
@@ -53,7 +54,7 @@ index b6eac61f87ed289aa83108b515a0eca0c7cdfaad..92620252a9db73bf82724b3ad733e915
                      it = concat_content_parts(it);
                  }
              }
-@@ -526,6 +527,15 @@ struct messages_inp_normalizer {
+@@ -577,6 +578,15 @@ struct messages_inp_normalizer {
          return normalized;
      }
  
@@ -69,7 +70,7 @@ index b6eac61f87ed289aa83108b515a0eca0c7cdfaad..92620252a9db73bf82724b3ad733e915
      // join parts with newline, do not add newline before or after media markers
      static std::string concat_content_parts(const json & parts) {
          std::string text;
-@@ -618,25 +628,31 @@ json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msg
+@@ -669,25 +679,31 @@ json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msg
      return render_message_to_json(msgs, c);
  }
  
@@ -106,7 +107,7 @@ index b6eac61f87ed289aa83108b515a0eca0c7cdfaad..92620252a9db73bf82724b3ad733e915
      }
      return result;
  }
-@@ -1122,8 +1138,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
+@@ -1173,8 +1189,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
          {"eos_token", tmpl.eos_token()},
          {"enable_thinking", inputs.enable_thinking},
      };
@@ -119,7 +120,7 @@ index b6eac61f87ed289aa83108b515a0eca0c7cdfaad..92620252a9db73bf82724b3ad733e915
      }
      if (inputs.extra_context.is_object()) {
          // TODO: do we need to merge, or replacing is fine?
-@@ -1523,6 +1541,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
+@@ -1574,6 +1592,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
      return tmpl.params_init(tmpl, params);
  }
  
@@ -159,7 +160,7 @@ index b6eac61f87ed289aa83108b515a0eca0c7cdfaad..92620252a9db73bf82724b3ad733e915
  static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                              const struct common_chat_templates_inputs & inputs) {
      autoparser::generation_params params;
-@@ -1531,6 +1582,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1582,6 +1633,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
      const auto & src             = tmpl.source();
      const auto & caps            = tmpl.original_caps();
@@ -174,7 +175,7 @@ index b6eac61f87ed289aa83108b515a0eca0c7cdfaad..92620252a9db73bf82724b3ad733e915
      std::vector<common_chat_msg>        trimmed_messages;
      const std::vector<common_chat_msg> * messages_to_render = &inputs.messages;
      if (src.find("You have access to the following functions in JSONSchema format") != std::string::npos) {
-@@ -1540,6 +1599,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1591,6 +1650,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          workaround::trim_all_content(trimmed_messages);
          messages_to_render = &trimmed_messages;
      }
@@ -188,10 +189,10 @@ index b6eac61f87ed289aa83108b515a0eca0c7cdfaad..92620252a9db73bf82724b3ad733e915
                                         render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
                                         render_message_to_json(*messages_to_render, tmpl.original_caps());
 diff --git a/common/chat.h b/common/chat.h
-index ca324d8121c6df44fee13197fc332534b3223626..da251f83cf7810fd5cca1b3552a792a7e0b460b5 100644
+index f80ef4ed203b981e109c17473882a12dc1e836ef..cb753a8f53a429515f08268fe978f9be7afcc604 100644
 --- a/common/chat.h
 +++ b/common/chat.h
-@@ -472,7 +472,8 @@ common_chat_continuation common_chat_continuation_parse(const common_json & valu
+@@ -495,7 +495,8 @@ common_chat_continuation common_chat_continuation_parse(const common_json & valu
  // DEPRECATED: only used in tests
  common_json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msgs, bool concat_typed_text = false);
  
@@ -341,7 +342,7 @@ index f231309e6d1b1572d03040e4e8cc6c42bd6e20a6..9438aa1d62a0f0be5ebde97a03dabd1a
      std::map<std::string, bool> to_map() const;
  
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index 20a3cc6a0747ded3be036c43ae8ae9d6e7fec475..8c1c7968799cbe47fefff5e0b7be1fcc319414e1 100644
+index 83c11cc2d4acc52793aa164cae0b4ff2f42fcc8f..935b2eff183b2856f0f5271ba977191421ea6bac 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
 @@ -1976,6 +1976,203 @@ static void test_tools_oaicompat_json_conversion() {
@@ -548,7 +549,7 @@ index 20a3cc6a0747ded3be036c43ae8ae9d6e7fec475..8c1c7968799cbe47fefff5e0b7be1fcc
  static void test_convert_responses_to_chatcmpl() {
      LOG_DBG("%s\n", __func__);
  
-@@ -9125,6 +9322,7 @@ int main(int argc, char ** argv) {
+@@ -9514,6 +9711,7 @@ int main(int argc, char ** argv) {
          test_msgs_oaicompat_json_conversion();
          test_msg_token_delimiters_split();
          test_tools_oaicompat_json_conversion();
@@ -557,10 +558,10 @@ index 20a3cc6a0747ded3be036c43ae8ae9d6e7fec475..8c1c7968799cbe47fefff5e0b7be1fcc
          test_developer_role_to_system_workaround();
          test_translate_gemma();
 diff --git a/tools/server/README.md b/tools/server/README.md
-index b995e740304b30c16da03006cb9445bd8bbdcbcb..ede9e9cac31c6fd1d8b77d88eb63d82ca55e6625 100644
+index e854ea2ea87769748002b7c360b18b440c0d2fbd..901396e0407f924af5e976c28c5428b7342d9776 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
-@@ -1473,6 +1473,24 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
+@@ -1476,6 +1476,24 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
  
  `reasoning_control`: Arms realtime reasoning control for this completion so it can be ended early via `/v1/chat/completions/control`. Defaults to `false`.
  

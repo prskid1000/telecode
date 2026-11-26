@@ -317,7 +317,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
   trusting a flag. Deliberately shaped as *verify a patch before proposing it upstream*, not *maintain a
   fork* — the last attempt at a permanent fork was abandoned, and the cost was never the patch, it was
   keeping it alive across upstream churn.
-   **Base: upstream b12723** (`llamacpp.custom_build.tag`; rebased 2026-11-25 from b11923, every patch regenerated from per-patch commits
+   **Base: upstream b12767** (`llamacpp.custom_build.tag`; rebased 2026-11-26 from b12723, which was rebased 2026-11-25 from b11923; every patch regenerated from per-patch commits
    with `--full-index`, so the next rebase can 3-way merge). What landed upstream in between and left our patches: deferred tools +
    `tool_reference` (#31256, most of 0001), the MoE MMQ tile list sized rows/J + n_expert (`mmq.cu`, our former `GGML_CUDA_MMQ_TILE_MAP`),
    batched async reads for state saves (`ggml_backend_tensor_get_n`, our former save coalescing). Upstream's scheduler input prefetch

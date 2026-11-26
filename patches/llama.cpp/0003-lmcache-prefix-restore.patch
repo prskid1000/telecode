@@ -19,10 +19,13 @@ Fixes against the old 0005: it restored a longer state than n_past and skipped t
 saved twice per request; it kept checkpoints of other tokens. Not used with a draft model / MTP or with images.
 
 
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+
+
+Rebased onto upstream b12767 (2026-11-26).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 844a908382ee4fe9085987eb7367e8242940e6a9..9d3702a7a6ce4a8b4373dfea5d041584fcb5542c 100644
+index 9767c1b6b1efbff03147f7a475e9a150bd2cc7b6..c8b495910e1da82e04690bf9494063b94c64d606 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1704,6 +1704,106 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -133,7 +136,7 @@ index 844a908382ee4fe9085987eb7367e8242940e6a9..9d3702a7a6ce4a8b4373dfea5d041584
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
 diff --git a/common/common.h b/common/common.h
-index f715bb2e6fc5ed31f288444cd31262e55d472ed9..74fd5a3470671d3423eab228362817ea111fa87d 100644
+index 964a763953fb0e1378f237d7dea1396722006538..f2f38b5e9f3b29708140dc678a19a1c9574b0864 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -390,6 +390,18 @@ struct common_params_speculative_ngram_cache {
@@ -177,7 +180,7 @@ index 9f9393f983846cc02d5c59fcf14f8de6358efb5c..224a2d1e8f7f79371a497b2cff73b81e
      server-stream.h
      server-tools.cpp
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 2f927d74fe1956e17f212009b9ab3742ff5ff518..f087391739546eb468d131b4ed98ed00b285fcb1 100644
+index a9040260c4d82f4769c65d897c0666b68e1ce883..f3b55a13fc9ef4ad47e5693e2f863265847cc8d5 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,7 @@

@@ -11,10 +11,13 @@ decoded (like the prompt checkpoints), in RAM (the size of one checkpoint, ~60-1
 Idea from FreeToken's agent checkpoints (github.com/FlashML-org/FreeToken, scheduler/cache.py).
 
 
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+
+
+Rebased onto upstream b12767 (2026-11-26).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 69a95c642f12795606bee5ec366cbf65ca616b0b..b67fe700d944cf91659ff44212efb1d250dd4b13 100644
+index 6e638d30331dfd822e0056eb23cf5c44329d0bae..71c3fc469c4b7b51509ef3dd64f891e461d53c71 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1695,6 +1695,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -34,7 +37,7 @@ index 69a95c642f12795606bee5ec366cbf65ca616b0b..b67fe700d944cf91659ff44212efb1d2
          {"-cram", "--cache-ram"}, "N",
          string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
 diff --git a/common/common.h b/common/common.h
-index 4d48f468bf4f5b01f99ab2056401a9f553caaa51..ba731fa3e997c7c102337f0d51e59320caf0624c 100644
+index 9cdbf58d3cf78b404e5c6b41918f515157cdba4f..4a83fd695fe6faffcc781ea839214a3a36265068 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -692,6 +692,7 @@ struct common_params {
@@ -46,7 +49,7 @@ index 4d48f468bf4f5b01f99ab2056401a9f553caaa51..ba731fa3e997c7c102337f0d51e59320
      common_params_lmcache lmcache;       // --lmcache, see tools/server/server-lmcache.h
      bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 68f66459cf1f8f0bb86c8a1ae64b7bb3250d91f0..16bca8c325cc9ba08b2776b979f78aa58b39a7a8 100644
+index a19ea9a14e0610b743c147bb1903c19d1c0b7263..f2482e5a0c4e870d251a61e10d47e555fd9524b4 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -26,6 +26,7 @@

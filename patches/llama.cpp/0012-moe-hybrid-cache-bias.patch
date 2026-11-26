@@ -11,10 +11,11 @@ expert uses 60% -> 80%, 196 -> 234 tok/s, top token unchanged in 126/128 and 121
 The bias table (F32 [n_expert] per tracked layer) lives with the slot table and is refreshed with it
 after every rebalance / fill. Off by default (0).
 
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+Rebased onto upstream b12767 (2026-11-26).
 ---
 diff --git a/common/arg.cpp b/common/arg.cpp
-index b67fe700d944cf91659ff44212efb1d250dd4b13..c4fd6d0a80bafe11e191e0a01c431c25d7ead836 100644
+index 71c3fc469c4b7b51509ef3dd64f891e461d53c71..0c54d4497a5466fb21c4e7d58e5f36d971e5e5e4 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -2932,6 +2932,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -50,7 +51,7 @@ index 98afc4eff80a282600bea1dffb10048b0ab44847..20660977222e07c586d29478289e26e0
      cparams.moe_hybrid_gpu_only    = params.moe_hybrid_gpu_only;
      cparams.head_subset            = params.head_subset;
 diff --git a/common/common.h b/common/common.h
-index ba731fa3e997c7c102337f0d51e59320caf0624c..9054e402f2edf4d1c2ab61edbf5420ee666da29d 100644
+index 4a83fd695fe6faffcc781ea839214a3a36265068..b63dc355a440ddfd666501d01b4aa801e5fd7c8c 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -644,6 +644,7 @@ struct common_params {
@@ -74,10 +75,10 @@ index ea56aecaee6902214693681f528c9a5e615b4e8b..f48bf88e9c2a8390f93dddc6dc30438f
          bool    moe_hybrid_gpu_only;    // only compute resident experts on GPU, skip CPU fallback [EXPERIMENTAL]
          int32_t head_subset;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index e5663df331474538dc679df6920e75137addb93a..9484193f4f9dd87855e89bce492e37abac8bf93c 100644
+index e1a4292bc2b37cd44589b4aae125041037ba5422..626e10454b61ac5012166d37e812e02abc4259ee 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -388,6 +388,7 @@ llama_context::llama_context(
+@@ -395,6 +395,7 @@ llama_context::llama_context(
      cparams.moe_hybrid_prefetch    = params.moe_hybrid_prefetch;
      cparams.moe_hybrid_fused_cpu   = params.moe_hybrid_fused_cpu;
      cparams.moe_hybrid_skip_weight = params.moe_hybrid_skip_weight;
@@ -85,7 +86,7 @@ index e5663df331474538dc679df6920e75137addb93a..9484193f4f9dd87855e89bce492e37ab
      cparams.moe_hybrid_tail_skip   = params.moe_hybrid_tail_skip;
      cparams.moe_hybrid_gpu_only    = params.moe_hybrid_gpu_only;
      cparams.head_subset            = params.head_subset;
-@@ -671,6 +672,7 @@ llama_context::llama_context(
+@@ -678,6 +679,7 @@ llama_context::llama_context(
                  hp.swap_every  = cparams.moe_hybrid_swap_every;
                  hp.swap_max    = cparams.moe_hybrid_swap_max;
                  hp.skip_weight = cparams.moe_hybrid_skip_weight;
@@ -114,7 +115,7 @@ index 1087f8e8b8ac3ede8e7d5b329b0b293b9b45ba7b..fb13b8c5a5b878e659ba682a42c9c6b7
      bool    moe_hybrid_gpu_only;
      int32_t      head_subset;     // rows of the output head kept in device memory, 0 = off
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index af46f4d0393fc50f760d9a67d9e3803b884a5919..7b9fc06a9fe5643b0cfd3627a0904c476baddb67 100644
+index 6995aff4f0a7d68f0da3d803e3d9d5f6e33a0c9e..682fcbb24b8ad7a6a4bee84c67530074aebc656e 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -2597,6 +2597,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(

@@ -52,10 +52,13 @@ default, no extra VRAM unless stated:
                               931/931 plus 256-expert Q4_K/Q6_K and 128-expert IQ4_XS cases at 77-4096 tokens; kernel time 0-10% lower.
 
 
-Rebased onto upstream b12723 (2026-11-25).
+Rebased onto upstream b12767 (2026-11-26).
+
+
+Rebased onto upstream b12767 (2026-11-26).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index e99b48c5b4d88ca5fdbe550800e98e2ed95e9f26..844a908382ee4fe9085987eb7367e8242940e6a9 100644
+index c322b5c0fcfc5ce62b9f591685f1b8e17b2a4caa..9767c1b6b1efbff03147f7a475e9a150bd2cc7b6 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -2769,6 +2769,135 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -219,7 +222,7 @@ index b009d460d697246bb5c5e74125f4f3507e60fdc9..6b268ad1d219e9ef0000d62eb5320f3c
  }
  
 diff --git a/common/common.h b/common/common.h
-index a8e89ed2dd65a4bdc8c3394a755f99bf0d5e13cb..f715bb2e6fc5ed31f288444cd31262e55d472ed9 100644
+index 22724e81743642a35a35e7ff82ba46d7fac9cecc..964a763953fb0e1378f237d7dea1396722006538 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -619,6 +619,19 @@ struct common_params {
@@ -255,7 +258,7 @@ index db54aef53086e233256d48e18463d519776adb4b..3c8509d994213fb4e52091f15e3416e5
      // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
      // TODO: refactor such properties to be announced by the speculative types
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index afb86338aac80da7c663b23bb5faf585f61a46b8..65d0ca351a086703669c2ea5635f5d7766dc995f 100644
+index a077e221e98f7e514b73167f58d6765fa47e8ae6..3727f4ca263180d22a1a14ce656fdc9ee2257d0d 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -130,6 +130,8 @@ extern "C" {
@@ -267,7 +270,7 @@ index afb86338aac80da7c663b23bb5faf585f61a46b8..65d0ca351a086703669c2ea5635f5d77
      GGML_API void                 ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event);
  
      //
-@@ -390,6 +392,10 @@ extern "C" {
+@@ -392,6 +394,10 @@ extern "C" {
      // Set a callback to be called when the inputs weights of a split are being copied
      GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
  
@@ -294,10 +297,10 @@ index 0007fa18f80ed2f5d4bfee0cb36383d0c84201cf..03ff21dcae1ac60a30a7fbed90ef0117
      // an id of -1 skips the slot and zeroes the matching row of the result
      GGML_API struct ggml_tensor * ggml_mul_mat_id(
 diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
-index aaec8ac41d80410035a70684b1275311b302f89f..1b77bbcb9a463c80f1cfc26b541ff8f12165d522 100644
+index 482d6b33cf376f3788c7d5129ff1c625df9e96ca..8a222871078fdf8ae61e2231accd30ad06c3e944 100644
 --- a/ggml/src/ggml-backend-impl.h
 +++ b/ggml/src/ggml-backend-impl.h
-@@ -225,6 +225,8 @@ extern "C" {
+@@ -234,6 +234,8 @@ extern "C" {
          ggml_backend_event_t (*event_new)         (ggml_backend_dev_t dev);
          void                 (*event_free)        (ggml_backend_dev_t dev, ggml_backend_event_t event);
          void                 (*event_synchronize) (ggml_backend_dev_t dev, ggml_backend_event_t event);
@@ -307,10 +310,10 @@ index aaec8ac41d80410035a70684b1275311b302f89f..1b77bbcb9a463c80f1cfc26b541ff8f1
  
      struct ggml_backend_device {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c62389422f58193 100644
+index 9a12391bb6e36aa6e45939e4e7a82c6da8198f35..8957d7cc708d7f9916583c2cf698051cd5979be7 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -960,6 +960,14 @@ void ggml_backend_event_record(ggml_backend_event_t event, ggml_backend_t backen
+@@ -961,6 +961,14 @@ void ggml_backend_event_record(ggml_backend_event_t event, ggml_backend_t backen
      backend->iface.event_record(backend, event);
  }
  
@@ -325,7 +328,7 @@ index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c623894
  void ggml_backend_event_synchronize(ggml_backend_event_t event) {
      GGML_ASSERT(event);
      GGML_ASSERT(event->device->iface.event_synchronize);
-@@ -1191,6 +1199,10 @@ struct ggml_backend_sched_split {
+@@ -1192,6 +1200,10 @@ struct ggml_backend_sched_split {
      int inputs_capacity;
      // graph view of this split
      struct ggml_cgraph graph;
@@ -336,7 +339,7 @@ index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c623894
  };
  
  struct ggml_backend_sched {
-@@ -1248,6 +1260,19 @@ struct ggml_backend_sched {
+@@ -1249,6 +1261,19 @@ struct ggml_backend_sched {
  
      bool op_offload;
  
@@ -356,7 +359,7 @@ index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c623894
      int debug;
  
      // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
-@@ -2036,6 +2061,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -2085,6 +2110,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
      // set ids for all splits
      for (int i = 0; i < sched->n_splits; ++i) {
          sched->splits[i].graph.uid = ggml_graph_next_uid();
@@ -364,7 +367,7 @@ index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c623894
      }
  }
  
-@@ -2220,17 +2246,104 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2280,17 +2306,104 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      }
  }
  
@@ -469,17 +472,21 @@ index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c623894
          // ensure the previous split's async work has completed before we start
          // this split, the allocator may have reused buffer regions across splits
          if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
-@@ -2245,13 +2358,20 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
-         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+@@ -2306,17 +2419,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         bool host_read_pending = false;
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
              struct ggml_tensor * input = split->inputs[input_id];
 -            if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
 +            if (!ggml_backend_sched_is_host_weight(input) && !ggml_backend_sched_is_early_done(sched, input) &&
 +                sched->hv_tensor_requires_copy[hash_id(input)]) {
-                 ggml_backend_sched_copy_input(sched, split, input);
+                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
              }
          }
 +        sched->n_early_done = 0;
+         // the host data of async copies can be overwritten by later splits or by the user after this function returns
+         if (host_read_pending) {
+             ggml_backend_synchronize(split_backend);
+         }
          // after the copies above, which may read host memory reused by the copies of the next split
          // before the weights, whose copy callback may queue large uploads
 -        ggml_backend_sched_prefetch_inputs(sched, split_id);
@@ -492,7 +499,7 @@ index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c623894
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
              struct ggml_tensor * input = split->inputs[input_id];
              if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-@@ -2259,7 +2379,41 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2324,7 +2444,41 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              }
          }
  
@@ -535,7 +542,7 @@ index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c623894
              enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
              if (ec != GGML_STATUS_SUCCESS) {
                  return ec;
-@@ -2298,6 +2452,34 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2363,6 +2517,34 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              }
          }
  
@@ -570,7 +577,7 @@ index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c623894
          // record the event of this split
          if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
-@@ -2391,6 +2573,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2460,6 +2642,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
              ggml_backend_event_free(sched->events[b][c]);
          }
          ggml_backend_event_free(sched->prefetch_events[b]);
@@ -583,7 +590,7 @@ index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c623894
      }
      ggml_gallocr_free(sched->galloc);
      ggml_free(sched->ctx);
-@@ -2522,6 +2710,11 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
+@@ -2591,6 +2779,11 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
      sched->callback_copy_user_data = user_data;
  }
  
@@ -596,7 +603,7 @@ index 8e175649b14d50e2dd720977da82ca07a5a83664..570ea9c702909c97c7dc0ce54c623894
      GGML_ASSERT(sched);
      sched->callback_realloc = callback;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 9116830ea38ce11d9bdf036e9ef00d162bd055a7..81f3563079671adfe59e662200906dcc10c51cfa 100644
+index c014bbe5bb244d3a2523578d67fa9451bcc917f0..990d0fb8ce684fa41bbc5ecb1d74e4c9805c0afd 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -32,6 +32,7 @@
@@ -692,7 +699,7 @@ index 9116830ea38ce11d9bdf036e9ef00d162bd055a7..81f3563079671adfe59e662200906dcc
  static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
      switch (dst->op) {
          case GGML_OP_ARGMAX:
-@@ -6947,6 +6992,20 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
+@@ -6956,6 +7001,20 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
      CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
  }
  
@@ -713,7 +720,7 @@ index 9116830ea38ce11d9bdf036e9ef00d162bd055a7..81f3563079671adfe59e662200906dcc
  static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .get_name                = */ ggml_backend_cuda_device_get_name,
      /* .get_description         = */ ggml_backend_cuda_device_get_description,
-@@ -6963,6 +7022,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -6972,6 +7031,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -914,7 +921,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..956aef053affa1e8c5d5fba54d7f7205
      set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
      target_compile_definitions(llama PRIVATE LLAMA_BUILD)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 93f8a72ed8cc36f14ab24c1e9d3ac108bb4db181..4978521e7d14b12ec037c1d8cfd23314859630b9 100644
+index aa0b93045b9167e6638ba754c08b33801799089c..93c364cb91101028634554f26a2b5d76135c9861 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -10,6 +10,7 @@
@@ -925,8 +932,8 @@ index 93f8a72ed8cc36f14ab24c1e9d3ac108bb4db181..4978521e7d14b12ec037c1d8cfd23314
  #include "llama-ext.h"
  #include "llama-sampler.h"
  #include "llama.h"
-@@ -377,6 +378,18 @@ llama_context::llama_context(
-     cparams.kv_unified     = params.kv_unified;
+@@ -384,6 +385,18 @@ llama_context::llama_context(
+ 
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 +    cparams.moe_hybrid_size        = params.moe_hybrid_size;
@@ -944,7 +951,7 @@ index 93f8a72ed8cc36f14ab24c1e9d3ac108bb4db181..4978521e7d14b12ec037c1d8cfd23314
  
      // resolved after flash attention, see resolve_fused_ops()
      {
-@@ -587,7 +600,8 @@ llama_context::llama_context(
+@@ -594,7 +607,8 @@ llama_context::llama_context(
              model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
              cparams.offload_kqv &&
              !model.has_tensor_overrides() &&
@@ -954,7 +961,7 @@ index 93f8a72ed8cc36f14ab24c1e9d3ac108bb4db181..4978521e7d14b12ec037c1d8cfd23314
  
          // pipeline parallelism requires support for async compute and events in all devices
          if (pipeline_parallel) {
-@@ -615,10 +629,45 @@ llama_context::llama_context(
+@@ -622,10 +636,45 @@ llama_context::llama_context(
              LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
          }
  
@@ -1000,7 +1007,7 @@ index 93f8a72ed8cc36f14ab24c1e9d3ac108bb4db181..4978521e7d14b12ec037c1d8cfd23314
          sched_reserve();
  
          if (!cparams.flash_attn) {
-@@ -783,6 +832,8 @@ void llama_context::sched_new(const sched_params & params) {
+@@ -790,6 +839,8 @@ void llama_context::sched_new(const sched_params & params) {
              backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
  
      ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
@@ -1181,7 +1188,7 @@ index c71582a3cd2e49c4c7fdcf97ce8bac0a9e56780c..fe77c7b59aac75a7eaac7eaf95ee812d
      bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
      bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 5fef4c42168a818f266c728ce83b444ed34fb65a..594ca117d3bca7359cc8c281559cc4e740fba6a9 100644
+index a96577f11cef90d0ace744de7e2ea7392f3dc153..cf23c5de4c752a4dbc2ef5ab57061163d1eef5bc 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -3,6 +3,7 @@
@@ -1392,7 +1399,7 @@ index 5fef4c42168a818f266c728ce83b444ed34fb65a..594ca117d3bca7359cc8c281559cc4e7
  
      return moe_out;
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index ff155f14d2f6c2e5950fb4150ddefb67bfbc9895..998e9645aae410f5cf59a2a83b8bbd008fd6fe9f 100644
+index 508d055315318829bec1a2f942364ec9fb9a5a9c..f9aa7a59974a178639f5c0e5ae0dfc3c4d2c2c61 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -24,6 +24,7 @@ struct llama_prec_policy;
