@@ -6,15 +6,18 @@ Subject: [PATCH] DeepInfer Multi-Stream Parallelism & Asynchronous Pipeline
 2. Zero-overhead asynchronous pipeline (ZOS) deferring GPU-blocking synchronization from the task yield
    loop into sampling, letting the CPU worker process task queues concurrently with GPU forward pass.
 
+Rebased onto upstream b12723 (2026-11-25).
 ---
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 6b36ca9..bbdf4af 100644
+index 5b3c32858c4a99ea32c1cf3b70423fa486b93a42..f80082db37d051ecd11db458abfb793c53a9a750 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1261,6 +1261,31 @@ struct ggml_tensor_extra_gpu {
+@@ -1391,6 +1391,33 @@ struct ggml_tensor_extra_gpu {
  #define USE_CUDA_GRAPH
  #endif
  
++// a CUDA graph per (first node, node count, batch size): graphs of different batch sizes (1, 2, 4 tokens of parallel slots or
++// drafts) that start at the same node no longer replace each other
 +#ifdef USE_CUDA_GRAPH
 +struct ggml_cuda_graph_key {
 +    const void * first_node = nullptr;
@@ -40,43 +43,60 @@ index 6b36ca9..bbdf4af 100644
 +};
 +#endif
 +
- struct ggml_cuda_graph {
- #ifdef USE_CUDA_GRAPH
-     ~ggml_cuda_graph() {
-@@ -1457,11 +1482,14 @@ struct ggml_backend_cuda_context {
+ // defined in graph.cuh
+ struct ggml_cuda_graph;
+ struct ggml_cuda_stream_context;
+@@ -1413,13 +1440,13 @@ struct ggml_backend_cuda_context {
  #ifdef USE_CUDA_GRAPH
      // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
      // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
 -    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
-+    // Map from graph key (first_node, n_nodes, batch_size) to cuda_graph.
-+    // DeepInfer-style bucketed multi-batch graph caching: preserves separate CUDA graphs
-+    // for concurrent batch sizes (e.g. 1, 2, 4 tokens) so parallel streams don't invalidate each other.
 +    std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>, ggml_cuda_graph_key_hash> cuda_graphs;
  
-     int64_t last_graph_eviction_sweep = 0;
+     int64_t next_graph_eviction_time = 0;
+     int64_t last_graph_use_time = 0;
  
--    ggml_cuda_graph * cuda_graph(const void * first_node_ptr) {
-+    ggml_cuda_graph * cuda_graph(const ggml_cuda_graph_key & key) {
-         const int64_t time_now = ggml_time_us();
+     // defined in ggml-cuda.cu, which includes graph.cuh
+-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
++    ggml_cuda_graph * cuda_graph(const ggml_cuda_graph_key & key, int64_t time_now = ggml_time_us());
  
-         // sweep every 5s, evicting cuda graphs unused for >=10s
-@@ -1476,9 +1504,9 @@ struct ggml_backend_cuda_context {
-             }
-         }
- 
--        auto it = cuda_graphs.find(first_node_ptr);
-+        auto it = cuda_graphs.find(key);
-         if (it == cuda_graphs.end()) {
--            it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
-+            it = cuda_graphs.emplace(key, std::make_unique<ggml_cuda_graph>()).first;
-         }
-         it->second->last_used_time = time_now;
-         return it->second.get();
+     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
+     // if graphs are in use without having access to the specific graph key)
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e86c5f8..e83fe84 100644
+index 81f3563079671adfe59e662200906dcc10c51cfa..21779ea758e2c88c755713b4c3981fe2e5889b25 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2839,14 +2839,29 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+@@ -870,7 +870,7 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
+ }
+ 
+ #ifdef USE_CUDA_GRAPH
+-ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
++ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const ggml_cuda_graph_key & key, int64_t time_now) {
+     // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
+     if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
+         next_graph_eviction_time = time_now + 10'000'000;
+@@ -881,7 +881,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
+     if (time_now >= next_graph_eviction_time) {
+         next_graph_eviction_time = time_now + 5'000'000;
+         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
+-            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
++            if (!(it->first == key) && time_now - it->second->last_used_time >= 10'000'000) {
+                 it = cuda_graphs.erase(it);
+             } else {
+                 ++it;
+@@ -889,9 +889,9 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
+         }
+     }
+ 
+-    auto it = cuda_graphs.find(first_node_ptr);
++    auto it = cuda_graphs.find(key);
+     if (it == cuda_graphs.end()) {
+-        it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
++        it = cuda_graphs.emplace(key, std::make_unique<ggml_cuda_graph>()).first;
+     }
+     it->second->last_used_time = time_now;
+     return it->second.get();
+@@ -3388,14 +3388,29 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
      return use_cuda_graph;
  }
  
@@ -109,7 +129,7 @@ index e86c5f8..e83fe84 100644
      ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
  
      if (cgraph->uid != 0 &&
-@@ -4698,7 +4713,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -5405,7 +5420,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
      return 0;
  }
  
@@ -118,7 +138,7 @@ index e86c5f8..e83fe84 100644
      bool graph_evaluated_or_captured = false;
  
      // flag used to determine whether it is an integrated_gpu
-@@ -4928,7 +4943,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -5635,7 +5650,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
  }
  
  #ifdef USE_CUDA_GRAPH
@@ -127,7 +147,7 @@ index e86c5f8..e83fe84 100644
      ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
  
      if (graph->instances.empty()) {
-@@ -4951,7 +4966,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -5658,7 +5673,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  
      bool use_cuda_graph             = false;
      bool cuda_graph_update_required = false;
@@ -136,7 +156,7 @@ index e86c5f8..e83fe84 100644
  
  #ifdef USE_CUDA_GRAPH
      graph_key = ggml_cuda_graph_get_key(cgraph);
-@@ -5159,7 +5174,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -5895,7 +5910,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  
  #ifdef USE_CUDA_GRAPH
@@ -146,10 +166,10 @@ index e86c5f8..e83fe84 100644
  #else
      const bool use_cuda_graph = false;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 828fad0..9abaaa5 100644
+index f087391739546eb468d131b4ed98ed00b285fcb1..68f66459cf1f8f0bb86c8a1ae64b7bb3250d91f0 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -4639,7 +4639,17 @@ private:
+@@ -4716,7 +4716,17 @@ private:
          queue_tasks.yield_to_queue([&]() {
              ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
              if (ret == 0 && has_output) {

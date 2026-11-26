@@ -1,0 +1,84 @@
+From: Prithwiraj Samanta
+Subject: [PATCH] CUDA: MMVQ parameter table for consumer Blackwell (sm_120)
+
+Upstream (b12723) narrowed the GB10 MMVQ table to DGX Spark only, so a consumer
+Blackwell GPU now takes the generic table. On an RTX 5070 Ti Laptop that made the
+one-token matvec of IQ2_S and IQ3_S 15-17% slower than before (GB10 ran them with
+two rows per block), which cost the Qwen3.8-27B IQ3_XXS mix (IQ3_S 25%, IQ2_S 18%
+of its weights) ~13% of its decode speed. The K quants, on the other hand, are
+faster with the generic warps than with GB10's doubled ones (Q4_K 55 -> 47 us,
+Q2_K 38 -> 32 us).
+
+This adds MMVQ_PARAMETERS_BLACKWELL (cc == 1200): the generic table plus two rows
+per block for IQ2_S / IQ3_S at one column. Exact: only the launch shape changes.
+
+Measured (test-backend-ops perf MUL_MAT m=4096 n=1 k=14336, us/run), b11923+GB10 vs
+this: IQ3_S 45.9 / 46.1, IQ2_S 41.7 / 42.7, Q4_K 55.4 / 47.5, Q2_K 37.8 / 32.3.
+
+Rebased onto upstream b12723 (2026-11-25).
+---
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index ef0ecccfb31a1c15076b0361c4b10c5fcaef4945..7b9eccdb07614b29be106868ffd562525236cd25 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -98,7 +98,8 @@ enum mmvq_parameter_table_id {
+     MMVQ_PARAMETERS_RDNA3_0,
+     MMVQ_PARAMETERS_RDNA4,
+     MMVQ_PARAMETERS_GB10,
+-    MMVQ_PARAMETERS_ORIN
++    MMVQ_PARAMETERS_ORIN,
++    MMVQ_PARAMETERS_BLACKWELL, // consumer Blackwell (sm_120): the generic table, plus two rows per block for IQ2_S / IQ3_S
+ };
+ 
+ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+@@ -118,6 +119,8 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+     return MMVQ_PARAMETERS_GB10;
+ #elif __CUDA_ARCH__ == GGML_CUDA_CC_ORIN
+     return MMVQ_PARAMETERS_ORIN;
++#elif __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
++    return MMVQ_PARAMETERS_BLACKWELL;
+ #else
+     return MMVQ_PARAMETERS_GENERIC;
+ #endif
+@@ -148,6 +151,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
+     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ORIN) {
+         return MMVQ_PARAMETERS_ORIN;
+     }
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_BLACKWELL) {
++        return MMVQ_PARAMETERS_BLACKWELL;
++    }
+     return MMVQ_PARAMETERS_GENERIC;
+ }
+ 
+@@ -620,6 +626,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
+         }
+         return generic;
+     }
++    if (table_id == MMVQ_PARAMETERS_BLACKWELL) {
++        return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC, small_k, halve_iters);
++    }
+     if (table_id == MMVQ_PARAMETERS_ORIN) {
+         return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
+     }
+@@ -641,7 +650,8 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
+ }
+ 
+ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+-    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
++    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1 ||
++        table_id == MMVQ_PARAMETERS_BLACKWELL) {
+         switch (ncols_dst) {
+             case 1:
+                 if (small_k) {
+@@ -650,6 +660,11 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+                 if (table_id == MMVQ_PARAMETERS_GB10) {
+                     return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
+                 }
++                // measured on an RTX 5070 Ti Laptop, one token: IQ2_S / IQ3_S 15-17% faster with two rows (the GB10 choice), the K
++                // quants faster with the generic warps than with GB10's doubled ones
++                if (table_id == MMVQ_PARAMETERS_BLACKWELL) {
++                    return mmvq_two_rows_ncols1(type) || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
++                }
+                 return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
+             case 2:
+             case 3:

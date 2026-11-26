@@ -501,10 +501,6 @@ def extra_env(model_name: str = "") -> dict[str, str]:
             except (ValueError, TypeError):
                 pass
 
-        # MoE prompt matmuls launch only the column tiles that hold rows (patch 0002, GGML_CUDA_MMQ_TILE_MAP)
-        if m_cfg.get("mmq_tile_map") and "GGML_CUDA_MMQ_TILE_MAP" not in (m_cfg.get("env") or {}):
-            env["GGML_CUDA_MMQ_TILE_MAP"] = "1"
-
         m_prune = m_cfg.get("layer_drop_range") or m_cfg.get("prune_layers")
         if m_prune and "LLAMA_PRUNE_LAYERS" not in (m_cfg.get("env") or {}):
             env["LLAMA_PRUNE_LAYERS"] = str(m_prune).strip()

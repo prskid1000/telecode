@@ -24,247 +24,14 @@ Outputs are byte-identical (moe_cache_bench hashes, both models).
 Related upstream work: ggml-org/llama.cpp#26014, #26542 (Windows unbuffered / positional reads), #18012 (Linux
 direct I/O), #31825 (pinned allocation cost with MoE offload).
 
-diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index a963f24..9b196a5 100644
---- a/src/llama-model-loader.cpp
-+++ b/src/llama-model-loader.cpp
-@@ -5,6 +5,7 @@
- #include "gguf.h"
- #include "llama-hparams.h"
- #include "llama.h"
-+#include "llama-fast-read.h"
- 
- #include <algorithm>
- #include <array>
-@@ -580,6 +581,7 @@ llama_model_loader::llama_model_loader(
-         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
- 
-         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
-+        file_paths.emplace_back(fname);
-         contexts.emplace_back(ctx);
- 
-         // Save tensors data offset of the main file.
-@@ -648,6 +650,7 @@ llama_model_loader::llama_model_loader(
-                 }
- 
-                 files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
-+                file_paths.emplace_back(fname_split);
-                 contexts.emplace_back(ctx);
- 
-                 // Save tensors data offset info of the shard.
-@@ -699,6 +702,7 @@ llama_model_loader::llama_model_loader(
-         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
- 
-         files.emplace_back(new llama_file(file));
-+        file_paths.emplace_back();
-         contexts.emplace_back(ctx);
- 
-         // Save tensors data offset info of the main file.
-@@ -1690,7 +1694,87 @@ bool llama_model_loader::load_all_data(
-         });
-     }
- 
-+    // without mmap, read the tensors of each file with the parallel unbuffered reader when it is available:
-+    // host tensors are filled in place, tensors in a GPU's own buffer are uploaded piece by piece
-+    std::unordered_set<const ggml_tensor *> fast_loaded;
-+    if (!use_mmap && !check_tensors) {
-+        struct fast_target {
-+            ggml_tensor * tensor;
-+            bool          host;
-+        };
-+        struct fast_progress_ud {
-+            llama_progress_callback cb;
-+            void *                  ud;
-+            size_t                  base;
-+            size_t                  total;
-+        };
-+        for (uint32_t idx = 0; idx < files.size(); idx++) {
-+            if (idx >= file_paths.size() || file_paths[idx].empty()) {
-+                continue;
-+            }
-+            std::vector<llama_fast_read_range> ranges;
-+            std::vector<fast_target>           targets;
-+            for (ggml_tensor * cur : tensors) {
-+                const auto * weight = get_weight(ggml_get_name(cur));
-+                if (weight == nullptr || weight->idx != idx || lazy.has(cur) || cur->buffer == nullptr || cur->data == nullptr) {
-+                    continue;
-+                }
-+                bool host = ggml_backend_buffer_is_host(cur->buffer);
-+                if (!host) {
-+                    // partial uploads from several threads: only for the default buffer of a CUDA device
-+                    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(cur->buffer);
-+                    ggml_backend_dev_t         dev  = ggml_backend_buft_get_device(buft);
-+                    if (!dev || buft != ggml_backend_dev_buffer_type(dev) || strncmp(ggml_backend_buft_name(buft), "CUDA", 4) != 0) {
-+                        continue;
-+                    }
-+                }
-+                ranges.push_back({ weight->offs, ggml_nbytes(cur) });
-+                targets.push_back({ cur, host });
-+            }
-+            if (ranges.empty()) {
-+                continue;
-+            }
-+            auto sink = [](void * user, size_t range, uint64_t off, const void * data, size_t size) {
-+                const fast_target & t = ((const fast_target *) user)[range];
-+                if (t.host) {
-+                    memcpy((uint8_t *) t.tensor->data + off, data, size);
-+                } else {
-+                    ggml_backend_tensor_set(t.tensor, data, off, size);
-+                }
-+            };
-+            auto progress = [](void * user, uint64_t done, uint64_t) -> bool {
-+                const auto * p = (const fast_progress_ud *) user;
-+                return p->cb == nullptr || p->total == 0 || p->cb((float) (p->base + done) / p->total, p->ud);
-+            };
-+            fast_progress_ud pud = { progress_callback, progress_callback_user_data, size_done, size_data };
-+            llama_fast_read_stats st;
-+            char err[256] = {0};
-+            const auto status = llama_fast_read(file_paths[idx].c_str(), ranges.data(), ranges.size(), 64ull*1024*1024,
-+                    sink, targets.data(), progress, &pud, &st, err, sizeof(err));
-+            if (status == LLAMA_FAST_READ_UNAVAILABLE) {
-+                continue;
-+            }
-+            if (status == LLAMA_FAST_READ_CANCELLED) {
-+                return false;
-+            }
-+            if (status == LLAMA_FAST_READ_ERROR) {
-+                throw std::runtime_error(format("%s: failed to read %s: %s", __func__, file_paths[idx].c_str(), err));
-+            }
-+            for (const auto & t : targets) {
-+                fast_loaded.insert(t.tensor);
-+            }
-+            size_done += st.bytes;
-+            // warning level: shown at the default verbosity, where load times get compared
-+            LLAMA_LOG_WARN("%s: read %.2f GiB from %s in %.2f s (%.0f MiB/s, %d readers x %d MiB, unbuffered)\n", __func__,
-+                    st.read / 1024.0 / 1024.0 / 1024.0, file_paths[idx].c_str(), st.seconds,
-+                    st.seconds > 0 ? st.read / 1024.0 / 1024.0 / st.seconds : 0.0, st.threads, st.chunk_mb);
-+        }
-+    }
-+
-     for (struct ggml_tensor * cur : tensors) {
-+        if (fast_loaded.count(cur)) {
-+            continue;
-+        }
-         const auto * weight = get_weight(ggml_get_name(cur));
-         if (weight == nullptr) {
-             // this can happen with split experts models
-diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index ed59079..7b26a45 100644
---- a/src/llama-model-loader.h
-+++ b/src/llama-model-loader.h
-@@ -116,6 +116,7 @@ struct llama_model_loader {
-     } lazy;
- 
-     llama_files files;
-+    std::vector<std::string> file_paths; // path of each file in files, empty when it was opened from a FILE *
-     llama_ftype ftype;
-     llama_fver  fver;
- 
-diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index faddc49..ecfa791 100644
---- a/src/llama-model.cpp
-+++ b/src/llama-model.cpp
-@@ -1986,6 +1986,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
-                     }
-                 }
-                 for (ggml_backend_buffer_t lock_buf : lock_bufs) {
-+                    // pinned host memory (a device's host buffer type, e.g. CUDA_Host) is page-locked by the driver
-+                    // already: locking it again cannot keep it in RAM any better and costs seconds per GiB
-+                    ggml_backend_buffer_type_t lock_buft = ggml_backend_buffer_get_type(lock_buf);
-+                    ggml_backend_dev_t         lock_dev  = ggml_backend_buft_get_device(lock_buft);
-+                    if (lock_dev && ggml_backend_dev_host_buffer_type(lock_dev) == lock_buft) {
-+                        LLAMA_LOG_DEBUG("%s: %s buffer of %.2f MiB is pinned already, not locking it again\n", __func__,
-+                                ggml_backend_buft_name(lock_buft), ggml_backend_buffer_get_size(lock_buf) / 1024.0 / 1024.0);
-+                        continue;
-+                    }
-                     pimpl->mlock_bufs.emplace_back(new llama_mlock);
-                     auto & mlock_buf = pimpl->mlock_bufs.back();
-                     mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
-diff --git a/tools/mtmd/clip.cpp b/tools/mtmd/clip.cpp
-index 204b16f..21d5aaf 100644
---- a/tools/mtmd/clip.cpp
-+++ b/tools/mtmd/clip.cpp
-@@ -9,6 +9,7 @@
- #include "ggml-alloc.h"
- #include "ggml-backend.h"
- #include "gguf.h"
-+#include "llama-fast-read.h"
- 
- #include <algorithm>
- #include <cassert>
-@@ -3992,7 +3993,57 @@ struct clip_model_loader {
-             ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
-             ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-             // read the weight from file
--            if (!ctx_clip.no_alloc) {
-+            bool fast_loaded = false;
-+            if (!ctx_clip.no_alloc && (ggml_backend_buft_is_host(buft) || strncmp(ggml_backend_buft_name(buft), "CUDA", 4) == 0)) {
-+                // parallel unbuffered reads (see llama-fast-read.h), the ordinary reader below when unavailable
-+                struct fast_target {
-+                    ggml_tensor * tensor;
-+                    bool          host;
-+                };
-+                std::vector<llama_fast_read_range> ranges;
-+                std::vector<fast_target>           targets;
-+                for (auto & t : tensors_to_load) {
-+                    ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
-+                    GGML_ASSERT(cur && "tensor not found in ctx_data");
-+                    auto it_off = tensor_offset.find(t->name);
-+                    GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
-+                    ranges.push_back({ (uint64_t) it_off->second, (uint64_t) ggml_nbytes(cur) });
-+                    targets.push_back({ cur, ggml_backend_buft_is_host(buft) });
-+                }
-+                auto sink = [](void * user, size_t range, uint64_t off, const void * data, size_t size) {
-+                    const fast_target & t = ((const fast_target *) user)[range];
-+                    if (t.host) {
-+                        memcpy((uint8_t *) t.tensor->data + off, data, size);
-+                    } else {
-+                        ggml_backend_tensor_set(t.tensor, data, off, size);
-+                    }
-+                };
-+                struct progress_ud {
-+                    decltype(progress_callback) cb;
-+                    void *                      ud;
-+                };
-+                progress_ud pud = { progress_callback, progress_callback_user_data };
-+                auto progress = [](void * user, uint64_t done, uint64_t total) -> bool {
-+                    const auto * p = (const progress_ud *) user;
-+                    return !p->cb || total == 0 || p->cb((float) done / total, p->ud);
-+                };
-+                llama_fast_read_stats st;
-+                char err[256] = {0};
-+                const auto status = llama_fast_read(fname.c_str(), ranges.data(), ranges.size(), 16ull*1024*1024,
-+                        sink, targets.data(), progress, &pud, &st, err, sizeof(err));
-+                if (status == LLAMA_FAST_READ_CANCELLED) {
-+                    throw std::runtime_error(string_format("%s: model loading cancelled by progress_callback\n", __func__));
-+                }
-+                if (status == LLAMA_FAST_READ_ERROR) {
-+                    throw std::runtime_error(string_format("%s: failed to read %s: %s\n", __func__, fname.c_str(), err));
-+                }
-+                if (status == LLAMA_FAST_READ_OK) {
-+                    fast_loaded = true;
-+                    LOG_WRN("%s: read %.2f MiB in %.2f s (%.0f MiB/s, %d readers x %d MiB, unbuffered)\n", __func__,
-+                            st.read / 1024.0 / 1024.0, st.seconds, st.seconds > 0 ? st.read / 1024.0 / 1024.0 / st.seconds : 0.0, st.threads, st.chunk_mb);
-+                }
-+            }
-+            if (!ctx_clip.no_alloc && !fast_loaded) {
-                 size_t data_loaded = 0;
-                 for (auto & t : tensors_to_load) {
-                     ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
-@@ -4023,7 +4074,7 @@ struct clip_model_loader {
-                     }
-                 }
-                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
--            } else {
-+            } else if (ctx_clip.no_alloc) {
-                 LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
-             }
-             fin.close();
+
+Rebased onto upstream b12723 (2026-11-25).
+
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e83fe84..353a6f8 100644
+index 21779ea758e2c88c755713b4c3981fe2e5889b25..099a46d330d9259096543c280dc961235f08acea 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -92,7 +92,12 @@
+@@ -96,7 +96,12 @@
  #include <cstdio>
  #include <cstdlib>
  #include <string>
@@ -275,9 +42,9 @@ index e83fe84..353a6f8 100644
 +#include <malloc.h>
 +#endif
  
- static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
- 
-@@ -1316,8 +1321,77 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ #include "ggml-backend-dl.h"
+@@ -1765,8 +1770,77 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
      return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  }
  
@@ -356,7 +123,7 @@ index e83fe84..353a6f8 100644
  }
  
  static void * ggml_cuda_host_malloc(size_t size) {
-@@ -1325,7 +1399,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
+@@ -1774,7 +1848,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
          return nullptr;
      }
  
@@ -369,21 +136,9 @@ index e83fe84..353a6f8 100644
      cudaError_t err = cudaMallocHost((void **) &ptr, size);
      if (err != cudaSuccess) {
          // clear the error
-diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index b2bf3a8..769844d 100644
---- a/src/CMakeLists.txt
-+++ b/src/CMakeLists.txt
-@@ -35,6 +35,7 @@ set(LLAMA_CORE_SOURCES
-     llama-memory-hybrid-idx.cpp
-     llama-memory-recurrent.cpp
-     llama-mmap.cpp
-+    llama-fast-read.cpp
-     llama-model-loader.cpp
-     llama-model-saver.cpp
-     llama-model.cpp
 diff --git a/include/llama-fast-read.h b/include/llama-fast-read.h
 new file mode 100644
-index 0000000..331228b
+index 0000000000000000000000000000000000000000..331228b6bb827348a5b5e8bd7d61ee3d9db896d7
 --- /dev/null
 +++ b/include/llama-fast-read.h
 @@ -0,0 +1,70 @@
@@ -457,9 +212,21 @@ index 0000000..331228b
 +#ifdef __cplusplus
 +}
 +#endif
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 956aef053affa1e8c5d5fba54d7f72056d18ebfe..46bd42026ae8f9af2a8880aecd3057ce0dd84eff 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -35,6 +35,7 @@ set(LLAMA_CORE_SOURCES
+     llama-memory-hybrid-idx.cpp
+     llama-memory-recurrent.cpp
+     llama-mmap.cpp
++    llama-fast-read.cpp
+     llama-model-loader.cpp
+     llama-model-saver.cpp
+     llama-model.cpp
 diff --git a/src/llama-fast-read.cpp b/src/llama-fast-read.cpp
 new file mode 100644
-index 0000000..84b6249
+index 0000000000000000000000000000000000000000..84b6249a8d5108115a0ef328cfcd8180a1d1ec31
 --- /dev/null
 +++ b/src/llama-fast-read.cpp
 @@ -0,0 +1,385 @@
@@ -848,3 +615,242 @@ index 0000000..84b6249
 +}
 +
 +#endif
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 808fb44d881f96a2a6a410045de28e9ffbd4aa50..478083e133eb3033d92a3f30611fcc320679fc39 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -5,6 +5,7 @@
+ #include "gguf.h"
+ #include "llama-hparams.h"
+ #include "llama.h"
++#include "llama-fast-read.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -582,6 +583,7 @@ llama_model_loader::llama_model_loader(
+         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+ 
+         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
++        file_paths.emplace_back(fname);
+         contexts.emplace_back(ctx);
+ 
+         // Save tensors data offset of the main file.
+@@ -712,6 +714,7 @@ llama_model_loader::llama_model_loader(
+             }
+ 
+             files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
++            file_paths.emplace_back(fname_split);
+             contexts.emplace_back(std::move(ctx_ptr));
+             if (idx < n_backbone) {
+                 n_backbone_files = files.size();
+@@ -783,6 +786,7 @@ llama_model_loader::llama_model_loader(
+         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+ 
+         files.emplace_back(new llama_file(file));
++        file_paths.emplace_back();
+         contexts.emplace_back(ctx);
+ 
+         // Save tensors data offset info of the main file.
+@@ -1775,10 +1779,90 @@ bool llama_model_loader::load_all_data(
+         });
+     }
+ 
++    // without mmap, read the tensors of each file with the parallel unbuffered reader when it is available:
++    // host tensors are filled in place, tensors in a GPU's own buffer are uploaded piece by piece
++    std::unordered_set<const ggml_tensor *> fast_loaded;
++    if (!use_mmap && !check_tensors) {
++        struct fast_target {
++            ggml_tensor * tensor;
++            bool          host;
++        };
++        struct fast_progress_ud {
++            llama_progress_callback cb;
++            void *                  ud;
++            size_t                  base;
++            size_t                  total;
++        };
++        for (uint32_t idx = 0; idx < files.size(); idx++) {
++            if (idx >= file_paths.size() || file_paths[idx].empty()) {
++                continue;
++            }
++            std::vector<llama_fast_read_range> ranges;
++            std::vector<fast_target>           targets;
++            for (ggml_tensor * cur : tensors) {
++                const auto * weight = get_weight(ggml_get_name(cur));
++                if (weight == nullptr || weight->idx != idx || lazy.has(cur) || cur->buffer == nullptr || cur->data == nullptr) {
++                    continue;
++                }
++                bool host = ggml_backend_buffer_is_host(cur->buffer);
++                if (!host) {
++                    // partial uploads from several threads: only for the default buffer of a CUDA device
++                    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(cur->buffer);
++                    ggml_backend_dev_t         dev  = ggml_backend_buft_get_device(buft);
++                    if (!dev || buft != ggml_backend_dev_buffer_type(dev) || strncmp(ggml_backend_buft_name(buft), "CUDA", 4) != 0) {
++                        continue;
++                    }
++                }
++                ranges.push_back({ weight->offs, ggml_nbytes(cur) });
++                targets.push_back({ cur, host });
++            }
++            if (ranges.empty()) {
++                continue;
++            }
++            auto sink = [](void * user, size_t range, uint64_t off, const void * data, size_t size) {
++                const fast_target & t = ((const fast_target *) user)[range];
++                if (t.host) {
++                    memcpy((uint8_t *) t.tensor->data + off, data, size);
++                } else {
++                    ggml_backend_tensor_set(t.tensor, data, off, size);
++                }
++            };
++            auto progress = [](void * user, uint64_t done, uint64_t) -> bool {
++                const auto * p = (const fast_progress_ud *) user;
++                return p->cb == nullptr || p->total == 0 || p->cb((float) (p->base + done) / p->total, p->ud);
++            };
++            fast_progress_ud pud = { progress_callback, progress_callback_user_data, size_done, size_data };
++            llama_fast_read_stats st;
++            char err[256] = {0};
++            const auto status = llama_fast_read(file_paths[idx].c_str(), ranges.data(), ranges.size(), 64ull*1024*1024,
++                    sink, targets.data(), progress, &pud, &st, err, sizeof(err));
++            if (status == LLAMA_FAST_READ_UNAVAILABLE) {
++                continue;
++            }
++            if (status == LLAMA_FAST_READ_CANCELLED) {
++                return false;
++            }
++            if (status == LLAMA_FAST_READ_ERROR) {
++                throw std::runtime_error(format("%s: failed to read %s: %s", __func__, file_paths[idx].c_str(), err));
++            }
++            for (const auto & t : targets) {
++                fast_loaded.insert(t.tensor);
++            }
++            size_done += st.bytes;
++            // warning level: shown at the default verbosity, where load times get compared
++            LLAMA_LOG_WARN("%s: read %.2f GiB from %s in %.2f s (%.0f MiB/s, %d readers x %d MiB, unbuffered)\n", __func__,
++                    st.read / 1024.0 / 1024.0 / 1024.0, file_paths[idx].c_str(), st.seconds,
++                    st.seconds > 0 ? st.read / 1024.0 / 1024.0 / st.seconds : 0.0, st.threads, st.chunk_mb);
++        }
++    }
++
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+     ggml_backend_buffer_ptr read_buf;
+     for (struct ggml_tensor * cur : tensors) {
++        if (fast_loaded.count(cur)) {
++            continue;
++        }
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+             // this can happen with split experts models
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index ed59079a4eadd8a310c013de20a87d782d490377..7b26a457c7d6c5867842f084fd338d1c58c3043e 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -116,6 +116,7 @@ struct llama_model_loader {
+     } lazy;
+ 
+     llama_files files;
++    std::vector<std::string> file_paths; // path of each file in files, empty when it was opened from a FILE *
+     llama_ftype ftype;
+     llama_fver  fver;
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index aa97ef8201c62bbef74e54900a24da8edcdfbc74..3543d16b94186e42325e7c723888131c60275493 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2247,6 +2247,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                     }
+                 }
+                 for (ggml_backend_buffer_t lock_buf : lock_bufs) {
++                    // pinned host memory (a device's host buffer type, e.g. CUDA_Host) is page-locked by the driver
++                    // already: locking it again cannot keep it in RAM any better and costs seconds per GiB
++                    ggml_backend_buffer_type_t lock_buft = ggml_backend_buffer_get_type(lock_buf);
++                    ggml_backend_dev_t         lock_dev  = ggml_backend_buft_get_device(lock_buft);
++                    if (lock_dev && ggml_backend_dev_host_buffer_type(lock_dev) == lock_buft) {
++                        LLAMA_LOG_DEBUG("%s: %s buffer of %.2f MiB is pinned already, not locking it again\n", __func__,
++                                ggml_backend_buft_name(lock_buft), ggml_backend_buffer_get_size(lock_buf) / 1024.0 / 1024.0);
++                        continue;
++                    }
+                     pimpl->mlock_bufs.emplace_back(new llama_mlock);
+                     auto & mlock_buf = pimpl->mlock_bufs.back();
+                     mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
+diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
+index 97dc47598ccc9c7d45f594bbd91315fa6cacb09f..7e8ffa6f8deb9c21d6bccc041efa047f8460e8e6 100644
+--- a/tools/mtmd/mtmd-model.cpp
++++ b/tools/mtmd/mtmd-model.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-alloc.h"
+ #include "ggml-backend.h"
+ #include "gguf.h"
++#include "llama-fast-read.h"
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -4414,7 +4415,57 @@ struct mtmd_model_loader {
+             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+             // read the weight from file
+-            if (!no_alloc) {
++            bool fast_loaded = false;
++            if (!no_alloc && (ggml_backend_buft_is_host(buft) || strncmp(ggml_backend_buft_name(buft), "CUDA", 4) == 0)) {
++                // parallel unbuffered reads (see llama-fast-read.h), the ordinary reader below when unavailable
++                struct fast_target {
++                    ggml_tensor * tensor;
++                    bool          host;
++                };
++                std::vector<llama_fast_read_range> ranges;
++                std::vector<fast_target>           targets;
++                for (auto & t : tensors_to_load) {
++                    ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
++                    GGML_ASSERT(cur && "tensor not found in ctx_data");
++                    auto it_off = tensor_offset.find(t->name);
++                    GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
++                    ranges.push_back({ (uint64_t) it_off->second, (uint64_t) ggml_nbytes(cur) });
++                    targets.push_back({ cur, ggml_backend_buft_is_host(buft) });
++                }
++                auto sink = [](void * user, size_t range, uint64_t off, const void * data, size_t size) {
++                    const fast_target & t = ((const fast_target *) user)[range];
++                    if (t.host) {
++                        memcpy((uint8_t *) t.tensor->data + off, data, size);
++                    } else {
++                        ggml_backend_tensor_set(t.tensor, data, off, size);
++                    }
++                };
++                struct progress_ud {
++                    mtmd_progress_callback cb;
++                    void *                 ud;
++                };
++                progress_ud pud = { progress_callback, progress_callback_user_data };
++                auto progress = [](void * user, uint64_t done, uint64_t total) -> bool {
++                    const auto * p = (const progress_ud *) user;
++                    return !p->cb || total == 0 || p->cb((float) done / total, p->ud);
++                };
++                llama_fast_read_stats st;
++                char err[256] = {0};
++                const auto status = llama_fast_read(fname.c_str(), ranges.data(), ranges.size(), 16ull*1024*1024,
++                        sink, targets.data(), progress, &pud, &st, err, sizeof(err));
++                if (status == LLAMA_FAST_READ_CANCELLED) {
++                    throw std::runtime_error(mtmd_format("%s: model loading cancelled by progress_callback\n", __func__));
++                }
++                if (status == LLAMA_FAST_READ_ERROR) {
++                    throw std::runtime_error(mtmd_format("%s: failed to read %s: %s\n", __func__, fname.c_str(), err));
++                }
++                if (status == LLAMA_FAST_READ_OK) {
++                    fast_loaded = true;
++                    LOG_WRN("%s: read %.2f MiB in %.2f s (%.0f MiB/s, %d readers x %d MiB, unbuffered)\n", __func__,
++                            st.read / 1024.0 / 1024.0, st.seconds, st.seconds > 0 ? st.read / 1024.0 / 1024.0 / st.seconds : 0.0, st.threads, st.chunk_mb);
++                }
++            }
++            if (!no_alloc && !fast_loaded) {
+                 size_t data_loaded = 0;
+                 for (auto & t : tensors_to_load) {
+                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
+@@ -4445,7 +4496,7 @@ struct mtmd_model_loader {
+                     }
+                 }
+                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
+-            } else {
++            } else if (no_alloc) {
+                 LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
+             }
+             fin.close();

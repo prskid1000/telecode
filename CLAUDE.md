@@ -317,10 +317,16 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
   trusting a flag. Deliberately shaped as *verify a patch before proposing it upstream*, not *maintain a
   fork* — the last attempt at a permanent fork was abandoned, and the cost was never the patch, it was
   keeping it alive across upstream churn.
-   Current series: `0001-common-add-defer_loading-to-tool-definitions.patch` (ggml-org/llama.cpp#28179, PR #28292):
-   `defer_loading` hides a tool from the prompt but keeps it in the grammar; `tool_reference` parts in a tool message
-   reveal it. Templates that handle either themselves (GLM-5.x) are detected by caps probes; others get the
-   server-side fallback (filter / expand to JSON text). All-deferred is allowed only on templates that handle the flag.
+   **Base: upstream b12723** (`llamacpp.custom_build.tag`; rebased 2026-11-25 from b11923, every patch regenerated from per-patch commits
+   with `--full-index`, so the next rebase can 3-way merge). What landed upstream in between and left our patches: deferred tools +
+   `tool_reference` (#31256, most of 0001), the MoE MMQ tile list sized rows/J + n_expert (`mmq.cu`, our former `GGML_CUDA_MMQ_TILE_MAP`),
+   batched async reads for state saves (`ggml_backend_tensor_get_n`, our former save coalescing). Upstream's scheduler input prefetch
+   (#30966/#32100) runs except when our early CPU inputs (hybrid) are on, which copy those inputs themselves.
+   Current series: `0001-common-add-defer_loading-to-tool-definitions.patch` (ggml-org/llama.cpp#28179): upstream (#31256) passes
+   `defer_loading` and `tool_reference` through to the template; 0001 keeps the part upstream lacks: caps probes for templates that handle
+   either (GLM-5.x) and, for the others (Qwen), the server-side fallback (deferred tools filtered from the rendered prompt, references
+   expanded to JSON text) - without it the proxy's caps probe answers "unsupported" on Qwen. All-deferred is allowed only on templates that
+   handle the flag.
 
    **Add-on series 0002-0004** (the Strata port, docs/strata-port.md; every flag is off by default and a stock build behaves as before):
    `0002` ggml (mul_mat_id skips expert ids < 0 on CPU and CUDA, scheduler CPU overlap, `event_query`, batched copies), `0003` the
@@ -341,9 +347,18 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    in 0002 `--moe-hybrid-fill` (missed experts enter the slots at once, score-admitted), `--moe-hybrid-prompt-max` (short prompts run hybrid,
    exact), `--moe-hybrid-prefetch` (second CUDA stream copies the next expert tensor; staging taken from the slot memory), `--moe-hybrid-fused-cpu`
    (`src/llama-moe-hybrid-cpu.h`, tested by `tests/test-moe-hybrid-fused.cpp`), `--moe-hybrid-state` (tray "Remember Slots" ->
-   `data/moe-hybrid/<model>.state`), `GGML_CUDA_MMQ_TILE_MAP=1` (setting `mmq_tile_map`), hit-rate log lines and `LLAMA_MOE_HYBRID_DUMP` for
+   `data/moe-hybrid/<model>.state`), hit-rate log lines and `LLAMA_MOE_HYBRID_DUMP` for
    `tools/moe_route_sim.py`; **`0009`** `--ctx-checkpoint-tool-call` (setting `llamacpp.ctx_checkpoint_tool_call`, tray card "Agent Turn
    Checkpoints"): a checkpoint while generating, before `</think>` and the first tool call, so agent turns on Qwen3.x stop re-processing the reply.
+   **`0010`-`0013` (2026-11-25, ideas from PolyStrata, every one checked exact or off by default):** `0010` MMVQ table for consumer
+   Blackwell (sm_120): upstream b12723 narrowed the GB10 table to DGX Spark, which made IQ2_S / IQ3_S decode 15-17% slower here (27B -13%);
+   generic table + two rows per block for those two types (K quants keep upstream's faster generic warps). `0011` vec flash attention packs
+   the query heads of a K/V head into one block for single-token decode with a q4_0 / q8_0 cache (each row dequantized once instead of per
+   head): 2.0-2.3x on the 27B attention at 32k-96k, `GGML_CUDA_FATTN_VEC_PACK=0` = off, 48 new test-backend-ops cases. `0012`
+   `--moe-hybrid-cache-bias F` (setting `moe_hybrid_cache_bias`, tray "Prefer GPU Experts", lossy, 0 = off): generated tokens prefer the
+   experts in the GPU slots (+F on their router logit for the choice only). `0013` AVX2 four-row Q4_K / Q5_K dot products in CPU
+   MUL_MAT_ID (bit-identical; the hybrid's CPU experts are plain host tensors, which repack does not cover). Not done: PolyStrata's
+   layer-major prompt reading (a decode-loop rewrite); a larger ubatch is the cheap stand-in to measure.
    **`0008` VMM switch** (exact, off unless `GGML_CUDA_DISABLE_VMM=1`, which `llamacpp/config.extra_env` sets on Windows): WDDM gives a
    process a video-memory budget below the card's free memory (DXGI QueryVideoMemoryInfo: 11,176 of 11,944 MiB here); the VMM pool's
    `cuMemSetAccess` returns NOT_READY ("device not ready", the server aborts) once the process is over it, `cudaMalloc` does not. The 27B at

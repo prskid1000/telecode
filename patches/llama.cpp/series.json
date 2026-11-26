@@ -34,13 +34,12 @@
         "src/llama-cparams.h",
         "src/llama-graph.cpp",
         "src/llama-graph.h",
+        "src/llama-moe-hybrid-cpu.h",
         "src/llama-moe-hybrid.cpp",
         "src/llama-moe-hybrid.h",
         "src/models/qwen35moe.cpp",
-        "src/llama-moe-hybrid-cpu.h",
-        "tests/test-moe-hybrid-fused.cpp",
         "tests/CMakeLists.txt",
-        "ggml/src/ggml-cuda/mmq.cuh"
+        "tests/test-moe-hybrid-fused.cpp"
       ],
       "header": "keep"
     },
@@ -70,6 +69,22 @@
     },
     {
       "file": "0009-server-checkpoint-at-tool-call.patch",
+      "exact": true
+    },
+    {
+      "file": "0010-cuda-mmvq-consumer-blackwell-iq-rows.patch",
+      "exact": true
+    },
+    {
+      "file": "0011-cuda-fattn-vec-pack-gqa-heads.patch",
+      "exact": true
+    },
+    {
+      "file": "0012-moe-hybrid-cache-bias.patch",
+      "exact": true
+    },
+    {
+      "file": "0013-ggml-cpu-q4k-q5k-four-row-dot.patch",
       "exact": true
     }
   ]

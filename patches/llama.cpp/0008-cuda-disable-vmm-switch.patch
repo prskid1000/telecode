@@ -8,11 +8,14 @@ batch: with VMM every prompt above a few hundred tokens aborted the server; with
 20k prompts complete (peak 11,641 MiB) at the same speed as the VMM pool (measured within budget at 80k context:
 503 vs 505 tok/s prompt, 14.9 vs 15.6 tok/s generation).
 
+
+Rebased onto upstream b12723 (2026-11-25).
+
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 353a6f8..11ec977 100644
+index 099a46d330d9259096543c280dc961235f08acea..f6de3618506552bb754b708d0e0b55d4398cc6fb 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -326,7 +326,16 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -398,7 +398,16 @@ static ggml_cuda_device_info ggml_cuda_init() {
              CU_CHECK(cuMemGetAllocationGranularity(&info.devices[id].vmm_granularity, &alloc_prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
          }
  #endif // defined(GGML_USE_VMM)

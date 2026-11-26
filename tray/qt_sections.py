@@ -5607,6 +5607,13 @@ def _models(window) -> QWidget:
                         help_text="--moe-hybrid-skip-weight: skip CPU computation of non-resident experts whose router weight is below this threshold, 0 = off (default: 0.04).", default=0.04),
             [f"{p}.moe_hybrid"], _hy_on))
         _sl_hy.addWidget(_dependent(
+            _number_row(f"{p}.moe_hybrid_cache_bias", "Prefer GPU Experts", 0.0, 4.0, 0.05, 2, "",
+                        help_text="--moe-hybrid-cache-bias: while generating, the routing picks experts already in the GPU slots more easily "
+                                  "(+F on their router logit, for the choice only; the mixing weights stay the router's). More experts run on "
+                                  "the GPU, so decoding gets faster, but the answer can change (lossy, like Tail Skip). PolyStrata used 0.5. "
+                                  "Check quality (e.g. the OCR bench) before keeping it. 0 = off.", default=0.0),
+            [f"{p}.moe_hybrid"], _hy_on))
+        _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_tail_skip", "Tail Skip Rank", 0, 32, 1, 0, "",
                         help_text="--moe-hybrid-tail-skip: skip CPU computation of non-resident experts ranked N or higher, 0 = off (default: 6).", default=6),
             [f"{p}.moe_hybrid"], _hy_on))
@@ -5655,10 +5662,6 @@ def _models(window) -> QWidget:
                       "--moe-hybrid-state: a file of your own for the slot state instead of Remember Slots' default path; "
                       "set = used even with Remember Slots off. Empty = Remember Slots decides."),
             [f"{p}.moe_hybrid"], _hy_on))
-        _sl_hy.addWidget(_toggle_row(f"{p}.mmq_tile_map", "Prompt Matmul Tile Map",
-                                     "GGML_CUDA_MMQ_TILE_MAP: MoE prompt matmuls launch only the tiles that hold tokens instead of a grid "
-                                     "sized as if every expert got every token (most blocks found nothing to do). Same results; a few "
-                                     "percent of prompt time. Works with or without the hybrid mode (MoE models, CUDA).", default=False))
 
         _c_ec, _sl_ec = _sec_card("MoE Expert Cache",
                                   "llama.cpp --moe-cache-mib + telecode's automatic sizing — keep the hottest experts of CPU-resident layers in VRAM (MoE only)")

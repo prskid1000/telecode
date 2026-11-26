@@ -366,6 +366,8 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("moe_hybrid_swap_every",           "--moe-hybrid-swap-every",           "value_nz"),
     ("moe_hybrid_swap_max",             "--moe-hybrid-swap-max",             "value"),
     ("moe_hybrid_skip_weight",          "--moe-hybrid-skip-weight",          "value"),
+    # patch 0012: routing prefers experts already on the GPU (+F on their router logit, choice only; lossy), 0 = off
+    ("moe_hybrid_cache_bias",           "--moe-hybrid-cache-bias",           "value_nz"),
     ("moe_hybrid_tail_skip",            "--moe-hybrid-tail-skip",            "value"),
     ("moe_hybrid_gpu_only",             "--moe-hybrid-gpu-only",             "flag"),
     ("moe_hybrid_fill",                 "--moe-hybrid-fill",                 "value_nz"),
@@ -701,7 +703,7 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         suppressed_model.update({"n_cpu_moe", "moe_cache_mib"})   # all layers on the CPU; the MoE cache excludes the hybrid mode
     else:
         suppressed_model.update({"moe_hybrid_mib", "moe_hybrid_max_tokens", "moe_hybrid_swap_every", "moe_hybrid_swap_max",
-                                 "moe_hybrid_skip_weight", "moe_hybrid_tail_skip", "moe_hybrid_gpu_only",
+                                 "moe_hybrid_skip_weight", "moe_hybrid_cache_bias", "moe_hybrid_tail_skip", "moe_hybrid_gpu_only",
                                  "moe_hybrid_fill", "moe_hybrid_prompt_max", "moe_hybrid_prefetch", "moe_hybrid_fused_cpu",
                                  "moe_hybrid_state"})
     if hybrid and mcfg.get("moe_hybrid_gpu_only"):

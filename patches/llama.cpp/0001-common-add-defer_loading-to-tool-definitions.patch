@@ -24,20 +24,10 @@ and tool_reference through.
 Ref: #28179
 
 Assisted-by: Claude Opus 5.5
+Rebased onto upstream b12723 (2026-11-25).
 ---
- common/chat-auto-parser.h      |   2 +
- common/chat.cpp                | 104 +++++++++++++++--
- common/chat.h                  |   5 +-
- common/jinja/caps.cpp          | 104 +++++++++++++++++
- common/jinja/caps.h            |   6 +
- tests/test-chat.cpp            | 198 +++++++++++++++++++++++++++++++++
- tools/server/README.md         |  18 +++
- tools/server/server-chat.cpp   |  17 ++-
- tools/server/server-common.cpp |   2 +-
- 9 files changed, 443 insertions(+), 13 deletions(-)
-
 diff --git a/common/chat-auto-parser.h b/common/chat-auto-parser.h
-index 8ae15c9..696fd51 100644
+index 696b9e5e66b5434ce2b69248b864e23c95b66d08..efe7d96c612f93bf7adec17232b45bc142f020e5 100644
 --- a/common/chat-auto-parser.h
 +++ b/common/chat-auto-parser.h
 @@ -54,6 +54,8 @@ namespace autoparser {
@@ -50,48 +40,10 @@ index 8ae15c9..696fd51 100644
      json                                  json_schema;
      bool                                  parallel_tool_calls = true;
 diff --git a/common/chat.cpp b/common/chat.cpp
-index 2276217..d0e8225 100644
+index b6eac61f87ed289aa83108b515a0eca0c7cdfaad..92620252a9db73bf82724b3ad733e9152fae96ad 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
-@@ -190,6 +190,14 @@ json common_chat_msg::to_json_oaicompat(bool concat_typed_text) const {
-         } else {
-             auto & parts = jmsg["content"] = json::array();
-             for (const auto & part : content_parts) {
-+                if (part.type == "tool_reference") {
-+                    parts.push_back({
-+                        {"type", "tool_reference"},
-+                        {"name", part.text},
-+                        {"tool_name", part.text},
-+                    });
-+                    continue;
-+                }
-                 parts.push_back({
-                     {"type", part.type},
-                     {"text", part.text},
-@@ -370,11 +378,20 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
-                             throw std::invalid_argument("Missing content part type: " + part.dump());
-                         }
-                         const auto & type = part.at("type");
-+                        common_chat_msg_content_part msg_part;
-+                        msg_part.type = type;
-+                        if (type == "tool_reference") {
-+                            // Anthropic uses "tool_name", GLM templates use "name"
-+                            msg_part.text = part.value("tool_name", part.value("name", std::string()));
-+                            if (msg_part.text.empty()) {
-+                                throw std::invalid_argument("Missing tool name in tool_reference: " + part.dump());
-+                            }
-+                            msg.content_parts.push_back(msg_part);
-+                            continue;
-+                        }
-                         if (type != "text" && type != "media_marker") {
-                             throw std::invalid_argument("Unsupported content part type: " + type.dump());
-                         }
--                        common_chat_msg_content_part msg_part;
--                        msg_part.type = type;
-                         msg_part.text = part.at("text");
-                         msg.content_parts.push_back(msg_part);
-                     }
-@@ -502,7 +519,8 @@ struct messages_inp_normalizer {
+@@ -517,7 +517,8 @@ struct messages_inp_normalizer {
                              {"text", it.get<std::string>()},
                          }
                      });
@@ -101,7 +53,7 @@ index 2276217..d0e8225 100644
                      it = concat_content_parts(it);
                  }
              }
-@@ -511,6 +529,15 @@ struct messages_inp_normalizer {
+@@ -526,6 +527,15 @@ struct messages_inp_normalizer {
          return normalized;
      }
  
@@ -117,7 +69,7 @@ index 2276217..d0e8225 100644
      // join parts with newline, do not add newline before or after media markers
      static std::string concat_content_parts(const json & parts) {
          std::string text;
-@@ -603,21 +630,31 @@ json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msg
+@@ -618,25 +628,31 @@ json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msg
      return render_message_to_json(msgs, c);
  }
  
@@ -129,44 +81,32 @@ index 2276217..d0e8225 100644
  
      auto result = json::array();
      for (const auto & tool : tools) {
--        result.push_back({
 +        if (skip_deferred && tool.defer_loading) {
 +            continue;
 +        }
-+        json entry{
-             { "type",     "function" },
-             { "function", {
-                 { "name", tool.name },
-                 { "description", tool.description },
-                 { "parameters", json::parse(tool.parameters) },
-             }},
--        });
+         json function {
+             { "name",        tool.name },
+             { "description", tool.description },
+             { "parameters",  json::parse(tool.parameters) },
+         };
++        json entry {
++            { "type",     "function" },
 +        };
-+        // only emitted when set, so output for ordinary tools is unchanged
-+        // templates differ on where they read it, so set it on both levels
-+        if (tool.defer_loading) {
-+            entry["defer_loading"]             = true;
-+            entry["function"]["defer_loading"] = true;
-+        }
++        // templates differ on where they read the flag, so it is set on both levels (only when set: ordinary tools are unchanged)
+         if (tool.defer_loading) {
+             function["defer_loading"] = true;
++            entry["defer_loading"]    = true;
+         }
+-        result.push_back({
+-            { "type",     "function" },
+-            { "function", function },
+-        });
++        entry["function"] = function;
 +        result.push_back(std::move(entry));
      }
      return result;
  }
-@@ -653,10 +690,13 @@ std::vector<common_chat_tool> common_chat_tools_parse_oaicompat(const json & too
-                 }
- 
-                 const auto & function = tool.at("function");
-+                // clients put the flag on the tool or inside "function"
-+                const bool defer = tool.value("defer_loading", false) || function.value("defer_loading", false);
-                 result.push_back({
-                     /* .name = */ function.at("name"),
-                     /* .description = */ function.value("description", ""),
-                     /* .parameters = */ function.value("parameters", json::object()).dump(),
-+                    /* .defer_loading = */ defer,
-                 });
-             }
-         }
-@@ -970,8 +1010,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
+@@ -1122,8 +1138,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
          {"eos_token", tmpl.eos_token()},
          {"enable_thinking", inputs.enable_thinking},
      };
@@ -179,7 +119,7 @@ index 2276217..d0e8225 100644
      }
      if (inputs.extra_context.is_object()) {
          // TODO: do we need to merge, or replacing is fine?
-@@ -1377,6 +1419,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
+@@ -1523,6 +1541,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
      return tmpl.params_init(tmpl, params);
  }
  
@@ -201,9 +141,9 @@ index 2276217..d0e8225 100644
 +            if (part.type != "tool_reference") {
 +                continue;
 +            }
-+            auto it = std::find_if(tools.begin(), tools.end(), [&](const common_chat_tool & t) { return t.name == part.text; });
++            auto it = std::find_if(tools.begin(), tools.end(), [&](const common_chat_tool & t) { return t.name == part.name; });
 +            if (it == tools.end()) {
-+                throw std::invalid_argument("Tool reference '" + part.text + "' not found in available tools");
++                throw std::invalid_argument("Tool reference '" + part.name + "' not found in available tools");
 +            }
 +            // a message with media is flattened to text (to_json_oaicompat), where a structured reference would be dropped
 +            if (expand || msg.contains_media()) {
@@ -219,7 +159,7 @@ index 2276217..d0e8225 100644
  static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                              const struct common_chat_templates_inputs & inputs) {
      autoparser::generation_params params;
-@@ -1385,6 +1460,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1531,6 +1582,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
      const auto & src             = tmpl.source();
      const auto & caps            = tmpl.original_caps();
@@ -234,7 +174,7 @@ index 2276217..d0e8225 100644
      std::vector<common_chat_msg>        trimmed_messages;
      const std::vector<common_chat_msg> * messages_to_render = &inputs.messages;
      if (src.find("You have access to the following functions in JSONSchema format") != std::string::npos) {
-@@ -1394,6 +1477,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1540,6 +1599,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          workaround::trim_all_content(trimmed_messages);
          messages_to_render = &trimmed_messages;
      }
@@ -248,19 +188,10 @@ index 2276217..d0e8225 100644
                                         render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
                                         render_message_to_json(*messages_to_render, tmpl.original_caps());
 diff --git a/common/chat.h b/common/chat.h
-index 29aaf8b..1f546f6 100644
+index ca324d8121c6df44fee13197fc332534b3223626..da251f83cf7810fd5cca1b3552a792a7e0b460b5 100644
 --- a/common/chat.h
 +++ b/common/chat.h
-@@ -226,6 +226,8 @@ struct common_chat_tool {
-     std::string name;
-     std::string description;
-     std::string parameters;
-+    // tool stays in the grammar (callable) but is not rendered in the prompt; a "tool_reference" content part reveals it later without changing the prompt prefix
-+    bool defer_loading = false;
- };
- 
- enum common_chat_tool_choice {
-@@ -462,7 +464,8 @@ common_chat_continuation common_chat_continuation_parse(const common_json & valu
+@@ -472,7 +472,8 @@ common_chat_continuation common_chat_continuation_parse(const common_json & valu
  // DEPRECATED: only used in tests
  common_json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msgs, bool concat_typed_text = false);
  
@@ -271,10 +202,10 @@ index 29aaf8b..1f546f6 100644
  // The parameters schema of a function tool. A tool without parameters, or with an empty {}, takes zero arguments.
  common_json common_chat_tool_parameters(const common_json & function);
 diff --git a/common/jinja/caps.cpp b/common/jinja/caps.cpp
-index 6ff17d1..b32ec2f 100644
+index 1f967daf6214fd80d88e3d9884ffdaea950ae835..3f7df9e8ffa77b1a292877e3b5c74492f89ce8e6 100644
 --- a/common/jinja/caps.cpp
 +++ b/common/jinja/caps.cpp
-@@ -114,6 +114,8 @@ std::map<std::string, bool> caps::to_map() const {
+@@ -116,6 +116,8 @@ std::map<std::string, bool> caps::to_map() const {
          {"supports_preserve_reasoning", supports_preserve_reasoning},
          {"supports_reasoning_effort", supports_reasoning_effort},
          {"supports_object_arguments", supports_object_arguments},
@@ -283,9 +214,9 @@ index 6ff17d1..b32ec2f 100644
      };
  }
  
-@@ -584,6 +586,108 @@ caps caps_get(jinja::program & prog) {
+@@ -655,6 +657,108 @@ caps caps_get(jinja::program & prog) {
          }
-     );
+     }
  
 +    if (result.supports_tools) {
 +        JJ_DEBUG("%s\n", ">>> Running capability check: deferred tools");
@@ -393,10 +324,10 @@ index 6ff17d1..b32ec2f 100644
  
      return result;
 diff --git a/common/jinja/caps.h b/common/jinja/caps.h
-index b81dd95..ac15cf1 100644
+index f231309e6d1b1572d03040e4e8cc6c42bd6e20a6..9438aa1d62a0f0be5ebde97a03dabd1abe41d29a 100644
 --- a/common/jinja/caps.h
 +++ b/common/jinja/caps.h
-@@ -25,6 +25,12 @@ struct caps {
+@@ -32,6 +32,12 @@ struct caps {
  
      bool supports_object_arguments = false;
  
@@ -410,10 +341,10 @@ index b81dd95..ac15cf1 100644
      std::map<std::string, bool> to_map() const;
  
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index 10a477f..f7ec6c0 100644
+index 20a3cc6a0747ded3be036c43ae8ae9d6e7fec475..8c1c7968799cbe47fefff5e0b7be1fcc319414e1 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
-@@ -1857,6 +1857,203 @@ static void test_tools_oaicompat_json_conversion() {
+@@ -1976,6 +1976,203 @@ static void test_tools_oaicompat_json_conversion() {
                    common_chat_tools_to_json_oaicompat({ special_function_tool }).dump(2));
  }
  
@@ -515,25 +446,25 @@ index 10a477f..f7ec6c0 100644
 +        common_chat_msg result;
 +        result.role         = "tool";
 +        result.tool_call_id = "call_1";
-+        result.content_parts.push_back({ "tool_reference", python_tool.name });
++        result.content_parts.push_back({ "tool_reference", "", python_tool.name });
 +        return std::vector<common_chat_msg>{ user, search, result };
 +    };
 +
-+    // 5. tool_reference parts parse from either key and round trip
++    // 5. tool_reference parts parse (upstream: the "name" key) and round trip
 +    {
 +        auto msgs = common_chat_msgs_parse_oaicompat(json::array({
 +            json{
 +                { "role", "tool" },
 +                { "tool_call_id", "call_1" },
 +                { "content", json::array({
-+                    json{ { "type", "tool_reference" }, { "tool_name", "a" } },
++                    json{ { "type", "tool_reference" }, { "name", "a" } },
 +                    json{ { "type", "tool_reference" }, { "name", "b" } },
 +                }) },
 +            },
 +        }));
 +        assert_equals((size_t) 2, msgs[0].content_parts.size());
-+        assert_equals(std::string("a"), msgs[0].content_parts[0].text);
-+        assert_equals(std::string("b"), msgs[0].content_parts[1].text);
++        assert_equals(std::string("a"), msgs[0].content_parts[0].name);
++        assert_equals(std::string("b"), msgs[0].content_parts[1].name);
 +        auto back = common_chat_msgs_to_json_oaicompat(msgs).at(0).at("content").at(1);
 +        assert_equals(std::string("tool_reference"), back.at("type").get<std::string>());
 +        assert_equals(std::string("b"), back.at("name").get<std::string>());
@@ -543,7 +474,7 @@ index 10a477f..f7ec6c0 100644
 +    //    an unknown reference is an error, and deferring every tool is rejected
 +    {
 +        auto tmpls = read_templates("models/templates/NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use.jinja");
-+        assert_equals(false, common_chat_templates_get_caps(tmpls.get()).at("supports_tool_defer_loading"));
++        assert_equals(false, common_chat_templates_get_caps(tmpls.get()).at("supports_tool_defer_loading").get<bool>());
 +
 +        common_chat_templates_inputs inputs;
 +        inputs.messages = reveal_msgs();
@@ -552,7 +483,7 @@ index 10a477f..f7ec6c0 100644
 +        auto params = common_chat_templates_apply(tmpls.get(), inputs);
 +        assert_contains(params.prompt.str(), python_tool.description);
 +
-+        inputs.messages.back().content_parts[0].text = "unknown_tool";
++        inputs.messages.back().content_parts[0].name = "unknown_tool";
 +        expect_throw([&]() { common_chat_templates_apply(tmpls.get(), inputs); }, "unknown tool_reference");
 +
 +        inputs.messages = reveal_msgs();
@@ -586,8 +517,8 @@ index 10a477f..f7ec6c0 100644
 +            "{%- if add_generation_prompt -%}<assistant>{%- endif -%}";
 +        auto tmpls = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, tmpl_src));
 +        auto caps  = common_chat_templates_get_caps(tmpls.get());
-+        assert_equals(true, caps.at("supports_tool_defer_loading"));
-+        assert_equals(true, caps.at("supports_tool_reference"));
++        assert_equals(true, caps.at("supports_tool_defer_loading").get<bool>());
++        assert_equals(true, caps.at("supports_tool_reference").get<bool>());
 +
 +        common_chat_templates_inputs inputs;
 +        inputs.messages = reveal_msgs();
@@ -617,7 +548,7 @@ index 10a477f..f7ec6c0 100644
  static void test_convert_responses_to_chatcmpl() {
      LOG_DBG("%s\n", __func__);
  
-@@ -8399,6 +8596,7 @@ int main(int argc, char ** argv) {
+@@ -9125,6 +9322,7 @@ int main(int argc, char ** argv) {
          test_msgs_oaicompat_json_conversion();
          test_msg_token_delimiters_split();
          test_tools_oaicompat_json_conversion();
@@ -626,10 +557,10 @@ index 10a477f..f7ec6c0 100644
          test_developer_role_to_system_workaround();
          test_translate_gemma();
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 8e27e37..c6eaf75 100644
+index b995e740304b30c16da03006cb9445bd8bbdcbcb..ede9e9cac31c6fd1d8b77d88eb63d82ca55e6625 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
-@@ -1449,6 +1449,24 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
+@@ -1473,6 +1473,24 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
  
  `reasoning_control`: Arms realtime reasoning control for this completion so it can be ended early via `/v1/chat/completions/control`. Defaults to `false`.
  
@@ -654,67 +585,3 @@ index 8e27e37..c6eaf75 100644
  `parallel_tool_calls` : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).
  
  For multimodal input (typed content, `messages[i].content[j]`):
-diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
-index 1c2326f..0ddf574 100644
---- a/tools/server/server-chat.cpp
-+++ b/tools/server/server-chat.cpp
-@@ -465,6 +465,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
-                         std::string result_text;
-                         json content_parts = json::array();
-                         bool has_images = false;
-+                        bool has_tool_refs = false;
- 
-                         for (const auto & c : result_content) {
-                             std::string c_type = json_value(c, "type", std::string());
-@@ -493,10 +494,16 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
-                                         {"image_url", {{"url", json_value(source, "url", std::string())}}}
-                                     });
-                                 }
-+                            } else if (c_type == "tool_reference") {
-+                                has_tool_refs = true;
-+                                content_parts.push_back({
-+                                    {"type", "tool_reference"},
-+                                    {"tool_name", json_value(c, "tool_name", std::string())}
-+                                });
-                             }
-                         }
- 
--                        if (!has_images) {
-+                        if (!has_images && !has_tool_refs) {
-                             // Text-only: collapse to a plain string for maximum compatibility
-                             tool_results.push_back({
-                                 {"role", "tool"},
-@@ -551,14 +558,18 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
-         if (tools.is_array()) {
-             json oai_tools = json::array();
-             for (const auto & tool : tools) {
--                oai_tools.push_back({
-+                json oai_tool = {
-                     {"type", "function"},
-                     {"function", {
-                         {"name", json_value(tool, "name", std::string())},
-                         {"description", json_value(tool, "description", std::string())},
-                         {"parameters", tool.contains("input_schema") ? tool.at("input_schema") : json::object()}
-                     }}
--                });
-+                };
-+                if (json_value(tool, "defer_loading", false)) {
-+                    oai_tool["function"]["defer_loading"] = true;
-+                }
-+                oai_tools.push_back(oai_tool);
-             }
-             oai_body["tools"] = oai_tools;
-         }
-diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index 80a9f2d..7271d50 100644
---- a/tools/server/server-common.cpp
-+++ b/tools/server/server-common.cpp
-@@ -1315,7 +1315,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
-             p.erase("input_video");
-             p.erase("video_url");
- 
--        } else if (type != "text") {
-+        } else if (type != "text" && type != "tool_reference") {
-             throw std::invalid_argument("unsupported content[].type");
-         }
-     }
