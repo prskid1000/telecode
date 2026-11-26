@@ -167,6 +167,70 @@ def simulate(recs, n_expert, slots, max_tokens, swap_every, swap_max, fill, swap
     return {"hit": hit/sel if sel else 0.0, "moves_per_token": moves/gen_tokens if gen_tokens else 0.0, "tokens": gen_tokens}
 
 
+def simulate_follow(recs, n_expert, slots, max_tokens, half_life, max_moves, ratio=2.0, plus=2.0):
+    """PolyStrata's follower (engine/src/poly/engine.cpp follow()): recent use decays with a half-life in generated tokens, an expert
+    comes in when its recent use is at least ratio x the outgoing one's + plus; checked every generated token, at most max_moves per
+    token over all layers (hottest candidates first). Per-layer slots (their global cross-layer budget is not modelled)."""
+    layers = sorted({r[1] for r in recs})
+    decay = 0.5 ** (1.0 / half_life)
+    score = {il: [0.0]*n_expert for il in layers}
+    slot_of = {il: [-1]*n_expert for il in layers}
+    in_slot = {il: list(range(slots)) for il in layers}
+    used_now = {il: set() for il in layers}
+    for il in layers:
+        for s_ in range(slots):
+            slot_of[il][s_] = s_
+    sel = hit = moves = gen_tokens = 0
+    prev_il = None
+
+    def step():
+        nonlocal moves
+        cand = []
+        for il in layers:
+            sc = score[il]
+            out = sorted((s_ for s_ in range(slots) if in_slot[il][s_] not in used_now[il]), key=lambda s_: sc[in_slot[il][s_]])
+            ins = sorted((e for e in range(n_expert) if slot_of[il][e] < 0), key=lambda e: -sc[e])
+            k = 0
+            for e in ins[:8]:
+                if k >= len(out):
+                    break
+                s_ = out[k]
+                if sc[e] >= ratio*sc[in_slot[il][s_]] + plus:
+                    cand.append((sc[e] - sc[in_slot[il][s_]], il, e, s_))
+                    k += 1
+                else:
+                    break
+        cand.sort(key=lambda c: -c[0])
+        for _, il, e, s_ in cand[:max_moves]:
+            y = in_slot[il][s_]
+            slot_of[il][y] = -1
+            slot_of[il][e] = s_
+            in_slot[il][s_] = e
+            moves += 1
+
+    for kind, il, n_used, n_tok, ids, w in recs:
+        new_compute = prev_il is None or il <= prev_il
+        if new_compute and n_tok <= max_tokens:
+            if gen_tokens:
+                step()
+            for l in layers:
+                score[l] = [v*decay for v in score[l]]
+                used_now[l] = set()
+            gen_tokens += n_tok
+        prev_il = il
+        gen = kind == 0 and n_tok <= max_tokens
+        for e in ids:
+            if e < 0 or e >= n_expert:
+                continue
+            score[il][e] += 1.0
+            if gen:
+                used_now[il].add(e)
+                sel += 1
+                if slot_of[il][e] >= 0:
+                    hit += 1
+    return {"hit": hit/sel if sel else 0.0, "moves_per_token": moves/gen_tokens if gen_tokens else 0.0}
+
+
 def ints(s: str) -> list[int]:
     return [int(x) for x in s.split(",") if x.strip()]
 
@@ -180,6 +244,7 @@ def main() -> int:
     ap.add_argument("--swap-every", default="16,32")
     ap.add_argument("--swap-max", default="8,32")
     ap.add_argument("--fill", default="0,4,8,16")
+    ap.add_argument("--follow", default="", help="also simulate PolyStrata's follower: half-life:max_moves pairs, e.g. 128:4,128:8,64:8")
     a = ap.parse_args()
     recs = read_dump(a.dump)
     if not recs:
@@ -196,6 +261,10 @@ def main() -> int:
     for hit, se, sm, fi, mpt, _ in rows:
         print(f"{100*hit:7.2f} {se:10d} {sm:8d} {fi:5d} {mpt:11.2f}")
     print(f"generated tokens in the dump: {rows[0][5]}; a move is one expert over PCIe (all its tensors)")
+    for pair in [x for x in a.follow.split(",") if x.strip()]:
+        hl, mm = pair.split(":")
+        r = simulate_follow(recs, n_expert, a.slots, a.max_tokens, float(hl), int(mm))
+        print(f"follower half-life {hl:>4} max {mm:>3}/token: hit {100*r['hit']:6.2f}%  moves/token {r['moves_per_token']:.2f}")
     return 0
 
 

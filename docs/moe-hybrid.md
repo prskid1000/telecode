@@ -637,3 +637,16 @@ tool-call token`.
 5. Note: at the saved 5120 MiB of slots the 35B sits at the WDDM budget (11,330 MiB peak); a newly built binary failed its first
    flash-attention launch there ("shared object initialization failed", CUDA's lazy module load) while the older one paged (0.55 tok/s on
    the first prompt). Keep Auto Slot Memory on, or about 4096 MiB, for tests.
+
+### Slot policy and other PolyStrata ideas (2026-11-26)
+
+A real 35B routing dump (`LLAMA_MOE_HYBRID_DUMP`, 2,083 generated tokens, 49 slots per layer) through `tools/moe_route_sim.py`:
+swap every 32 / max 32 (the old setting) kept 45% of the selected experts resident at 2.8 moves per token; every 8 / max 32 60%
+(5.0 moves), every 8 / max 64 65% (8.7). PolyStrata's follower (`--follow half_life:max_moves`: decayed recent use, an expert comes in at
+2x the outgoing one + 2) scores the same per move (128-token half-life 52% at 2.5 moves, 32-token 64% at 7.3), so the lever is how often
+the slots move, not the policy. Real runs, alternating, three pairs: 8 / 32 beat 32 / 32 every time, 43.9 -> 47.5 tok/s (+8%), prompt
++6% (the machine was loaded; the pairs drift together). Set: `moe_hybrid_swap_every` 8. Higher residency also means fewer tail skips.
+
+Checked and dropped: message-boundary checkpoints (upstream b12723 already cuts and checkpoints at the last user message), sign-mask
+lookup tables in the IQ CUDA dot products (exact, 2,724 + 1,077 op tests passed, but 10% slower on every IQ type here), fused
+add + norm + q8_1 quantize (upstream fuses norm + mul / add / rope already; the rest is ~1%).
