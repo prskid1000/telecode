@@ -39,9 +39,16 @@ $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
 $cmake = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 if (-not (Test-Path $cmake)) { $cmake = "cmake" }
 
+# nvcc and cl write their intermediates (tmpxft_*.ii, *.cudafe1.gpu: up to ~2 GB per CUDA source) to %TMP%. On the system
+# drive that was ~10 GB of SSD writes a day during build loops, plus System Restore copies of the churn (2026-11-25/26).
+# Keep them in <BuildDir>\tmp next to the build output (git-ignored); emptied per build in case a killed compiler left files.
+$tmp = Join-Path (Join-Path $src $BuildDir) "tmp"
+Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $tmp | Out-Null
+
 $targets = $Target -join " "
 for ($i = 1; $i -le $Repeat; $i++) {
-    $cmd = "call `"$vcvars`" >nul 2>&1 && cd /d `"$src`" && `"$cmake`" --build `"$BuildDir`" --target $targets -j $Jobs > `"$Log`" 2>&1"
+    $cmd = "call `"$vcvars`" >nul 2>&1 && set `"TMP=$tmp`" && set `"TEMP=$tmp`" && cd /d `"$src`" && `"$cmake`" --build `"$BuildDir`" --target $targets -j $Jobs > `"$Log`" 2>&1"
     cmd /c $cmd
     $code = $LASTEXITCODE
     $tail = Get-Content $Log -Tail 3 -ErrorAction SilentlyContinue

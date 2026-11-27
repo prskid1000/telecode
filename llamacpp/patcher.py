@@ -668,6 +668,15 @@ def build(progress: Progress = _noop, *, cuda: Optional[bool] = None,
     build_args = [cmake, "--build", str(bdir), "--config", "Release",
                   "--target", *_BUILD_TARGETS, "-j", str(jobs)]
 
+    # nvcc and cl write their intermediates (tmpxft_*.ii, *.cudafe1.gpu: up to
+    # ~2 GB per CUDA source) to %TMP%. On the system drive that was ~10 GB of
+    # SSD writes a day during build loops, plus System Restore copies of the
+    # churn. Keep them next to the build output instead; emptied per build in
+    # case a killed compiler left files behind.
+    build_tmp = bdir / "tmp"
+    shutil.rmtree(build_tmp, ignore_errors=True)
+    build_tmp.mkdir(parents=True, exist_ok=True)
+
     if sys.platform == "win32":
         # cl.exe only exists on PATH inside a vcvars shell, so the whole
         # configure+build has to run in one cmd. Assert VSCMD_VER — a silently
@@ -679,6 +688,8 @@ def build(progress: Progress = _noop, *, cuda: Optional[bool] = None,
             f'call "{tc["vcvars"]}" >nul',
             'if "%VSCMD_VER%"=="" ( echo VCVARS_FAILED & exit /b 90 )',
             "echo VSCMD_VER=%VSCMD_VER%",
+            f'set "TMP={build_tmp}"',
+            f'set "TEMP={build_tmp}"',
             " ".join(f'"{a}"' if " " in a else a for a in cfg_args),
             "if errorlevel 1 ( echo CONFIGURE_FAILED & exit /b 91 )",
             " ".join(f'"{a}"' if " " in a else a for a in build_args),
@@ -688,9 +699,10 @@ def build(progress: Progress = _noop, *, cuda: Optional[bool] = None,
         bat.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
         rc = _run(["cmd", "/c", str(bat)], src, progress, timeout=7200)
     else:
-        rc = _run(cfg_args, src, progress, timeout=1800)
+        env = dict(os.environ, TMPDIR=str(build_tmp))
+        rc = _run(cfg_args, src, progress, timeout=1800, env=env)
         if rc == 0:
-            rc = _run(build_args, src, progress, timeout=7200)
+            rc = _run(build_args, src, progress, timeout=7200, env=env)
 
     if rc != 0:
         return {"ok": False, "error": f"build failed (exit {rc})"}
