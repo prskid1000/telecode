@@ -428,16 +428,6 @@
 
     "client_profiles": [
       {
-        "name": "antigravity",
-        "_doc": "Antigravity (agy) local mode, via the Gemini endpoint. agy runs its own tool loop, so no ToolSearch split (its status lines would land in agy's reply text) and no managed tools (web_search duplicates agy's search_web).",
-        "match": {"header": "User-Agent", "contains": "google-genai-sdk"},
-        "tool_search": false,
-        "auto_load_tools": false,
-        "inject_managed": [],
-        "inject_date_location": false,
-        "strip_reminders": false
-      },
-      {
         "name": "e2e-test",
         "match": {"header": "User-Agent", "contains": "telecode-e2e"},
         "tool_search": false,
