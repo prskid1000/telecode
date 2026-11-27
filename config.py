@@ -84,17 +84,17 @@ STANDARD_EFFORT_KEYS: tuple[str, ...] = (
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "adaptive",
 )
 
-# Ladder is capped at 4096 at `max`. Note this makes `max` a real cap rather
+# Ladder is capped at 8192 at `max`. Note this makes `max` a real cap rather
 # than the "key absent -> unlimited" case it used to be; nothing here is
 # unlimited any more. Remove a key entirely to get unlimited back.
 _STANDARD_EFFORT_DEFAULTS: dict[str, dict[str, Any]] = {
     "none":     {"thinking_budget_tokens": 1},
-    "minimal":  {"thinking_budget_tokens": 256},
-    "low":      {"thinking_budget_tokens": 512},
-    "medium":   {"thinking_budget_tokens": 1024},
-    "high":     {"thinking_budget_tokens": 2048},
-    "xhigh":    {"thinking_budget_tokens": 3072},
-    "max":      {"thinking_budget_tokens": 4096},
+    "minimal":  {"thinking_budget_tokens": 512},
+    "low":      {"thinking_budget_tokens": 1024},
+    "medium":   {"thinking_budget_tokens": 2048},
+    "high":     {"thinking_budget_tokens": 4096},
+    "xhigh":    {"thinking_budget_tokens": 6144},
+    "max":      {"thinking_budget_tokens": 8192},
     "adaptive": {"thinking_budget_tokens": 2048},
 }
 

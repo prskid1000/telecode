@@ -381,14 +381,14 @@
       },
 
       "reasoning_effort_map": {
-        "_doc":     "thinking_budget_tokens: key present -> cap thinking at that many tokens (auto-clamped to >=1). Remove a key entirely for unlimited thinking (model decides). Ladder below is capped at 4096 at max, so nothing is unlimited by default. Order is ascending effort (none < minimal < low < medium < high < xhigh < max); adaptive is not a level - it hands the choice to the model - so it sorts last. Sources differ: Claude Code's slider is low|medium|high|xhigh|max, minimal is OpenAI-only, none/adaptive are derived from Anthropic thinking.type.",
+        "_doc":     "thinking_budget_tokens: key present -> cap thinking at that many tokens (auto-clamped to >=1). Remove a key entirely for unlimited thinking (model decides). Ladder below is capped at 8192 at max, so nothing is unlimited by default. Order is ascending effort (none < minimal < low < medium < high < xhigh < max); adaptive is not a level - it hands the choice to the model - so it sorts last. Sources differ: Claude Code's slider is low|medium|high|xhigh|max, minimal is OpenAI-only, none/adaptive are derived from Anthropic thinking.type.",
         "none":     {"thinking_budget_tokens": 1},
-        "minimal":  {"thinking_budget_tokens": 256},
-        "low":      {"thinking_budget_tokens": 512},
-        "medium":   {"thinking_budget_tokens": 1024},
-        "high":     {"thinking_budget_tokens": 2048},
-        "xhigh":    {"thinking_budget_tokens": 3072},
-        "max":      {"thinking_budget_tokens": 4096},
+        "minimal":  {"thinking_budget_tokens": 512},
+        "low":      {"thinking_budget_tokens": 1024},
+        "medium":   {"thinking_budget_tokens": 2048},
+        "high":     {"thinking_budget_tokens": 4096},
+        "xhigh":    {"thinking_budget_tokens": 6144},
+        "max":      {"thinking_budget_tokens": 8192},
         "adaptive": {"thinking_budget_tokens": 2048}
       },
 
