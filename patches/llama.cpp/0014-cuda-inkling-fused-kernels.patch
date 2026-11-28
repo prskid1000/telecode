@@ -441,3 +441,19 @@ index 0000000..2951975
 +// p = { s0, b0, s2, b2, s5, b5, s7, b7 }
 +void ggml_cuda_op_inkling_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * g, const ggml_tensor * u,
 +        ggml_tensor * dst, const float * p);
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 0000000..1111111 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2834,6 +2834,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+                     const float beta = hparams.situ_beta;
+                     const float lb   = hparams.situ_linear_beta;
+ 
++                    // the gate and up first, so that the activation below is one contiguous chain (fused on CUDA)
++                    ggml_build_forward_expand(gf, cur);
++                    ggml_build_forward_expand(gf, up);
++
+                     ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+                     act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+                     if (lb > 0.0f) {
