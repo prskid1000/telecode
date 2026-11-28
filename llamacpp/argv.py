@@ -619,15 +619,11 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         # Remember Slots: the slot contents survive restarts in data/moe-hybrid/<model>.state (an explicit moe_hybrid_state path wins)
         if mcfg.get("moe_hybrid_remember") and not mcfg.get("moe_hybrid_state"):
             mcfg = {**mcfg, "moe_hybrid_state": str(moe_hybrid_state_path(resolved))}
-    # Core MoE / recurrent layer protect (pin core layers on GPU, offload boundary experts to CPU)
-    if mcfg.get("core_layer_protect") or mcfg.get("inkling_loop_protect"):
-        if not mcfg.get("override_tensor"):
-            mcfg = {**mcfg, "override_tensor": r"blk\.(0|1|18|19|2[0-3])\.ffn_.*_exps=CPU"}
+    # Core MoE / selective expert protect: when a model uses override_tensor or core_layer_protect,
+    # disable the context fitter so manual layer placement is never wiped out.
+    if mcfg.get("core_layer_protect") or mcfg.get("override_tensor"):
         if "fit" not in mcfg or mcfg.get("fit") is None:
             mcfg = {**mcfg, "fit": "off"}
-    elif mcfg.get("override_tensor") and ("fit" not in mcfg or mcfg.get("fit") is None):
-        # When any model specifies manual tensor placement, disable context fitter override
-        mcfg = {**mcfg, "fit": "off"}
 
     model_path = mcfg.get("path")
     if not model_path:

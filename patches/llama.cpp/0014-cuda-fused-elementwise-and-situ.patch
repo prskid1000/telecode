@@ -38,18 +38,18 @@ index efbbb71..56a25c4 100644
 +    GGML_CUDA_FUSED_SITU,    // SCALE, TANH, SCALE, SIGMOID, MUL, SCALE, TANH, SCALE, MUL
 +};
 +
-+struct ggml_cuda_inkling_match {
-+    ggml_cuda_inkling_fusion kind      = GGML_CUDA_FUSED_CLIP;
++struct ggml_cuda_elementwise_match {
++    ggml_cuda_elementwise_fusion kind      = GGML_CUDA_FUSED_CLIP;
 +    int                      n_nodes   = 0;
 +    int                      n_inputs  = 0;
 +    const ggml_tensor *      inputs[4] = {};
 +};
 +
-+static bool ggml_cuda_inkling_is_unary(const ggml_tensor * t, ggml_unary_op op) {
++static bool ggml_cuda_elementwise_is_unary(const ggml_tensor * t, ggml_unary_op op) {
 +    return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == op;
 +}
 +
-+static bool ggml_cuda_inkling_all_f32(const ggml_cgraph * cgraph, int i, int n) {
++static bool ggml_cuda_elementwise_all_f32(const ggml_cgraph * cgraph, int i, int n) {
 +    for (int j = i; j < i + n; ++j) {
 +        if (cgraph->nodes[j]->type != GGML_TYPE_F32) {
 +            return false;
@@ -58,14 +58,14 @@ index efbbb71..56a25c4 100644
 +    return true;
 +}
 +
-+static bool ggml_cuda_inkling_find(const ggml_cgraph * cgraph, int i, ggml_cuda_inkling_match & m) {
++static bool ggml_cuda_elementwise_find(const ggml_cgraph * cgraph, int i, ggml_cuda_elementwise_match & m) {
 +    const ggml_tensor * node = cgraph->nodes[i];
 +
 +    if (node->op == GGML_OP_SQR) {
 +        static const ggml_op ops[] = { GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
 +        const int n   = 8;
 +        const int out = i + n - 1;
-+        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_inkling_all_f32(cgraph, i, n) ||
++        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_elementwise_all_f32(cgraph, i, n) ||
 +                !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}, {5, 0, 4}, {5, 1, 3}, {6, 0, 5}, {7, 1, 6}})) {
 +            return false;
 +        }
@@ -83,12 +83,12 @@ index efbbb71..56a25c4 100644
 +        return true;
 +    }
 +
-+    if (ggml_cuda_inkling_is_unary(node, GGML_UNARY_OP_TANH)) {
++    if (ggml_cuda_elementwise_is_unary(node, GGML_UNARY_OP_TANH)) {
 +        static const ggml_op ops[] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
 +        const int n   = 6;
 +        const int out = i + n - 1;
-+        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_inkling_all_f32(cgraph, i, n) ||
-+                !ggml_cuda_inkling_is_unary(cgraph->nodes[i + 3], GGML_UNARY_OP_TANH) ||
++        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_elementwise_all_f32(cgraph, i, n) ||
++                !ggml_cuda_elementwise_is_unary(cgraph->nodes[i + 3], GGML_UNARY_OP_TANH) ||
 +                !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}, {4, 0, 3}, {5, 0, 2}, {5, 1, 4}})) {
 +            return false;
 +        }
@@ -115,7 +115,7 @@ index efbbb71..56a25c4 100644
 +        static const ggml_op ops[] = { GGML_OP_SSM_CONV, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
 +        const int n   = 4;
 +        const int out = i + n - 1;
-+        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_inkling_all_f32(cgraph, i, n) ||
++        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_elementwise_all_f32(cgraph, i, n) ||
 +                !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 1, 1}, {3, 0, 2}})) {
 +            return false;
 +        }
@@ -147,10 +147,10 @@ index efbbb71..56a25c4 100644
 +        static const ggml_op ops[] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL };
 +        const int n   = 9;
 +        const int out = i + n - 1;
-+        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_inkling_all_f32(cgraph, i, n) ||
-+                !ggml_cuda_inkling_is_unary(cgraph->nodes[i + 1], GGML_UNARY_OP_TANH) ||
-+                !ggml_cuda_inkling_is_unary(cgraph->nodes[i + 3], GGML_UNARY_OP_SIGMOID) ||
-+                !ggml_cuda_inkling_is_unary(cgraph->nodes[i + 6], GGML_UNARY_OP_TANH) ||
++        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_elementwise_all_f32(cgraph, i, n) ||
++                !ggml_cuda_elementwise_is_unary(cgraph->nodes[i + 1], GGML_UNARY_OP_TANH) ||
++                !ggml_cuda_elementwise_is_unary(cgraph->nodes[i + 3], GGML_UNARY_OP_SIGMOID) ||
++                !ggml_cuda_elementwise_is_unary(cgraph->nodes[i + 6], GGML_UNARY_OP_TANH) ||
 +                !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}, {4, 0, 2}, {4, 1, 3}, {6, 0, 5}, {7, 0, 6}, {8, 0, 4}, {8, 1, 7}})) {
 +            return false;
 +        }
@@ -174,7 +174,7 @@ index efbbb71..56a25c4 100644
 +}
 +
 +// the fused kernels read each element (each row for clip) before writing it: dst may alias an input exactly, but not partially
-+static bool ggml_cuda_inkling_memory_ok(const ggml_tensor * dst, const ggml_cuda_inkling_match & m) {
++static bool ggml_cuda_elementwise_memory_ok(const ggml_tensor * dst, const ggml_cuda_elementwise_match & m) {
 +    const char * d0 = (const char *) dst->data;
 +    const char * d1 = d0 + ggml_nbytes(dst);
 +    for (int k = 0; k < m.n_inputs; ++k) {
@@ -192,7 +192,7 @@ index efbbb71..56a25c4 100644
 +    return true;
 +}
 +
-+static void ggml_cuda_inkling_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, const ggml_cuda_inkling_match & m) {
++static void ggml_cuda_elementwise_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, const ggml_cuda_elementwise_match & m) {
 +    ggml_tensor * dst = cgraph->nodes[i + m.n_nodes - 1];
 +
 +    auto param = [&](int j, int k) {
@@ -228,9 +228,9 @@ index efbbb71..56a25c4 100644
      ggml_tensor * node = cgraph->nodes[i];
  
 +    if (cuda_ctx->stream_context().concurrent_events.empty()) {
-+        ggml_cuda_inkling_match m;
-+        if (ggml_cuda_inkling_find(cgraph, i, m) && ggml_cuda_inkling_memory_ok(cgraph->nodes[i + m.n_nodes - 1], m)) {
-+            ggml_cuda_inkling_fuse(*cuda_ctx, cgraph, i, m);
++        ggml_cuda_elementwise_match m;
++        if (ggml_cuda_elementwise_find(cgraph, i, m) && ggml_cuda_elementwise_memory_ok(cgraph->nodes[i + m.n_nodes - 1], m)) {
++            ggml_cuda_elementwise_fuse(*cuda_ctx, cgraph, i, m);
 +            return m.n_nodes - 1;
 +        }
 +    }
@@ -242,10 +242,10 @@ index efbbb71..56a25c4 100644
          // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
          // TODO: consolidate fusion paths in graph_optimize and graph_compute
          ggml_cuda_set_device(cuda_ctx->device);
-+        // keep the inputs of the fused Inkling chains alive until the last node, so that it cannot alias them partially
++        // keep the inputs of the fused elementwise chains alive until the last node, so that it cannot alias them partially
 +        for (int i = 0; i < cgraph->n_nodes; ++i) {
-+            ggml_cuda_inkling_match m;
-+            if (!ggml_cuda_inkling_find(cgraph, i, m)) {
++            ggml_cuda_elementwise_match m;
++            if (!ggml_cuda_elementwise_find(cgraph, i, m)) {
 +                continue;
 +            }
 +            ggml_tensor * last = cgraph->nodes[i + m.n_nodes - 1];
@@ -421,7 +421,7 @@ index 0000000..2951975
 @@ -0,0 +1,22 @@
 +#include "common.cuh"
 +
-+// Fused kernels for the elementwise chains of the Inkling-2 graph (src/models/inkling2.cpp).
++// Fused kernels for the elementwise chains of the recurrent and MoE compute graphs.
 +// Each one computes the same result as the unfused ops; ggml_cuda_try_fuse matches the chains.
 +// In all of them each thread (each warp for clip) reads its elements before it writes, so dst may alias an input exactly.
 +
