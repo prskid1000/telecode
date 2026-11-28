@@ -535,6 +535,14 @@ def fetch_source(tag: str = "", progress: Progress = _noop) -> dict[str, Any]:
 
     target = tag.strip()
     if not target:
+        series_json = patch_dir() / "series.json"
+        if series_json.is_file():
+            try:
+                with open(series_json, "r", encoding="utf-8") as f:
+                    target = json.load(f).get("tag", "").strip()
+            except Exception:
+                pass
+    if not target:
         progress("resolving latest release tag")
         try:
             import asyncio

@@ -5,8 +5,8 @@
     "src/llama-moe-hybrid.h",
     "src/llama-moe-hybrid-cpu.h",
     "tests/test-moe-hybrid-fused.cpp",
-    "ggml/src/ggml-cuda/inkling.cu",
-    "ggml/src/ggml-cuda/inkling.cuh"
+    "ggml/src/ggml-cuda/fused-elementwise.cu",
+    "ggml/src/ggml-cuda/fused-elementwise.cuh"
   ],
   "patches": [
     {
@@ -98,5 +98,6 @@
         "ggml/src/ggml-cuda/fused-elementwise.cuh"
       ]
     }
-  ]
+  ],
+  "tag": "b12767"
 }
