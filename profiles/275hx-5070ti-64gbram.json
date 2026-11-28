@@ -238,36 +238,6 @@
         "ctx_size": 32768,
         "n_gpu_layers": 99,
         "flash_attn": "on",
-        "cache_type_k": "q8_0",
-        "cache_type_v": "q8_0",
-        "override_tensor": "blk\\.(0|1|2|3|4|5|18|19|2[0-3])\\.ffn_.*_exps=CPU",
-        "fit": "off",
-        "backend_sampling": true,
-        "jinja": true,
-        "vram_budget_mib": 11400,
-        "ubatch_size": 512,
-        "batch_size": 2048,
-        "parallel": 1,
-        "kv_unified": true,
-        "inference_defaults": {
-          "temperature": 0.7,
-          "top_p": 0.95,
-          "min_p": 0.05,
-          "reasoning": {
-            "enabled": true,
-            "start": "<think>",
-            "end": "</think>",
-            "emit_thinking_blocks": true
-          }
-        },
-        "core_layer_protect": true
-      },
-      "inkling-2-mini-iq3xxs-q4kv": {
-        "path": "D:\\.models\\inkling2mini\\Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf",
-        "mmproj": "D:\\.models\\inkling2mini\\mmproj-Inkling-2-Mini-BF16.gguf",
-        "ctx_size": 32768,
-        "n_gpu_layers": 99,
-        "flash_attn": "on",
         "cache_type_k": "q4_0",
         "cache_type_v": "q4_0",
         "override_tensor": "blk\\.(0|1|2|3|4|5|18|19|2[0-3])\\.ffn_.*_exps=CPU",
