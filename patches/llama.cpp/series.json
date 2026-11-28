@@ -4,7 +4,9 @@
     "src/llama-moe-hybrid.cpp",
     "src/llama-moe-hybrid.h",
     "src/llama-moe-hybrid-cpu.h",
-    "tests/test-moe-hybrid-fused.cpp"
+    "tests/test-moe-hybrid-fused.cpp",
+    "ggml/src/ggml-cuda/inkling.cu",
+    "ggml/src/ggml-cuda/inkling.cuh"
   ],
   "patches": [
     {
@@ -85,6 +87,10 @@
     },
     {
       "file": "0013-ggml-cpu-q4k-q5k-four-row-dot.patch",
+      "exact": true
+    },
+    {
+      "file": "0014-cuda-inkling-fused-kernels.patch",
       "exact": true
     }
   ]

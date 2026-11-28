@@ -6220,6 +6220,11 @@ def _models(window) -> QWidget:
                                          "blk\\.[0-9]+\\.ffn_.*=CPU",
                                          "--override-tensor: per-tensor buffer placement. Pattern=buffer (regex), comma-separated. "
                                          "Common use: pin specific layer weights to CPU/GPU."))
+        _sl.addWidget(_toggle_row(f"{p}.inkling_loop_protect", "Protect Looped Layers (6-17)",
+                                  "--override-tensor blk\\.(0|1|18|19|2[0-3])\\.ffn_.*_exps=CPU: keeps Inkling-2 recurrent core "
+                                  "(layers 6-17) on GPU and offloads boundary layer experts to CPU to prevent 12GB VRAM spillover."))
+        _sl.addWidget(_toggle_row(f"{p}.backend_sampling", "GPU Backend Sampling (-bs)",
+                                  "-bs, --backend-sampling: evaluate token argmax sampling on the GPU, avoiding copying ~0.8 MB of logits over PCIe every decode step."))
         _sl.addWidget(_line_row(f"{p}.override_kv", "Override KV",
                                          "tokenizer.ggml.add_bos_token=bool:false",
                                          "--override-kv: override GGUF metadata at load. Format KEY=TYPE:VALUE, comma-separated."))

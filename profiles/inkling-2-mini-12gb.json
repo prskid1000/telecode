@@ -1,0 +1,99 @@
+{
+  "llamacpp": {
+    "enabled": true,
+    "binary": "./llama/llama-server.exe",
+    "host": "127.0.0.1",
+    "port": 1234,
+    "default_model": "inkling-2-mini-iq2s",
+    "threads": 6,
+    "threads_batch": 6,
+    "batch_size": 2048,
+    "ubatch_size": 512,
+    "cont_batching": true,
+    "main_gpu": 0,
+    "flash_attn": "on",
+    "kv_offload": true,
+    "cache_prompt": true,
+    "cache_idle_slots": true,
+    "backend_sampling": true,
+    "models": {
+      "inkling-2-mini-iq2s": {
+        "path": "D:\\.models\\inkling2mini\\Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+        "mmproj": "D:\\.models\\inkling2mini\\mmproj-Inkling-2-Mini-BF16.gguf",
+        "ctx_size": 131072,
+        "n_gpu_layers": 99,
+        "flash_attn": "on",
+        "cache_type_k": "q4_0",
+        "cache_type_v": "q4_0",
+        "fit": "off",
+        "backend_sampling": true,
+        "jinja": true,
+        "inference_defaults": {
+          "temperature": 0.7,
+          "top_p": 0.95,
+          "min_p": 0.05,
+          "reasoning": {
+            "enabled": true,
+            "start": "<think>",
+            "end": "</think>",
+            "emit_thinking_blocks": true
+          }
+        }
+      },
+      "inkling-2-mini-iq3s": {
+        "path": "D:\\.models\\inkling2mini\\Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+        "mmproj": "D:\\.models\\inkling2mini\\mmproj-Inkling-2-Mini-BF16.gguf",
+        "ctx_size": 131072,
+        "n_gpu_layers": 99,
+        "flash_attn": "on",
+        "cache_type_k": "q4_0",
+        "cache_type_v": "q4_0",
+        "override_tensor": "blk\\.(0|1|18|19|2[0-3])\\.ffn_.*_exps=CPU",
+        "inkling_loop_protect": true,
+        "fit": "off",
+        "backend_sampling": true,
+        "jinja": true,
+        "inference_defaults": {
+          "temperature": 0.7,
+          "top_p": 0.95,
+          "min_p": 0.05,
+          "reasoning": {
+            "enabled": true,
+            "start": "<think>",
+            "end": "</think>",
+            "emit_thinking_blocks": true
+          }
+        }
+      },
+      "inkling-2-mini-dspark": {
+        "path": "D:\\.models\\inkling2mini\\Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+        "draft_model": "D:\\.models\\inkling2mini\\dspark-Inkling-2-Mini-Q8_0.gguf",
+        "mmproj": "D:\\.models\\inkling2mini\\mmproj-Inkling-2-Mini-BF16.gguf",
+        "ctx_size": 65536,
+        "n_gpu_layers": 99,
+        "n_gpu_layers_draft": 99,
+        "spec_type": "draft-dspark",
+        "spec_draft_n_max": 3,
+        "flash_attn": "on",
+        "cache_type_k": "q4_0",
+        "cache_type_v": "q4_0",
+        "cache_type_k_draft": "q4_0",
+        "cache_type_v_draft": "q4_0",
+        "fit": "off",
+        "backend_sampling": true,
+        "jinja": true,
+        "inference_defaults": {
+          "temperature": 0.7,
+          "top_p": 0.95,
+          "min_p": 0.05,
+          "reasoning": {
+            "enabled": true,
+            "start": "<think>",
+            "end": "</think>",
+            "emit_thinking_blocks": true
+          }
+        }
+      }
+    }
+  }
+}

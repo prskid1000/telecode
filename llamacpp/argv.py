@@ -112,6 +112,7 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     # Sampling/context defaults that apply at launch
     ("seed",             "--seed",            "value"),
     ("keep",             "--keep",            "value"),
+    ("backend_sampling", "--backend-sampling", "flag"),
 
     # Caching policy
     ("kv_offload",       ("--kv-offload", "--no-kv-offload"),   "bool_pair"),
@@ -487,6 +488,9 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("fit",                      "--fit",                      "onoff"),
     ("fit_ctx",                  "--fit-ctx",                  "value"),
     ("fit_target",               "--fit-target",               "value"),
+
+    # Sampling
+    ("backend_sampling",         "--backend-sampling",         "flag"),
 ]
 
 
@@ -614,6 +618,14 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         # Remember Slots: the slot contents survive restarts in data/moe-hybrid/<model>.state (an explicit moe_hybrid_state path wins)
         if mcfg.get("moe_hybrid_remember") and not mcfg.get("moe_hybrid_state"):
             mcfg = {**mcfg, "moe_hybrid_state": str(moe_hybrid_state_path(resolved))}
+    # Inkling recurrent core protect (layers 6-17 on GPU, boundary experts on CPU)
+    if mcfg.get("inkling_loop_protect"):
+        if not mcfg.get("override_tensor"):
+            mcfg = {**mcfg, "override_tensor": r"blk\.(0|1|18|19|2[0-3])\.ffn_.*_exps=CPU"}
+        # Automatic fit off so context fitter does not override custom tensor placement
+        if "fit" not in mcfg or mcfg.get("fit") is None:
+            mcfg = {**mcfg, "fit": "off"}
+
     model_path = mcfg.get("path")
     if not model_path:
         raise KeyError(f"llamacpp.models.{resolved}.path is required")
