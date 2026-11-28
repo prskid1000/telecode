@@ -90,8 +90,13 @@
       "exact": true
     },
     {
-      "file": "0014-cuda-inkling-fused-kernels.patch",
-      "exact": true
+      "file": "0014-cuda-fused-elementwise-and-situ.patch",
+      "exact": true,
+      "description": "CUDA fused elementwise graph chains (clip, control, convolve) and MoE SITU activation reducing ~2,300 kernel dispatches per token",
+      "new_files": [
+        "ggml/src/ggml-cuda/fused-elementwise.cu",
+        "ggml/src/ggml-cuda/fused-elementwise.cuh"
+      ]
     }
   ]
 }

@@ -1,8 +1,8 @@
 From: Prithwiraj Samanta
-Subject: [PATCH] ggml-cuda : fused kernels for Inkling-2 elementwise chains (clip, control, convolve, SITU)
+Subject: [PATCH] ggml-cuda : CUDA fused kernels for elementwise graph chains and MoE SITU activation
 
-Fuses elementwise chains in the Inkling-2 architecture (src/models/inkling2.cpp)
-into single CUDA kernels in ggml/src/ggml-cuda/inkling.cu:
+Fuses recurring elementwise graph chains and MoE activation across models
+into single CUDA kernels in ggml/src/ggml-cuda/fused-elementwise.cu:
   1. clip(): 8 ops (sqr, sum_rows, sqrt, scale, fill, div, clamp, mul) -> 1 warp-level kernel
   2. control(): 6 ops (recurrent loop gates) -> 1 kernel
   3. convolve(): ssm_conv + residual add + scale -> 1 kernel
@@ -21,7 +21,7 @@ index efbbb71..56a25c4 100644
  #include "ggml-cuda/tri.cuh"
  #include "ggml-cuda/cumsum.cuh"
  #include "ggml-cuda/fill.cuh"
-+#include "ggml-cuda/inkling.cuh"
++#include "ggml-cuda/fused-elementwise.cuh"
  #include "ggml-cuda/lightning-indexer.cuh"
  #include "ggml-cuda/top-k-mask.cuh"
  #include "ggml.h"
@@ -29,17 +29,17 @@ index efbbb71..56a25c4 100644
  }
  
  // try and fuse nodes and return the number of nodes to skip
-+// Inkling-2 elementwise chains, fused into one kernel each (see inkling.cu).
++// Elementwise node chains, fused into single CUDA kernels (see fused-elementwise.cu).
 +// Shared by ggml_cuda_try_fuse and graph_optimize so that both accept the same patterns.
-+enum ggml_cuda_inkling_fusion {
-+    GGML_CUDA_INKLING_CLIP,    // SQR, SUM_ROWS, SQRT, SCALE, FILL, DIV, CLAMP, MUL
-+    GGML_CUDA_INKLING_CONTROL, // TANH, SCALE, MUL, TANH, MUL, ADD
-+    GGML_CUDA_INKLING_CONV,    // SSM_CONV, RESHAPE, ADD, SCALE
-+    GGML_CUDA_INKLING_SITU,    // SCALE, TANH, SCALE, SIGMOID, MUL, SCALE, TANH, SCALE, MUL
++enum ggml_cuda_elementwise_fusion {
++    GGML_CUDA_FUSED_CLIP,    // SQR, SUM_ROWS, SQRT, SCALE, FILL, DIV, CLAMP, MUL
++    GGML_CUDA_FUSED_CONTROL, // TANH, SCALE, MUL, TANH, MUL, ADD
++    GGML_CUDA_FUSED_CONV,    // SSM_CONV, RESHAPE, ADD, SCALE
++    GGML_CUDA_FUSED_SITU,    // SCALE, TANH, SCALE, SIGMOID, MUL, SCALE, TANH, SCALE, MUL
 +};
 +
 +struct ggml_cuda_inkling_match {
-+    ggml_cuda_inkling_fusion kind      = GGML_CUDA_INKLING_CLIP;
++    ggml_cuda_inkling_fusion kind      = GGML_CUDA_FUSED_CLIP;
 +    int                      n_nodes   = 0;
 +    int                      n_inputs  = 0;
 +    const ggml_tensor *      inputs[4] = {};
@@ -76,7 +76,7 @@ index efbbb71..56a25c4 100644
 +                !ggml_are_same_shape(x, dst) || sum->ne[0] != 1 || ggml_nrows(sum) != ggml_nrows(x)) {
 +            return false;
 +        }
-+        m.kind      = GGML_CUDA_INKLING_CLIP;
++        m.kind      = GGML_CUDA_FUSED_CLIP;
 +        m.n_nodes   = n;
 +        m.n_inputs  = 1;
 +        m.inputs[0] = x;
@@ -102,7 +102,7 @@ index efbbb71..56a25c4 100644
 +                return false;
 +            }
 +        }
-+        m.kind     = GGML_CUDA_INKLING_CONTROL;
++        m.kind     = GGML_CUDA_FUSED_CONTROL;
 +        m.n_nodes  = n;
 +        m.n_inputs = 4;
 +        for (int k = 0; k < 4; ++k) {
@@ -134,7 +134,7 @@ index efbbb71..56a25c4 100644
 +        if (x->ne[1] != n_ch || x->ne[3] != 1 || n_t <= 0 || dst->ne[0] != n_ch || ggml_nelements(dst) != n_ch*n_t*x->ne[2]) {
 +            return false;
 +        }
-+        m.kind      = GGML_CUDA_INKLING_CONV;
++        m.kind      = GGML_CUDA_FUSED_CONV;
 +        m.n_nodes   = n;
 +        m.n_inputs  = 3;
 +        m.inputs[0] = x;
@@ -162,7 +162,7 @@ index efbbb71..56a25c4 100644
 +                !ggml_are_same_shape(g, dst) || !ggml_are_same_shape(u, dst) || dst->ne[3] != 1) {
 +            return false;
 +        }
-+        m.kind      = GGML_CUDA_INKLING_SITU;
++        m.kind      = GGML_CUDA_FUSED_SITU;
 +        m.n_nodes   = n;
 +        m.n_inputs  = 2;
 +        m.inputs[0] = g;
@@ -202,20 +202,20 @@ index efbbb71..56a25c4 100644
 +    };
 +
 +    switch (m.kind) {
-+        case GGML_CUDA_INKLING_CLIP:
++        case GGML_CUDA_FUSED_CLIP:
 +            // SCALE (3): s, b; FILL (4): c; CLAMP (6): min, max
-+            ggml_cuda_op_inkling_clip(ctx, m.inputs[0], dst, param(3, 0), param(3, 1), param(4, 0), param(6, 0), param(6, 1));
++            ggml_cuda_op_fused_clip(ctx, m.inputs[0], dst, param(3, 0), param(3, 1), param(4, 0), param(6, 0), param(6, 1));
 +            break;
-+        case GGML_CUDA_INKLING_CONTROL:
-+            ggml_cuda_op_inkling_control(ctx, m.inputs[0], m.inputs[1], m.inputs[2], m.inputs[3], dst, param(1, 0), param(1, 1));
++        case GGML_CUDA_FUSED_CONTROL:
++            ggml_cuda_op_fused_control(ctx, m.inputs[0], m.inputs[1], m.inputs[2], m.inputs[3], dst, param(1, 0), param(1, 1));
 +            break;
-+        case GGML_CUDA_INKLING_CONV:
-+            ggml_cuda_op_inkling_conv(ctx, m.inputs[0], m.inputs[1], m.inputs[2], dst, param(3, 0), param(3, 1));
++        case GGML_CUDA_FUSED_CONV:
++            ggml_cuda_op_fused_conv(ctx, m.inputs[0], m.inputs[1], m.inputs[2], dst, param(3, 0), param(3, 1));
 +            break;
-+        case GGML_CUDA_INKLING_SITU:
++        case GGML_CUDA_FUSED_SITU:
 +            {
 +                const float p[8] = { param(0, 0), param(0, 1), param(2, 0), param(2, 1), param(5, 0), param(5, 1), param(7, 0), param(7, 1) };
-+                ggml_cuda_op_inkling_situ(ctx, m.inputs[0], m.inputs[1], dst, p);
++                ggml_cuda_op_fused_situ(ctx, m.inputs[0], m.inputs[1], dst, p);
 +            } break;
 +    }
 +}
@@ -258,18 +258,18 @@ index efbbb71..56a25c4 100644
          for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
              if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
                  continue;
-diff --git a/ggml/src/ggml-cuda/inkling.cu b/ggml/src/ggml-cuda/inkling.cu
+diff --git a/ggml/src/ggml-cuda/fused-elementwise.cu b/ggml/src/ggml-cuda/fused-elementwise.cu
 new file mode 100644
 index 0000000..678916e
 --- /dev/null
-+++ b/ggml/src/ggml-cuda/inkling.cu
++++ b/ggml/src/ggml-cuda/fused-elementwise.cu
 @@ -0,0 +1,149 @@
-+#include "inkling.cuh"
++#include "fused-elementwise.cuh"
 +
-+#define CUDA_INKLING_BLOCK_SIZE 256
++#define CUDA_FUSED_BLOCK_SIZE 256
 +
 +// one warp per row
-+static __global__ void inkling_clip_f32(const float * __restrict__ x, float * __restrict__ dst, const int ncols,
++static __global__ void fused_clip_f32(const float * __restrict__ x, float * __restrict__ dst, const int ncols,
 +        const int64_t ne1, const int64_t ne2, const int64_t s1, const int64_t s2, const int64_t s3,
 +        const float scale, const float bias, const float c, const float lo, const float hi) {
 +    const int64_t row = blockIdx.x;
@@ -296,7 +296,7 @@ index 0000000..678916e
 +    }
 +}
 +
-+static __global__ void inkling_control_f32(const float * __restrict__ f, const float * __restrict__ cur,
++static __global__ void fused_control_f32(const float * __restrict__ f, const float * __restrict__ cur,
 +        const float * __restrict__ g, const float * __restrict__ msg, float * __restrict__ dst, const int64_t k,
 +        const float scale, const float bias) {
 +    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
@@ -307,7 +307,7 @@ index 0000000..678916e
 +}
 +
 +// x: {n_conv - 1 + n_t, n_ch, n_s}, time contiguous; w: {n_conv, n_ch}; cur and dst: {n_ch, n_t*n_s}
-+static __global__ void inkling_conv_f32(const float * __restrict__ x, const float * __restrict__ w,
++static __global__ void fused_conv_f32(const float * __restrict__ x, const float * __restrict__ w,
 +        const float * __restrict__ cur, float * __restrict__ dst, const int n_conv, const int64_t n_ch, const int64_t n_t,
 +        const int64_t x1, const int64_t x2, const int64_t k, const float scale, const float bias) {
 +    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
@@ -328,7 +328,7 @@ index 0000000..678916e
 +    dst[i] = scale*(cur[i] + sum) + bias;
 +}
 +
-+static __global__ void inkling_situ_f32(const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ dst,
++static __global__ void fused_situ_f32(const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ dst,
 +        const int64_t ne0, const int64_t ne1, const int64_t k,
 +        const int64_t g1, const int64_t g2, const int64_t u1, const int64_t u2,
 +        const float s0, const float b0, const float s2, const float b2,
@@ -350,11 +350,11 @@ index 0000000..678916e
 +    dst[i] = act*up;
 +}
 +
-+static dim3 inkling_blocks(const int64_t k) {
-+    return dim3((unsigned int) ((k + CUDA_INKLING_BLOCK_SIZE - 1) / CUDA_INKLING_BLOCK_SIZE));
++static dim3 fused_blocks(const int64_t k) {
++    return dim3((unsigned int) ((k + CUDA_FUSED_BLOCK_SIZE - 1) / CUDA_FUSED_BLOCK_SIZE));
 +}
 +
-+void ggml_cuda_op_inkling_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_tensor * dst,
++void ggml_cuda_op_fused_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_tensor * dst,
 +        float scale, float bias, float c, float lo, float hi) {
 +    GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
 +    GGML_ASSERT(x->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
@@ -362,11 +362,11 @@ index 0000000..678916e
 +    const int64_t nrows = ggml_nrows(x);
 +    const int64_t ts    = sizeof(float);
 +
-+    inkling_clip_f32<<<dim3((unsigned int) nrows), WARP_SIZE, 0, ctx.stream()>>>((const float *) x->data, (float *) dst->data, (int) x->ne[0],
++    fused_clip_f32<<<dim3((unsigned int) nrows), WARP_SIZE, 0, ctx.stream()>>>((const float *) x->data, (float *) dst->data, (int) x->ne[0],
 +        x->ne[1], x->ne[2], x->nb[1]/ts, x->nb[2]/ts, x->nb[3]/ts, scale, bias, c, lo, hi);
 +}
 +
-+void ggml_cuda_op_inkling_control(ggml_backend_cuda_context & ctx, const ggml_tensor * f, const ggml_tensor * cur,
++void ggml_cuda_op_fused_control(ggml_backend_cuda_context & ctx, const ggml_tensor * f, const ggml_tensor * cur,
 +        const ggml_tensor * g, const ggml_tensor * msg, ggml_tensor * dst, float scale, float bias) {
 +    for (const ggml_tensor * t : { f, cur, g, msg, (const ggml_tensor *) dst }) {
 +        GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_are_same_shape(t, dst));
@@ -374,12 +374,12 @@ index 0000000..678916e
 +
 +    const int64_t k = ggml_nelements(dst);
 +
-+    inkling_control_f32<<<inkling_blocks(k), CUDA_INKLING_BLOCK_SIZE, 0, ctx.stream()>>>(
++    fused_control_f32<<<fused_blocks(k), CUDA_FUSED_BLOCK_SIZE, 0, ctx.stream()>>>(
 +        (const float *) f->data, (const float *) cur->data, (const float *) g->data, (const float *) msg->data,
 +        (float *) dst->data, k, scale, bias);
 +}
 +
-+void ggml_cuda_op_inkling_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w,
++void ggml_cuda_op_fused_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w,
 +        const ggml_tensor * cur, ggml_tensor * dst, float scale, float bias) {
 +    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
 +    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(w) && ggml_is_contiguous(cur) && ggml_is_contiguous(dst));
@@ -394,12 +394,12 @@ index 0000000..678916e
 +
 +    const int64_t k = ggml_nelements(dst);
 +
-+    inkling_conv_f32<<<inkling_blocks(k), CUDA_INKLING_BLOCK_SIZE, 0, ctx.stream()>>>(
++    fused_conv_f32<<<fused_blocks(k), CUDA_FUSED_BLOCK_SIZE, 0, ctx.stream()>>>(
 +        (const float *) x->data, (const float *) w->data, (const float *) cur->data, (float *) dst->data,
 +        (int) n_conv, n_ch, n_t, x->ne[0], x->ne[0]*x->ne[1], k, scale, bias);
 +}
 +
-+void ggml_cuda_op_inkling_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * g, const ggml_tensor * u,
++void ggml_cuda_op_fused_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * g, const ggml_tensor * u,
 +        ggml_tensor * dst, const float * p) {
 +    GGML_ASSERT(g->type == GGML_TYPE_F32 && u->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
 +    GGML_ASSERT(g->nb[0] == sizeof(float) && u->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
@@ -408,16 +408,16 @@ index 0000000..678916e
 +    const int64_t k  = ggml_nelements(dst);
 +    const int64_t ts = sizeof(float);
 +
-+    inkling_situ_f32<<<inkling_blocks(k), CUDA_INKLING_BLOCK_SIZE, 0, ctx.stream()>>>(
++    fused_situ_f32<<<fused_blocks(k), CUDA_FUSED_BLOCK_SIZE, 0, ctx.stream()>>>(
 +        (const float *) g->data, (const float *) u->data, (float *) dst->data, dst->ne[0], dst->ne[1], k,
 +        g->nb[1]/ts, g->nb[2]/ts, u->nb[1]/ts, u->nb[2]/ts,
 +        p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
 +}
-diff --git a/ggml/src/ggml-cuda/inkling.cuh b/ggml/src/ggml-cuda/inkling.cuh
+diff --git a/ggml/src/ggml-cuda/fused-elementwise.cuh b/ggml/src/ggml-cuda/fused-elementwise.cuh
 new file mode 100644
 index 0000000..2951975
 --- /dev/null
-+++ b/ggml/src/ggml-cuda/inkling.cuh
++++ b/ggml/src/ggml-cuda/fused-elementwise.cuh
 @@ -0,0 +1,22 @@
 +#include "common.cuh"
 +
@@ -426,20 +426,20 @@ index 0000000..2951975
 +// In all of them each thread (each warp for clip) reads its elements before it writes, so dst may alias an input exactly.
 +
 +// clip: x*clamp(c/(scale*sqrt(sum(x^2)) + bias), lo, hi), one row of x at a time
-+void ggml_cuda_op_inkling_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_tensor * dst,
++void ggml_cuda_op_fused_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_tensor * dst,
 +        float scale, float bias, float c, float lo, float hi);
 +
 +// loop controller: (scale*tanh(f) + bias)*cur + tanh(g)*msg
-+void ggml_cuda_op_inkling_control(ggml_backend_cuda_context & ctx, const ggml_tensor * f, const ggml_tensor * cur,
++void ggml_cuda_op_fused_control(ggml_backend_cuda_context & ctx, const ggml_tensor * f, const ggml_tensor * cur,
 +        const ggml_tensor * g, const ggml_tensor * msg, ggml_tensor * dst, float scale, float bias);
 +
 +// short convolution with residual: (cur + ssm_conv(x, w))*scale + bias
-+void ggml_cuda_op_inkling_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w,
++void ggml_cuda_op_fused_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w,
 +        const ggml_tensor * cur, ggml_tensor * dst, float scale, float bias);
 +
 +// situ: (s2*tanh(s0*g + b0) + b2)*sigmoid(g) * (s7*tanh(s5*u + b5) + b7)
 +// p = { s0, b0, s2, b2, s5, b5, s7, b7 }
-+void ggml_cuda_op_inkling_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * g, const ggml_tensor * u,
++void ggml_cuda_op_fused_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * g, const ggml_tensor * u,
 +        ggml_tensor * dst, const float * p);
 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp

@@ -530,7 +530,8 @@ def _emit_flag(argv: list[str], cfg_dict: dict, key: str, flag: object, kind: st
         return
 
     if kind == "onoff":
-        argv += [str(flag), "on" if bool(val) else "off"]
+        is_on = val is True or str(val).strip().lower() in ("on", "true", "1", "yes")
+        argv += [str(flag), "on" if is_on else "off"]
         return
 
     if kind == "bool_pair":
@@ -618,13 +619,15 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         # Remember Slots: the slot contents survive restarts in data/moe-hybrid/<model>.state (an explicit moe_hybrid_state path wins)
         if mcfg.get("moe_hybrid_remember") and not mcfg.get("moe_hybrid_state"):
             mcfg = {**mcfg, "moe_hybrid_state": str(moe_hybrid_state_path(resolved))}
-    # Inkling recurrent core protect (layers 6-17 on GPU, boundary experts on CPU)
-    if mcfg.get("inkling_loop_protect"):
+    # Core MoE / recurrent layer protect (pin core layers on GPU, offload boundary experts to CPU)
+    if mcfg.get("core_layer_protect") or mcfg.get("inkling_loop_protect"):
         if not mcfg.get("override_tensor"):
             mcfg = {**mcfg, "override_tensor": r"blk\.(0|1|18|19|2[0-3])\.ffn_.*_exps=CPU"}
-        # Automatic fit off so context fitter does not override custom tensor placement
         if "fit" not in mcfg or mcfg.get("fit") is None:
             mcfg = {**mcfg, "fit": "off"}
+    elif mcfg.get("override_tensor") and ("fit" not in mcfg or mcfg.get("fit") is None):
+        # When any model specifies manual tensor placement, disable context fitter override
+        mcfg = {**mcfg, "fit": "off"}
 
     model_path = mcfg.get("path")
     if not model_path:
@@ -701,7 +704,7 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     # ("n_gpu_layers already set by user to N, abort"), leaving the model
     # in a degraded layout. fit and explicit ngl are mutually exclusive.
     suppressed_model: set[str] = set()
-    if bool(mcfg.get("fit")):
+    if mcfg.get("fit") in (True, "on", "1", 1):
         suppressed_model.update({"n_gpu_layers", "n_gpu_layers_draft"})
         # a VRAM budget instead of a margin: the fitter may use at most this much of the card (the weights, the KV cache, the draft / MTP context
         # and the head subset all count, the stock fitter measures them); --fit-target is what it leaves free
