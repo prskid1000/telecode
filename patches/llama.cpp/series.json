@@ -6,97 +6,32 @@
     "src/llama-moe-hybrid-cpu.h",
     "tests/test-moe-hybrid-fused.cpp",
     "ggml/src/ggml-cuda/fused-elementwise.cu",
-    "ggml/src/ggml-cuda/fused-elementwise.cuh"
+    "ggml/src/ggml-cuda/fused-elementwise.cuh",
+    "tools/server/server-lmcache.cpp",
+    "tools/server/server-lmcache.h",
+    "include/llama-fast-read.h",
+    "src/llama-fast-read.cpp"
   ],
   "patches": [
     {
-      "file": "0001-common-add-defer_loading-to-tool-definitions.patch",
-      "exact": true
-    },
-    {
-      "file": "0002-moe-hybrid-strata.patch",
-      "paths": [
-        "common/arg.cpp",
-        "common/common.cpp",
-        "common/common.h",
-        "common/speculative.cpp",
-        "ggml/include/ggml-backend.h",
-        "ggml/include/ggml.h",
-        "ggml/src/ggml-backend-impl.h",
-        "ggml/src/ggml-backend.cpp",
-        "ggml/src/ggml-cuda/ggml-cuda.cu",
-        "ggml/src/ggml-cuda/mmid.cu",
-        "ggml/src/ggml-cuda/mmid.cuh",
-        "ggml/src/ggml-cuda/mmvq.cu",
-        "ggml/src/ggml.c",
-        "include/llama.h",
-        "src/CMakeLists.txt",
-        "src/llama-context.cpp",
-        "src/llama-context.h",
-        "src/llama-cparams.h",
-        "src/llama-graph.cpp",
-        "src/llama-graph.h",
-        "src/llama-moe-hybrid-cpu.h",
-        "src/llama-moe-hybrid.cpp",
-        "src/llama-moe-hybrid.h",
-        "src/models/qwen35moe.cpp",
-        "tests/CMakeLists.txt",
-        "tests/test-moe-hybrid-fused.cpp"
-      ],
-      "header": "keep"
-    },
-    {
-      "file": "0003-lmcache-prefix-restore.patch",
-      "exact": true
-    },
-    {
-      "file": "0004-dense-head-subset-pruning.patch",
-      "exact": true
-    },
-    {
-      "file": "0005-deepinfer-parallel-cuda-graphs-pipeline.patch",
-      "exact": true
-    },
-    {
-      "file": "0006-moe-threshold-and-runtime-layer-prune.patch",
-      "exact": true
-    },
-    {
-      "file": "0007-fast-model-load.patch",
-      "exact": true
-    },
-    {
-      "file": "0008-cuda-disable-vmm-switch.patch",
-      "exact": true
-    },
-    {
-      "file": "0009-server-checkpoint-at-tool-call.patch",
-      "exact": true
-    },
-    {
-      "file": "0010-cuda-mmvq-consumer-blackwell-iq-rows.patch",
-      "exact": true
-    },
-    {
-      "file": "0011-cuda-fattn-vec-pack-gqa-heads.patch",
-      "exact": true
-    },
-    {
-      "file": "0012-moe-hybrid-cache-bias.patch",
-      "exact": true
-    },
-    {
-      "file": "0013-ggml-cpu-q4k-q5k-four-row-dot.patch",
-      "exact": true
-    },
-    {
-      "file": "0014-cuda-fused-elementwise-and-situ.patch",
+      "file": "0001-moe-hybrid-strata-and-pruning.patch",
       "exact": true,
-      "description": "CUDA fused elementwise graph chains (clip, control, convolve) and MoE SITU activation reducing ~2,300 kernel dispatches per token",
-      "new_files": [
-        "ggml/src/ggml-cuda/fused-elementwise.cu",
-        "ggml/src/ggml-cuda/fused-elementwise.cuh"
-      ]
+      "description": "MoE Hybrid strata, routing thresholds, layer prune, cache bias, and dense head subset"
+    },
+    {
+      "file": "0002-cuda-fusions-and-blackwell-kernels.patch",
+      "exact": true,
+      "description": "CUDA SITU fusions, elementwise ops, MMVQ Blackwell rows, and GQA vector packing"
+    },
+    {
+      "file": "0003-lmcache-and-server-tool-checkpoints.patch",
+      "exact": true,
+      "description": "LMCache tiered prefix restore, server tool checkpoints, and deferred tool loading"
+    },
+    {
+      "file": "0004-fast-load-and-cpu-kernels.patch",
+      "exact": true,
+      "description": "Fast parallel model loader and CPU AVX2 Q4_K/Q5_K dot product acceleration"
     }
   ],
   "tag": "b12767"

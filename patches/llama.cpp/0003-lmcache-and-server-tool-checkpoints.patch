@@ -1,0 +1,1581 @@
+Title: LMCache tiered prefix restore, server tool checkpoints, and deferred tool loading
+Add-on: Enables instant restoration of conversations from host RAM/disk cache, generation state checkpoints at tool calls, and on-demand deferred loading of server tools.
+
+From 60829bea17a09697f793cef055183a10f7818717 Mon Sep 17 00:00:00 2001
+From: Prithwiraj Samanta <prskid1000@gmail.com>
+Date: Sun, 29 Nov 2026 15:13:47 +0530
+Subject: [PATCH 3/4] 0003-lmcache-and-server-tool-checkpoints.patch
+
+---
+ common/arg.cpp                  | 109 +++++++
+ common/chat-auto-parser.h       |   2 +
+ common/chat.cpp                 |  81 ++++-
+ common/chat.h                   |   3 +-
+ common/common.h                 |  14 +
+ common/jinja/caps.cpp           | 104 +++++++
+ common/jinja/caps.h             |   6 +
+ tests/test-chat.cpp             | 198 ++++++++++++
+ tools/server/CMakeLists.txt     |   2 +
+ tools/server/README.md          |  18 ++
+ tools/server/server-context.cpp | 114 +++++++
+ tools/server/server-lmcache.cpp | 521 ++++++++++++++++++++++++++++++++
+ tools/server/server-lmcache.h   |  99 ++++++
+ 13 files changed, 1262 insertions(+), 9 deletions(-)
+ create mode 100644 tools/server/server-lmcache.cpp
+ create mode 100644 tools/server/server-lmcache.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index eb2972d6f..0c54d4497 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1695,6 +1695,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.checkpoint_min_step = value;
+         }
+     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--ctx-checkpoint-tool-call"},
++        "also create a context checkpoint while generating, just before the token that ends the reasoning and the first tool-call token, "
++        "so the next request of an agent (the reply sent back, re-rendered by the chat template) resumes there instead of processing "
++        "the whole reply again (recurrent / hybrid / SWA models only; needs --ctx-checkpoints > 0)",
++        [](common_params & params) {
++            params.ctx_checkpoint_tool_call = true;
++        }
++    ).set_env("LLAMA_ARG_CTX_CHECKPOINT_TOOL_CALL").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-cram", "--cache-ram"}, "N",
+         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
+@@ -1704,6 +1713,106 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_ram_explicit = true;
+         }
+     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
++    add_opt(common_arg(
++        {"--lmcache"},
++        "LMCache: keep the state of finished conversations and restore the longest one whose tokens start a new prompt, from any slot "
++        "(default: disabled)",
++        [](common_params & params) {
++            params.lmcache.enabled = true;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-chunk-size"}, "N",
++        string_format("LMCache: prompts are matched in steps of N tokens, 16..8192 (default: %d)", params.lmcache.chunk_size),
++        [](common_params & params, int value) {
++            if (value < 16 || value > 8192) {
++                throw std::invalid_argument("invalid lmcache chunk size");
++            }
++            params.lmcache.chunk_size = value;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_CHUNK_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-ram-mb"}, "N",
++        string_format("LMCache: RAM in MiB for the states (default: %d)", params.lmcache.ram_mb),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid lmcache ram size");
++            }
++            params.lmcache.ram_mb = value;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_RAM_MB").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-disk"},
++        "LMCache: also keep the states on disk, they survive restarts (default: disabled)",
++        [](common_params & params) {
++            params.lmcache.disk_enabled = true;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-disk-dir"}, "DIR",
++        string_format("LMCache: folder for the states on disk (default: %s)", params.lmcache.disk_dir.c_str()),
++        [](common_params & params, const std::string & value) {
++            params.lmcache.disk_dir = value;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_DISK_DIR").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-disk-max-mb"}, "N",
++        string_format("LMCache: disk space in MiB, the oldest files go first (default: %d)", params.lmcache.disk_max_mb),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid lmcache disk max size");
++            }
++            params.lmcache.disk_max_mb = value;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_DISK_MAX_MB").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-disk-idle-sec"}, "N",
++        string_format("LMCache: write new states to disk only after N seconds without requests, and at shutdown; the earlier turns of a "
++                      "conversation are not written (default: %d)", params.lmcache.disk_idle_sec),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid lmcache disk idle time");
++            }
++            params.lmcache.disk_idle_sec = value;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_DISK_IDLE_SEC").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-checkpoints"}, "N",
++        string_format("LMCache: context checkpoints kept with each saved state, half the earliest and half the latest; they let a later prompt "
++                      "that changes earlier (a compacted conversation) restart near the change (default: %d, 0 = none)", params.lmcache.max_checkpoints),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid lmcache checkpoint count");
++            }
++            params.lmcache.max_checkpoints = value;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    // accepted so older launch settings keep working; they do nothing
++    add_opt(common_arg(
++        {"--lmcache-blend"},
++        "LMCache: ignored (not implemented), kept for compatibility",
++        [](common_params &) {}
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-blend-recompute"}, "F",
++        "LMCache: ignored (not implemented), kept for compatibility",
++        [](common_params &, const std::string &) {}
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-blend-min-tokens"}, "N",
++        "LMCache: ignored (not implemented), kept for compatibility",
++        [](common_params &, int) {}
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-compress"}, "TYPE",
++        "LMCache: ignored (states are stored as they are), kept for compatibility",
++        [](common_params &, const std::string &) {}
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-async-save"}, {"--no-lmcache-async-save"},
++        "LMCache: ignored (disk writes are always on a background thread), kept for compatibility",
++        [](common_params &, bool) {}
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-kvu", "--kv-unified"},
+         {"-no-kvu", "--no-kv-unified"},
+diff --git a/common/chat-auto-parser.h b/common/chat-auto-parser.h
+index 696b9e5e6..efe7d96c6 100644
+--- a/common/chat-auto-parser.h
++++ b/common/chat-auto-parser.h
+@@ -54,6 +54,8 @@ namespace autoparser {
+ struct generation_params {
+     json                                  messages;
+     json                                  tools;
++    // tools rendered in the prompt when the template cannot hide deferred tools itself; null = render `tools`
++    json                                  tools_visible;
+     common_chat_tool_choice               tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+     json                                  json_schema;
+     bool                                  parallel_tool_calls = true;
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 9e810d6d0..3b73ac5ca 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -568,7 +568,8 @@ struct messages_inp_normalizer {
+                             {"text", it.get<std::string>()},
+                         }
+                     });
+-                } else if (only_string && it.is_array()) {
++                } else if (only_string && it.is_array() && !has_tool_reference(it)) {
++                    // tool references are only left in for templates that expand them
+                     it = concat_content_parts(it);
+                 }
+             }
+@@ -577,6 +578,15 @@ struct messages_inp_normalizer {
+         return normalized;
+     }
+ 
++    static bool has_tool_reference(const json & parts) {
++        for (const auto & part : parts) {
++            if (part.value("type", "") == "tool_reference") {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     // join parts with newline, do not add newline before or after media markers
+     static std::string concat_content_parts(const json & parts) {
+         std::string text;
+@@ -669,25 +679,31 @@ json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msg
+     return render_message_to_json(msgs, c);
+ }
+ 
+-json common_chat_tools_to_json_oaicompat(const std::vector<common_chat_tool> & tools) {
++json common_chat_tools_to_json_oaicompat(const std::vector<common_chat_tool> & tools, bool skip_deferred) {
+     if (tools.empty()) {
+         return json();
+     }
+ 
+     auto result = json::array();
+     for (const auto & tool : tools) {
++        if (skip_deferred && tool.defer_loading) {
++            continue;
++        }
+         json function {
+             { "name",        tool.name },
+             { "description", tool.description },
+             { "parameters",  json::parse(tool.parameters) },
+         };
++        json entry {
++            { "type",     "function" },
++        };
++        // templates differ on where they read the flag, so it is set on both levels (only when set: ordinary tools are unchanged)
+         if (tool.defer_loading) {
+             function["defer_loading"] = true;
++            entry["defer_loading"]    = true;
+         }
+-        result.push_back({
+-            { "type",     "function" },
+-            { "function", function },
+-        });
++        entry["function"] = function;
++        result.push_back(std::move(entry));
+     }
+     return result;
+ }
+@@ -1173,8 +1189,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
+         {"eos_token", tmpl.eos_token()},
+         {"enable_thinking", inputs.enable_thinking},
+     };
+-    if (tools_override.has_value() || !inputs.tools.empty()) {
+-        inp["tools"] = tools_override.has_value() ? *tools_override : inputs.tools;
++    // tools_visible is set when deferred tools must be hidden from the template; the grammar still uses all tools
++    const json & render_tools = inputs.tools_visible.is_array() ? inputs.tools_visible : inputs.tools;
++    if (tools_override.has_value() || !render_tools.empty()) {
++        inp["tools"] = tools_override.has_value() ? *tools_override : render_tools;
+     }
+     if (inputs.extra_context.is_object()) {
+         // TODO: do we need to merge, or replacing is fine?
+@@ -1574,6 +1592,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
+     return tmpl.params_init(tmpl, params);
+ }
+ 
++static bool has_tool_references(const std::vector<common_chat_msg> & msgs) {
++    for (const auto & msg : msgs) {
++        for (const auto & part : msg.content_parts) {
++            if (part.type == "tool_reference") {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++// check that every tool_reference names a declared tool; if expand is set, replace it with the tool definition as text
++static void resolve_tool_references(std::vector<common_chat_msg> & msgs, const std::vector<common_chat_tool> & tools, bool expand) {
++    for (auto & msg : msgs) {
++        for (auto & part : msg.content_parts) {
++            if (part.type != "tool_reference") {
++                continue;
++            }
++            auto it = std::find_if(tools.begin(), tools.end(), [&](const common_chat_tool & t) { return t.name == part.name; });
++            if (it == tools.end()) {
++                throw std::invalid_argument("Tool reference '" + part.name + "' not found in available tools");
++            }
++            // a message with media is flattened to text (to_json_oaicompat), where a structured reference would be dropped
++            if (expand || msg.contains_media()) {
++                json def = common_chat_tools_to_json_oaicompat({ *it }).at(0).at("function");
++                def.erase("defer_loading");
++                part.type = "text";
++                part.text = def.dump();
++            }
++        }
++    }
++}
++
+ static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
+                                                             const struct common_chat_templates_inputs & inputs) {
+     autoparser::generation_params params;
+@@ -1582,6 +1633,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+         params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
+     const auto & src             = tmpl.source();
+     const auto & caps            = tmpl.original_caps();
++    if (!caps.supports_tool_defer_loading) {
++        // template does not know defer_loading: hide deferred tools from it here
++        params.tools_visible = common_chat_tools_to_json_oaicompat(inputs.tools, /* skip_deferred = */ true);
++        if (params.tools.is_array() && params.tools_visible.empty()) {
++            // the template would drop its whole tool section while the grammar still expects calls
++            throw std::invalid_argument("All tools have defer_loading set, but the chat template does not support defer_loading; at least one tool must be rendered");
++        }
++    }
+     std::vector<common_chat_msg>        trimmed_messages;
+     const std::vector<common_chat_msg> * messages_to_render = &inputs.messages;
+     if (src.find("You have access to the following functions in JSONSchema format") != std::string::npos) {
+@@ -1591,6 +1650,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+         workaround::trim_all_content(trimmed_messages);
+         messages_to_render = &trimmed_messages;
+     }
++    std::vector<common_chat_msg> resolved_messages;
++    if (has_tool_references(*messages_to_render)) {
++        resolved_messages = *messages_to_render;
++        resolve_tool_references(resolved_messages, inputs.tools, /* expand = */ !caps.supports_tool_reference);
++        messages_to_render = &resolved_messages;
++    }
+     params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
+                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
+                                        render_message_to_json(*messages_to_render, tmpl.original_caps());
+diff --git a/common/chat.h b/common/chat.h
+index f80ef4ed2..cb753a8f5 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -495,7 +495,8 @@ common_chat_continuation common_chat_continuation_parse(const common_json & valu
+ // DEPRECATED: only used in tests
+ common_json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msgs, bool concat_typed_text = false);
+ 
+-common_json common_chat_tools_to_json_oaicompat(const std::vector<common_chat_tool> & tools);
++// skip_deferred omits tools with defer_loading - for the rendered prompt only, never for the grammar
++common_json common_chat_tools_to_json_oaicompat(const std::vector<common_chat_tool> & tools, bool skip_deferred = false);
+ 
+ // The parameters schema of a function tool. A tool without parameters, or with an empty {}, takes zero arguments.
+ common_json common_chat_tool_parameters(const common_json & function);
+diff --git a/common/common.h b/common/common.h
+index c8d261f8b..b63dc355a 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -393,6 +393,18 @@ struct common_params_speculative_ngram_cache {
+     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
+ };
+ 
++// LMCache: conversation states kept in RAM / on disk and restored for a prompt that starts with one (llama-server)
++struct common_params_lmcache {
++    bool        enabled      = false;
++    int32_t     chunk_size   = 256;   // prompts are matched in steps of this many tokens
++    int32_t     ram_mb       = 8192;  // RAM for the states
++    bool        disk_enabled = false; // also keep them on disk (survives restarts)
++    std::string disk_dir     = "./data/lmcache";
++    int32_t     disk_max_mb  = 65536;
++    int32_t     disk_idle_sec = 30;   // write new states to disk only after this many seconds without requests (and at shutdown)
++    int32_t     max_checkpoints = 4;  // context checkpoints kept with each saved state (half the earliest, half the latest)
++};
++
+ struct common_params_speculative {
+     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
+ 
+@@ -681,7 +693,9 @@ struct common_params {
+     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
+     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
+     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
++    bool    ctx_checkpoint_tool_call = false; // also checkpoint while generating, just before the reasoning-end and the first tool-call token
+     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
++    common_params_lmcache lmcache;       // --lmcache, see tools/server/server-lmcache.h
+     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+ 
+     // llama-connect params
+diff --git a/common/jinja/caps.cpp b/common/jinja/caps.cpp
+index 1f967daf6..3f7df9e8f 100644
+--- a/common/jinja/caps.cpp
++++ b/common/jinja/caps.cpp
+@@ -116,6 +116,8 @@ std::map<std::string, bool> caps::to_map() const {
+         {"supports_preserve_reasoning", supports_preserve_reasoning},
+         {"supports_reasoning_effort", supports_reasoning_effort},
+         {"supports_object_arguments", supports_object_arguments},
++        {"supports_tool_defer_loading", supports_tool_defer_loading},
++        {"supports_tool_reference", supports_tool_reference},
+     };
+ }
+ 
+@@ -655,6 +657,108 @@ caps caps_get(jinja::program & prog) {
+         }
+     }
+ 
++    if (result.supports_tools) {
++        JJ_DEBUG("%s\n", ">>> Running capability check: deferred tools");
++
++        static const std::string visible_name  = "visible_tool_marker";
++        static const std::string deferred_name = "deferred_tool_marker";
++        static const std::string deferred_desc = "DEFERRED_TOOL_DESC_MARKER";
++
++        static const auto make_tool = [](const std::string & name, const std::string & desc, bool deferred) {
++            json tool = {
++                {"type", "function"},
++                {"function", {
++                    {"name", name},
++                    {"description", desc},
++                    {"parameters", {
++                        {"type", "object"},
++                        {"properties", {{"arg", {{"type", "string"}}}}},
++                    }},
++                }},
++            };
++            // templates differ on where they read the flag
++            if (deferred) {
++                tool["defer_loading"]             = true;
++                tool["function"]["defer_loading"] = true;
++            }
++            return tool;
++        };
++        const caps_json_fn tools_fn = [&]() {
++            return json::array({
++                make_tool(visible_name, "Tool description", false),
++                make_tool(deferred_name, deferred_desc, true),
++            });
++        };
++
++        // case: template leaves deferred tools out of the tool list
++        caps_try_execute(
++            prog,
++            [&]() {
++                return json::array({
++                    {
++                        {"role", "user"},
++                        {"content", "User message"}
++                    },
++                });
++            },
++            nullptr, // ctx_fn
++            tools_fn,
++            [&](context &, bool success, value &, value &, const std::string & rendered) {
++                result.supports_tool_defer_loading = success &&
++                    rendered.find(visible_name) != std::string::npos &&
++                    rendered.find(deferred_name) == std::string::npos;
++            }
++        );
++
++        if (result.supports_tool_defer_loading) {
++            JJ_DEBUG("%s\n", ">>> Running capability check: tool references");
++
++            // case: template expands tool_reference parts into the tool definition
++            const json args = result.supports_object_arguments ? json{{"arg", "value"}} : json(R"({"arg": "value"})");
++            caps_try_execute(
++                prog,
++                [&]() {
++                    return json::array({
++                        {
++                            {"role", "user"},
++                            {"content", "User message"},
++                        },
++                        {
++                            {"role", "assistant"},
++                            {"content", ""},
++                            {"tool_calls", json::array({
++                                {
++                                    {"id", "call00001"},
++                                    {"type", "function"},
++                                    {"function", {
++                                        {"name", visible_name},
++                                        {"arguments", args},
++                                    }},
++                                },
++                            })},
++                        },
++                        {
++                            {"role", "tool"},
++                            {"content", json::array({
++                                {
++                                    {"type", "tool_reference"},
++                                    {"name", deferred_name},
++                                    {"tool_name", deferred_name},
++                                },
++                            })},
++                            {"tool_call_id", "call00001"},
++                        },
++                    });
++                },
++                nullptr, // ctx_fn
++                tools_fn,
++                [&](context &, bool success, value &, value &, const std::string & rendered) {
++                    result.supports_tool_reference = success && rendered.find(deferred_desc) != std::string::npos;
++                }
++            );
++        }
++    }
++
+     JJ_DEBUG("%s\n", result.to_string().c_str());
+ 
+     return result;
+diff --git a/common/jinja/caps.h b/common/jinja/caps.h
+index f231309e6..9438aa1d6 100644
+--- a/common/jinja/caps.h
++++ b/common/jinja/caps.h
+@@ -32,6 +32,12 @@ struct caps {
+ 
+     bool supports_object_arguments = false;
+ 
++    // template hides tools with defer_loading by itself
++    bool supports_tool_defer_loading = false;
++
++    // template expands "tool_reference" content parts into the tool definition
++    bool supports_tool_reference = false;
++
+     // for reporting on server
+     std::map<std::string, bool> to_map() const;
+ 
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index 83c11cc2d..935b2eff1 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -1976,6 +1976,203 @@ static void test_tools_oaicompat_json_conversion() {
+                   common_chat_tools_to_json_oaicompat({ special_function_tool }).dump(2));
+ }
+ 
++static void test_tool_defer_loading() {
++    LOG_DBG("%s\n", __func__);
++
++    common_chat_tool deferred_tool = python_tool;
++    deferred_tool.defer_loading    = true;
++
++    // 1. the flag survives the oaicompat round trip (paired with a visible tool,
++    //    since an all-deferred set is rejected - see case 5)
++    {
++        auto oai  = common_chat_tools_to_json_oaicompat({ special_function_tool, deferred_tool });
++        auto back = common_chat_tools_parse_oaicompat(oai);
++        assert_equals((size_t) 2, back.size());
++        assert_equals(false, back[0].defer_loading);
++        assert_equals(true, back[1].defer_loading);
++    }
++
++    // 2. clients may put the flag on the tool object instead of inside "function"
++    {
++        json tools = json::array({
++            json{
++                { "type", "function" },
++                { "defer_loading", true },
++                { "function", { { "name", "special_function" }, { "description", "" },
++                                { "parameters", json::object() } } },
++            },
++            json{
++                { "type", "function" },
++                { "function", { { "name", "get_time" }, { "description", "" },
++                                { "parameters", json::object() } } },
++            },
++        });
++        auto parsed = common_chat_tools_parse_oaicompat(tools);
++        assert_equals((size_t) 2, parsed.size());
++        assert_equals(true, parsed[0].defer_loading);
++        assert_equals(false, parsed[1].defer_loading);
++    }
++
++    // 3. skip_deferred omits it; the default keeps it (the grammar needs it)
++    {
++        std::vector<common_chat_tool> tools{ special_function_tool, deferred_tool };
++        assert_equals((size_t) 2, common_chat_tools_to_json_oaicompat(tools).size());
++        auto visible = common_chat_tools_to_json_oaicompat(tools, /* skip_deferred = */ true);
++        assert_equals((size_t) 1, visible.size());
++        assert_equals(std::string("special_function"),
++                      visible[0].at("function").at("name").get<std::string>());
++    }
++
++    // 4. the whole point: a deferred tool is absent from the rendered prompt but
++    //    still present in the grammar, so it stays callable while costing no
++    //    context - and revealing it later does not change the declared set.
++    {
++        auto tmpls = read_templates("models/templates/NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use.jinja");
++
++        common_chat_templates_inputs inputs;
++        inputs.messages = { simple_assist_msg("", ""), };
++        inputs.messages[0].role    = "user";
++        inputs.messages[0].content = "hey";
++        inputs.tools               = { special_function_tool, deferred_tool };
++        inputs.tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
++
++        auto params = common_chat_templates_apply(tmpls.get(), inputs);
++
++        if (params.prompt.str().find("special_function") == std::string::npos) {
++            throw std::runtime_error("visible tool missing from the prompt");
++        }
++        if (params.prompt.str().find(python_tool.name) != std::string::npos) {
++            throw std::runtime_error("deferred tool leaked into the prompt");
++        }
++        if (params.grammar.find(python_tool.name) == std::string::npos) {
++            throw std::runtime_error("deferred tool missing from the grammar - it would not be callable");
++        }
++    }
++
++    common_chat_tool deferred_special = special_function_tool;
++    deferred_special.defer_loading    = true;
++
++    auto expect_throw = [](const std::function<void()> & fn, const std::string & what) {
++        bool threw = false;
++        try {
++            fn();
++        } catch (const std::exception &) {
++            threw = true;
++        }
++        if (!threw) {
++            throw std::runtime_error("expected an error: " + what);
++        }
++    };
++
++    // a tool message that reveals the deferred tool, as returned by a client-side tool search
++    auto reveal_msgs = []() {
++        common_chat_msg user;
++        user.role    = "user";
++        user.content = "hey";
++        common_chat_msg search = simple_assist_msg("", "", "special_function", "{\"arg1\": 1}");
++        search.tool_calls[0].id = "call_1";
++        common_chat_msg result;
++        result.role         = "tool";
++        result.tool_call_id = "call_1";
++        result.content_parts.push_back({ "tool_reference", "", python_tool.name });
++        return std::vector<common_chat_msg>{ user, search, result };
++    };
++
++    // 5. tool_reference parts parse (upstream: the "name" key) and round trip
++    {
++        auto msgs = common_chat_msgs_parse_oaicompat(json::array({
++            json{
++                { "role", "tool" },
++                { "tool_call_id", "call_1" },
++                { "content", json::array({
++                    json{ { "type", "tool_reference" }, { "name", "a" } },
++                    json{ { "type", "tool_reference" }, { "name", "b" } },
++                }) },
++            },
++        }));
++        assert_equals((size_t) 2, msgs[0].content_parts.size());
++        assert_equals(std::string("a"), msgs[0].content_parts[0].name);
++        assert_equals(std::string("b"), msgs[0].content_parts[1].name);
++        auto back = common_chat_msgs_to_json_oaicompat(msgs).at(0).at("content").at(1);
++        assert_equals(std::string("tool_reference"), back.at("type").get<std::string>());
++        assert_equals(std::string("b"), back.at("name").get<std::string>());
++    }
++
++    // 6. template without defer_loading support: the reference is expanded to the tool definition here,
++    //    an unknown reference is an error, and deferring every tool is rejected
++    {
++        auto tmpls = read_templates("models/templates/NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use.jinja");
++        assert_equals(false, common_chat_templates_get_caps(tmpls.get()).at("supports_tool_defer_loading").get<bool>());
++
++        common_chat_templates_inputs inputs;
++        inputs.messages = reveal_msgs();
++        inputs.tools    = { special_function_tool, deferred_tool };
++
++        auto params = common_chat_templates_apply(tmpls.get(), inputs);
++        assert_contains(params.prompt.str(), python_tool.description);
++
++        inputs.messages.back().content_parts[0].name = "unknown_tool";
++        expect_throw([&]() { common_chat_templates_apply(tmpls.get(), inputs); }, "unknown tool_reference");
++
++        inputs.messages = reveal_msgs();
++        inputs.tools    = { deferred_special, deferred_tool };
++        expect_throw([&]() { common_chat_templates_apply(tmpls.get(), inputs); }, "all tools deferred on a template without support");
++    }
++
++    // 7. template that handles defer_loading and tool_reference itself (same contract as GLM-5.x templates):
++    //    it gets every tool with the flag set, references are passed through, and deferring every tool is fine
++    {
++        const std::string tmpl_src =
++            "{%- if tools -%}<tools>\n"
++            "{%- for tool in tools -%}{%- if not tool.function.defer_loading -%}"
++            "{{ tool.function.name }}: {{ tool.function.description }}\n"
++            "{%- endif -%}{%- endfor -%}</tools>\n"
++            "{%- endif -%}"
++            "{%- for m in messages -%}"
++            "{%- if m.role == 'tool' -%}<response>"
++            "{%- if m.content is string -%}{{ m.content }}{%- else -%}"
++            "{%- for p in m.content -%}{%- if p.type == 'tool_reference' -%}"
++            "{%- for tool in tools -%}{%- if tool.function.name == p.name -%}"
++            "{{ tool.function.name }}: {{ tool.function.description }}"
++            "{%- endif -%}{%- endfor -%}"
++            "{%- else -%}{{ p.text }}{%- endif -%}{%- endfor -%}"
++            "{%- endif -%}</response>\n"
++            "{%- elif m.role == 'assistant' and m.tool_calls -%}"
++            "{%- for tc in m.tool_calls -%}<tool_call>{\"name\": \"{{ tc.function.name }}\", \"arguments\": {{ tc.function.arguments | tojson }}}</tool_call>{%- endfor -%}\n"
++            "{%- else -%}<{{ m.role }}>{{ m.content }}</{{ m.role }}>\n"
++            "{%- endif -%}"
++            "{%- endfor -%}"
++            "{%- if add_generation_prompt -%}<assistant>{%- endif -%}";
++        auto tmpls = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, tmpl_src));
++        auto caps  = common_chat_templates_get_caps(tmpls.get());
++        assert_equals(true, caps.at("supports_tool_defer_loading").get<bool>());
++        assert_equals(true, caps.at("supports_tool_reference").get<bool>());
++
++        common_chat_templates_inputs inputs;
++        inputs.messages = reveal_msgs();
++        inputs.tools    = { special_function_tool, deferred_tool };
++
++        auto params = common_chat_templates_apply(tmpls.get(), inputs);
++        auto prompt = params.prompt.str();
++        auto tools_end = prompt.find("</tools>");
++        if (prompt.substr(0, tools_end).find(python_tool.name) != std::string::npos) {
++            throw std::runtime_error("deferred tool leaked into the tool list");
++        }
++        if (prompt.find(python_tool.description, tools_end) == std::string::npos) {
++            throw std::runtime_error("template did not expand the tool_reference");
++        }
++        if (params.grammar.find(python_tool.name) == std::string::npos) {
++            throw std::runtime_error("deferred tool missing from the grammar");
++        }
++
++        inputs.tools = { deferred_special, deferred_tool };
++        params = common_chat_templates_apply(tmpls.get(), inputs);
++        if (params.grammar.find(python_tool.name) == std::string::npos) {
++            throw std::runtime_error("all-deferred: tool missing from the grammar");
++        }
++    }
++}
++
+ static void test_convert_responses_to_chatcmpl() {
+     LOG_DBG("%s\n", __func__);
+ 
+@@ -9514,6 +9711,7 @@ int main(int argc, char ** argv) {
+         test_msgs_oaicompat_json_conversion();
+         test_msg_token_delimiters_split();
+         test_tools_oaicompat_json_conversion();
++        test_tool_defer_loading();
+         test_convert_responses_to_chatcmpl();
+         test_developer_role_to_system_workaround();
+         test_translate_gemma();
+diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
+index 9f9393f98..224a2d1e8 100644
+--- a/tools/server/CMakeLists.txt
++++ b/tools/server/CMakeLists.txt
+@@ -19,6 +19,8 @@ add_library(${TARGET} STATIC
+     server-context.h
+     server-realtime.cpp
+     server-realtime.h
++    server-lmcache.cpp
++    server-lmcache.h
+     server-stream.cpp
+     server-stream.h
+     server-tools.cpp
+diff --git a/tools/server/README.md b/tools/server/README.md
+index e854ea2ea..901396e04 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -1476,6 +1476,24 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
+ 
+ `reasoning_control`: Arms realtime reasoning control for this completion so it can be ended early via `/v1/chat/completions/control`. Defaults to `false`.
+ 
++`tools[].function.defer_loading` (also accepted on `tools[]`): When `true`, the tool stays in the sampling grammar - so the model can call it - but its schema is left out of the rendered prompt. A client can keep a large tool set available without paying for every schema in context. Tools render at the start of the prompt, so keeping the declared set constant also keeps the prompt cache: adding a tool mid-conversation would invalidate the whole cached prefix. If the chat template handles `defer_loading` itself (e.g. GLM-5.x), it receives every tool with the flag set, and all tools may be deferred. Otherwise the server removes deferred tools before rendering, and at least one tool must stay un-deferred, else the request is rejected (the template would drop its tool section while the grammar still expects calls).
++
++To reveal a deferred tool, return `tool_reference` parts in a tool message, e.g. from a client-side tool search tool. Every referenced tool must be declared in `tools`. Templates that support it (e.g. GLM-5.x) expand the reference themselves; for other templates the server replaces it with the tool definition as JSON text. The `/v1/messages` endpoint accepts the same in a `tool_result`, and `defer_loading` on its tools.
++
++```json
++{
++  "tools": [
++    { "type": "function", "function": { "name": "search_tools", "description": "...", "parameters": {} } },
++    { "type": "function", "function": { "name": "get_weather", "description": "...", "parameters": {}, "defer_loading": true } }
++  ],
++  "messages": [
++    { "role": "user", "content": "What is the weather in Paris?" },
++    { "role": "assistant", "content": "", "tool_calls": [{ "id": "call_1", "type": "function", "function": { "name": "search_tools", "arguments": "{\"query\": \"weather\"}" } }] },
++    { "role": "tool", "tool_call_id": "call_1", "content": [{ "type": "tool_reference", "tool_name": "get_weather" }] }
++  ]
++}
++```
++
+ `parallel_tool_calls` : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).
+ 
+ For multimodal input (typed content, `messages[i].content[j]`):
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 67d132363..f2482e5a0 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -6,6 +6,7 @@
+ #include "server-common.h"
+ #include "server-decision.h"
+ #include "server-http.h"
++#include "server-lmcache.h"
+ #include "server-task.h"
+ #include "server-queue.h"
+ #include "server-realtime.h"
+@@ -25,6 +26,7 @@
+ #include "base64.hpp"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <cstddef>
+ #include <cinttypes>
+ #include <deque>
+@@ -270,6 +272,8 @@ struct server_slot {
+     llama_context * ctx_tgt = nullptr;
+     llama_context * ctx_dft = nullptr;
+ 
++    server_lmcache * lmcache = nullptr; // --lmcache, shared by the slots
++
+     common_memory mem;
+ 
+     // multimodal
+@@ -307,6 +311,9 @@ struct server_slot {
+     llama_tokens spec_prompt;
+     std::vector<int32_t> spec_i_batch;
+     common_prompt_checkpoint spec_ckpt;
++    // --ctx-checkpoint-tool-call: the task whose generation checkpoints were made, and which (1 = reasoning end, 2 = tool call)
++    int tool_ckpt_task = -1;
++    int tool_ckpt_done = 0;
+     bool spec_is_replay = false;
+     std::mt19937 spec_synth_rng;
+ 
+@@ -674,6 +681,11 @@ struct server_slot {
+ 
+             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+ 
++            // LMCache: keep the finished conversation (its state holds exactly these tokens), text-only, without a draft model
++            if (lmcache && task->params.cache_prompt && !task->is_child() && !task->is_stateless() && ctx_dft == nullptr && !prompt.tokens.has_mtmd) {
++                lmcache->save(ctx_tgt, id, prompt.tokens.get_tokens(), prompt.checkpoints);
++            }
++
+             t_last_used = ggml_time_us();
+ 
+             state = SLOT_STATE_IDLE;
+@@ -1132,6 +1144,7 @@ private:
+     int n_empty_consecutive = 0;
+ 
+     std::unique_ptr<server_prompt_cache> prompt_cache;
++    std::unique_ptr<server_lmcache>      lmcache;
+ 
+     server_metrics metrics;
+ 
+@@ -1635,6 +1648,18 @@ private:
+         }
+         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+ 
++        if (params_base.lmcache.enabled) {
++            lmcache = std::make_unique<server_lmcache>(params_base.lmcache,
++                    // a recurrent or sliding-window state cannot be cut back to any position, only to a checkpoint
++                    llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) || llama_model_n_swa(model_tgt) > 0);
++            if (params_base.cache_ram_mib != 0) {
++                SRV_WRN("%s", "LMCache and the prompt cache (--cache-ram) both keep finished conversations in RAM: the same state may be held twice\n");
++            }
++            for (auto & slot : slots) {
++                slot.lmcache = lmcache.get();
++            }
++        }
++
+         if (params_base.n_ctx_checkpoints > 0) {
+             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
+                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+@@ -2692,6 +2717,30 @@ private:
+         return true;
+     }
+ 
++    // --ctx-checkpoint-tool-call: 1 = tok ends the reasoning, 2 = tok opens a tool call, 0 = neither. A tool call opens with a token
++    // trigger of the request's lazy grammar, or (no grammar) a special token whose text names a tool call; the reasoning ends with a
++    // special token like </think>
++    int tool_ckpt_kind(const server_slot & slot, llama_token tok) const {
++        const auto & sp = slot.task->params.sampling;
++        bool trigger = false;
++        for (const auto & t : sp.grammar_triggers) {
++            if (t.type == COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN && t.token == tok) {
++                trigger = true;
++                break;
++            }
++        }
++        const llama_vocab * voc = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
++        if (!trigger && sp.preserved_tokens.count(tok) == 0 && !llama_vocab_is_control(voc, tok)) {
++            return 0;
++        }
++        std::string piece = common_token_to_piece(slot.ctx_tgt, tok, true);
++        std::transform(piece.begin(), piece.end(), piece.begin(), [](unsigned char c) { return (char) std::tolower(c); });
++        if (piece.find("/think") != std::string::npos || piece.find("end_think") != std::string::npos) {
++            return 1;
++        }
++        return (trigger || piece.find("tool") != std::string::npos) ? 2 : 0;
++    }
++
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+         const int id_task = slot.task->id;
+@@ -3944,6 +3993,38 @@ private:
+             }
+         });
+ 
++        // --ctx-checkpoint-tool-call: a checkpoint just before the token that ends the reasoning and before the first tool-call token of
++        // a generation. An agent sends the reply back in its next request, re-rendered by the chat template, and a state that cannot be
++        // cut back (recurrent, SWA) resumes only from a checkpoint before the first token that differs: without these that is the last
++        // prompt checkpoint, so everything generated (the reasoning included) would be processed again. Made before the token is
++        // decoded, like the prompt checkpoints, so it does not contain the token itself
++        if (params_base.ctx_checkpoint_tool_call && params_base.n_ctx_checkpoints > 0 &&
++                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0)) {
++            iterate(generating, [&](server_slot & slot) {
++                if (!slot.spec_draft.empty() || slot.sampled == LLAMA_TOKEN_NULL || !slot.inp_embd.empty() ||
++                        slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
++                    return;
++                }
++                if (slot.tool_ckpt_task != slot.task->id) {
++                    slot.tool_ckpt_task = slot.task->id;
++                    slot.tool_ckpt_done = 0;
++                }
++                const int kind = tool_ckpt_kind(slot, slot.sampled);
++                if (kind == 0 || (slot.tool_ckpt_done & kind) != 0) {
++                    return;
++                }
++                slot.tool_ckpt_done |= kind;
++                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
++                const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
++                if (pos_min < 0) {
++                    return;
++                }
++                create_checkpoint(slot, 0, pos_min, pos_max);
++                SLT_INF(slot, "created generation checkpoint before the %s token (n_tokens = %d)\n",
++                        kind == 1 ? "reasoning-end" : "tool-call", slot.prompt.n_tokens());
++            });
++        }
++
+         // update the batch with the sampled/drafted tokens
+         iterate(generating, [&](server_slot & slot) {
+             slot.handle_last_sampled_token(batch);
+@@ -4086,6 +4167,39 @@ private:
+                                 // reuse any previously computed tokens that are common with the new prompt
+                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+ 
++                                // LMCache: a conversation saved by any slot (or a previous run) from which this prompt can resume further than
++                                // from the slot's own state replaces it; only where nothing below cuts n_past back on its own
++                                if (lmcache && slot.ctx_dft == nullptr && !input_tokens.has_mtmd && slot.task->n_tokens_shared == 0 &&
++                                    n_decision_first < 0 && slot.alora_invocation_start <= 0) {
++                                    server_lmcache::restored r;
++                                    if (lmcache->restore(ctx_tgt, slot.id, input_tokens.get_tokens(), (size_t) n_past, r)) {
++                                        // the slot now holds the entry exactly as if it had processed it: its tokens, its state and its
++                                        // checkpoints; the slot's own checkpoints stay valid inside the tokens both share with the prompt
++                                        std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
++                                        const llama_pos n_valid = (llama_pos) std::min<size_t>((size_t) n_past, r.n_common);
++                                        for (auto & c : slot.prompt.checkpoints) {
++                                            if (c != nullptr && c->pos_max < n_valid) {
++                                                ckpts.push_back(std::move(c));
++                                            }
++                                        }
++                                        for (auto & c : r.checkpoints) {
++                                            const bool dup = std::any_of(ckpts.begin(), ckpts.end(), [&](const auto & k) { return k->pos_max == c.pos_max; });
++                                            if (!dup) {
++                                                ckpts.push_back(std::make_shared<const common_prompt_checkpoint>(std::move(c)));
++                                            }
++                                        }
++                                        ckpts.sort([](const auto & x, const auto & y) { return x->pos_max < y->pos_max; });
++                                        slot.prompt.tokens      = server_tokens(r.tokens, false);
++                                        slot.prompt.checkpoints = std::move(ckpts);
++                                        // the shared tokens; the code below goes back to a checkpoint if the state must be cut back
++                                        n_past = (int) r.n_common;
++                                    } else if (r.cleared) {
++                                        // the slot's state is gone, so is what it reused
++                                        slot.prompt_clear();
++                                        n_past = 0;
++                                    }
++                                }
++
+                                 // the children start from the shared prefix, do not go past it
+                                 if (slot.task->n_tokens_shared > 0) {
+                                     n_past = std::min(n_past, slot.task->n_tokens_shared);
+diff --git a/tools/server/server-lmcache.cpp b/tools/server/server-lmcache.cpp
+new file mode 100644
+index 000000000..0a82aa362
+--- /dev/null
++++ b/tools/server/server-lmcache.cpp
+@@ -0,0 +1,521 @@
++#include "server-lmcache.h"
++
++#include "log.h"
++
++#include <algorithm>
++#include <cinttypes>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++
++namespace fs = std::filesystem;
++
++namespace {
++
++// file: magic, n_tokens (u64), state size (u64), n_checkpoints (u32), tokens, state,
++//       then per checkpoint: n_tokens (i64), pos_min (i32), pos_max (i32), size (u64), data
++constexpr char     LMCACHE_MAGIC[4] = { 'L', 'M', 'C', '2' };
++constexpr uint64_t FNV_OFFSET = 1469598103934665603ULL;
++constexpr uint64_t FNV_PRIME  = 1099511628211ULL;
++
++uint64_t hash_tokens(const llama_token * tokens, size_t n, uint64_t h = FNV_OFFSET) {
++    const auto * p = reinterpret_cast<const uint8_t *>(tokens);
++    for (size_t i = 0; i < n*sizeof(llama_token); ++i) {
++        h ^= p[i];
++        h *= FNV_PRIME;
++    }
++    return h;
++}
++
++bool is_prefix(const llama_tokens & a, const llama_tokens & b) { // a is a strict prefix of b
++    return a.size() < b.size() && std::equal(a.begin(), a.end(), b.begin());
++}
++
++template <typename T> void put(std::ofstream & out, const T & v) {
++    out.write((const char *) &v, sizeof(v));
++}
++
++template <typename T> bool get(std::ifstream & in, T & v) {
++    in.read((char *) &v, sizeof(v));
++    return (bool) in;
++}
++
++} // namespace
++
++size_t server_lmcache::payload::bytes() const {
++    size_t res = state.size();
++    for (const auto & c : checkpoints) {
++        res += c.size();
++    }
++    return res;
++}
++
++server_lmcache::server_lmcache(const common_params_lmcache & p, bool recurrent) : params(p), recurrent(recurrent) {
++    params.chunk_size      = std::max(params.chunk_size, 16);
++    params.max_checkpoints = std::max(params.max_checkpoints, 0);
++    if (params.disk_enabled && !params.disk_dir.empty()) {
++        std::error_code ec;
++        fs::create_directories(params.disk_dir, ec);
++        load_disk_index();
++        writer = std::thread(&server_lmcache::writer_loop, this);
++    }
++    LOG_INF("%s: LMCache on: chunk %d tokens, RAM %d MiB, %d checkpoints per entry, disk %s (%zu entries found, written after %d s without requests)\n",
++            __func__, params.chunk_size, params.ram_mb, params.max_checkpoints, params.disk_enabled ? params.disk_dir.c_str() : "off",
++            entries.size(), params.disk_idle_sec);
++}
++
++server_lmcache::~server_lmcache() {
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        stop = true;
++    }
++    cv.notify_all();
++    if (writer.joinable()) {
++        writer.join();
++    }
++}
++
++std::vector<uint64_t> server_lmcache::chunk_keys(const llama_tokens & tokens) const {
++    const size_t n_chunks = tokens.size() / (size_t) params.chunk_size;
++    std::vector<uint64_t> keys(n_chunks);
++    uint64_t h = FNV_OFFSET;
++    for (size_t c = 0; c < n_chunks; ++c) {
++        h = hash_tokens(tokens.data() + c*(size_t) params.chunk_size, params.chunk_size, h);
++        keys[c] = h;
++    }
++    return keys;
++}
++
++// where the server resumes when the prompt shares n_common tokens with entry e: everything shared when the entry is a whole prefix
++// (or the model can cut its state back), else the position after the latest checkpoint inside the shared part
++size_t server_lmcache::resume_point(const entry & e, size_t n_common) const {
++    if (n_common >= e.tokens.size() || !recurrent) {
++        return n_common;
++    }
++    size_t best = 0;
++    for (int32_t pos : e.ckpt_pos) {
++        if (pos >= 0 && (size_t) pos < n_common) {
++            best = std::max(best, (size_t) pos + 1);
++        }
++    }
++    return best;
++}
++
++std::string server_lmcache::path_of(uint64_t hash) const {
++    char name[32];
++    snprintf(name, sizeof(name), "%016" PRIx64 ".bin", hash);
++    return (fs::path(params.disk_dir) / name).string();
++}
++
++void server_lmcache::save(llama_context * ctx, llama_seq_id seq, const llama_tokens & tokens, const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints) {
++    const size_t n_chunks = tokens.size() / (size_t) params.chunk_size;
++    if (n_chunks == 0) {
++        return;
++    }
++    const uint64_t hash = hash_tokens(tokens.data(), tokens.size());
++    std::vector<uint64_t> keys = chunk_keys(tokens);
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        last_activity = std::chrono::steady_clock::now();
++        auto range = index.equal_range(keys.back());
++        for (auto it = range.first; it != range.second; ++it) {
++            if (it->second->hash == hash && it->second->tokens == tokens) {
++                entries.splice(entries.begin(), entries, it->second); // already stored
++                return;
++            }
++        }
++    }
++
++    auto data = std::make_shared<payload>();
++    const size_t size = llama_state_seq_get_size_ext(ctx, seq, LLAMA_STATE_SEQ_FLAGS_NONE);
++    if (size == 0) {
++        return;
++    }
++    data->state.resize(size);
++    if (llama_state_seq_get_data_ext(ctx, data->state.data(), size, seq, LLAMA_STATE_SEQ_FLAGS_NONE) != size) {
++        return;
++    }
++
++    // the checkpoints that belong to these tokens: the earliest ones (a compacted conversation keeps the start of the prompt) and the
++    // latest ones (an edited or regenerated last message)
++    std::vector<const common_prompt_checkpoint *> valid;
++    for (const auto & cp : checkpoints) {
++        if (cp == nullptr) {
++            continue;
++        }
++        const common_prompt_checkpoint & c = *cp;
++        if (!c.empty() && c.data_dft.empty() && c.pos_max >= 0 && (size_t) c.pos_max < tokens.size()) {
++            valid.push_back(&c);
++        }
++    }
++    std::sort(valid.begin(), valid.end(), [](const auto * a, const auto * b) { return a->pos_max < b->pos_max; });
++    const size_t n_keep  = std::min(valid.size(), (size_t) params.max_checkpoints);
++    const size_t n_first = (n_keep + 1) / 2;
++    for (size_t i = 0; i < valid.size(); ++i) {
++        if (i < n_first || i >= valid.size() - (n_keep - n_first)) {
++            common_prompt_checkpoint c = *valid[i];
++            c.id_task = -1; // restored later: a checkpoint that does not load falls back to processing the prompt
++            c.data_spec.clear();
++            data->checkpoints.push_back(std::move(c));
++        }
++    }
++
++    entry e;
++    e.hash    = hash;
++    e.tokens  = tokens;
++    e.keys    = std::move(keys);
++    for (const auto & c : data->checkpoints) {
++        e.ckpt_pos.push_back(c.pos_max);
++    }
++    e.data    = data;
++    e.bytes   = data->bytes();
++    e.pending = writer.joinable();
++
++    std::lock_guard<std::mutex> lock(mutex);
++    last_activity = std::chrono::steady_clock::now();
++    entries.push_front(std::move(e));
++    for (uint64_t k : entries.front().keys) {
++        index.emplace(k, entries.begin());
++    }
++    ram_bytes += entries.front().bytes;
++    drop_earlier_turns(entries.begin());
++    evict_ram();
++    LOG_INF("%s: LMCache: saved %zu tokens, %.1f MiB (%zu checkpoints)\n", __func__, tokens.size(), size/1024.0/1024.0, data->checkpoints.size());
++}
++
++bool server_lmcache::restore(llama_context * ctx, llama_seq_id seq, const llama_tokens & prompt, size_t n_have, restored & out) {
++    if (prompt.empty()) {
++        return false;
++    }
++    const std::vector<uint64_t> keys = chunk_keys(prompt);
++    // at least one prompt token is evaluated, so at most prompt.size() - 1 can be reused
++    const size_t n_max = prompt.size() - 1;
++
++    entry best;
++    size_t best_common = 0;
++    size_t best_resume = n_have;
++    bool found = false;
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        last_activity = std::chrono::steady_clock::now();
++        std::vector<const entry *> seen;
++        // the longest shared chunk-aligned prefix first; an entry first met at c chunks shares fewer than (c + 1) chunks with the prompt
++        for (size_t c = keys.size(); c >= 1; --c) {
++            if (c*(size_t) params.chunk_size + (size_t) params.chunk_size <= best_resume) {
++                break; // nothing below can resume further
++            }
++            auto range = index.equal_range(keys[c - 1]);
++            for (auto it = range.first; it != range.second; ++it) {
++                const entry & e = *it->second;
++                if (std::find(seen.begin(), seen.end(), &e) != seen.end()) {
++                    continue;
++                }
++                seen.push_back(&e);
++                size_t n_common = 0;
++                const size_t n_cmp = std::min(e.tokens.size(), prompt.size());
++                while (n_common < n_cmp && e.tokens[n_common] == prompt[n_common]) {
++                    n_common++;
++                }
++                n_common = std::min(n_common, n_max);
++                const size_t resume = resume_point(e, n_common);
++                if (resume > best_resume || (found && resume == best_resume && n_common > best_common)) {
++                    best        = e; // a copy: the payload is shared, the writer thread may evict the entry meanwhile
++                    best_common = n_common;
++                    best_resume = resume;
++                    found       = true;
++                    entries.splice(entries.begin(), entries, it->second);
++                }
++            }
++        }
++    }
++    if (!found) {
++        return false;
++    }
++
++    payload from_disk;
++    const payload * data = best.data.get();
++    if (data == nullptr) {
++        if (!read_file(best, from_disk)) {
++            return false;
++        }
++        data = &from_disk;
++    }
++
++    llama_memory_seq_rm(llama_get_memory(ctx), seq, -1, -1);
++    if (llama_state_seq_set_data_ext(ctx, data->state.data(), data->state.size(), seq, LLAMA_STATE_SEQ_FLAGS_NONE) != data->state.size()) {
++        llama_memory_seq_rm(llama_get_memory(ctx), seq, -1, -1);
++        out.cleared = true;
++        LOG_WRN("%s: LMCache: could not restore an entry of %zu tokens\n", __func__, best.tokens.size());
++        return false;
++    }
++    out.tokens      = best.tokens;
++    out.n_common    = best_common;
++    out.n_resume    = best_resume;
++    out.checkpoints = data->checkpoints;
++    LOG_INF("%s: LMCache: restored an entry of %zu tokens, the prompt shares %zu, resuming at %zu of %zu (%zu checkpoints)%s\n", __func__,
++            best.tokens.size(), best_common, best_resume, prompt.size(), out.checkpoints.size(), best.data ? "" : " (from disk)");
++    return true;
++}
++
++void server_lmcache::erase(entry_it it, bool remove_file) {
++    if (it->data) {
++        ram_bytes -= std::min(ram_bytes, it->bytes);
++    }
++    if (remove_file && it->on_disk) {
++        std::error_code ec;
++        fs::remove(path_of(it->hash), ec);
++    }
++    for (uint64_t k : it->keys) {
++        auto range = index.equal_range(k);
++        for (auto jt = range.first; jt != range.second; ++jt) {
++            if (jt->second == it) {
++                index.erase(jt);
++                break;
++            }
++        }
++    }
++    entries.erase(it);
++}
++
++void server_lmcache::drop_earlier_turns(entry_it newest) {
++    // the earlier turns of this conversation are the entries whose tokens start it; keep the longest (the previous turn)
++    std::vector<entry_it> earlier;
++    for (auto it = entries.begin(); it != entries.end(); ++it) {
++        if (it != newest && is_prefix(it->tokens, newest->tokens)) {
++            earlier.push_back(it);
++        }
++    }
++    std::sort(earlier.begin(), earlier.end(), [](entry_it a, entry_it b) { return a->tokens.size() > b->tokens.size(); });
++    for (size_t i = 1; i < earlier.size(); ++i) {
++        erase(earlier[i], true);
++    }
++}
++
++void server_lmcache::evict_ram() {
++    const size_t max_bytes = (size_t) std::max(params.ram_mb, 0)*1024*1024;
++    // the oldest entries give up their state: an entry that is on disk stays restorable from there, the others are dropped
++    for (auto it = entries.end(); ram_bytes > max_bytes && it != entries.begin(); ) {
++        --it;
++        if (!it->data) {
++            continue;
++        }
++        if (it->on_disk) {
++            ram_bytes -= std::min(ram_bytes, it->bytes);
++            it->data.reset();
++            it->pending = false;
++        } else {
++            auto next = std::next(it);
++            erase(it, false);
++            it = next;
++        }
++    }
++}
++
++void server_lmcache::evict_disk() {
++    if (!params.disk_enabled || params.disk_max_mb <= 0) {
++        return;
++    }
++    const uintmax_t max_bytes = (uintmax_t) params.disk_max_mb*1024*1024;
++    std::vector<std::pair<fs::file_time_type, fs::path>> files;
++    uintmax_t total = 0;
++    std::error_code ec;
++    for (const auto & f : fs::directory_iterator(params.disk_dir, ec)) {
++        if (f.is_regular_file() && f.path().extension() == ".bin") {
++            files.emplace_back(f.last_write_time(), f.path());
++            total += f.file_size();
++        }
++    }
++    std::sort(files.begin(), files.end());
++    for (const auto & [t, p] : files) {
++        if (total <= max_bytes) {
++            break;
++        }
++        const uintmax_t sz = fs::file_size(p, ec);
++        fs::remove(p, ec);
++        total -= std::min(total, sz);
++        // its entry is gone unless RAM still holds the state
++        std::lock_guard<std::mutex> lock(mutex);
++        for (auto it = entries.begin(); it != entries.end(); ++it) {
++            if (it->on_disk && path_of(it->hash) == p.string()) {
++                it->on_disk = false;
++                if (!it->data) {
++                    erase(it, false);
++                }
++                break;
++            }
++        }
++    }
++}
++
++void server_lmcache::load_disk_index() {
++    std::error_code ec;
++    for (const auto & f : fs::directory_iterator(params.disk_dir, ec)) {
++        if (!f.is_regular_file() || f.path().extension() != ".bin") {
++            continue;
++        }
++        std::ifstream in(f.path(), std::ios::binary);
++        char magic[4];
++        uint64_t n_tokens = 0, state_size = 0;
++        uint32_t n_ckpt = 0;
++        in.read(magic, 4);
++        if (!in || memcmp(magic, LMCACHE_MAGIC, 4) != 0 || !get(in, n_tokens) || !get(in, state_size) || !get(in, n_ckpt) ||
++            n_tokens == 0 || n_tokens > (1u << 26)) {
++            continue;
++        }
++        entry e;
++        e.tokens.resize(n_tokens);
++        in.read((char *) e.tokens.data(), n_tokens*sizeof(llama_token));
++        if (!in) {
++            continue;
++        }
++        e.keys = chunk_keys(e.tokens);
++        if (e.keys.empty()) {
++            continue; // written with a larger chunk size
++        }
++        // the checkpoint positions, after the state
++        in.seekg((std::streamoff) state_size, std::ios::cur);
++        for (uint32_t i = 0; i < n_ckpt && in; ++i) {
++            int64_t n = 0;
++            int32_t pmin = 0, pmax = 0;
++            uint64_t size = 0;
++            if (!get(in, n) || !get(in, pmin) || !get(in, pmax) || !get(in, size)) {
++                break;
++            }
++            e.ckpt_pos.push_back(pmax);
++            in.seekg((std::streamoff) size, std::ios::cur);
++        }
++        e.hash    = hash_tokens(e.tokens.data(), e.tokens.size());
++        e.bytes   = (size_t) f.file_size(ec);
++        e.on_disk = true;
++        entries.push_back(std::move(e));
++        for (uint64_t k : entries.back().keys) {
++            index.emplace(k, std::prev(entries.end()));
++        }
++    }
++}
++
++bool server_lmcache::write_file(const entry & e) const {
++    const std::string path = path_of(e.hash);
++    const std::string tmp  = path + ".tmp";
++    bool ok = true;
++    {
++        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++        out.write(LMCACHE_MAGIC, 4);
++        put(out, (uint64_t) e.tokens.size());
++        put(out, (uint64_t) e.data->state.size());
++        put(out, (uint32_t) e.data->checkpoints.size());
++        out.write((const char *) e.tokens.data(), e.tokens.size()*sizeof(llama_token));
++        out.write((const char *) e.data->state.data(), e.data->state.size());
++        for (const auto & c : e.data->checkpoints) {
++            put(out, (int64_t) c.n_tokens);
++            put(out, (int32_t) c.pos_min);
++            put(out, (int32_t) c.pos_max);
++            put(out, (uint64_t) c.data_tgt.size());
++            out.write((const char *) c.data_tgt.data(), c.data_tgt.size());
++        }
++        ok = (bool) out;
++    }
++    std::error_code ec;
++    if (ok) {
++        fs::rename(tmp, path, ec);
++        ok = !ec;
++    }
++    if (!ok) {
++        fs::remove(tmp, ec);
++    }
++    return ok;
++}
++
++bool server_lmcache::read_file(const entry & e, payload & out) const {
++    std::ifstream in(path_of(e.hash), std::ios::binary);
++    char magic[4];
++    uint64_t n_tokens = 0, state_size = 0;
++    uint32_t n_ckpt = 0;
++    in.read(magic, 4);
++    if (!in || memcmp(magic, LMCACHE_MAGIC, 4) != 0 || !get(in, n_tokens) || !get(in, state_size) || !get(in, n_ckpt) ||
++        n_tokens != e.tokens.size()) {
++        return false;
++    }
++    llama_tokens tokens(n_tokens);
++    in.read((char *) tokens.data(), n_tokens*sizeof(llama_token));
++    if (!in || tokens != e.tokens) {
++        return false;
++    }
++    out.state.resize(state_size);
++    in.read((char *) out.state.data(), state_size);
++    out.checkpoints.clear();
++    for (uint32_t i = 0; i < n_ckpt && in; ++i) {
++        common_prompt_checkpoint c;
++        int64_t n = 0;
++        int32_t pmin = 0, pmax = 0;
++        uint64_t size = 0;
++        if (!get(in, n) || !get(in, pmin) || !get(in, pmax) || !get(in, size)) {
++            break;
++        }
++        c.n_tokens = n;
++        c.pos_min  = pmin;
++        c.pos_max  = pmax;
++        c.id_task  = -1;
++        c.data_tgt.resize(size);
++        in.read((char *) c.data_tgt.data(), size);
++        if (in) {
++            out.checkpoints.push_back(std::move(c));
++        }
++    }
++    return out.state.size() == state_size && !out.state.empty();
++}
++
++void server_lmcache::writer_loop() {
++    const auto idle = std::chrono::seconds(std::max(params.disk_idle_sec, 0));
++    for (;;) {
++        std::vector<entry> todo;
++        bool last = false;
++        {
++            std::unique_lock<std::mutex> lock(mutex);
++            cv.wait_for(lock, std::chrono::seconds(1), [&] { return stop; });
++            last = stop;
++            if (!last && std::chrono::steady_clock::now() - last_activity < idle) {
++                continue;
++            }
++            for (auto & e : entries) {
++                if (!e.pending || !e.data) {
++                    continue;
++                }
++                e.pending = false;
++                // an earlier turn of a conversation that a longer entry continues is not worth a write
++                const bool superseded = std::any_of(entries.begin(), entries.end(), [&](const entry & f) { return is_prefix(e.tokens, f.tokens); });
++                if (!superseded) {
++                    todo.push_back(e); // shares the payload
++                }
++            }
++        }
++        size_t n_written = 0;
++        for (const entry & e : todo) {
++            if (!write_file(e)) {
++                continue;
++            }
++            n_written++;
++            std::lock_guard<std::mutex> lock(mutex);
++            bool alive = false;
++            for (auto & x : entries) {
++                if (x.hash == e.hash && x.tokens == e.tokens) {
++                    x.on_disk = true;
++                    alive = true;
++                }
++            }
++            if (!alive) {
++                // the entry was dropped while it was written (a later turn replaced it)
++                std::error_code ec;
++                fs::remove(path_of(e.hash), ec);
++            }
++        }
++        if (n_written > 0) {
++            LOG_INF("%s: LMCache: wrote %zu entr%s to disk\n", __func__, n_written, n_written == 1 ? "y" : "ies");
++            evict_disk();
++        }
++        if (last) {
++            return;
++        }
++    }
++}
+diff --git a/tools/server/server-lmcache.h b/tools/server/server-lmcache.h
+new file mode 100644
+index 000000000..37129fd55
+--- /dev/null
++++ b/tools/server/server-lmcache.h
+@@ -0,0 +1,99 @@
++#pragma once
++
++#include "common.h"
++#include "llama.h"
++
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <list>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++// LMCache: keeps the saved state of finished conversations in RAM (and optionally on disk) and restores the one that saves the most
++// prompt processing for a new prompt. Works across slots and, with the disk tier, across restarts.
++//
++// - An entry is the whole sequence state of a slot after a request (KV cache and recurrent state), the exact tokens it holds, and up to
++//   max_checkpoints of the slot's context checkpoints (the earliest and the latest).
++// - Restoring an entry puts the slot exactly where it would be had it processed the entry itself: its state, its tokens and its
++//   checkpoints. The server's own prompt-reuse logic then continues as usual: it keeps the tokens the entry shares with the new prompt
++//   and, for a model with recurrent layers, goes back to a checkpoint at or before the first difference. So an entry is used both when
++//   it is a whole prefix of the prompt and when the prompt changes inside it (a compacted conversation keeps its system prompt, an
++//   edited message), as long as the point the server can resume from is further than what the slot already has.
++// - At most two entries per conversation: a new entry drops every earlier turn of the same conversation except the previous one (that
++//   one serves a regenerated answer).
++// - Entries are indexed by a hash of every chunk-aligned prefix of their tokens; a candidate is always checked token by token.
++// - Disk tier: new entries are written only after the server has been quiet for disk_idle_sec (and at shutdown), and an entry that a
++//   longer entry of the same conversation continues is not written, so a long agent session costs one write per quiet period.
++class server_lmcache {
++public:
++    // recurrent: the model has recurrent layers (its state cannot be cut back; only a checkpoint brings it back to an earlier position)
++    server_lmcache(const common_params_lmcache & params, bool recurrent);
++    ~server_lmcache();
++
++    // store the state of sequence seq of ctx, which holds exactly these tokens, with the slot's checkpoints
++    // checkpoints: the slot's (shared with the slot, see common_prompt_checkpoint); the entry keeps copies of the ones it needs
++    void save(llama_context * ctx, llama_seq_id seq, const llama_tokens & tokens, const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints);
++
++    struct restored {
++        llama_tokens tokens;                             // the tokens the slot now holds (the whole entry)
++        size_t       n_common = 0;                       // of them, the ones the prompt starts with (the server's n_past)
++        size_t       n_resume = 0;                       // where the server will resume (n_common, or a checkpoint before it)
++        std::list<common_prompt_checkpoint> checkpoints; // the entry's checkpoints
++        bool         cleared = false;                    // restore failed after the sequence was emptied: the caller must forget the slot's prompt
++    };
++
++    // restore into sequence seq of ctx the entry from which the prompt can resume furthest, if that is beyond n_have (what the slot can
++    // already reuse); returns false if none (the sequence is then untouched, unless out.cleared)
++    bool restore(llama_context * ctx, llama_seq_id seq, const llama_tokens & prompt, size_t n_have, restored & out);
++
++private:
++    struct payload {
++        std::vector<uint8_t> state;
++        std::list<common_prompt_checkpoint> checkpoints;
++
++        size_t bytes() const;
++    };
++
++    struct entry {
++        uint64_t hash = 0; // hash of all tokens, also the disk file name
++        llama_tokens tokens;
++        std::vector<uint64_t> keys;      // hash of every chunk-aligned prefix, keys[c - 1] for c chunks
++        std::vector<int32_t> ckpt_pos;   // pos_max of its checkpoints, also when only on disk
++        std::shared_ptr<payload> data; // null when only on disk
++        size_t bytes = 0;              // RAM it takes when in RAM
++        bool on_disk = false;          // a file holds it
++        bool pending = false;          // to be written at the next quiet period
++    };
++    using entry_it = std::list<entry>::iterator;
++
++    common_params_lmcache params;
++    bool recurrent = false;
++
++    std::mutex mutex;
++    std::list<entry> entries; // most recently used first
++    std::unordered_multimap<uint64_t, entry_it> index; // every chunk key of every entry
++    size_t ram_bytes = 0;
++
++    // disk tier: one writer thread
++    std::thread writer;
++    std::condition_variable cv;
++    bool stop = false;
++    std::chrono::steady_clock::time_point last_activity = std::chrono::steady_clock::now();
++
++    std::vector<uint64_t> chunk_keys(const llama_tokens & tokens) const;
++    size_t resume_point(const entry & e, size_t n_common) const;
++    void erase(entry_it it, bool remove_file);
++    void drop_earlier_turns(entry_it newest);
++    void evict_ram();
++    void evict_disk();
++    void load_disk_index();
++    std::string path_of(uint64_t hash) const;
++    bool write_file(const entry & e) const;
++    bool read_file(const entry & e, payload & out) const;
++    void writer_loop();
++};
+-- 
+2.55.0.windows.2
+

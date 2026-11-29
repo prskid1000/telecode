@@ -590,7 +590,7 @@ def _gguf_inspector_card(p: str) -> QWidget:
 
 
 def _model_load_card(window, p: str, key: str) -> QWidget:
-    """How this model is read from disk (patch 0007): the fast loader switch, its readers and read size, and
+    """How this model is read from disk (patch 0004): the fast loader switch, its readers and read size, and
     'Benchmark & tune', which loads the model once per setting (no other model loaded meanwhile) and writes the
     fastest into the settings. The text shows the benchmark table and what the last real load achieved."""
     import threading
@@ -606,7 +606,7 @@ def _model_load_card(window, p: str, key: str) -> QWidget:
                        "How the weights are read from disk: parallel unbuffered reads at the drive's full speed, nothing "
                        "left in the file cache after unload. Benchmark & tune finds the fastest readers and read size "
                        "for this model on its drive; 0 = llama-server picks them while it loads.",
-                       patch="0007-fast-model-load")
+                       patch="0004-fast-load-and-cpu-kernels")
     on = lambda v: v is not False and v != 0
     body.addWidget(_toggle_row(f"{p}.fast_load", "Fast Loader",
                                "Read the weights with parallel unbuffered workers (LLAMA_FAST_READ). Off = llama.cpp's "
@@ -2389,7 +2389,7 @@ def _llama(window) -> QWidget:
     spawn_body.addWidget(_toggle_row("llamacpp.cont_batching",  "Continuous Batching",
                                       "--cont-batching: process multiple requests in one batch."))
     spawn_body.addWidget(_toggle_row("llamacpp.async_decode",   "Async Scheduling Pipeline",
-                                      "DeepInfer Zero-Overhead Scheduling (Patch 0005): defers GPU-blocking synchronization to sampling, "
+                                      "DeepInfer Zero-Overhead Scheduling (Patch 0002): defers GPU-blocking synchronization to sampling, "
                                       "allowing the CPU worker thread to process task queues and token routing concurrently with GPU forward kernels."))
     # One setting replaces --mlock / --no-mmap / --direct-io, all three of which
     # upstream deprecated. The values are a closed set, verified by probing the
@@ -2559,10 +2559,10 @@ def _llama(window) -> QWidget:
                                     "--slot-save-path: directory for /slots/save & /slots/restore."))
     layout.addWidget(cache_card)
 
-    # Generation checkpoints (patch 0009): both MoE and dense models with a recurrent state (Qwen3.5-3.8) or SWA
+    # Generation checkpoints (patch 0003): both MoE and dense models with a recurrent state (Qwen3.5-3.8) or SWA
     gck_card, gck_body = _card("Agent Turn Checkpoints",
                                "--ctx-checkpoint-tool-call: checkpoint while generating, so the next agent request resumes after the reply",
-                               patch="0009-server-checkpoint")
+                               patch="0003-lmcache-and-server-tool-checkpoints")
     gck_body.addWidget(_dependent(
         _toggle_row("llamacpp.ctx_checkpoint_tool_call", "Checkpoint at Tool Calls",
                     "--ctx-checkpoint-tool-call: also make a context checkpoint just before the token that ends the reasoning "
@@ -2577,7 +2577,7 @@ def _llama(window) -> QWidget:
     # LMCache card (patched build) — pure speed acceleration & CacheBlend
     lmcache_card, lmcache_body = _card("LMCache: Saved Conversations",
                                        "--lmcache: keep finished conversations and continue new prompts from them, across slots and restarts",
-                                       patch="0003-lmcache")
+                                       patch="0003-lmcache-and-server-tool-checkpoints")
     lmcache_body.addWidget(_toggle_row("llamacpp.lmcache", "Enable LMCache Speedup",
                                        "--lmcache: keep finished conversations and continue new prompts from them, across slots and restarts"))
     _lmc_on = lambda on: bool(on)
@@ -5573,7 +5573,7 @@ def _models(window) -> QWidget:
             [f"{p}.path"], lambda pth: _is_moe_model(pth, key)))
         _c_hy, _sl_hy = _sec_card("MoE Hybrid Mode",
                                   "--moe-hybrid-* — each layer keeps its most used experts on the GPU; the CPU computes the others at the same time (MoE only)",
-                                  patch="0002-moe-hybrid")
+                                  patch="0001-moe-hybrid-strata-and-pruning")
         _hy_on = lambda on: bool(on)
         _sl_hy.addWidget(_toggle_row(f"{p}.moe_hybrid", "MoE Hybrid Mode",
                                      "For MoE models that do not fit in VRAM. Keeps every expert in RAM and the most used ones of each layer "
@@ -5678,7 +5678,7 @@ def _models(window) -> QWidget:
                          "VRAM kept free for compute buffers, the CUDA context and other programs when the cache size is chosen automatically.", default=1500),
             [f"{p}.moe_cache_auto"], lambda a: bool(a)))
         _sl_ec.addWidget(_number_row(f"{p}.moe_threshold", "Dynamic Expert Prune Threshold", 0.0, 0.20, 0.005, 3, "",
-                                     "GPU Dynamic Expert Pruning (Patch 0006): skip loading weights from VRAM for experts with router "
+                                     "GPU Dynamic Expert Pruning (Patch 0001): skip loading weights from VRAM for experts with router "
                                      "softmax weight below this threshold (e.g. 0.02 drops tail experts with <2% contribution, saving 25-40% "
                                      "GPU memory bandwidth on 8x7B, 8x22B, Qwen MoE, DeepSeek). 0 = off (default: 0.0).", default=0.0))
 
@@ -5693,9 +5693,9 @@ def _models(window) -> QWidget:
 
         _c_ds, _sl_ds = _sec_card("Dense Optimizations (Head & Layer Pruning)",
                                   "--head-subset and ShortGPT layer pruning — optimize dense models (27B/32B/70B) for 12GB VRAM",
-                                  patch="0004-dense-head-subset, 0006-layer-prune")
+                                  patch="0001-moe-hybrid-strata-and-pruning")
         _sl_ds.addWidget(_number_row(f"{p}.head_subset", "Head Subset", 0, 152064, 256, 0, "rows",
-                                     "--head-subset: GPU-resident vocabulary rows (Patch 0004). Keeps top N rows + 1024 special tokens in VRAM. "
+                                     "--head-subset: GPU-resident vocabulary rows (Patch 0001). Keeps top N rows + 1024 special tokens in VRAM. "
                                      "Accelerates dense models when lm_head is offloaded to host RAM, eliminating PCIe/DRAM bandwidth bottleneck. "
                                      "Works standalone without MTP or as default for MTP. 0 = off."))
         _sl_ds.addWidget(_line_row(f"{p}.head_subset_ids", "Head Subset Token IDs",
@@ -5845,7 +5845,7 @@ def _models(window) -> QWidget:
             _draft_paths, _draft_knobs_active))
         _sl.addWidget(_dependent(
             _number_row(f"{p}.spec_draft_head_subset", "Draft Head Subset (MTP Override)", 0, 152064, 256, 0, "rows",
-                         "--spec-draft-head-subset: GPU-resident draft vocabulary rows (Patch 0004) specifically for MTP draft steps. "
+                         "--spec-draft-head-subset: GPU-resident draft vocabulary rows (Patch 0001) specifically for MTP draft steps. "
                          "When set, leaves base target model verification full-head and exact. If 0, inherits --head-subset."),
             _draft_paths, _draft_knobs_active))
         _sl.addWidget(_dependent(
