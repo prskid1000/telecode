@@ -177,7 +177,7 @@
       "qwen3.8-27b": {
         "path": "D:/.models/qwen3.8/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",
         "mmproj": "D:\\.models\\qwen3.8\\mmproj-F16.gguf",
-        "ctx_size": 100000,
+        "ctx_size": 65536,
         "n_gpu_layers": 99,
         "override_tensor": "^token_embd\\.weight=CPU,^output\\.weight=CPU",
         "flash_attn": "on",
@@ -221,18 +221,21 @@
         },
         "reasoning_preserve": true,
         "vram_budget_mib": 11400,
-        "draft_n": 0,
+        "draft_n": 2,
         "ubatch_size": 512,
         "env": "",
         "batch_size": 2048,
-        "spec_type": "none",
+        "spec_type": "draft-mtp",
         "head_subset": 32768,
         "parallel": 1,
         "kv_unified": true,
         "load_readers": 4,
         "load_chunk_mb": 64,
         "backend_sampling": true,
-        "head_subset_ids": "data/head-ids.txt"
+        "head_subset_ids": "data/head-ids.txt",
+        "spec_draft_n_ubatch": 64,
+        "spec_draft_head_subset": 32768,
+        "spec_draft_head_subset_ids": "data/head-ids.txt"
       }
     },
     "inference": {
