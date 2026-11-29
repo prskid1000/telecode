@@ -161,7 +161,7 @@
         "vram_budget_mib": 11400,
         "ubatch_size": 4096,
         "batch_size": 4096,
-        "spec_type": "none",
+        "spec_type": "ngram-mod",
         "head_subset": 32768,
         "parallel": 3,
         "kv_unified": true,
@@ -171,7 +171,8 @@
         "moe_hybrid_cache_bias": 0,
         "load_readers": 4,
         "load_chunk_mb": 64,
-        "backend_sampling": true
+        "backend_sampling": true,
+        "head_subset_ids": "data/head-ids.txt"
       },
       "qwen3.8-27b": {
         "path": "D:/.models/qwen3.8/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",
@@ -230,7 +231,8 @@
         "kv_unified": true,
         "load_readers": 4,
         "load_chunk_mb": 64,
-        "backend_sampling": true
+        "backend_sampling": true,
+        "head_subset_ids": "data/head-ids.txt"
       }
     },
     "inference": {
