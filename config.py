@@ -93,8 +93,8 @@ _STANDARD_EFFORT_DEFAULTS: dict[str, dict[str, Any]] = {
     "low":      {"thinking_budget_tokens": 1024},
     "medium":   {"thinking_budget_tokens": 2048},
     "high":     {"thinking_budget_tokens": 4096},
-    "xhigh":    {"thinking_budget_tokens": 6144},
-    "max":      {"thinking_budget_tokens": 8192},
+    "xhigh":    {"thinking_budget_tokens": 8192},
+    "max":      {"thinking_budget_tokens": 16384},
     "adaptive": {"thinking_budget_tokens": 2048},
 }
 

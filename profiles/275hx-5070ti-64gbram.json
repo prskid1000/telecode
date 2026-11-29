@@ -249,7 +249,7 @@
       },
       "reasoning_effort_map": {
         "none": {
-          "thinking_budget_tokens": 256
+          "thinking_budget_tokens": 1
         },
         "minimal": {
           "thinking_budget_tokens": 512
@@ -264,13 +264,13 @@
           "thinking_budget_tokens": 4096
         },
         "xhigh": {
-          "thinking_budget_tokens": 6144
-        },
-        "max": {
           "thinking_budget_tokens": 8192
         },
+        "max": {
+          "thinking_budget_tokens": 16384
+        },
         "adaptive": {
-          "thinking_budget_tokens": 4096
+          "thinking_budget_tokens": 2048
         }
       },
       "structured_output": {
