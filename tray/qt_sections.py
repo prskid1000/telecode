@@ -5563,10 +5563,10 @@ def _models(window) -> QWidget:
         _sl.addWidget(_toggle_row(f"{p}.preload",       "Preload",
                                            "Load this model at telecode startup regardless of auto_start."))
         _sl.addWidget(_enum_row_strs(f"{p}.flash_attn", "Flash Attention",
-                                              [("Auto (default)", "auto"),
-                                               ("On", "on"),
+                                              [("On (recommended)", "on"),
+                                               ("Auto", "auto"),
                                                ("Off", "off")],
-                                              "--flash-attn: set Flash Attention use ('on', 'off', or 'auto')."))
+                                              "--flash-attn: Flash Attention mode. 'on' enables fused banded relative-bias attention (PR #33063) and quantized KV cache acceleration; required for long contexts without memory spikes."))
         _sl.addWidget(_dependent(
             _toggle_row(f"{p}.cpu_moe",       "CPU MoE (all experts)",
                          "--cpu-moe: keep ALL MoE expert layers on CPU (Disabled for dense models)."),
