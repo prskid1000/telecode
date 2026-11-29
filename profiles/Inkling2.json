@@ -4,7 +4,7 @@
     "binary": "./llama/llama-server.exe",
     "host": "127.0.0.1",
     "port": 1234,
-    "default_model": "inkling-2-mini-iq3xxs",
+    "default_model": "inkling-2-mini",
     "threads": 6,
     "threads_batch": 6,
     "batch_size": 512,
@@ -17,7 +17,7 @@
     "cache_idle_slots": true,
     "backend_sampling": true,
     "models": {
-      "inkling-2-mini-iq3xxs": {
+      "inkling-2-mini": {
         "path": "D:\\.models\\inkling2mini\\Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf",
         "mmproj": "D:\\.models\\inkling2mini\\mmproj-Inkling-2-Mini-BF16.gguf",
         "ctx_size": 200000,
