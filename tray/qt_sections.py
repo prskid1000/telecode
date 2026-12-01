@@ -816,6 +816,8 @@ _SPEC_TYPE_OPTIONS: list[tuple[str, str, str]] = [
     ("ngram-map-k4v",  "ngram-map-k4v",  "Map-keyed n-gram with 4-value buckets."),
     ("ngram-mod",      "ngram-mod",      "Modular n-gram lookup, fits well alongside draft-mtp."),
     ("ngram-cache",    "ngram-cache",    "On-disk n-gram cache. Requires --lookup-cache-static/dynamic."),
+    ("ngram-suffix",   "ngram-suffix",   "PATCHED BUILD (0005): continues the longest earlier match of the current suffix, in the request and in "
+                                         "a history of earlier outputs; tried before the other drafters. Strong on agent loops and edits."),
 ]
 
 
@@ -3080,155 +3082,11 @@ def _llama(window) -> QWidget:
 # Proxy
 # ══════════════════════════════════════════════════════════════════════
 
-# ── Shared proxy setting copy ────────────────────────────────────────
-#
-# Every key here exists twice: globally as `proxy.<key>`, and on each
-# client profile as `client_profiles[].<key>`, where `_pget` in
-# proxy/server.py resolves profile-then-global. They are one setting at
-# two scopes, so the two rows must not drift — they used to, badly:
-# `strip_reminders` was "Strip Client Bookkeeping" globally and "Strip
-# Reminders" per profile, with two unrelated descriptions, so the same
-# switch looked like two different features.
-#
-# One entry per setting: (label, what it does). The scope sentence is
-# appended by _proxy_copy() so each side says who it applies to without
-# restating the behaviour.
-_PROXY_SETTING_COPY: dict[str, tuple[str, str]] = {
-    "tool_search": (
-        "Tool Search (BM25)",
-        "Split the client's tools into a core set that stays loaded and a "
-        "deferred set the model retrieves on demand through ToolSearch."),
-    "auto_load_tools": (
-        "Auto-Load Tool Schemas",
-        "A blind first call to a deferred tool injects that tool's schema "
-        "automatically instead of failing."),
-    "strip_reminders": (
-        "Strip Client Bookkeeping",
-        "Remove <system-reminder> blocks and per-turn <total_tokens> budget "
-        "lines from the message history before forwarding. Skills listings, "
-        "the deferred-tool listing and our own date/location injection are "
-        "kept."),
-    "sort_tools": (
-        "Sort Tools Alphabetically",
-        "Sort body.tools by name before forwarding. Stabilises the prompt "
-        "prefix when a client reorders its tool list (cache-friendly), at the "
-        "cost of overriding any deliberate primacy ordering."),
-    "inject_date_location": (
-        "Inject Date/Location",
-        "Append today's date and the configured location to the tail of the "
-        "system block."),
-    "strip_client_system_prompt": (
-        "Strip Client System Prompt",
-        "Drop the client's own system prompt and let the System Instruction "
-        "stand in its place. Applies to EVERY matching request — including "
-        "Claude Code's session-title call, whose whole instruction lives in "
-        "that block. With no System Instruction set, the model gets no system "
-        "prompt at all."),
-    "strip_agent_types": (
-        "Strip Agent Roster",
-        "Drop `Available agent types for the Agent tool:`. Same carrier as the "
-        "skills catalogue. Turn off for clients that use the Agent / Workflow "
-        "tools — without it the model guesses subagent_type names."),
-    "strip_skills": (
-        "Strip Skills Listing",
-        "Drop the `The following skills are available…` catalogue (~8.5KB). "
-        "It arrives in a per-turn system message, so Strip Client Bookkeeping "
-        "never reaches it. The model can no longer pick a skill by name."),
-    "strip_mcp_instructions": (
-        "Strip MCP Instructions",
-        "Drop `# MCP Server Instructions`. Same carrier as the skills "
-        "catalogue. This one is guidance your MCP servers supplied — "
-        "stripping it makes the model use those tools blind."),
-    "keep_claude_md": (
-        "Keep CLAUDE.md Files",
-        "How many CLAUDE.md documents to keep, in load order — managed "
-        "policy, then each directory's CLAUDE.md and CLAUDE.local.md from "
-        "~/.claude down to the project. Rules and auto-memory are NOT counted "
-        "here; each has its own dial. Also the exclusion from Strip Client "
-        "Bookkeeping: the block rides inside the <system-reminder>, so "
-        "anything but 'All' is honoured either way."),
-    "keep_rules": (
-        "Keep Rules Files",
-        "How many .claude/rules/**.md documents to keep. Counted apart from "
-        "CLAUDE.md because rules are many and small where CLAUDE.md files are "
-        "few and large — six rules make eight documents, and a shared limit "
-        "of 2 would keep the two big files and drop every rule. Path-scoped "
-        "rules never appear here; they arrive later, when Claude reads a "
-        "matching file."),
-    "keep_memory": (
-        "Keep Auto-Memory",
-        "How many auto-memory documents to keep — the MEMORY.md index Claude "
-        "Code loads at session start. Counted separately from CLAUDE.md "
-        "because memory loads LAST and is the smallest document, so one "
-        "shared count drops it first: 'Keep first 2' in a project with its "
-        "own CLAUDE.md would discard your memories and keep a 13KB project "
-        "file instead."),
-    "system_instruction": (
-        "Instruction File",
-        "Markdown file from proxy/instructions/ prepended to the system "
-        "block. Matters most with Strip Client System Prompt on, where the "
-        "request would otherwise reach the model with no system prompt."),
-    "inject_managed": (
-        "Inject Managed Tools",
-        "Which proxy-handled tools (web_search, code_execution, DocGraph, …) "
-        "to advertise to the client."),
-    "core_tools": (
-        "Core Tools",
-        "Of the tools the client sends, the ones that stay always-loaded — one "
-        "per line. Everything else becomes deferred and is reachable only "
-        "through ToolSearch. This is a filter, not a source: naming a tool here "
-        "cannot conjure it if the client never sent it, so a name the client "
-        "omits stays absent."),
-}
-
-_PROXY_SCOPE_NOTE = {
-    "global": "Default for requests matching no client profile, and the "
-              "fallback for any profile that leaves it unset.",
-    "profile": "Applies to requests this profile matches, overriding the "
-               "global Proxy setting of the same name.",
-}
-
-
-# Shared by keep_claude_md and keep_memory, globally and per profile, so the
-# four rows always offer the same choices. A named-option dropdown, not a
-# spinner: -1 and 0 are modes ("all" / "drop them"), not points on a scale,
-# and a bare number cannot say which is which.
-_KEEP_DOC_OPTIONS: list[tuple[str, int]] = (
-    [("All (no limit)", -1), ("None — drop them", 0)]
-    + [(f"Keep first {n}", n) for n in range(1, 7)]
-)
-
-
-def _proxy_copy(key: str, scope: str) -> tuple[str, str]:
-    """(label, help) for a setting that exists both globally and per profile."""
-    label, what = _PROXY_SETTING_COPY[key]
-    return label, f"{what} {_PROXY_SCOPE_NOTE[scope]}"
-
-
-def _instruction_options(current: str = "") -> list[tuple[str, str]]:
-    """[(display, value)] of the files in proxy/instructions/, '(none)' first.
-
-    Shared by the global row and the per-profile row so the two offer the
-    same list — the global one used to be a free-text path box. `current` is
-    appended when it names something not in the directory, so a hand-edited
-    value stays visible and selected instead of silently reading as '(none)'.
-    """
-    from pathlib import Path as _Path
-    opts: list[tuple[str, str]] = [("(none)", "")]
-    d = _Path(__file__).resolve().parent.parent / "proxy" / "instructions"
-    if d.is_dir():
-        opts += [(f.name, f.name) for f in sorted(d.iterdir()) if f.is_file()]
-    if current and not any(v == current for _, v in opts):
-        opts.append((current, current))
-    return opts
-
-
 def _proxy(window) -> QWidget:
     scroll, _, layout = _page()
 
-    # One card per group, matching the llama.cpp pages and the per-profile
-    # editor below. This page used to be a single "Proxy" card with eight
-    # bare section-header labels inside it.
+    # One card per group, matching the llama.cpp pages. This page used to be
+    # a single "Proxy" card with eight bare section-header labels inside it.
     def _sec(title: str, sub: str = "") -> QVBoxLayout:
         _c, _b = _card(title, sub)
         layout.addWidget(_c)
@@ -3237,6 +3095,8 @@ def _proxy(window) -> QWidget:
     master, body = _card("Proxy", "proxy.enabled — Anthropic + OpenAI HTTP surface")
     body.addWidget(_toggle_row("proxy.enabled", "Enabled",
                                 "Serves /v1/messages and /v1/chat/completions. Port change needs restart."))
+    body.addWidget(_toggle_row("proxy.debug", "Debug Logging",
+                                "Write a record of every finished request to data/logs/requests/req_*.json — headers, model, timing, and the intercepts the proxy performed. This is where to look when ToolSearch or a managed tool did not fire. Note the directory is cleared on every telecode start, so reproduce the problem before restarting."))
 
     layout.addWidget(master)
 
@@ -3284,162 +3144,17 @@ def _proxy(window) -> QWidget:
                               "Allowed origins for the proxy HTTP server (one per line).",
                               "https://example.com"))
 
-    body = _sec("Behavior", "proxy.* — how a request is transformed on its way upstream")
-    body.addWidget(_toggle_row("proxy.tool_search", *_proxy_copy("tool_search", "global")))
-    # Auto-load acts on DEFERRED tools, which only exist when Tool Search splits them out.
-    body.addWidget(_dependent(
-        _toggle_row("proxy.auto_load_tools", *_proxy_copy("auto_load_tools", "global")),
-        ["proxy.tool_search"], lambda t: bool(t)))
-    body.addWidget(_enum_row(
-        "proxy.mid_system_messages", "Mid-Session System Messages",
-        [("Demote to user, keep position (recommended)", "demote"),
-         ("Strip them", "strip"),
-         ("Merge into top system block (legacy \u2014 breaks prompt cache)", "merge_top"),
-         ("Leave untouched (may 500 on strict templates)", "keep")],
-        "What to do with a `system` message that arrives after the conversation has started. "
-        "Chat templates like Qwen's refuse a system message that is not first. Demote is the only "
-        "option that is both template-safe and cache-safe \u2014 merging them at the top makes the "
-        "front block grow every turn, which pins llama.cpp's prefix cache and re-prefills the whole "
-        "history on every request.",
-        max_width=430))
-    body.addWidget(_toggle_row("proxy.strip_reminders", *_proxy_copy("strip_reminders", "global")))
-    body.addWidget(_toggle_row("proxy.sort_tools", *_proxy_copy("sort_tools", "global")))
-    body.addWidget(_toggle_row("proxy.inject_date_location",
-                                *_proxy_copy("inject_date_location", "global")))
-    # Only read when Inject Date/Location is on — it is the location half.
-    body.addWidget(_dependent(
-        _line_row("proxy.location", "Location",
-                  "auto via ip-api.com",
-                  "Where the model is told it is running. Empty = auto-detect."),
-        ["proxy.inject_date_location"], lambda v: bool(v)))
-    body.addWidget(_toggle_row("proxy.debug", "Debug Logging",
-                                "Write a record of every finished request to data/logs/requests/req_*.json — headers, model, timing, and the intercepts the proxy performed. This is where to look when ToolSearch or a managed tool did not fire. Note the directory is cleared on every telecode start, so reproduce the problem before restarting."))
-
-    # What we REMOVE from what the client sent. Each of these has a matching
-    # per-profile row below, built from the same _PROXY_SETTING_COPY entry.
-    # The billing header, `# Environment` and `gitStatus:` are stripped
-    # unconditionally and have no row on either side.
-    body = _sec("Client Context",
-                "proxy.strip_* / proxy.keep_claude_md — what to drop from what the client sent")
-    body.addWidget(_toggle_row("proxy.strip_client_system_prompt",
-                                *_proxy_copy("strip_client_system_prompt", "global")))
-    body.addWidget(_toggle_row("proxy.strip_agent_types",
-                                *_proxy_copy("strip_agent_types", "global"), default=True))
-    body.addWidget(_toggle_row("proxy.strip_skills", *_proxy_copy("strip_skills", "global")))
-    body.addWidget(_toggle_row("proxy.strip_mcp_instructions",
-                                *_proxy_copy("strip_mcp_instructions", "global")))
-    # A named-option dropdown, not a spinner: -1 and 0 are modes ("all" /
-    # "drop it"), not points on a scale, and a bare number cannot say which
-    # is which. Same control and same options as the per-profile row.
-    # One row per document kind in the `# claudeMd` block, same control and
-    # same options: all three kinds are plural, so all three are counts.
-    for _field in ("keep_claude_md", "keep_rules", "keep_memory"):
-        _lbl, _hlp = _proxy_copy(_field, "global")
-        body.addWidget(_enum_row(f"proxy.{_field}", _lbl,
-                                    _KEEP_DOC_OPTIONS, _hlp))
-
-    body = _sec("System Instruction",
-                "proxy.system_instruction — markdown prepended to the system block")
-    _si_label, _si_help = _proxy_copy("system_instruction", "global")
-    body.addWidget(_enum_row(
-        "proxy.system_instruction", _si_label,
-        _instruction_options(str(get_path(read_settings(), "proxy.system_instruction", "") or "")),
-        _si_help))
-
-    # inject_managed is tri-state and a plain checkbox grid cannot express it:
-    #   key absent  -> None -> inject the whole live registry (the default)
-    #   []          -> inject nothing
-    #   [names]     -> inject exactly these
-    # Collapsing absent and [] would make "no managed tools at all" unreachable,
-    # so the mode combo carries the distinction and the grid only appears for
-    # the explicit case.
-    def _add_global_inject_managed(dest: QVBoxLayout) -> None:
-        from proxy import managed_tools as _mt
-        PATH = "proxy.inject_managed"
-
-        # Added straight into the card layout, exactly like _enum_row's output.
-        # Wrapping the pair in a QWidget+QVBoxLayout indented the whole row out
-        # of line with its neighbours.
-        grid_host = QWidget()
-        grid_layout = QVBoxLayout(grid_host)
-        grid_layout.setContentsMargins(18, 2, 0, 2)
-        grid_layout.setSpacing(1)
-
-        mode_cb = QComboBox()
-        mode_cb.setMaximumWidth(320)
-        for _txt, _val in (("All registered tools (default)", "all"),
-                           ("None — inject nothing", "none"),
-                           ("Custom — pick below", "custom")):
-            mode_cb.addItem(_txt, _val)
-
-        def _mode_now() -> str:
-            cur = get_path(read_settings(), PATH, None)
-            if cur is None:
-                return "all"
-            return "none" if not cur else "custom"
-
-        def _rebuild_grid() -> None:
-            while grid_layout.count():
-                it = grid_layout.takeAt(0)
-                w = it.widget()
-                if w is not None:
-                    w.deleteLater()
-            if _mode_now() != "custom":
-                return
-            cur = set(get_path(read_settings(), PATH, []) or [])
-            # Union so a name saved here but missing from the live registry
-            # (an MCP server that is down) still renders instead of vanishing.
-            names = sorted(set(_mt._REGISTRY.keys()) | cur)
-            toggles: dict[str, Toggle] = {}
-
-            def _commit() -> None:
-                patch_settings(PATH, [n for n in names if toggles[n].isChecked()])
-
-            for n in names:
-                registered = n in _mt._REGISTRY
-                t = Toggle()
-                t.setChecked(n in cur)
-                t.setEnabled(registered)
-                t.toggled.connect(lambda _c: _commit())
-                toggles[n] = t
-                grid_layout.addWidget(_row(
-                    row_label(humanize(n),
-                              "" if registered else
-                              "Saved here but not in the live registry, so it cannot be "
-                              "injected. DocGraph tools appear only while the DocGraph "
-                              "host is running.",
-                              n if registered else f"{n}  · not registered"),
-                    _wrap_align(t, Qt.AlignmentFlag.AlignLeft)))
-
-        def _on_mode(_i: int) -> None:
-            val = mode_cb.currentData()
-            if val == "all":
-                remove_path(PATH)
-            elif val == "none":
-                patch_settings(PATH, [])
-            elif not (get_path(read_settings(), PATH, None) or []):
-                patch_settings(PATH, sorted(_mt._REGISTRY.keys()))
-            _rebuild_grid()
-
-        mode_cb.setCurrentIndex(max(0, mode_cb.findData(_mode_now())))
-        mode_cb.currentIndexChanged.connect(_on_mode)
-
-        _im_label, _im_help = _proxy_copy("inject_managed", "global")
-        dest.addWidget(_row(row_label(
-            _im_label,
-            _im_help + " 'All' leaves the key unset so newly registered tools "
-                       "are picked up automatically; 'Custom' pins an explicit list.",
-            PATH),
-            _wrap_align(mode_cb, Qt.AlignmentFlag.AlignLeft)))
-        dest.addWidget(grid_host)
-        _rebuild_grid()
-
-    body = _sec("Tool Set", "proxy.inject_managed / proxy.core_tools — which tools the model sees")
-    _add_global_inject_managed(body)
-    # The core/deferred split only happens under Tool Search.
-    body.addWidget(_dependent(
-        _list_row("proxy.core_tools", *_proxy_copy("core_tools", "global"), "Bash"),
-        ["proxy.tool_search"], lambda t: bool(t)))
+    # Every request-transform setting in one matrix: rows = settings, columns =
+    # Global + one per client profile (match order), key column and header
+    # frozen. It is THE control for these keys at both scopes, and it also
+    # manages the profiles themselves (add / edit match / reorder / remove in
+    # the column headers) — see tray/qt_proxy_matrix.py.
+    from tray.qt_proxy_matrix import build_behavior_matrix
+    body = _sec("Behavior",
+                "proxy.* and proxy.client_profiles[] — how a request is transformed on its way "
+                "upstream, globally and per client")
+    behavior_matrix = build_behavior_matrix()
+    body.addWidget(behavior_matrix)
 
     body = _sec("Limits", "proxy.max_roundtrips / proxy.ping_interval / proxy.max_request_mb — per-request ceilings")
     body.addWidget(_number_row("proxy.max_roundtrips", "Max Round-Trips",
@@ -3469,12 +3184,12 @@ def _proxy(window) -> QWidget:
     ts_card, ts_refresh = _tailscale_funnel_card()
     layout.addWidget(ts_card)
 
-    # Client profiles — picker + per-profile editor
-    layout.addWidget(_proxy_profiles_card())
-
     layout.addStretch(1)
     # Window calls refresh() every 1s; tailscale_status is TTL-cached so this is cheap.
-    scroll.refresh = lambda: ts_refresh(force=False)  # type: ignore[attr-defined]
+    def _refresh() -> None:
+        ts_refresh(force=False)
+        behavior_matrix.tick()
+    scroll.refresh = _refresh  # type: ignore[attr-defined]
     return scroll
 
 
@@ -3547,588 +3262,6 @@ def _tailscale_funnel_card() -> tuple[QFrame, Any]:
     refresh_btn.clicked.connect(lambda: refresh(force=True))
     refresh()
     return card, refresh
-
-
-def _proxy_profiles_card() -> QFrame:
-    """Editor for proxy.client_profiles[] — pick → edit → add/remove."""
-    from PySide6.QtWidgets import QInputDialog as _QInputDialog, QMessageBox as _QMessageBox
-
-    card, body = _card("Client Profiles",
-                       "proxy.client_profiles[] — per-client overrides matched by request header")
-
-    top = QHBoxLayout(); top.setSpacing(8)
-    picker = QComboBox(); picker.setMinimumWidth(220)
-    add_btn = QPushButton("+ Add Profile"); add_btn.setProperty("class", "primary")
-    rm_btn  = QPushButton("Remove");        rm_btn.setProperty("class", "danger")
-    top.addWidget(picker); top.addStretch(1); top.addWidget(add_btn); top.addWidget(rm_btn)
-    body.addLayout(top)
-
-    form_host = QWidget()
-    form_layout = QVBoxLayout(form_host)
-    form_layout.setContentsMargins(0, 4, 0, 0)
-    form_layout.setSpacing(8)
-    body.addWidget(form_host)
-
-    def _profiles() -> list[dict]:
-        v = get_path(read_settings(), "proxy.client_profiles", []) or []
-        return list(v) if isinstance(v, list) else []
-
-    def _save_profiles(profs: list[dict]) -> None:
-        patch_settings("proxy.client_profiles", profs)
-
-    def _clear():
-        _flush_pending(form_host)
-        while form_layout.count():
-            it = form_layout.takeAt(0)
-            w = it.widget()
-            if w: w.deleteLater()
-
-    def _build_form(idx: int):
-        _clear()
-        profs = _profiles()
-        if idx < 0 or idx >= len(profs):
-            return
-        prof = profs[idx]
-
-        def _patch(field: str, value):
-            ps = _profiles()
-            if 0 <= idx < len(ps):
-                if value is None:
-                    ps[idx].pop(field, None)
-                else:
-                    ps[idx][field] = value
-                _save_profiles(ps)
-
-        def _patch_match(sub: str, value):
-            ps = _profiles()
-            if 0 <= idx < len(ps):
-                m = dict(ps[idx].get("match", {}) or {})
-                if value:
-                    m[sub] = value
-                else:
-                    m.pop(sub, None)
-                ps[idx]["match"] = m
-                _save_profiles(ps)
-
-        # Cards, not bare section labels — same grouping and the same group
-        # names as the global Proxy page above, so a setting sits in the same
-        # place at both scopes.
-        def _sec(title: str, sub: str = "") -> QVBoxLayout:
-            _c, _b = _card(title, sub)
-            form_layout.addWidget(_c)
-            return _b
-
-        def _toggle_field(dest: QVBoxLayout, field: str) -> None:
-            """Bool row for a profile field, labelled from _PROXY_SETTING_COPY."""
-            label, hlp = _proxy_copy(field, "profile")
-            # An absent field inherits the global value (proxy/server.py _pget),
-            # so show that value rather than a bare "off"; strip_agent_types is
-            # the one whose global default is on.
-            if field in prof:
-                cur = bool(prof.get(field))
-            else:
-                cur = bool(get_path(read_settings(), f"proxy.{field}", field == "strip_agent_types"))
-                hlp += f" Not set for this profile — showing the inherited global value ({'on' if cur else 'off'})."
-            t = Toggle(); t.setChecked(cur)
-            def _h(_s: int, field=field, widget=t):
-                _patch(field, bool(widget.isChecked()))
-            t.stateChanged.connect(_h)
-            dest.addWidget(_row(row_label(label, hlp, field),
-                                _wrap_align(t, Qt.AlignmentFlag.AlignLeft)))
-
-        # Identity
-        sl = _sec("Identity", "name — how this profile is listed above")
-        name_le = QLineEdit(); name_le.setText(str(prof.get("name", "")))
-        name_le.editingFinished.connect(lambda: _patch("name", name_le.text()))
-        sl.addWidget(_row(row_label("Name", "Display name (must be unique).", "name"), name_le))
-
-        # Match rule
-        sl = _sec("Match Rule", "match.header / match.contains — which requests this profile claims")
-        hdr_le = QLineEdit(); hdr_le.setText(str((prof.get("match") or {}).get("header", "")))
-        hdr_le.setPlaceholderText("User-Agent")
-        hdr_le.editingFinished.connect(lambda: _patch_match("header", hdr_le.text()))
-        sl.addWidget(_row(row_label("Match Header", "HTTP request header name to inspect.",
-                                    "match.header"), hdr_le))
-
-        cont_le = QLineEdit(); cont_le.setText(str((prof.get("match") or {}).get("contains", "")))
-        cont_le.setPlaceholderText("substring")
-        cont_le.editingFinished.connect(lambda: _patch_match("contains", cont_le.text()))
-        sl.addWidget(_row(row_label("Contains", "Substring required in the header value.",
-                                    "match.contains"), cont_le))
-
-        # Behavior — same rows, same order as the global Behavior card.
-        sl = _sec("Behavior", "how a request from this client is transformed on its way upstream")
-        for _f in ("tool_search", "auto_load_tools", "strip_reminders",
-                   "sort_tools", "inject_date_location"):
-            _toggle_field(sl, _f)
-
-        # Client context — what we REMOVE from what the client sent.
-        # The billing header, `# Environment` and `gitStatus:` are stripped
-        # unconditionally and have no rows here.
-        sl = _sec("Client Context", "what to drop from what this client sent")
-        for _f in ("strip_client_system_prompt", "strip_agent_types", "strip_skills",
-                   "strip_mcp_instructions"):
-            _toggle_field(sl, _f)
-
-        # All three are counts, not switches: the `# claudeMd` block carries
-        # CLAUDE.md files, rules files and the auto-memory index, and each
-        # kind is plural. Counted separately so the CLAUDE.md limit never
-        # decides whether the rules or the memory index survive. Same dropdown
-        # as the global rows, built from the same option list.
-        def _count_field(dest: QVBoxLayout, field: str) -> None:
-            label, hlp = _proxy_copy(field, "profile")
-            inherited = field not in prof
-            try:
-                cur = int(get_path(read_settings(), f"proxy.{field}", -1) if inherited
-                          else prof.get(field, -1))
-            except (TypeError, ValueError):
-                cur = -1
-            if inherited:
-                hlp += " Not set for this profile — showing the inherited global value."
-            cb = QComboBox()
-            for _txt, _val in _KEEP_DOC_OPTIONS:
-                cb.addItem(_txt, _val)
-            cb.setCurrentIndex(
-                next((i for i, (_, v) in enumerate(_KEEP_DOC_OPTIONS)
-                      if v == cur), 0))
-            cb.currentIndexChanged.connect(
-                lambda _i, f=field, w=cb: _patch(f, int(w.currentData())))
-            dest.addWidget(_row(
-                row_label(label, hlp, field),
-                _wrap_align(cb, Qt.AlignmentFlag.AlignLeft)))
-
-        for _f in ("keep_claude_md", "keep_rules", "keep_memory"):
-            _count_field(sl, _f)
-
-        # System instruction
-        sl = _sec("System Instruction", "system_instruction — markdown prepended to the system block")
-        cur_val = str(prof.get("system_instruction", "") or "")
-        si_cb = QComboBox()
-        selected_idx = 0
-        for i, (disp, val) in enumerate(_instruction_options(cur_val)):
-            si_cb.addItem(disp, val)
-            if cur_val == val:
-                selected_idx = i
-        si_cb.setCurrentIndex(selected_idx)
-        si_cb.currentIndexChanged.connect(lambda i: _patch("system_instruction", si_cb.itemData(i) or None))
-        sl.addWidget(_row(row_label(*_proxy_copy("system_instruction", "profile"),
-                                    "system_instruction"),
-                          _wrap_align(si_cb, Qt.AlignmentFlag.AlignLeft)))
-
-        # Tool set — same card name as the global page.
-        tool_sl = _sec("Tool Set", "which tools this client sees")
-        from PySide6.QtWidgets import QPlainTextEdit
-        def _list_editor(field: str, label: str, hlp: str) -> QWidget:
-            from tray.qt_theme import BG_ELEV as _BG_ELEV
-
-            host = QWidget()
-            hl = QVBoxLayout(host)
-            hl.setContentsMargins(0, 0, 0, 0)
-            hl.setSpacing(6)
-
-            rows_host = QWidget()
-            rows_layout = QVBoxLayout(rows_host)
-            rows_layout.setContentsMargins(0, 0, 0, 0)
-            rows_layout.setSpacing(6)
-            hl.addWidget(rows_host)
-
-            add_w = QWidget()
-            add_l = QHBoxLayout(add_w)
-            add_l.setContentsMargins(0, 0, 0, 0)
-            add_l.setSpacing(6)
-            add_btn = QPushButton("+ Add")
-            add_btn.setProperty("class", "primary")
-            add_btn.setMaximumWidth(110)
-            add_l.addWidget(add_btn)
-            add_l.addStretch(1)
-            hl.addWidget(add_w)
-
-            entries: list[tuple[QLineEdit, QWidget]] = []
-
-            def _commit() -> None:
-                vals = [e.text().strip() for e, _ in entries if e.text().strip()]
-                _patch(field, vals)
-
-            def _build_row(value: str = "") -> QWidget:
-                row = QFrame()
-                row.setStyleSheet(
-                    f"QFrame {{ background: {_BG_ELEV}; border: 1px solid {BORDER};"
-                    f" border-radius: 6px; }}"
-                )
-                rl = QHBoxLayout(row)
-                rl.setContentsMargins(8, 6, 8, 6)
-                rl.setSpacing(6)
-                edit = QLineEdit(); edit.setText(value)
-                edit.setPlaceholderText("name")
-                rm_btn = QPushButton("✕")
-                rm_btn.setFlat(True)
-                rm_btn.setFixedWidth(28)
-                rm_btn.setStyleSheet(
-                    f"QPushButton {{ color: {FG_DIM}; border: none; background: transparent; }}"
-                    f" QPushButton:hover {{ color: #dc9089; }}"
-                )
-                rl.addWidget(edit, 1)
-                rl.addWidget(rm_btn)
-
-                entry = (edit, row)
-                entries.append(entry)
-                edit.editingFinished.connect(_commit)
-
-                def _remove():
-                    try:
-                        entries.remove(entry)
-                    except ValueError:
-                        pass
-                    row.setParent(None)
-                    row.deleteLater()
-                    _commit()
-                rm_btn.clicked.connect(_remove)
-
-                rows_layout.addWidget(row)
-                return row
-
-            for item in (prof.get(field, []) or []):
-                _build_row(str(item))
-
-            def _on_add():
-                row = _build_row("")
-                try:
-                    row.findChild(QLineEdit).setFocus()
-                except Exception:
-                    pass
-            add_btn.clicked.connect(_on_add)
-
-            return _row(row_label(label, hlp, field), host)
-
-        def _managed_checklist(field: str, label: str, hlp: str) -> QWidget:
-            """Styled inject_managed selector matching the Managed Tools layout.
-
-            Groups tools by prefix (docgraph_* gets a DOCGRAPH header with
-            └─ Humanized labels + muted key below). Other tools render as flat
-            rows. Two-column layout using Toggle widgets, exactly like the
-            Managed section.
-            """
-            from collections import Counter
-            from proxy import managed_tools as _mt
-            from PySide6.QtGui import QPalette, QColor
-
-            available = sorted(_mt._REGISTRY.keys())
-            current_set = set(prof.get(field, []) or [])
-            # include tools already saved in THIS profile not yet in live registry
-            extras = sorted(current_set - set(available))
-            all_names = available + extras
-
-            toggles_map: dict[str, Toggle] = {}
-
-            def _commit():
-                selected = [n for n in all_names if toggles_map.get(n) and toggles_map[n].isChecked()]
-                _patch(field, selected)
-
-            # Detect prefixes used ≥2 times → render as a group
-            prefix_counts: Counter = Counter()
-            for n in all_names:
-                if "_" in n:
-                    prefix_counts[n.split("_", 1)[0]] += 1
-            group_prefixes = {p for p, c in prefix_counts.items() if c >= 2}
-
-            _bg_color = QColor(BG_ELEV)
-            inner = QWidget()
-            inner.setAutoFillBackground(True)
-            _ip = QPalette(); _ip.setColor(QPalette.ColorRole.Window, _bg_color)
-            inner.setPalette(_ip)
-            vl = QVBoxLayout(inner)
-            vl.setContentsMargins(10, 8, 10, 8)
-            vl.setSpacing(2)
-
-            def _make_cell(name: str, display: str, key_hint: str) -> QWidget:
-                """One (label-stack | toggle) cell."""
-                from proxy.runtime_state import is_managed_enabled
-                globally_on = is_managed_enabled(name)
-                # A name saved in this profile but absent from the live
-                # registry — e.g. every docgraph_* tool while the DocGraph
-                # host is stopped, since the bridge registers them on start.
-                # Kept visible so saving the profile doesn't silently drop
-                # them, but it must not look like an available tool: without
-                # this it renders as a normal enabled row for something that
-                # cannot be injected, and is indistinguishable from a tool
-                # merely switched off in the Managed section.
-                registered = name in _mt._REGISTRY
-                live = globally_on and registered
-
-                t = Toggle()
-                t.setChecked(name in current_set)
-                t.setEnabled(live)   # greyed when disabled in Managed, or unregistered
-                toggles_map[name] = t
-
-                def _on(_s: int, _n=name, _t=t):
-                    _commit()
-
-                t.stateChanged.connect(_on)
-
-                fg = FG if live else FG_MUTE
-                lbl = QLabel(display)
-                lbl.setStyleSheet(f"color: {fg}; font-size: 12px;")
-                sub = QLabel(key_hint if registered else f"{key_hint}  · not registered")
-                sub.setStyleSheet(f"color: {FG_MUTE}; font-size: 10px;")
-                if not registered:
-                    sub.setToolTip(
-                        "Saved in this profile but not in the live managed-tool "
-                        "registry, so it cannot be injected. DocGraph tools appear "
-                        "only while the DocGraph host is running.")
-
-                lstack = QWidget()
-                ll = QVBoxLayout(lstack)
-                ll.setContentsMargins(0, 0, 0, 0)
-                ll.setSpacing(0)
-                ll.addWidget(lbl)
-                ll.addWidget(sub)
-
-                cell = QWidget()
-                cl = QHBoxLayout(cell)
-                cl.setContentsMargins(0, 2, 0, 2)
-                cl.setSpacing(6)
-                cl.addWidget(lstack, 1)
-                cl.addWidget(_wrap_align(t, Qt.AlignmentFlag.AlignLeft), 0)
-                return cell
-
-            def _flush_pair_row(pair: list, dest=None) -> None:
-                row_w = QWidget()
-                hl = QHBoxLayout(row_w)
-                hl.setContentsMargins(0, 0, 0, 0)
-                hl.setSpacing(14)
-                for cell in pair:
-                    hl.addWidget(cell, 1)
-                if len(pair) < 2:
-                    hl.addWidget(QWidget(), 1)
-                (dest if dest is not None else vl).addWidget(row_w)
-
-            # Names saved in this profile but absent from the live registry —
-            # every docgraph_* while the DocGraph host is stopped. They are kept
-            # in the profile so turning the host back on restores the selection,
-            # but rendering 15 dead rows buries the tools that do exist. They go
-            # into a collapsed block instead.
-            #
-            # Their toggles are still CREATED (just inside a hidden container),
-            # because _commit() writes back only names present in toggles_map —
-            # skipping the widgets would silently drop them from settings.json
-            # on the next edit, which is the opposite of keeping them for later.
-            # NB: `all_names` must NOT be reassigned — _commit() closes over it
-            # by name, so narrowing it here would make every unregistered tool
-            # disappear from settings.json the next time any toggle is touched.
-            unregistered = [n for n in all_names if n not in _mt._REGISTRY]
-            live_names = [n for n in all_names if n in _mt._REGISTRY]
-
-            seen_groups: set[str] = set()
-
-            # --- grouped pass: render each group as 2-col rows ---
-            for prefix in sorted(group_prefixes):
-                group_names = [n for n in live_names if n.startswith(prefix + "_")]
-                if not group_names:
-                    continue
-                seen_groups.add(prefix)
-
-                # group header + master toggle
-                from proxy.runtime_state import is_managed_enabled as _ime
-                any_globally_on = any(_ime(n) for n in group_names)
-                hdr = QLabel(humanize(prefix).upper())
-                hdr.setStyleSheet(
-                    f"color: {FG if any_globally_on else FG_MUTE};"
-                    f" font-size: 12px; font-weight: 600;"
-                    f" letter-spacing: 0.06em; padding-top: 6px;"
-                )
-                grp_t = Toggle()
-                grp_t.setChecked(any(n in current_set for n in group_names))
-                grp_t.setEnabled(any_globally_on)
-
-                def _grp_on(_s: int, names=tuple(group_names), gt=grp_t):
-                    on = gt.isChecked()
-                    for cn in names:
-                        tw = toggles_map.get(cn)
-                        if tw and tw.isChecked() != on:
-                            tw.setChecked(on)
-
-                grp_t.stateChanged.connect(_grp_on)
-                hdr_row = QWidget()
-                hrl = QHBoxLayout(hdr_row)
-                hrl.setContentsMargins(0, 0, 0, 0)
-                hrl.addWidget(hdr, 1)
-                hrl.addWidget(_wrap_align(grp_t, Qt.AlignmentFlag.AlignLeft), 0)
-                vl.addWidget(hdr_row)
-
-                # child rows in pairs
-                pair: list = []
-                for name in group_names:
-                    tail = name[len(prefix) + 1:] if name.startswith(prefix + "_") else name
-                    cell = _make_cell(name, f"  └─ {humanize(tail)}", name)
-                    pair.append(cell)
-                    if len(pair) == 2:
-                        _flush_pair_row(pair)
-                        pair = []
-                if pair:
-                    _flush_pair_row(pair)
-
-            # --- flat tools (no group) ---
-            flat_names = [n for n in live_names
-                          if n.split("_", 1)[0] not in group_prefixes or "_" not in n]
-            pair = []
-            for name in flat_names:
-                cell = _make_cell(name, humanize(name), name)
-                pair.append(cell)
-                if len(pair) == 2:
-                    _flush_pair_row(pair)
-                    pair = []
-            if pair:
-                _flush_pair_row(pair)
-
-            # --- collapsed block: saved here, not in the live registry ---
-            if unregistered:
-                stale_host = QWidget()
-                shl = QVBoxLayout(stale_host)
-                shl.setContentsMargins(0, 0, 0, 0)
-                shl.setSpacing(2)
-                pair = []
-                for name in unregistered:
-                    cell = _make_cell(name, humanize(name), name)
-                    pair.append(cell)
-                    if len(pair) == 2:
-                        _flush_pair_row(pair, shl)
-                        pair = []
-                if pair:
-                    _flush_pair_row(pair, shl)
-                # Never shown. There is nothing to do with an unregistered tool
-                # — its toggle is disabled either way — and it reappears in the
-                # grid by itself once its server registers again.
-                #
-                # Still added to the layout rather than left dangling: the only
-                # Python reference is toggles_map, which holds the Toggles, not
-                # this container. Without a parent in the widget tree Qt is free
-                # to destroy it, taking the toggles _commit() depends on.
-                stale_host.setVisible(False)
-                vl.addWidget(stale_host)
-
-            scroll = QScrollArea()
-            scroll.setWidgetResizable(True)
-            scroll.setFrameShape(QFrame.Shape.NoFrame)
-            scroll.viewport().setAutoFillBackground(True)
-            _vp = QPalette(); _vp.setColor(QPalette.ColorRole.Window, _bg_color)
-            scroll.viewport().setPalette(_vp)
-            scroll.setWidget(inner)
-            # height: header rows + child pair rows + flat pair rows, ~44px each
-            n_groups = len(group_prefixes)
-            n_group_children = sum(
-                -(-len([n for n in live_names if n.startswith(p + "_")]) // 2)
-                for p in group_prefixes
-            )
-            flat_names_count = len(live_names) - sum(
-                len([n for n in live_names if n.startswith(p + "_")])
-                for p in group_prefixes
-            )
-            n_flat_rows = -(-(flat_names_count) // 2)
-            est_h = (n_groups + n_group_children + n_flat_rows) * 44 + 20
-            scroll.setFixedHeight(min(400, max(80, est_h)))
-            scroll.setStyleSheet(
-                f"QScrollArea {{ background: {BG_ELEV}; border: 1px solid {BORDER};"
-                f" border-radius: 6px; }}"
-            )
-            return _row(row_label(label, hlp, field), scroll)
-
-        tool_sl.addWidget(_managed_checklist(
-            "inject_managed", *_proxy_copy("inject_managed", "profile")))
-        _ct_label, _ct_help = _proxy_copy("core_tools", "profile")
-        tool_sl.addWidget(_list_editor(
-            "core_tools", _ct_label, _ct_help + " Empty = inherit the global list."))
-        tool_sl.addWidget(_list_editor(
-            "strip_tool_names", "Strip Tool Names",
-            "Tool names to remove from the client-supplied tool set. "
-            "No global equivalent — this one is profile-only."))
-
-    def _refresh_picker(preserve_idx: int | None = None):
-        picker.blockSignals(True)
-        picker.clear()
-        profs = _profiles()
-        for i, p in enumerate(profs):
-            picker.addItem(f"{p.get('name', f'profile-{i}')}", i)
-        picker.blockSignals(False)
-        if profs:
-            idx = preserve_idx if (preserve_idx is not None and 0 <= preserve_idx < len(profs)) else 0
-            picker.setCurrentIndex(idx)
-            _build_form(idx)
-        else:
-            _clear()
-            empty = QLabel("No profiles — add one above.")
-            empty.setStyleSheet(f"color: {FG_MUTE}; font-size: 11.5px; padding: 6px;")
-            form_layout.addWidget(empty)
-
-    def _on_pick(_i: int):
-        idx = picker.currentData()
-        if idx is not None:
-            _build_form(int(idx))
-
-    def _on_add():
-        name, ok = _QInputDialog.getText(card, "Add Profile", "Profile name:")
-        if not ok:
-            return
-        name = (name or "").strip()
-        if not name:
-            return
-        profs = _profiles()
-        if any(p.get("name") == name for p in profs):
-            _QMessageBox.warning(card, "Exists", f"Profile '{name}' already exists.")
-            return
-        # Only what makes it a profile: every other field stays absent so it
-        # inherits the global proxy.* value (_pget) until set here. Writing
-        # them all as off/empty used to pin a new profile to "everything off".
-        profs.append({
-            "name": name,
-            "match": {"header": "User-Agent", "contains": ""},
-        })
-        _save_profiles(profs)
-        _refresh_picker(preserve_idx=len(profs) - 1)
-
-    def _on_remove():
-        idx = picker.currentData()
-        if idx is None:
-            return
-        idx = int(idx)
-        profs = _profiles()
-        if idx < 0 or idx >= len(profs):
-            return
-        nm = profs[idx].get("name", f"profile-{idx}")
-        if _QMessageBox.question(card, "Remove Profile", f"Delete '{nm}'?") \
-                != _QMessageBox.StandardButton.Yes:
-            return
-        del profs[idx]
-        _save_profiles(profs)
-        _refresh_picker()
-
-    picker.currentIndexChanged.connect(_on_pick)
-    add_btn.clicked.connect(_on_add)
-    rm_btn.clicked.connect(_on_remove)
-    _refresh_picker()
-
-    # Rebuild the form when managed-tool enabled states change (e.g. user
-    # toggles a tool in the Managed Tools section while this profile is open).
-    def _managed_state_key() -> frozenset:
-        from proxy import managed_tools as _mt
-        from proxy.runtime_state import is_managed_enabled
-        return frozenset((n, is_managed_enabled(n)) for n in _mt._REGISTRY)
-
-    _last_mgt: list[frozenset] = [_managed_state_key()]
-
-    def _tick_managed():
-        cur = _managed_state_key()
-        if cur != _last_mgt[0]:
-            _last_mgt[0] = cur
-            idx = picker.currentData()
-            if idx is not None:
-                _build_form(int(idx))
-
-    _mgt_timer = QTimer(card)
-    _mgt_timer.setInterval(1000)
-    _mgt_timer.timeout.connect(_tick_managed)
-    _mgt_timer.start()
-
-    return card
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -5632,6 +4765,14 @@ def _models(window) -> QWidget:
                                   "0 = rebalances only (default).", default=0),
             [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], _hy_cpu))
         _sl_hy.addWidget(_dependent(
+            _number_row(f"{p}.moe_hybrid_fill_spec", "Fill: Draft Position Decay", 0.0, 1.0, 0.05, 2, "",
+                        help_text="--moe-hybrid-fill-spec D: with speculative decoding, a miss of draft token t in a verify batch ranks "
+                                  "as router weight x D^t for Fill on Miss (the first draft tokens are the ones likely kept), and the batch may "
+                                  "move up to fill x (1 + D + D^2 + ...) experts. Needs Fill on Miss. Try 0.6-0.8; 0 = off (default).",
+                        default=0.0),
+            [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only", f"{p}.moe_hybrid_fill"],
+            lambda on, gpu_only, fill: _hy_cpu(on, gpu_only) and bool(fill)))
+        _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_prompt_max", "Short Prompts in Hybrid", 0, 8192, 64, 0, "tok",
                         help_text="--moe-hybrid-prompt-max: prompt batches above Max Batch and up to this many tokens (tool results, "
                                   "short follow-ups) also run in the hybrid form - resident experts on the GPU, the others on the CPU, exact "
@@ -5910,6 +5051,56 @@ def _models(window) -> QWidget:
             _number_row(f"{p}.spec_ngram_mod_n_match", "N-gram Mod Match", 0, 256, 1, 0, "tok",
                          "--spec-ngram-mod-n-match: lookup length for ngram-mod (default 24)."),
             [f"{p}.spec_type"], _ngram_mod_active))
+        _sl.addWidget(_dependent(
+            _number_row(f"{p}.spec_ngram_mod_n_min", "N-gram Mod Min Draft", 0, 1024, 1, 0, "tok",
+                         "--spec-ngram-mod-n-min: a match must give at least this many tokens or nothing is drafted (default 48). "
+                         "High = drafts only on long repeats (edits, rewrites), where nearly all tokens are accepted."),
+            [f"{p}.spec_type"], _ngram_mod_active))
+        _sl.addWidget(_dependent(
+            _number_row(f"{p}.spec_ngram_mod_n_max", "N-gram Mod Max Draft", 0, 1024, 1, 0, "tok",
+                         "--spec-ngram-mod-n-max: longest ngram-mod draft (default 64)."),
+            [f"{p}.spec_type"], _ngram_mod_active))
+
+        # ngram-suffix (patch 0005)
+        _suffix_active = lambda st: _has_spec(st, "ngram-suffix")
+        _sl.addWidget(_dependent(
+            _number_row(f"{p}.spec_suffix_n_max", "Suffix Max Draft", 0, 1024, 1, 0, "tok",
+                         "PATCHED BUILD. --spec-suffix-n-max: longest ngram-suffix draft (default 32)."),
+            [f"{p}.spec_type"], _suffix_active))
+        _sl.addWidget(_dependent(
+            _number_row(f"{p}.spec_suffix_n_min", "Suffix Min Draft", 0, 1024, 1, 0, "tok",
+                         "PATCHED BUILD. --spec-suffix-n-min: shorter drafts are dropped (default 2). Raise it on a MoE with experts on "
+                         "the CPU, where a short wrong draft costs extra expert loads."),
+            [f"{p}.spec_type"], _suffix_active))
+        _sl.addWidget(_dependent(
+            _number_row(f"{p}.spec_suffix_key_min", "Suffix Min Match", 0, 64, 1, 0, "tok",
+                         "PATCHED BUILD. --spec-suffix-key-min: shortest suffix that counts as a match (default 4)."),
+            [f"{p}.spec_type"], _suffix_active))
+        _sl.addWidget(_dependent(
+            _number_row(f"{p}.spec_suffix_factor", "Suffix Length Factor", 0.0, 64.0, 0.5, 2, "x",
+                         "PATCHED BUILD. --spec-suffix-factor: a draft is at most this many times the match length (default 1.0)."),
+            [f"{p}.spec_type"], _suffix_active))
+        _sl.addWidget(_dependent(
+            _number_row(f"{p}.spec_suffix_p_min", "Suffix Min Vote Share", 0.0, 1.0, 0.05, 2, "",
+                         "PATCHED BUILD. --spec-suffix-p-min: the draft stops where the most frequent next token among the earlier "
+                         "matches has less than this share (default 0.10)."),
+            [f"{p}.spec_type"], _suffix_active))
+        _sl.addWidget(_dependent(
+            _number_row(f"{p}.spec_suffix_history", "Suffix History", 0, 16777216, 65536, 0, "tok",
+                         "PATCHED BUILD. --spec-suffix-history: tokens of earlier outputs kept for every request (host RAM, about "
+                         "60 bytes per token with the index; default 262144). 0 = the request only."),
+            [f"{p}.spec_type"], _suffix_active))
+
+        # draft length control (patch 0005)
+        _sl.addWidget(_dependent(
+            _enum_row_strs(f"{p}.spec_adaptive", "Adaptive Draft Length",
+                           [("Off", ""), ("accept (MTP +1 / -1)", "accept"), ("cost (measured, expert-aware)", "cost")],
+                           "PATCHED BUILD. --spec-adaptive. accept: MTP / draft-model drafts go one token longer after a fully "
+                           "accepted draft and one shorter after an early miss, up to Draft Max Tokens (set that to 4-5 as the ceiling). "
+                           "cost: every drafter, the n-gram ones too, drafts the length with the most expected accepted tokens per second, "
+                           "from its acceptance by position and the measured time of verify batches by size; with experts on the CPU a "
+                           "long verify batch costs more, so drafts get shorter or are skipped."),
+            [f"{p}.spec_type"], _spec_value_is_active))
 
         # Lookup caches only matter for spec_type=ngram-cache.
         _ngram_cache_active = lambda st: _has_spec(st, "ngram-cache")

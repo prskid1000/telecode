@@ -29,7 +29,13 @@ _LOAD_GUARD_MIB = 3000
 
 
 def _expects_draft(argv: list[str]) -> bool:
-    return any(a in ("--spec-type", "--spec-default", "--model-draft", "-md") for a in argv)
+    """A draft context (second plan row) comes only with a draft model or a draft-* type; the n-gram drafters have none."""
+    if any(a in ("--spec-default", "--model-draft", "-md") for a in argv):
+        return True
+    for i, a in enumerate(argv[:-1]):
+        if a == "--spec-type":
+            return any(t.strip().startswith("draft-") for t in argv[i + 1].split(","))
+    return False
 
 
 _CACHE_LOCK = threading.Lock()
@@ -110,6 +116,11 @@ def planned_mib_uncached(argv: list[str], env: Optional[dict] = None, timeout: f
     llamacpp.preflight_overhead_mib) and neither are other programs."""
     need = 2 if _expects_draft(argv) else 1
     cmd = list(argv) + ["-lv", "4"]
+    # the memory table comes from the --fit dry run: with --fit off (e.g. override_tensor) nothing is printed. With --fit on and an
+    # explicit -ngl the fitter still prints the table for the initial parameters, then gives up and keeps the user's layout
+    for i in range(len(cmd) - 1):
+        if cmd[i] == "--fit" and cmd[i + 1] == "off":
+            cmd[i + 1] = "on"
     creation = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,

@@ -372,6 +372,8 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("moe_hybrid_tail_skip",            "--moe-hybrid-tail-skip",            "value"),
     ("moe_hybrid_gpu_only",             "--moe-hybrid-gpu-only",             "flag"),
     ("moe_hybrid_fill",                 "--moe-hybrid-fill",                 "value_nz"),
+    # patch 0001: verify batches weigh the misses of draft token t by D^t for the fill, 0 = off (needs moe_hybrid_fill)
+    ("moe_hybrid_fill_spec",            "--moe-hybrid-fill-spec",            "value_nz"),
     ("moe_hybrid_prompt_max",           "--moe-hybrid-prompt-max",           "value_nz"),
     ("moe_hybrid_prefetch",             "--moe-hybrid-prefetch",             "value_nz"),
     ("moe_hybrid_fused_cpu",            "--moe-hybrid-fused-cpu",            "flag"),
@@ -382,6 +384,14 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("spec_draft_head_subset_ids",      "--spec-draft-head-subset-ids",      "path"),
     ("ubatch_size",                     "--ubatch-size",                     "value_nz"),
     ("spec_draft_n_ubatch",             "--spec-draft-n-ubatch",             "value_nz"),
+    # patch 0005: draft length control (none | accept | cost) and the ngram-suffix drafter
+    ("spec_adaptive",                   "--spec-adaptive",                   "value"),
+    ("spec_suffix_n_max",               "--spec-suffix-n-max",               "value_nz"),
+    ("spec_suffix_n_min",               "--spec-suffix-n-min",               "value_nz"),
+    ("spec_suffix_key_min",             "--spec-suffix-key-min",             "value_nz"),
+    ("spec_suffix_factor",              "--spec-suffix-factor",              "value_nz"),
+    ("spec_suffix_p_min",               "--spec-suffix-p-min",               "value"),
+    ("spec_suffix_history",             "--spec-suffix-history",             "value"),
 
     # RoPE / YaRN (0 = model default; YaRN factors default to -1.00 = auto,
     # so emit only when explicitly set to a non-zero override).
@@ -716,10 +726,18 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         suppressed_model.update({"moe_hybrid_mib", "moe_hybrid_max_tokens", "moe_hybrid_swap_every", "moe_hybrid_swap_max",
                                  "moe_hybrid_skip_weight", "moe_hybrid_cache_bias", "moe_hybrid_tail_skip", "moe_hybrid_gpu_only",
                                  "moe_hybrid_fill", "moe_hybrid_prompt_max", "moe_hybrid_prefetch", "moe_hybrid_fused_cpu",
-                                 "moe_hybrid_state"})
+                                 "moe_hybrid_state", "moe_hybrid_fill_spec"})
     if hybrid and mcfg.get("moe_hybrid_gpu_only"):
         # no CPU branch: nothing to fuse, nothing missed to fill
         suppressed_model.update({"moe_hybrid_fused_cpu", "moe_hybrid_fill"})
+    if not cfg.as_int(mcfg.get("moe_hybrid_fill")) or "moe_hybrid_fill" in suppressed_model:
+        suppressed_model.add("moe_hybrid_fill_spec")
+    spec_types = _spec_types(gcfg)
+    if not spec_types or str(mcfg.get("spec_adaptive", "") or "").strip().lower() in ("", "none"):
+        suppressed_model.add("spec_adaptive")
+    if "ngram-suffix" not in spec_types:
+        suppressed_model.update({"spec_suffix_n_max", "spec_suffix_n_min", "spec_suffix_key_min", "spec_suffix_factor",
+                                 "spec_suffix_p_min", "spec_suffix_history"})
     # rope_scale and rope_freq_scale are the same lever; the older key wins.
     if cfg.as_float(mcfg.get("rope_freq_scale")) != 0.0:
         suppressed_model.add("rope_scale")
@@ -759,7 +777,7 @@ def moe_hybrid_state_path(model_name: str):
 
 # flags that only a patched llama.cpp (llamacpp/patcher.py) or a recent build has: a binary that does not list them in --help refuses to start
 _PATCHED_PREFIXES = ("--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
-                     "--ctx-checkpoint-tool-call")
+                     "--ctx-checkpoint-tool-call", "--spec-adaptive", "--spec-suffix-")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}
 
 
@@ -789,11 +807,22 @@ def _binary_flags(binary: str) -> Optional[set]:
 
 def _drop_unsupported(argv: list[str]) -> list[str]:
     """Remove the add-on flags (and their values) that the binary does not know, so a stock binary still starts."""
-    if not any(a.startswith(_PATCHED_PREFIXES) for a in argv[1:]):
+    suffix = any(a == "--spec-type" and i + 2 < len(argv) and "ngram-suffix" in argv[i + 2] for i, a in enumerate(argv[1:]))
+    if not suffix and not any(a.startswith(_PATCHED_PREFIXES) for a in argv[1:]):
         return argv
     have = _binary_flags(argv[0])
     if not have:
         return argv
+    if suffix and "--spec-suffix-n-max" not in have:
+        # a stock build refuses the whole --spec-type list over one unknown type
+        _LOG.warning("llamacpp: ngram-suffix is not known to %s (stock build?), leaving it out", argv[0])
+        argv = list(argv)
+        i = argv.index("--spec-type", 1)
+        types = [t for t in argv[i + 1].split(",") if t.strip() and t.strip() != "ngram-suffix"]
+        if types:
+            argv[i + 1] = ",".join(types)
+        else:
+            del argv[i:i + 2]
     out = [argv[0]]
     i = 1
     while i < len(argv):
