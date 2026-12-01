@@ -6,6 +6,12 @@ import shutil
 import subprocess
 import sys
 
+# PYTHONDONTWRITEBYTECODE is set machine-wide here. Without .pyc files every
+# start compiled telecode and its packages (mcp, aiohttp, PySide6 glue...) from
+# source, holding the GIL for seconds - a frozen tray and a ~60 s start. Telecode
+# writes its cache once per changed file; the global setting stays untouched.
+sys.dont_write_bytecode = False
+
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, filters,
