@@ -35,23 +35,16 @@ log = logging.getLogger("telecode.tray.window")
 
 
 SECTIONS: list[tuple[str, str, str]] = [
-    # (id, label, icon-char)
-    ("status",   "Status",     "⚡"),
-    ("llama",    "llama.cpp",  "🤖"),
-    ("models",   "Models",     "📦"),
-    ("proxy",    "Proxy",      "🔀"),
-    ("mcp",      "MCP",        "🧩"),
-    ("teledesign", "TeleDesign", "🎨"),
-    ("managed",  "Managed",    "🛠"),
-    ("docgraph", "DocGraph",   "🧠"),
-    ("tools",    "Tools",      "🧰"),
-    ("telegram", "Telegram",   "💬"),
-    ("audio",    "Audio",      "🔊"),
-    ("computer", "Computer",   "🖥"),
-    ("sessions", "Sessions",   "📡"),
-    ("requests", "Requests",   "📨"),
-    ("logs",     "Logs",       "📜"),
-    ("raw",      "Raw",        "📄"),
+    # (id, label, icon-char). Live status is the strip under the title bar.
+    ("llama",       "llama.cpp",    "🤖"),
+    ("models",      "Models",       "📦"),
+    ("proxy",       "Proxy",        "🔀"),
+    ("toolservers", "Tool servers", "🧩"),
+    ("teledesign",  "TeleDesign",   "🎨"),
+    ("docgraph",    "DocGraph",     "🧠"),
+    ("tools",       "Tools",        "🧰"),
+    ("telegram",    "Telegram",     "💬"),
+    ("diagnostics", "Diagnostics",  "📜"),
 ]
 
 
@@ -141,6 +134,9 @@ class SettingsWindow(QMainWindow):
         self._titlebar.maximize_clicked.connect(self._toggle_maximize)
         self._titlebar.close_clicked.connect(self.hide)
         root_layout.addWidget(self._titlebar)
+        # Live status pills (llama / proxy / MCP / sessions / DocGraph / Telegram).
+        self._status_strip = sections.build_status_strip()
+        root_layout.addWidget(self._status_strip)
 
         # Body (sidebar | content)
         body = QWidget()
@@ -227,6 +223,10 @@ class SettingsWindow(QMainWindow):
 
     def _tick(self) -> None:
         """Let each loaded section refresh itself if it wants to."""
+        try:
+            self._status_strip.refresh()
+        except Exception:
+            pass
         for page in self._page_cache.values():
             refresh = getattr(page, "refresh", None)
             if callable(refresh):

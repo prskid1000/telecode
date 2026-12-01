@@ -396,6 +396,20 @@ QHeaderView::section {{
     letter-spacing: 0.06em;
 }}
 
+/* Tabs (Diagnostics, Builds) */
+QTabWidget::pane {{ border: none; border-top: 1px solid {BORDER}; top: -1px; background: {BG}; }}
+QTabBar {{ qproperty-drawBase: 0; }}
+QTabBar::tab {{
+    background: transparent;
+    color: {FG_DIM};
+    padding: 7px 16px;
+    border: none;
+    border-bottom: 2px solid transparent;
+    font-size: 12px;
+}}
+QTabBar::tab:hover {{ color: {FG}; }}
+QTabBar::tab:selected {{ color: {FG}; border-bottom: 2px solid {ACCENT}; }}
+
 /* Tool tips */
 QToolTip {{
     background: {BG_CARD};

@@ -135,7 +135,6 @@ async def _show_summary(update: Update) -> None:
 
     # Streaming
     lines.append("\n<b>Streaming</b>")
-    lines.append(f"  Interval: <code>{config.stream_interval()}s</code>")
     lines.append(f"  Max msg length: <code>{config.max_msg_length()}</code>")
     lines.append(f"  Idle timeout: <code>{config.idle_timeout()}s</code>")
 

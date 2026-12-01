@@ -322,10 +322,9 @@ def _build_host_card(window) -> tuple[QFrame, Callable[[], None]]:
     actions = QWidget()
     ar = QHBoxLayout(actions)
     ar.setContentsMargins(0, 0, 0, 0); ar.setSpacing(8)
-    start_btn = QPushButton("▶ Start"); start_btn.setProperty("class", "primary")
-    stop_btn  = QPushButton("Stop");    stop_btn.setProperty("class", "danger")
+    # Start / Stop are the Enabled switch above; Restart applies changed settings.
     restart_btn = QPushButton("Restart")
-    ar.addWidget(start_btn); ar.addWidget(stop_btn); ar.addWidget(restart_btn)
+    ar.addWidget(restart_btn)
     ar.addStretch(1)
     body.addWidget(_row(row_label("Actions"), actions))
 
@@ -343,14 +342,7 @@ def _build_host_card(window) -> tuple[QFrame, Callable[[], None]]:
             alive = False
             busy = False
         enabled = bool(get_path(read_settings(), "docgraph.host.enabled", False))
-        if not enabled:
-            start_btn.setEnabled(False)
-            stop_btn.setEnabled(False)
-            restart_btn.setEnabled(False)
-        else:
-            start_btn.setEnabled(not alive and not busy)
-            stop_btn.setEnabled(alive and not busy)
-            restart_btn.setEnabled(alive and not busy)
+        restart_btn.setEnabled(enabled and alive and not busy)
 
         # Endpoints (recomputed every refresh — host/port edits land in
         # settings.json on focus-out, so the next 1 s tick shows them).
@@ -367,18 +359,6 @@ def _build_host_card(window) -> tuple[QFrame, Callable[[], None]]:
             f"<span style='color:{OK}'><b>{base}/mcp/</b></span>"
         )
 
-    def _on_start():
-        async def _go():
-            from docgraph.process import get_host
-            await get_host().start()
-        _run(window, _go)
-
-    def _on_stop():
-        async def _go():
-            from docgraph.process import get_host
-            await get_host().stop()
-        _run(window, _go)
-
     def _on_restart():
         async def _go():
             from docgraph.process import get_host
@@ -387,8 +367,6 @@ def _build_host_card(window) -> tuple[QFrame, Callable[[], None]]:
             await sup.start()
         _run(window, _go)
 
-    start_btn.clicked.connect(_on_start)
-    stop_btn.clicked.connect(_on_stop)
     restart_btn.clicked.connect(_on_restart)
 
     refresh_status()

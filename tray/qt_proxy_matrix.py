@@ -117,7 +117,7 @@ _COPY: dict[str, tuple[str, str, str]] = {
         "Which proxy-handled tools (web_search, code_execution, DocGraph, …) "
         "to advertise to the client. Global 'All' leaves the key unset so newly "
         "registered tools are picked up automatically; 'None' is an explicit "
-        "empty list. Tools switched off on the Managed Tools page are never "
+        "empty list. Tools switched off under Tool servers → Managed Tools are never "
         "injected, whatever is selected here."),
     "system_instruction": (
         "Instruction File",
@@ -594,7 +594,7 @@ class _ManagedDialog(QDialog):
             if n not in reg:
                 suffix = "   · not registered (kept)"
             elif not _managed_enabled(n):
-                suffix = "   · off on Managed Tools page"
+                suffix = "   · off under Tool servers → Managed Tools"
             it = QListWidgetItem(n + suffix)
             it.setData(Qt.ItemDataRole.UserRole, n)
             it.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
