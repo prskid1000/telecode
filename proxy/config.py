@@ -291,6 +291,14 @@ def inject_date_location() -> bool:
     return bool(app_config.get_nested("proxy.inject_date_location", True))
 
 
+def strip_tool_names() -> list[str]:
+    """Client tool names dropped from every request ("prefix*" = every name starting with prefix). Empty = none.
+
+    Per-profile `strip_tool_names` replaces this list (a profile that sets [] strips nothing)."""
+    v = app_config.get_nested("proxy.strip_tool_names", []) or []
+    return [str(x) for x in v if str(x).strip()] if isinstance(v, list) else []
+
+
 def system_instruction() -> str:
     """Markdown file prepended to the system block. Empty = none.
 

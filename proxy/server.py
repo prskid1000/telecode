@@ -535,6 +535,17 @@ def _apply_tool_transforms(
 
     tools = [t for t in tools if _fn_name(t) not in managed_strip]
 
+    # strip_tool_names: client tools the model should never see (profile list replaces the global one; "prefix*" matches by prefix)
+    strip_names = (profile.get("strip_tool_names") if profile and "strip_tool_names" in profile
+                   else proxy_config.strip_tool_names()) or []
+    if strip_names:
+        exact = {s for s in strip_names if not s.endswith("*")}
+        prefixes = tuple(s[:-1] for s in strip_names if s.endswith("*") and len(s) > 1)
+        dropped = {n for n in (_fn_name(t) for t in tools) if n in exact or (prefixes and n.startswith(prefixes))}
+        if dropped:
+            tools = [t for t in tools if _fn_name(t) not in dropped]
+            log.debug("strip_tool_names: dropped %s", ", ".join(sorted(dropped)))
+
     # Convert Anthropic-shape managed schemas to OpenAI-shape tools for injection
     def _anth_to_openai_tool(s: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -930,7 +941,8 @@ async def _prepare_internal_body(
     #     system message.
     _drop_client_sys = bool(_pget("strip_client_system_prompt",
                                   proxy_config.strip_client_system_prompt()))
-    if _drop_client_sys and not (profile or {}).get("system_instruction"):
+    # the instruction file that applies: the profile's own, else the global one (as _inject_system_prompt resolves it)
+    if _drop_client_sys and not _pget("system_instruction", proxy_config.system_instruction()):
         log.warning(
             "strip_client_system_prompt is on for profile %r but it has no "
             "system_instruction — this request goes upstream with no system "
