@@ -52,7 +52,7 @@ Approvals: data/telecode.db approvals (gate | tool | memory) → web inbox badge
 - `voice/*` — STT transcribe + lazy health.
 - `process.py` — subprocess lifecycle: Win Job (`KILL_ON_JOB_CLOSE`) binds every spawn to this Python; `kill_process_tree`, `sweep_port` (cmdline-aware orphan killer); `LlamaSupervisor`.
 - `llamacpp/{argv,config,state}.py` — build llama-server argv / settings / persist last-active model. `llamacpp/updater.py` — pull llama.cpp release zips, overlay onto the install dir (per-file `.bak-<ts>/` backups), and list/restore/delete those version backups. `llamacpp/flag_audit.py` — probe any binary's `--help` into a flag spec, cross-check telecode's emitted argv against it, and diff two builds' flag surfaces (tray "Version Manager" card).
-- `tray/{app,qt_window,qt_sections,qt_docgraph}.py` — Qt tray on daemon thread; frameless window with sidebar + `QStackedWidget`; section builders; DocGraph panel.
+- `tray/{app,qt_window,qt_sections,qt_proxy_matrix,qt_docgraph}.py` — Qt tray on daemon thread; frameless window with sidebar + `QStackedWidget`; section builders; Proxy → Behavior matrix; DocGraph panel.
 - `docgraph/{config,process,bridge}.py` — settings / one `HostSupervisor` / MCP-client → managed_tools registration. `docgraph/{stats,index,wiki,progress}_state.py` — TTL'd tray caches.
 - `proxy/server.py` — multi-protocol aiohttp proxy (Anthropic / OpenAI / Gemini adapters) + intercept loop + `/v1/responses` passthrough. `proxy/translate.py` — Anthropic↔OpenAI and Gemini↔OpenAI shape, `ReasoningState` `<think>` machine, `AnthropicStreamState` / `GeminiStreamState` rebuild events from OpenAI SSE, `normalize_responses_request` for the Responses passthrough.
 - `proxy/{tokenizer,tool_search,tool_registry,managed_tools,runtime_state}.py` — tokenize wrapper / BM25 / `ToolSearch` meta-tool / proxy-handled tools (WebSearch/speak/transcribe + auto-bridged MCP) / overrides JSON.
@@ -133,7 +133,7 @@ Qt tray + settings window in a daemon thread inside the bot process. No separate
 - Quit → `app.bot_data["_request_stop"]()` → `_STOP_EVENT` → clean shutdown.
 - Submenus refresh every 2s; toggles persist via `patch_settings` (atomic write + `config.reload()`). Managed/MCP toggles → `data/runtime-overrides.json`; last-active llama model → `data/llama-state.json`.
 - Telegram section: Bot Control card (Start/Stop/Restart, auto_start/auto_restart) + Paths/Streaming/Capture/Triggers.
-- Proxy → Client Profiles: `inject_managed` is a checkbox grid from live `managed_tools._REGISTRY`.
+- Proxy → Behavior (`qt_proxy_matrix.py`) is ONE matrix: rows = request-transform settings, columns = Global (`proxy.<key>`) + one per client profile in match order, key column + header frozen. A profile cell inherits while its key is absent (faded, "inherited"; `core_tools`: also while empty, as `server.py` reads it) and overrides once set (accent bar, ↺ removes the key). Profiles are added / edited / reordered / removed from the column headers; there is no separate Client Profiles card. `inject_managed` / `core_tools` cells open a dialog (managed list from live `managed_tools._REGISTRY`).
 - **One editable control per setting.** Other places show at most a read-only mirror (`_readonly_row(path, label, where)`: value + "Change it under …"). STT / TTS endpoints are ONE key each, `voice.{stt,tts}.base_url` on the Audio page, used by Telegram voice AND the transcribe / speak tools (`config.audio_endpoint` / `audio_enabled`; MCP and Managed Tools mirror them; there is no `mcp_server.{stt,tts}_url` any more); `tools.computer.*` on the Computer page (Tools mirrors it); `mcp_server.enabled` on MCP (TeleDesign shows status). The tray menu has no setting toggles — it shows status only (e.g. MCP header, Proxy "Debug logging: on/off").
 - Tool exposure layers (help text on MCP / Managed Tools): `mcp_tools.<module>` (MCP page, read at import → restart; removes the module from MCP **and** the proxy) → registry extras (DocGraph host, `design.local_tools`) → `inject_managed` (profile > global > whole registry) → `managed_tools.<name>` (Managed Tools page, live, proxy only). All must allow a tool.
 
@@ -317,7 +317,17 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
   trusting a flag. Deliberately shaped as *verify a patch before proposing it upstream*, not *maintain a
   fork* — the last attempt at a permanent fork was abandoned, and the cost was never the patch, it was
   keeping it alive across upstream churn.
-   **Base: upstream b12767** (`llamacpp.custom_build.tag`; rebased 2026-11-26 from b12723, which was rebased 2026-11-25 from b11923; every patch regenerated from per-patch commits
+   **Base: upstream b12891** (`llamacpp.custom_build.tag`; rebased 2026-12-01 from b12767). The series is now five area patches (`patches/llama.cpp/series.json`):
+   `0001` MoE hybrid + head subset (+ `--moe-hybrid-fill-spec`), `0002` CUDA graph per batch size + MMVQ sm_120 rows + vec-FA GQA head packing +
+   `GGML_CUDA_DISABLE_VMM` + opt-in async decode, `0003` LMCache + tool checkpoints + defer_loading, `0004` fast load + AVX2 Q4_K/Q5_K, `0005`
+   speculative decoding: `--spec-adaptive none|accept|cost` (accept = MTP length +1/-1 by acceptance; cost = length with the most expected
+   tokens per second from per-position acceptance and measured verify-batch times, which makes it expert-aware on a CPU-offloaded MoE) and the
+   `ngram-suffix` drafter (SuffixDecoding: request + history of earlier outputs, `--spec-suffix-*`), unit test `tests/test-spec-adaptive.cpp`.
+   At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
+   SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
+   live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree
+   objects with `--full-index` (rebase in a scratch worktree, `git apply --3way`, `--reject` where the preimage blobs are missing).
+   History before b12891 (rebased 2026-11-26 from b12723, which was rebased 2026-11-25 from b11923; every patch regenerated from per-patch commits
    with `--full-index`, so the next rebase can 3-way merge). What landed upstream in between and left our patches: deferred tools +
    `tool_reference` (#31256, most of 0001), the MoE MMQ tile list sized rows/J + n_expert (`mmq.cu`, our former `GGML_CUDA_MMQ_TILE_MAP`),
    batched async reads for state saves (`ggml_backend_tensor_get_n`, our former save coalescing). Upstream's scheduler input prefetch
