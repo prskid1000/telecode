@@ -5,12 +5,15 @@
     "src/llama-moe-hybrid.h",
     "src/llama-moe-hybrid-cpu.h",
     "tests/test-moe-hybrid-fused.cpp",
-    "ggml/src/ggml-cuda/fused-elementwise.cu",
-    "ggml/src/ggml-cuda/fused-elementwise.cuh",
     "tools/server/server-lmcache.cpp",
     "tools/server/server-lmcache.h",
     "include/llama-fast-read.h",
-    "src/llama-fast-read.cpp"
+    "src/llama-fast-read.cpp",
+    "common/spec-adaptive.cpp",
+    "common/spec-adaptive.h",
+    "common/spec-suffix.cpp",
+    "common/spec-suffix.h",
+    "tests/test-spec-adaptive.cpp"
   ],
   "patches": [
     {
@@ -19,9 +22,9 @@
       "description": "MoE Hybrid strata, routing thresholds, layer prune, cache bias, and dense head subset"
     },
     {
-      "file": "0002-cuda-fusions-and-blackwell-kernels.patch",
+      "file": "0002-cuda-graph-keys-blackwell-mmvq-and-gqa-packing.patch",
       "exact": true,
-      "description": "CUDA SITU fusions, elementwise ops, MMVQ Blackwell rows, and GQA vector packing"
+      "description": "CUDA graph per batch size, MMVQ Blackwell rows, GQA head packing in the vec flash attention, opt-in async decode"
     },
     {
       "file": "0003-lmcache-and-server-tool-checkpoints.patch",
@@ -32,7 +35,12 @@
       "file": "0004-fast-load-and-cpu-kernels.patch",
       "exact": true,
       "description": "Fast parallel model loader and CPU AVX2 Q4_K/Q5_K dot product acceleration"
+    },
+    {
+      "file": "0005-speculative-adaptive-length-and-suffix-drafter.patch",
+      "exact": true,
+      "description": "Speculative decoding: --spec-adaptive accept|cost (expert-aware draft length) and the ngram-suffix drafter"
     }
   ],
-  "tag": "b12767"
+  "tag": "b12891"
 }

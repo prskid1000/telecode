@@ -1,29 +1,9 @@
 Title: Fast parallel model loader and CPU AVX2 Q4_K/Q5_K dot product acceleration
 Add-on: Parallel multi-threaded GGUF chunk loading directly from disk and 4-row vectorized dot product kernels on x86-64 AVX2.
-
-From f932aa20bc1fac602b9ac763b3399dac5dc51b8c Mon Sep 17 00:00:00 2001
-From: Prithwiraj Samanta <prskid1000@gmail.com>
-Date: Sun, 29 Nov 2026 15:13:59 +0530
-Subject: [PATCH 4/4] 0004-fast-load-and-cpu-kernels.patch
-
----
- ggml/src/ggml-cpu/arch/x86/quants.c | 191 ++++++++++++++
- ggml/src/ggml-cpu/ggml-cpu.c        |  15 +-
- ggml/src/ggml-cpu/quants.h          |   6 +
- ggml/src/ggml-cuda/ggml-cuda.cu     |  82 +++++-
- include/llama-fast-read.h           |  70 +++++
- src/CMakeLists.txt                  |   1 +
- src/llama-fast-read.cpp             | 385 ++++++++++++++++++++++++++++
- src/llama-model-loader.cpp          |  84 ++++++
- src/llama-model-loader.h            |   1 +
- src/llama-model.cpp                 |   9 +
- tools/mtmd/mtmd-model.cpp           |  55 +++-
- 11 files changed, 894 insertions(+), 5 deletions(-)
- create mode 100644 include/llama-fast-read.h
- create mode 100644 src/llama-fast-read.cpp
+Base: upstream b12891
 
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
-index 594da2683..2c44e13fc 100644
+index 594da268380b25c5cbca5336c629f5c37624dcfb..2c44e13fcf14fc320b84be7c6a0b42f1d6e8c4a5 100644
 --- a/ggml/src/ggml-cpu/arch/x86/quants.c
 +++ b/ggml/src/ggml-cpu/arch/x86/quants.c
 @@ -2117,6 +2117,95 @@ void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
@@ -232,10 +212,10 @@ index 594da2683..2c44e13fc 100644
      assert(n % QK_K == 0);
      assert(nrc == 1);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index dc0c95bf4..4158efdcb 100644
+index 39920c77bb8d70ae673fc758ee8731a4650a617b..87259e82891b5740befe6e4a9e0a8ad4a915a5af 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -1571,7 +1571,20 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+@@ -1625,7 +1625,20 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
  
                  float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
  
@@ -258,7 +238,7 @@ index dc0c95bf4..4158efdcb 100644
                  }
  
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
-index f04be52f5..0b6317618 100644
+index f04be52f54af928b9f71eb8c8566b9e948d2dd79..0b63176185743265782cc3ce889a6bc60bbcc367 100644
 --- a/ggml/src/ggml-cpu/quants.h
 +++ b/ggml/src/ggml-cpu/quants.h
 @@ -53,6 +53,12 @@ void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
@@ -275,10 +255,10 @@ index f04be52f5..0b6317618 100644
  void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 7806c23a7..93c9e4c16 100644
+index 2fe0a25edc2a9bf105e5d566a6259a33185918c1..cf94a470fdd37ad412e3ace0b92531c96f64cbe3 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -97,7 +97,12 @@
+@@ -93,7 +93,12 @@
  #include <cstdio>
  #include <cstdlib>
  #include <string>
@@ -291,7 +271,7 @@ index 7806c23a7..93c9e4c16 100644
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  #include "ggml-backend-dl.h"
-@@ -1775,8 +1780,77 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+@@ -1778,8 +1783,77 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
      return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  }
  
@@ -370,7 +350,7 @@ index 7806c23a7..93c9e4c16 100644
  }
  
  static void * ggml_cuda_host_malloc(size_t size) {
-@@ -1784,7 +1858,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
+@@ -1787,7 +1861,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
          return nullptr;
      }
  
@@ -385,7 +365,7 @@ index 7806c23a7..93c9e4c16 100644
          // clear the error
 diff --git a/include/llama-fast-read.h b/include/llama-fast-read.h
 new file mode 100644
-index 000000000..331228b6b
+index 0000000000000000000000000000000000000000..331228b6bb827348a5b5e8bd7d61ee3d9db896d7
 --- /dev/null
 +++ b/include/llama-fast-read.h
 @@ -0,0 +1,70 @@
@@ -460,7 +440,7 @@ index 000000000..331228b6b
 +}
 +#endif
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 956aef053..46bd42026 100644
+index 956aef053affa1e8c5d5fba54d7f72056d18ebfe..46bd42026ae8f9af2a8880aecd3057ce0dd84eff 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -35,6 +35,7 @@ set(LLAMA_CORE_SOURCES
@@ -473,7 +453,7 @@ index 956aef053..46bd42026 100644
      llama-model.cpp
 diff --git a/src/llama-fast-read.cpp b/src/llama-fast-read.cpp
 new file mode 100644
-index 000000000..84b6249a8
+index 0000000000000000000000000000000000000000..84b6249a8d5108115a0ef328cfcd8180a1d1ec31
 --- /dev/null
 +++ b/src/llama-fast-read.cpp
 @@ -0,0 +1,385 @@
@@ -863,7 +843,7 @@ index 000000000..84b6249a8
 +
 +#endif
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 808fb44d8..478083e13 100644
+index 83c8c042ba484b26f8295f1c19457ab210e896b3..890f39312869109c5d2dc0aa07f8e05e41cfbea9 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -5,6 +5,7 @@
@@ -898,7 +878,7 @@ index 808fb44d8..478083e13 100644
          contexts.emplace_back(ctx);
  
          // Save tensors data offset info of the main file.
-@@ -1775,10 +1779,90 @@ bool llama_model_loader::load_all_data(
+@@ -1861,10 +1865,90 @@ bool llama_model_loader::load_all_data(
          });
      }
  
@@ -990,10 +970,10 @@ index 808fb44d8..478083e13 100644
          if (weight == nullptr) {
              // this can happen with split experts models
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index ed59079a4..7b26a457c 100644
+index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..9b3e8d09df475cf4f67ed46ee4f2245add0c81d2 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
-@@ -116,6 +116,7 @@ struct llama_model_loader {
+@@ -117,6 +117,7 @@ struct llama_model_loader {
      } lazy;
  
      llama_files files;
@@ -1002,10 +982,10 @@ index ed59079a4..7b26a457c 100644
      llama_fver  fver;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 393824e11..e3307f468 100644
+index b72a77f5afd08184c59f8c185a8b08ec74f40fb2..184b29faab8fcc409a9ebe3527ef9addaa72affc 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2256,6 +2256,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2081,6 +2081,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      }
                  }
                  for (ggml_backend_buffer_t lock_buf : lock_bufs) {
@@ -1022,7 +1002,7 @@ index 393824e11..e3307f468 100644
                      auto & mlock_buf = pimpl->mlock_bufs.back();
                      mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
-index 508dfbe94..5353e9289 100644
+index 508dfbe94d81289b14925de592d1b5519e8e5c65..5353e92898b5d981d1077ec4de9836f2e50e9a0a 100644
 --- a/tools/mtmd/mtmd-model.cpp
 +++ b/tools/mtmd/mtmd-model.cpp
 @@ -7,6 +7,7 @@
@@ -1101,6 +1081,3 @@ index 508dfbe94..5353e9289 100644
                  LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
              }
              fin.close();
--- 
-2.55.0.windows.2
-

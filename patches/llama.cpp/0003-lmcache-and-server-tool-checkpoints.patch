@@ -1,34 +1,12 @@
 Title: LMCache tiered prefix restore, server tool checkpoints, and deferred tool loading
 Add-on: Enables instant restoration of conversations from host RAM/disk cache, generation state checkpoints at tool calls, and on-demand deferred loading of server tools.
-
-From 60829bea17a09697f793cef055183a10f7818717 Mon Sep 17 00:00:00 2001
-From: Prithwiraj Samanta <prskid1000@gmail.com>
-Date: Sun, 29 Nov 2026 15:13:47 +0530
-Subject: [PATCH 3/4] 0003-lmcache-and-server-tool-checkpoints.patch
-
----
- common/arg.cpp                  | 109 +++++++
- common/chat-auto-parser.h       |   2 +
- common/chat.cpp                 |  81 ++++-
- common/chat.h                   |   3 +-
- common/common.h                 |  14 +
- common/jinja/caps.cpp           | 104 +++++++
- common/jinja/caps.h             |   6 +
- tests/test-chat.cpp             | 198 ++++++++++++
- tools/server/CMakeLists.txt     |   2 +
- tools/server/README.md          |  18 ++
- tools/server/server-context.cpp | 114 +++++++
- tools/server/server-lmcache.cpp | 521 ++++++++++++++++++++++++++++++++
- tools/server/server-lmcache.h   |  99 ++++++
- 13 files changed, 1262 insertions(+), 9 deletions(-)
- create mode 100644 tools/server/server-lmcache.cpp
- create mode 100644 tools/server/server-lmcache.h
+Base: upstream b12891
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index eb2972d6f..0c54d4497 100644
+index e8fb9860786fba88de463c28f22fc6339fefed14..502eb94d11e8fc7dad0f5060f408d088e80a92af 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1695,6 +1695,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1703,6 +1703,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.checkpoint_min_step = value;
          }
      ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
@@ -44,7 +22,7 @@ index eb2972d6f..0c54d4497 100644
      add_opt(common_arg(
          {"-cram", "--cache-ram"}, "N",
          string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
-@@ -1704,6 +1713,106 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1712,6 +1721,106 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cache_ram_explicit = true;
          }
      ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -152,7 +130,7 @@ index eb2972d6f..0c54d4497 100644
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
 diff --git a/common/chat-auto-parser.h b/common/chat-auto-parser.h
-index 696b9e5e6..efe7d96c6 100644
+index 696b9e5e66b5434ce2b69248b864e23c95b66d08..efe7d96c612f93bf7adec17232b45bc142f020e5 100644
 --- a/common/chat-auto-parser.h
 +++ b/common/chat-auto-parser.h
 @@ -54,6 +54,8 @@ namespace autoparser {
@@ -165,7 +143,7 @@ index 696b9e5e6..efe7d96c6 100644
      json                                  json_schema;
      bool                                  parallel_tool_calls = true;
 diff --git a/common/chat.cpp b/common/chat.cpp
-index 9e810d6d0..3b73ac5ca 100644
+index 7ec670f3097d40f9071f7a223847f72e5e3bde49..e93fe98e42c9738e938407cd92d170d09424ad9c 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -568,7 +568,8 @@ struct messages_inp_normalizer {
@@ -231,7 +209,7 @@ index 9e810d6d0..3b73ac5ca 100644
      }
      return result;
  }
-@@ -1173,8 +1189,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
+@@ -1185,8 +1201,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
          {"eos_token", tmpl.eos_token()},
          {"enable_thinking", inputs.enable_thinking},
      };
@@ -244,7 +222,7 @@ index 9e810d6d0..3b73ac5ca 100644
      }
      if (inputs.extra_context.is_object()) {
          // TODO: do we need to merge, or replacing is fine?
-@@ -1574,6 +1592,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
+@@ -1586,6 +1604,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
      return tmpl.params_init(tmpl, params);
  }
  
@@ -284,7 +262,7 @@ index 9e810d6d0..3b73ac5ca 100644
  static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                              const struct common_chat_templates_inputs & inputs) {
      autoparser::generation_params params;
-@@ -1582,6 +1633,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1594,6 +1645,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
      const auto & src             = tmpl.source();
      const auto & caps            = tmpl.original_caps();
@@ -299,7 +277,7 @@ index 9e810d6d0..3b73ac5ca 100644
      std::vector<common_chat_msg>        trimmed_messages;
      const std::vector<common_chat_msg> * messages_to_render = &inputs.messages;
      if (src.find("You have access to the following functions in JSONSchema format") != std::string::npos) {
-@@ -1591,6 +1650,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1603,6 +1662,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          workaround::trim_all_content(trimmed_messages);
          messages_to_render = &trimmed_messages;
      }
@@ -313,7 +291,7 @@ index 9e810d6d0..3b73ac5ca 100644
                                         render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
                                         render_message_to_json(*messages_to_render, tmpl.original_caps());
 diff --git a/common/chat.h b/common/chat.h
-index f80ef4ed2..cb753a8f5 100644
+index fae6b62ef41856563b62cc6fa378ae76c39df967..b4460170d986a6978e74b57190f98675fe07eb8c 100644
 --- a/common/chat.h
 +++ b/common/chat.h
 @@ -495,7 +495,8 @@ common_chat_continuation common_chat_continuation_parse(const common_json & valu
@@ -327,10 +305,10 @@ index f80ef4ed2..cb753a8f5 100644
  // The parameters schema of a function tool. A tool without parameters, or with an empty {}, takes zero arguments.
  common_json common_chat_tool_parameters(const common_json & function);
 diff --git a/common/common.h b/common/common.h
-index c8d261f8b..b63dc355a 100644
+index 80a0679590db49d6230f8b69b0b517cd568c3872..e33046a5cc54f53ffa98ea6f732e7e5453b4dedc 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -393,6 +393,18 @@ struct common_params_speculative_ngram_cache {
+@@ -394,6 +394,18 @@ struct common_params_speculative_ngram_cache {
      std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
  };
  
@@ -349,7 +327,7 @@ index c8d261f8b..b63dc355a 100644
  struct common_params_speculative {
      std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
  
-@@ -681,7 +693,9 @@ struct common_params {
+@@ -683,7 +695,9 @@ struct common_params {
      int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
      int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
      int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
@@ -360,7 +338,7 @@ index c8d261f8b..b63dc355a 100644
  
      // llama-connect params
 diff --git a/common/jinja/caps.cpp b/common/jinja/caps.cpp
-index 1f967daf6..3f7df9e8f 100644
+index 1f967daf6214fd80d88e3d9884ffdaea950ae835..3f7df9e8ffa77b1a292877e3b5c74492f89ce8e6 100644
 --- a/common/jinja/caps.cpp
 +++ b/common/jinja/caps.cpp
 @@ -116,6 +116,8 @@ std::map<std::string, bool> caps::to_map() const {
@@ -482,7 +460,7 @@ index 1f967daf6..3f7df9e8f 100644
  
      return result;
 diff --git a/common/jinja/caps.h b/common/jinja/caps.h
-index f231309e6..9438aa1d6 100644
+index f231309e6d1b1572d03040e4e8cc6c42bd6e20a6..9438aa1d62a0f0be5ebde97a03dabd1abe41d29a 100644
 --- a/common/jinja/caps.h
 +++ b/common/jinja/caps.h
 @@ -32,6 +32,12 @@ struct caps {
@@ -499,7 +477,7 @@ index f231309e6..9438aa1d6 100644
      std::map<std::string, bool> to_map() const;
  
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index 83c11cc2d..935b2eff1 100644
+index 7726473d02b02d8b985e4870969469f80bf88324..1990e774c743583d2ce00700be2ec640d809fd32 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
 @@ -1976,6 +1976,203 @@ static void test_tools_oaicompat_json_conversion() {
@@ -706,16 +684,16 @@ index 83c11cc2d..935b2eff1 100644
  static void test_convert_responses_to_chatcmpl() {
      LOG_DBG("%s\n", __func__);
  
-@@ -9514,6 +9711,7 @@ int main(int argc, char ** argv) {
+@@ -9592,6 +9789,7 @@ int main(int argc, char ** argv) {
          test_msgs_oaicompat_json_conversion();
          test_msg_token_delimiters_split();
          test_tools_oaicompat_json_conversion();
 +        test_tool_defer_loading();
          test_convert_responses_to_chatcmpl();
+         test_convert_transcriptions_to_chatcmpl();
          test_developer_role_to_system_workaround();
-         test_translate_gemma();
 diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
-index 9f9393f98..224a2d1e8 100644
+index 9f9393f983846cc02d5c59fcf14f8de6358efb5c..224a2d1e8f7f79371a497b2cff73b81efc53983f 100644
 --- a/tools/server/CMakeLists.txt
 +++ b/tools/server/CMakeLists.txt
 @@ -19,6 +19,8 @@ add_library(${TARGET} STATIC
@@ -728,7 +706,7 @@ index 9f9393f98..224a2d1e8 100644
      server-stream.h
      server-tools.cpp
 diff --git a/tools/server/README.md b/tools/server/README.md
-index e854ea2ea..901396e04 100644
+index 62cc57551d768e6978cdb46672290fb25c7a64ec..522733754e2de1ded4f069bf31d1b57c2ddd863a 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -1476,6 +1476,24 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
@@ -757,7 +735,7 @@ index e854ea2ea..901396e04 100644
  
  For multimodal input (typed content, `messages[i].content[j]`):
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 67d132363..f2482e5a0 100644
+index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e2c1b39fc 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,7 @@
@@ -834,7 +812,7 @@ index 67d132363..f2482e5a0 100644
          if (params_base.n_ctx_checkpoints > 0) {
              SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                      params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
-@@ -2692,6 +2717,30 @@ private:
+@@ -2693,6 +2718,30 @@ private:
          return true;
      }
  
@@ -865,7 +843,7 @@ index 67d132363..f2482e5a0 100644
      // n_tokens_cur: the number of tokens added to the batch for the current slot
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
-@@ -3944,6 +3993,38 @@ private:
+@@ -3945,6 +3994,38 @@ private:
              }
          });
  
@@ -904,7 +882,7 @@ index 67d132363..f2482e5a0 100644
          // update the batch with the sampled/drafted tokens
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
-@@ -4086,6 +4167,39 @@ private:
+@@ -4087,6 +4168,39 @@ private:
                                  // reuse any previously computed tokens that are common with the new prompt
                                  n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
  
@@ -946,7 +924,7 @@ index 67d132363..f2482e5a0 100644
                                      n_past = std::min(n_past, slot.task->n_tokens_shared);
 diff --git a/tools/server/server-lmcache.cpp b/tools/server/server-lmcache.cpp
 new file mode 100644
-index 000000000..0a82aa362
+index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b2d8aede5
 --- /dev/null
 +++ b/tools/server/server-lmcache.cpp
 @@ -0,0 +1,521 @@
@@ -1473,7 +1451,7 @@ index 000000000..0a82aa362
 +}
 diff --git a/tools/server/server-lmcache.h b/tools/server/server-lmcache.h
 new file mode 100644
-index 000000000..37129fd55
+index 0000000000000000000000000000000000000000..37129fd5553ccd9bbbb3f6f7b9f8db4b5e12ced0
 --- /dev/null
 +++ b/tools/server/server-lmcache.h
 @@ -0,0 +1,99 @@
@@ -1576,6 +1554,3 @@ index 000000000..37129fd55
 +    bool read_file(const entry & e, payload & out) const;
 +    void writer_loop();
 +};
--- 
-2.55.0.windows.2
-
