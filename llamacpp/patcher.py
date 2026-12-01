@@ -656,6 +656,11 @@ def build(progress: Progress = _noop, *, cuda: Optional[bool] = None,
         "-DLLAMA_BUILD_TESTS=OFF",
         "-DLLAMA_BUILD_EXAMPLES=OFF",
     ]
+    # the checkout is shallow, so llama.cpp's own build number (git rev-list --count) would be the
+    # few commits fetched ("b68"); take it from the release tag the checkout sits on instead
+    tag = _git_out(["describe", "--tags", "--exact-match", "HEAD"]).strip()
+    if tag[:1] == "b" and tag[1:].isdigit():
+        cfg_args.append(f"-DLLAMA_BUILD_NUMBER={tag[1:]}")
     if cuda:
         cu = tc["cuda"]
         if not cu["nvcc"]:
@@ -994,5 +999,15 @@ def install(progress: Progress = _noop) -> dict[str, Any]:
     log.info("patched install complete: b%s (%s), backup kept at %s — "
              "Version Manager -> Restore reverses this",
              _git_out(["describe", "--tags", "--always"]), got, backup)
+    # Validate the new build against telecode's emitted flags (logged to
+    # cli_audit.log). Reported, never acted on: Version Manager -> Restore is
+    # the undo if it found problems.
+    audit: dict[str, Any] = {}
+    try:
+        from llamacpp import flag_audit
+        audit = flag_audit.audit_after_install(str(target / _exe("llama-server")))
+        progress(f"{'' if audit.get('ok') else '!! '}{audit.get('summary', '')}")
+    except Exception as exc:
+        progress(f"!! post-install flag audit skipped: {exc}")
     return {"ok": True, "installed": copied, "quarantined": quarantined,
-            "backup": str(backup)}
+            "backup": str(backup), "audit": audit}

@@ -406,9 +406,15 @@ def diff_specs(old: dict[str, dict[str, Any]],
 
 # ── Public operations (used by the tray) ──────────────────────────────────────
 
-def audit_config(binary: Optional[str] = None, version_hint: str = "") -> dict[str, Any]:
-    """Probe `binary` and cross-check telecode's emitted flags against it."""
-    snap = _spec_for(binary, version_hint)
+def audit_config(binary: Optional[str] = None, version_hint: str = "", *,
+                 spec: Optional[dict[str, Any]] = None, log: bool = True) -> dict[str, Any]:
+    """Probe `binary` and cross-check telecode's emitted flags against it.
+
+    `spec`: an already-probed snapshot (the tray caches them per binary, so an
+    automatic re-check after a settings edit only re-runs the cheap cross-check).
+    `log=False` skips the cli_audit.log entry (the tray's automatic checks would
+    otherwise append one per dropdown change / settings edit)."""
+    snap = spec if spec is not None else _spec_for(binary, version_hint)
     cc = cross_check(snap["flags"])
     report = {
         "kind": "audit",
@@ -422,15 +428,19 @@ def audit_config(binary: Optional[str] = None, version_hint: str = "") -> dict[s
         "cross_check": cc,
         "ok": not (cc["unknown"] or cc["removed_used"] or cc["bad_values"]),
     }
-    write_log(format_audit(report))
+    if log:
+        write_log(format_audit(report))
     return report
 
 
 def compare(binary_a: Optional[str] = None, binary_b: Optional[str] = None,
-            *, version_a: str = "", version_b: str = "") -> dict[str, Any]:
-    """Diff the flag surfaces of two binaries (A = current, B = selected)."""
-    spec_a = _spec_for(binary_a, version_a)
-    spec_b = _spec_for(binary_b, version_b)
+            *, version_a: str = "", version_b: str = "",
+            spec_a: Optional[dict[str, Any]] = None, spec_b: Optional[dict[str, Any]] = None,
+            log: bool = True) -> dict[str, Any]:
+    """Diff the flag surfaces of two binaries (A = current, B = selected).
+    `spec_a` / `spec_b` / `log` as in audit_config."""
+    spec_a = spec_a if spec_a is not None else _spec_for(binary_a, version_a)
+    spec_b = spec_b if spec_b is not None else _spec_for(binary_b, version_b)
     d = diff_specs(spec_b["flags"], spec_a["flags"])  # old=B, new=A
     report = {
         "kind": "compare",
@@ -445,8 +455,44 @@ def compare(binary_a: Optional[str] = None, binary_b: Optional[str] = None,
         "removed": d["removed"],   # present in B, gone in A
         "changed": d["changed"],
     }
-    write_log(format_compare(report))
+    if log:
+        write_log(format_compare(report))
     return report
+
+
+def problem_lines(rep: dict[str, Any]) -> list[str]:
+    """One line per hard problem in an audit report (unknown / removed flags,
+    values outside the allowed set). Deprecated flags are not problems."""
+    cc = rep.get("cross_check") or {}
+    out = [f"unknown flag {u['flag']}" for u in cc.get("unknown", [])]
+    out += [f"removed flag {r['flag']}" for r in cc.get("removed_used", [])]
+    out += [f"{bv['flag']} = {bv['value']} not allowed (allowed: {', '.join(bv['allowed'])})"
+            for bv in cc.get("bad_values", [])]
+    return out
+
+
+def audit_after_install(binary: Optional[str] = None) -> dict[str, Any]:
+    """Validate the newly active build right after an install (release update or
+    patched build): the same audit as the tray's, appended to cli_audit.log,
+    reduced to what an install result needs. Never raises — a failed probe is
+    reported as `ok: False` with the reason, since a binary that will not answer
+    `--help` will not start either. Nothing is rolled back here; the caller
+    points the user at Version Manager -> Restore."""
+    try:
+        rep = audit_config(binary)
+    except Exception as exc:
+        msg = f"post-install audit could not run: {exc}"
+        write_log(f"POST-INSTALL AUDIT FAILED — {_dt.datetime.now().isoformat(timespec='seconds')}\n  {exc}")
+        return {"ok": False, "problems": [msg], "version": "", "error": str(exc),
+                "summary": msg}
+    problems = problem_lines(rep)
+    ver = rep.get("version") or "?"
+    summary = (f"flag audit b{ver}: all emitted flags valid" if rep["ok"]
+               else f"flag audit b{ver}: {len(problems)} problem(s) — "
+                    + "; ".join(problems[:3]) + (" …" if len(problems) > 3 else ""))
+    return {"ok": bool(rep["ok"]), "problems": problems, "version": rep.get("version", ""),
+            "deprecated": [d["flag"] for d in rep["cross_check"].get("deprecated_used", [])],
+            "summary": summary}
 
 
 # ── Report formatting / logging ───────────────────────────────────────────────
@@ -498,6 +544,7 @@ def format_compare(rep: dict[str, Any]) -> str:
 
 def write_log(text: str) -> None:
     try:
+        os.makedirs(os.path.dirname(log_path()), exist_ok=True)
         with open(log_path(), "a", encoding="utf-8") as fp:
             fp.write(text)
             fp.write("\n" + ("─" * 70) + "\n")

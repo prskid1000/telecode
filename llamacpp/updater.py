@@ -604,10 +604,23 @@ async def download_and_install(
         except Exception as exc:
             log.debug("post-update flag spec capture skipped: %s", exc)
 
+        # Validate the new build against telecode's emitted flags (logged to
+        # cli_audit.log). Reported, never acted on: Version Manager -> Restore
+        # is the undo if it found problems.
+        audit: dict[str, Any] = {}
+        try:
+            from llamacpp import flag_audit as _fa
+            if progress:
+                progress("Checking telecode's flags against the new build…", 0.99)
+            audit = _fa.audit_after_install()
+        except Exception as exc:
+            log.debug("post-update flag audit skipped: %s", exc)
+
         if progress:
             progress("Done.", 1.0)
         return {
             "ok": True,
+            "audit": audit,
             "installed_into": str(target_dir),
             "backup": str(bak_dir) if files_moved else None,
             "files_installed": files_installed,

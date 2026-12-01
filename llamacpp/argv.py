@@ -137,7 +137,6 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("checkpoint_min_step",        "--checkpoint-min-step",       "value"),
     # patch 0009: also checkpoint while generating, before the reasoning end and the first tool call (agent turns on Qwen3.x)
     ("ctx_checkpoint_tool_call",   "--ctx-checkpoint-tool-call",  "flag"),
-    ("swa_full",                   "--swa-full",                  "flag"),
     ("slot_save_path",             "--slot-save-path",            "path"),
     ("sleep_idle_seconds",         "--sleep-idle-seconds",        "value_nz"),
 
@@ -181,6 +180,9 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
 
     # HTTP / endpoints
     ("timeout",                  "--timeout",              "value_nz"),
+    # No tray control on purpose: telecode's own callers (proxy upstream, /health
+    # probes, the tray) build URLs without a prefix, so setting one breaks them.
+    # Kept for hand-edited setups that put a reverse proxy in front.
     ("api_prefix",               "--api-prefix",           "value"),
     ("media_path",               "--media-path",           "path"),
     ("metrics",                  "--metrics",              "flag"),
