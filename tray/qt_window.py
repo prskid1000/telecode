@@ -158,7 +158,8 @@ class SettingsWindow(QMainWindow):
         from tray.qt_bg import start_pool
         from tray import qt_stall
         start_pool()
-        qt_stall.install()
+        # from the event loop, once this one-time build (first font load) is done
+        QTimer.singleShot(0, qt_stall.install)
         # after the window has settled: imports hold the GIL while they compile
         QTimer.singleShot(8000, submit_warmup)
         # Live status pills (llama / proxy / MCP / sessions / DocGraph / Telegram).

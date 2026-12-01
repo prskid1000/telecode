@@ -348,12 +348,20 @@ def format_protocol(p: str) -> str:
 
 def build_status() -> dict[str, Any]:
     """Assemble the live state dict for Status/Sessions/etc. Reads from
-    the running supervisor / session manager directly — no HTTP."""
+    the running supervisor / session manager directly — no HTTP.
+
+    Runs on the Qt thread every second, so it never imports anything heavy:
+    modules other than the small config ones are read from sys.modules only
+    (not loaded yet = not running). An import here took the import lock
+    while the main thread was importing at startup (seconds), and importing
+    mcp_server pulls in the whole mcp package (~5 s)."""
     import time
+    _loaded = sys.modules.get
 
     try:
         from llamacpp import config as llama_cfg
-        from process import _SUPERVISOR as sup
+        _proc = _loaded("process")
+        sup = getattr(_proc, "_SUPERVISOR", None)
         llama_enabled = llama_cfg.enabled()
         llama = {
             "enabled": llama_enabled,
@@ -389,24 +397,26 @@ def build_status() -> dict[str, Any]:
     try:
         import config as ac
         mcp = {"enabled": ac.mcp_server_enabled(), "port": ac.mcp_server_port()}
-        if mcp["enabled"]:
-            from mcp_server.app import mcp_app
-            mcp["registered_tools"] = [t.name for t in mcp_app._tool_manager.list_tools()]
+        _mcp_mod = _loaded("mcp_server.app")
+        if mcp["enabled"] and _mcp_mod is not None:
+            mcp["registered_tools"] = [t.name for t in _mcp_mod.mcp_app._tool_manager.list_tools()]
         else:
             mcp["registered_tools"] = []
     except Exception:
         mcp = {"enabled": False, "registered_tools": []}
 
     try:
-        from proxy.managed_tools import _REGISTRY
-        from proxy.runtime_state import get_all
-        ovr = get_all().get("managed_tools", {})
-        managed = [{"name": n, "enabled": ovr.get(n, True)} for n in _REGISTRY]
+        _mt, _rs = _loaded("proxy.managed_tools"), _loaded("proxy.runtime_state")
+        if _mt is None or _rs is None:
+            managed = []
+        else:
+            ovr = _rs.get_all().get("managed_tools", {})
+            managed = [{"name": n, "enabled": ovr.get(n, True)} for n in _mt._REGISTRY]
     except Exception:
         managed = []
 
     try:
-        from bot.rate import _session_mgr
+        _session_mgr = getattr(_loaded("bot.rate"), "_session_mgr", None)
         sessions: list[dict] = []
         if _session_mgr is not None:
             now = time.time()
@@ -425,8 +435,8 @@ def build_status() -> dict[str, Any]:
         sessions = []
 
     try:
-        from docgraph.process import status_snapshot as _dg_status
-        docgraph = _dg_status()
+        _dg = _loaded("docgraph.process")
+        docgraph = _dg.status_snapshot() if _dg is not None else {}
     except Exception:
         docgraph = {}
 

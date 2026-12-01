@@ -71,8 +71,16 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(QSS)
 
-    # Main window (hidden at start — shown by tray click)
-    window = SettingsWindow(bot_app, bot_loop)
+    # Main window (hidden at start — shown by tray click). Built right after
+    # the tray icon is shown, from the event loop, so the icon never waits on
+    # it (its first build loads fonts: ~0.5-1 s). A click before then builds
+    # it on the spot.
+    _win: list = []
+
+    def _window() -> SettingsWindow:
+        if not _win:
+            _win.append(SettingsWindow(bot_app, bot_loop))
+        return _win[0]
 
     # Pages are built lazily, so install the MCP live start/stop hook now —
     # otherwise the tray menu's MCP → Enabled would only take effect after a
@@ -225,7 +233,7 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
 
     # Open settings (default left-click action)
     open_settings_action = QAction("Open Settings Window", menu)
-    open_settings_action.triggered.connect(window.toggle_visibility)
+    open_settings_action.triggered.connect(lambda: _window().toggle_visibility())
     menu.addAction(open_settings_action)
     menu.setDefaultAction(open_settings_action)
 
@@ -295,7 +303,7 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
     # Left click → toggle window
     def _on_activated(reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:  # left click
-            window.toggle_visibility()
+            _window().toggle_visibility()
     tray.activated.connect(_on_activated)
 
     # ── Live menu labels ─────────────────────────────────────────────
@@ -410,6 +418,8 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
     tray.show()
     log.info("tray: icon shown (visible=%s, supported=%s)",
              tray.isVisible(), QSystemTrayIcon.isSystemTrayAvailable())
+
+    QTimer.singleShot(0, _window)
 
     # Block this thread on the Qt event loop
     app.exec()

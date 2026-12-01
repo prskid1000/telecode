@@ -55,6 +55,13 @@ def _pool_loop() -> None:
         fn = _POOL_Q.get()
         try:
             fn()
+        except RuntimeError as exc:
+            # a card destroyed while its job ran: the job's late signal emit
+            # has nobody to reach, which is fine
+            if "has been deleted" in str(exc) or "already deleted" in str(exc):
+                log.debug("tray bg worker: result for a destroyed widget dropped")
+            else:
+                log.exception("tray bg worker: job raised")
         except BaseException:          # a job never takes its worker down
             log.exception("tray bg worker: job raised")
 
