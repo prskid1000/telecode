@@ -442,9 +442,12 @@ def _build_roots_card(window) -> tuple[QFrame, Callable[[], None]]:
     run_all_wiki_btn.setProperty("class", "primary")
     run_all_wiki_btn.setStyleSheet("padding: 4px 14px;")
     run_all_wiki_btn.setToolTip("Build the wiki for every configured root.")
-    action_btn_w = max(run_all_btn.sizeHint().width(), run_all_wiki_btn.sizeHint().width())
-    run_all_btn.setFixedWidth(action_btn_w)
-    run_all_wiki_btn.setFixedWidth(action_btn_w)
+    # same width for both, measured after the padding stylesheet applies
+    run_all_btn.ensurePolished()
+    run_all_wiki_btn.ensurePolished()
+    action_btn_w = max(run_all_btn.sizeHint().width(), run_all_wiki_btn.sizeHint().width()) + 8
+    run_all_btn.setMinimumWidth(action_btn_w)
+    run_all_wiki_btn.setMinimumWidth(action_btn_w)
     cancel_wiki_btn = QPushButton("✕")
     cancel_wiki_btn.setProperty("class", "danger")
     cancel_wiki_btn.setFixedWidth(28)

@@ -172,7 +172,12 @@ class SettingsWindow(QMainWindow):
                 if sid == last:
                     initial_row = i
                     break
+        # select the row without building the page: building it here runs on the tray thread before the tray icon
+        # exists (the llama.cpp page probes binaries and git for seconds), so the first page is built on first show
+        self._sidebar.blockSignals(True)
         self._sidebar.setCurrentRow(initial_row)
+        self._sidebar.blockSignals(False)
+        self._first_page_pending = True
 
         # Live status refresh (1s) — drives sections that care (Status / Sessions)
         self._status_timer = QTimer(self)
@@ -199,6 +204,12 @@ class SettingsWindow(QMainWindow):
             self.activateWindow()
 
     # ── Internals ────────────────────────────────────────────────────
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        super().showEvent(event)
+        if getattr(self, "_first_page_pending", False):
+            self._first_page_pending = False
+            self._on_section_changed(self._sidebar.currentRow())
 
     def _toggle_maximize(self) -> None:
         if self.isMaximized():

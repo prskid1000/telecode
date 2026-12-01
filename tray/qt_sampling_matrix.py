@@ -427,6 +427,9 @@ class SamplingMatrix(QWidget):
         hpos = self.body.horizontalScrollBar().value()
 
         head = QWidget()
+        head.setObjectName("mhead")
+        head.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        head.setStyleSheet(f"QWidget#mhead {{ background: {BG_ELEV}; }}")
         hl = QHBoxLayout(head)
         hl.setContentsMargins(0, 0, 0, 0)
         hl.setSpacing(0)

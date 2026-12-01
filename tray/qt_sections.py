@@ -565,8 +565,26 @@ def _load_at_startup_row() -> QWidget:
         _fill()
 
     cb.activated.connect(_on)
-    _follow_setting("llamacpp.auto_start", cb, lambda _v: _fill())
-    _follow_setting("llamacpp.models", cb, lambda _v: _fill())
+    # models added / removed / renamed and any preload write land on deeper
+    # paths than "llamacpp.models", so match by prefix
+    bus = settings_bus()
+
+    def _on_setting(path: str) -> None:
+        if (path in ("llamacpp", "llamacpp.auto_start", "llamacpp.default_model", "llamacpp.models")
+                or path.startswith("llamacpp.models.")):
+            try:
+                if not cb.view().isVisible():
+                    _fill()
+            except RuntimeError:
+                _gone()
+
+    def _gone(*_a) -> None:
+        try:
+            bus.settingChanged.disconnect(_on_setting)
+        except (RuntimeError, TypeError, SystemError):
+            pass
+    bus.settingChanged.connect(_on_setting)
+    cb.destroyed.connect(_gone)
     _fill()
     return _row(row_label("Load at Startup",
                           "What telecode loads when it starts. 'Last used' loads the model that was active "
@@ -1435,7 +1453,7 @@ def _make_chips(items: list[str]) -> QWidget:
 
 # ── Per-section refreshers ────────────────────────────────────────────────
 
-def _refresh_llama(tile: _StatusTile, llama: dict) -> None:
+def _refresh_llama(tile: _StatusPill, llama: dict) -> None:
     if not llama.get("enabled"):
         tile.set_state("mute")
         tile.set_value("○ Disabled")
@@ -1466,7 +1484,7 @@ def _refresh_llama(tile: _StatusTile, llama: dict) -> None:
         tile.set_viz(None)
 
 
-def _refresh_proxy(tile: _StatusTile, proxy: dict) -> None:
+def _refresh_proxy(tile: _StatusPill, proxy: dict) -> None:
     if not proxy.get("enabled"):
         tile.set_state("mute")
         tile.set_value("○ Disabled")
@@ -1480,7 +1498,7 @@ def _refresh_proxy(tile: _StatusTile, proxy: dict) -> None:
     tile.set_viz(_make_chips(protocols) if protocols else None)
 
 
-def _refresh_mcp(tile: _StatusTile, mcp: dict) -> None:
+def _refresh_mcp(tile: _StatusPill, mcp: dict) -> None:
     if not mcp.get("enabled"):
         tile.set_state("mute")
         tile.set_value("○ Disabled")
@@ -1494,7 +1512,7 @@ def _refresh_mcp(tile: _StatusTile, mcp: dict) -> None:
     tile.set_viz(_make_dots(len(tools), len(tools), on_color=ACCENT))
 
 
-def _refresh_sessions(tile: _StatusTile, sessions: list[dict]) -> None:
+def _refresh_sessions(tile: _StatusPill, sessions: list[dict]) -> None:
     alive = sum(1 for s in sessions if s.get("alive"))
     total = len(sessions)
     if total == 0:
@@ -1579,7 +1597,7 @@ def _make_model_chips(models: dict) -> QWidget | None:
     return row
 
 
-def _refresh_docgraph(tile: _StatusTile, dg: dict) -> None:
+def _refresh_docgraph(tile: _StatusPill, dg: dict) -> None:
     host = (dg.get("host") or {}) if isinstance(dg, dict) else {}
     if not host.get("enabled") and not host.get("alive"):
         tile.set_state("mute")
@@ -1624,7 +1642,7 @@ def _refresh_docgraph(tile: _StatusTile, dg: dict) -> None:
     tile.set_viz(_make_model_chips(dg.get("models")) if alive else None)
 
 
-def _refresh_telegram(tile: "_StatusTile") -> None:
+def _refresh_telegram(tile: _StatusPill) -> None:
     try:
         from bot.supervisor import status_snapshot
         snap = status_snapshot()
@@ -2291,6 +2309,7 @@ def _llama_version_manager_card(window) -> QWidget:
         except Exception as exc:
             _set_status(f"Restore failed: {exc}", ok=False)
             results.setPlainText(str(exc))
+            results.setVisible(True)
 
     def _on_delete() -> None:
         sel = _selected() or {}
@@ -2978,8 +2997,8 @@ def _llama(window) -> QWidget:
                                   '— leave value empty for flag-only switches.'))
     srv_body.addWidget(_kv_row("llamacpp.env", "Environment Variables",
                                "Set on every llama-server process; a model's own Environment (Models → "
-                               "Advanced) merges on top. " + _ENV_HELP,
-                               key_placeholder="NAME", value_placeholder="value"))
+                               "Advanced) merges on top and wins. " + _ENV_HELP,
+                               key_placeholder="NAME", value_placeholder="value", suggestions=_ENV_SUGGEST))
     layout.addWidget(srv_card)
 
     # Spawn / compute card — server-wide, not per-model
@@ -3295,8 +3314,9 @@ def _llama(window) -> QWidget:
         is_standard = key.lower() in _STD_EFFORT_KEYS
 
         row = QFrame()
+        row.setObjectName("effRow")   # a bare QFrame rule would box every QLabel inside too
         row.setStyleSheet(
-            f"QFrame {{ background: {_BG_ELEV_MAP}; border: 1px solid {BORDER};"
+            f"QFrame#effRow {{ background: {_BG_ELEV_MAP}; border: 1px solid {BORDER};"
             f" border-radius: 6px; }}"
         )
         rl = QHBoxLayout(row)
@@ -3490,6 +3510,14 @@ def _llama(window) -> QWidget:
 
     add_preset_btn.clicked.connect(_on_add_preset)
     _refresh_effort_map()
+    # Sampling defaults for Global + every model in one matrix (it is THE control for llamacpp.inference.<k>
+    # and models.<m>.inference_defaults.<k>); here with the other server-wide inference defaults, so the
+    # Models page stays per model
+    from tray.qt_sampling_matrix import build_sampling_matrix
+    sm_card, sm_body = _card("Sampling Defaults",
+                             "llamacpp.inference.* (Global) · llamacpp.models.<m>.inference_defaults.* (per model override)")
+    sm_body.addWidget(build_sampling_matrix())
+    layout.addWidget(sm_card)
     layout.addWidget(map_card)
     layout.addWidget(_adv_box)
 
@@ -4179,6 +4207,7 @@ def _audio(window) -> QWidget:
 
     stt_pill = QLabel("⚪ untested")
     stt_pill.setProperty("class", "stat_pill")
+    stt_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
     stt_body.addWidget(_row(row_label("Health",
                                         "Reflects the outcome of the most recent transcribe request. "
                                         "No background probing — status only changes when a voice message is processed."),
@@ -4233,6 +4262,7 @@ def _audio(window) -> QWidget:
 
     tts_pill = QLabel("⚪ untested")
     tts_pill.setProperty("class", "stat_pill")
+    tts_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
     tts_body.addWidget(_row(row_label("Health",
                                         "Updated by real /v1/audio/speech calls. No background probing."),
                              _wrap_align(tts_pill, Qt.AlignmentFlag.AlignLeft)))
@@ -4876,18 +4906,15 @@ _JinjaHighlighter = _make_rule_highlighter([
 ])
 
 
-_ENV_HELP = (
-    "Environment variables for the llama-server process (one variable per row). "
-    "Global variables (llama.cpp → Server) and per-model variables (Models → Advanced) merge on launch, "
-    "with model variables overriding global ones on collision.\n\n"
-    "Useful ones:\n"
-    "• GGML_CUDA_REGISTER_HOST=1 — pin (page-lock) memory-mapped weights; speeds expert uploads to GPU.\n"
-    "• GGML_OP_OFFLOAD_MIN_BATCH=64 — smallest batch streamed to GPU instead of CPU (default 32).\n"
-    "• LLAMA_ATTN_ROT_DISABLE=1 — disable automatic rotation of quantized KV.\n"
-    "• GGML_CUDA_DISABLE_GRAPHS=1 — do not use CUDA graphs (debugging, or if graphs misbehave).\n"
-    "• GGML_CUDA_GRAPH_OPT=1 — multi-stream CUDA graph optimization (off by default).\n"
-    "• CUDA_MODULE_LOADING=EAGER — pre-load all kernels to prevent mid-prompt VRAM allocation failures."
-)
+_ENV_SUGGEST: dict[str, str] = {
+    "GGML_CUDA_REGISTER_HOST": "1: pin (page-lock) memory-mapped weights; speeds expert uploads to the GPU",
+    "GGML_OP_OFFLOAD_MIN_BATCH": "64: smallest batch streamed to the GPU instead of the CPU (default 32)",
+    "LLAMA_ATTN_ROT_DISABLE": "1: disable automatic rotation of a quantized KV cache",
+    "GGML_CUDA_DISABLE_GRAPHS": "1: no CUDA graphs (debugging, or when graphs misbehave)",
+    "GGML_CUDA_GRAPH_OPT": "1: multi-stream CUDA graph optimization (off by default)",
+    "CUDA_MODULE_LOADING": "EAGER: load all kernels at start (no mid-prompt VRAM allocation failures)",
+}
+_ENV_HELP = "One variable per row. Type a name for suggestions; hover the list for what the common ones do."
 
 
 def _num_gt0(v) -> bool:
@@ -4923,14 +4950,6 @@ def _models(window) -> QWidget:
     top.addWidget(picker); top.addWidget(default_lbl); top.addStretch(1)
     top.addWidget(set_default_btn); top.addWidget(rename_btn); top.addWidget(add_btn); top.addWidget(remove_btn)
     body.addLayout(top)
-
-    # Sampling defaults for Global + every model in one matrix (it is THE control
-    # for llamacpp.inference.<k> and models.<m>.inference_defaults.<k>).
-    from tray.qt_sampling_matrix import build_sampling_matrix
-    sm_card, sm_body = _card("Sampling Defaults",
-                             "llamacpp.inference.* (Global) · llamacpp.models.<m>.inference_defaults.* (per model)")
-    sm_body.addWidget(build_sampling_matrix())
-    layout.addWidget(sm_card)
 
     # ── Form container ──────────────────────────────────────────────
     # Sits at PAGE level, not inside the Models card, so the per-section cards
@@ -4972,7 +4991,17 @@ def _models(window) -> QWidget:
             (_adv_l if adv else form_layout).addWidget(_c)
             return _b
 
-        _is_moe = _is_moe_model(str(get_path(read_settings(), f"{p}.path", "") or ""), key)
+        # MoE or dense follows the GGUF path live: a new path re-reads the
+        # header (this model's cache entries are dropped first).
+        _moe_memo: dict = {}
+
+        def _moe_for(pth) -> bool:
+            pth = str(pth or "")
+            if _moe_memo.get("path") != pth:
+                for _ck in [k for k in _MOE_CACHE if k.startswith(f"{key}:")]:
+                    _MOE_CACHE.pop(_ck, None)
+                _moe_memo.update(path=pth, val=_is_moe_model(pth, key))
+            return bool(_moe_memo["val"])
 
         # One Reasoning card, filled from several places below; added to the
         # page where the old Reasoning Parser card was.
@@ -5072,15 +5101,20 @@ def _models(window) -> QWidget:
             _number_row(f"{p}.n_gpu_layers", "GPU Layers",         0,   200,     1,   0, "",
                                                "Layers offloaded to GPU. Higher = faster, more VRAM."),
             [f"{p}.fit"], _fit_off))
-        if _is_moe:
-            _sl.addWidget(_moe_mode_row(p))
-            _sl.addWidget(_number_row(f"{p}.moe_threshold", "Dynamic Expert Prune Threshold", 0.0, 0.20, 0.005, 3, "",
-                                      "GPU Dynamic Expert Pruning (Patch 0001): skip loading weights from VRAM for experts with router "
-                                      "softmax weight below this threshold (e.g. 0.02 drops tail experts with <2% contribution, saving 25-40% "
-                                      "GPU memory bandwidth on 8x7B, 8x22B, Qwen MoE, DeepSeek). 0 = off (default: 0.0).", default=0.0))
-        else:
-            _sl.addWidget(_number_row(f"{p}.n_cpu_ffn",    "CPU Dense FFN Layers", 0,   200,     1,   0, "",
-                         "--n-cpu-ffn: keep the dense FFN weights of the first N layers on the CPU. 0 = off."))
+        _moe_rows = QWidget()
+        _mrl = QVBoxLayout(_moe_rows)
+        _mrl.setContentsMargins(0, 0, 0, 0)
+        _mrl.setSpacing(12)
+        _mrl.addWidget(_moe_mode_row(p))
+        _mrl.addWidget(_number_row(f"{p}.moe_threshold", "Dynamic Expert Prune Threshold", 0.0, 0.20, 0.005, 3, "",
+                                   "GPU Dynamic Expert Pruning (Patch 0001): skip loading weights from VRAM for experts with router "
+                                   "softmax weight below this threshold (e.g. 0.02 drops tail experts with <2% contribution, saving 25-40% "
+                                   "GPU memory bandwidth on 8x7B, 8x22B, Qwen MoE, DeepSeek). 0 = off (default: 0.0).", default=0.0))
+        _sl.addWidget(_shown_when(_moe_rows, [f"{p}.path"], _moe_for))
+        _sl.addWidget(_shown_when(
+            _number_row(f"{p}.n_cpu_ffn",    "CPU Dense FFN Layers", 0,   200,     1,   0, "",
+                        "--n-cpu-ffn: keep the dense FFN weights of the first N layers on the CPU. 0 = off."),
+            [f"{p}.path"], lambda pth: not _moe_for(pth)))
         _sl.addWidget(_line_row(f"{p}.device",         "Devices",
                                          "e.g. CUDA0,CUDA1 / Vulkan0 / none",
                                          "--device: explicit comma-separated device list. Empty = let llama-server pick (split-mode applies)."))
@@ -5228,8 +5262,10 @@ def _models(window) -> QWidget:
         # Shown only for the MoE mode they belong to; hidden (not greyed) on a dense model.
         _mode_paths = [f"{p}.moe_hybrid", f"{p}.cpu_moe", f"{p}.n_cpu_moe"]
         _mode_of = lambda h, c, n: _moe_mode({"moe_hybrid": h, "cpu_moe": c, "n_cpu_moe": n})
-        _shown_when(_c_hy, _mode_paths, lambda h, c, n: _is_moe and _mode_of(h, c, n) == "hybrid")
-        _shown_when(_c_ec, _mode_paths, lambda h, c, n: _is_moe and _mode_of(h, c, n) in ("layers", "all"))
+        _shown_when(_c_hy, _mode_paths + [f"{p}.path"],
+                    lambda h, c, n, pth: _moe_for(pth) and _mode_of(h, c, n) == "hybrid")
+        _shown_when(_c_ec, _mode_paths + [f"{p}.path"],
+                    lambda h, c, n, pth: _moe_for(pth) and _mode_of(h, c, n) in ("layers", "all"))
 
         _c_ds, _sl_ds = _sec_card("Dense Optimizations (Head & Layer Pruning)",
                                   "--head-subset and ShortGPT layer pruning — optimize dense models (27B/32B/70B) for 12GB VRAM",
@@ -5604,8 +5640,9 @@ def _models(window) -> QWidget:
             path = f"{rep}.map.{ekey}"
             is_std = ekey.lower() in _STD_EFFORT_KEYS_M
             row = QFrame()
+            row.setObjectName("effRow")   # a bare QFrame rule would box every QLabel inside too
             row.setStyleSheet(
-                f"QFrame {{ background: {BG_ELEV}; border: 1px solid {BORDER};"
+                f"QFrame#effRow {{ background: {BG_ELEV}; border: 1px solid {BORDER};"
                 f" border-radius: 6px; }}"
             )
             rl = QHBoxLayout(row)
@@ -5733,7 +5770,7 @@ def _models(window) -> QWidget:
             "enable_thinking, Reasoning effort for reasoning_effort, and Preserve "
             "Reasoning (Server flags above) for preserve_thinking -- that last one is "
             "layer 2 of the prior-reasoning chain, overridden by both the "
-            "--reasoning-preserve flag and Drop Prior-Turn Thinking (Sampling Defaults).",
+            "--reasoning-preserve flag and Drop Prior-Turn Thinking (llama.cpp → Sampling Defaults).",
             typed=True))
 
         _sl = _sec("LoRA",
@@ -5808,7 +5845,8 @@ def _models(window) -> QWidget:
         _sl = _sec("Environment",
                     "llamacpp.models.<m>.env — variables for this model's llama-server; merges with and overrides global Environment", adv=True)
         _sl.addWidget(_kv_row(f"{p}.env", "Environment Variables",
-                              _ENV_HELP, key_placeholder="NAME", value_placeholder="value"))
+                              "This model only; merged over the global ones (llama.cpp → Server) and wins. " + _ENV_HELP,
+                              key_placeholder="NAME", value_placeholder="value", suggestions=_ENV_SUGGEST))
 
         _sl = _sec("Extra CLI Args",
                     "llamacpp.models.<m>.extra_args — raw flags appended to the spawn argv", adv=True)
@@ -6079,6 +6117,7 @@ def _build_array_row(path: str, label: str, help_text: str,
     add_l.addWidget(add_btn)
     add_l.addStretch(1)
     hl.addWidget(add_w)
+    hl.addStretch(1)
 
     entries: list[tuple[QLineEdit, QWidget]] = []
 
@@ -6100,10 +6139,13 @@ def _build_array_row(path: str, label: str, help_text: str,
 
     def _build_row(value: str = "") -> QWidget:
         row = QFrame()
+        # an id selector: a plain QFrame rule would also box any QLabel in the row (QLabel is a QFrame)
+        row.setObjectName("editRow")
         row.setStyleSheet(
-            f"QFrame {{ background: {_BG_ELEV}; border: 1px solid {BORDER};"
+            f"QFrame#editRow {{ background: {_BG_ELEV}; border: 1px solid {BORDER};"
             f" border-radius: 6px; }}"
         )
+        row.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         rl = QHBoxLayout(row)
         rl.setContentsMargins(8, 6, 8, 6)
         rl.setSpacing(6)
@@ -6165,8 +6207,10 @@ def _kv_row(path: str, label: str, help_text: str = "",
             typed: bool = False,
             key_placeholder: str = "KEY",
             value_placeholder: str = "value",
-            show_equals: bool = True) -> QWidget:
-    """Structured key→value dict editor (one row per pair).
+            show_equals: bool = True,
+            suggestions: dict[str, str] | None = None) -> QWidget:
+    """Structured key→value dict editor (one row per pair). suggestions: name -> what it does
+    (key-field completion; the list is the editor's tooltip).
 
     typed=True: values go through JSON parsing — so `enable_thinking=false`
     becomes {"enable_thinking": false} (bool), `budget=4096` becomes int,
@@ -6176,6 +6220,8 @@ def _kv_row(path: str, label: str, help_text: str = "",
     from tray.qt_theme import BG_ELEV as _BG_ELEV
 
     host = QWidget()
+    if suggestions:
+        host.setToolTip(chr(10).join(f"{k}={v}" for k, v in suggestions.items()))
     hl = QVBoxLayout(host)
     hl.setContentsMargins(0, 0, 0, 0)
     hl.setSpacing(6)
@@ -6196,6 +6242,7 @@ def _kv_row(path: str, label: str, help_text: str = "",
     add_l.addWidget(add_btn)
     add_l.addStretch(1)
     hl.addWidget(add_w)
+    hl.addStretch(1)
 
     pairs: list[tuple[QLineEdit, QLineEdit, QWidget]] = []
 
@@ -6227,17 +6274,28 @@ def _kv_row(path: str, label: str, help_text: str = "",
 
     def _build_row(k: str = "", v: str = "") -> QWidget:
         row = QFrame()
+        # an id selector: a plain QFrame rule would also box any QLabel in the row (QLabel is a QFrame)
+        row.setObjectName("editRow")
         row.setStyleSheet(
-            f"QFrame {{ background: {_BG_ELEV}; border: 1px solid {BORDER};"
+            f"QFrame#editRow {{ background: {_BG_ELEV}; border: 1px solid {BORDER};"
             f" border-radius: 6px; }}"
         )
+        row.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         rl = QHBoxLayout(row)
         rl.setContentsMargins(8, 6, 8, 6)
         rl.setSpacing(6)
 
         k_edit = QLineEdit(); k_edit.setText(k)
         k_edit.setPlaceholderText(key_placeholder)
-        k_edit.setMinimumWidth(160)
+        k_edit.setMinimumWidth(230)   # long names such as GGML_OP_OFFLOAD_MIN_BATCH
+        if suggestions:
+            from PySide6.QtWidgets import QCompleter
+            comp = QCompleter(sorted(suggestions), k_edit)
+            comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            comp.setFilterMode(Qt.MatchFlag.MatchContains)
+            k_edit.setCompleter(comp)
+        k_edit.setToolTip(k)
+        k_edit.textChanged.connect(k_edit.setToolTip)
         v_edit = QLineEdit(); v_edit.setText(v)
         v_edit.setPlaceholderText(value_placeholder)
         rm_btn = QPushButton("✕")
@@ -6472,6 +6530,7 @@ def _pair_list_row(path: str, label: str, help_text: str = "",
     add_l.addWidget(add_btn)
     add_l.addStretch(1)
     hl.addWidget(add_w)
+    hl.addStretch(1)
 
     pairs: list[tuple[QLineEdit, QLineEdit, QWidget]] = []
 
@@ -6487,10 +6546,13 @@ def _pair_list_row(path: str, label: str, help_text: str = "",
 
     def _build_row(flag: str = "", value: str = "") -> QWidget:
         row = QFrame()
+        # an id selector: a plain QFrame rule would also box any QLabel in the row (QLabel is a QFrame)
+        row.setObjectName("editRow")
         row.setStyleSheet(
-            f"QFrame {{ background: {_BG_ELEV}; border: 1px solid {BORDER};"
+            f"QFrame#editRow {{ background: {_BG_ELEV}; border: 1px solid {BORDER};"
             f" border-radius: 6px; }}"
         )
+        row.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         rl = QHBoxLayout(row)
         rl.setContentsMargins(8, 6, 8, 6)
         rl.setSpacing(6)
@@ -7534,6 +7596,7 @@ def _diagnostics(window) -> QWidget:
     ld_card, ld_body = _card("Log Files", "paths.logs_dir — relative paths anchor to the settings.json directory")
     ld_body.addWidget(_line_row("paths.logs_dir", "Logs Dir", "./data/logs",
                                 "Where telecode/llama/proxy/mcp/voice logs are written."))
+    ld_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
     logs_page.widget().layout().insertWidget(0, ld_card)
     _add("Logs", logs_page)
 

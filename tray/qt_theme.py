@@ -257,6 +257,7 @@ QPushButton.danger:hover {{
     background: rgba(220, 144, 137, 25);
     border: 1px solid {ERR};
 }}
+QPushButton.danger:disabled {{ color: {FG_MUTE}; background: {BG_CARD}; border: 1px solid {BORDER}; }}
 QPushButton.ghost {{
     background: transparent;
     border: 1px solid transparent;
