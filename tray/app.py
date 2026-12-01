@@ -261,6 +261,13 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
     quit_action = QAction("Quit Telecode", menu)
     def _quit():
         log.info("tray: quit requested")
+        # settings are written behind: put the last edit on disk before exiting
+        # (the one place a short wait on the Qt thread is right — we are leaving)
+        try:
+            from tray.qt_helpers import flush_settings
+            flush_settings(3.0)
+        except Exception as exc:
+            log.warning("settings flush at quit: %s", exc)
         # Signal the async main loop to shut down via the stored stop hook.
         try:
             stop_fn = bot_app.bot_data.get("_request_stop")

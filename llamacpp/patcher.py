@@ -28,6 +28,7 @@ so two vendors both numbering from 0001 do not alias each other.
 from __future__ import annotations
 
 import hashlib
+import threading
 import json
 import logging
 import os
@@ -190,7 +191,23 @@ def _git_out(args: list[str]) -> str:
         return ""
 
 
+# Digest per (path, size, mtime): installed_patch_info() hashes every installed
+# file (~70 files, hundreds of MB) and the tray asks for it from two cards; an
+# unchanged file is never hashed twice.
+_SHA_CACHE: dict[tuple, str] = {}
+_SHA_LOCK = threading.Lock()
+
+
 def _sha256(p: Path) -> str:
+    try:
+        st = p.stat()
+    except OSError:
+        return ""
+    key = (str(p), st.st_size, st.st_mtime_ns)
+    with _SHA_LOCK:
+        hit = _SHA_CACHE.get(key)
+    if hit is not None:
+        return hit
     h = hashlib.sha256()
     try:
         with open(p, "rb") as f:
@@ -198,7 +215,10 @@ def _sha256(p: Path) -> str:
                 h.update(chunk)
     except OSError:
         return ""
-    return h.hexdigest()
+    digest = h.hexdigest()
+    with _SHA_LOCK:
+        _SHA_CACHE[key] = digest
+    return digest
 
 
 def _exe(name: str) -> str:

@@ -50,7 +50,22 @@ def binary_setting() -> str:
     return str(_root().get("binary", "") or "")
 
 
+_RESOLVE_CACHE: dict = {"key": None, "at": 0.0, "value": None}
+
+
 def resolve_binary() -> str | None:
+    """Cached for 10 s per (setting, PATH): it walks PATH and a few install
+    folders, and the tray asks every second on its Qt thread."""
+    import time as _t
+    key = (binary_setting(), os.environ.get("PATH", ""), os.environ.get("TELECODE_SETTINGS", ""))
+    if _RESOLVE_CACHE["key"] == key and _t.monotonic() - _RESOLVE_CACHE["at"] < 10.0:
+        return _RESOLVE_CACHE["value"]
+    value = _resolve_binary_uncached()
+    _RESOLVE_CACHE.update(key=key, at=_t.monotonic(), value=value)
+    return value
+
+
+def _resolve_binary_uncached() -> str | None:
     raw = binary_setting()
     if raw:
         hit = shutil.which(raw)

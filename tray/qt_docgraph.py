@@ -42,8 +42,10 @@ log = logging.getLogger("telecode.tray.docgraph")
 
 
 def build_docgraph_tabs(window) -> QWidget:
-    """Single scrollable page; 4 stacked cards."""
+    """Single scrollable page; stacked cards. A generator: the page goes out
+    first, each card is built in its own event-loop slice (qt_sections.build)."""
     scroll, _, layout = _page()
+    yield scroll
     refresh_fns: list[Callable[[], None]] = []
 
     # Binary
@@ -69,6 +71,7 @@ def build_docgraph_tabs(window) -> QWidget:
         layout.addWidget(card)
         if refresh is not None:
             refresh_fns.append(refresh)
+        yield
 
     layout.addStretch(1)
 
@@ -151,9 +154,25 @@ def _path_already_wiki_built(path: str) -> bool:
         return False
 
 
+_WIKI_COUNTS: dict = {}
+
+
 def _wiki_page_count(path: str) -> int | None:
+    """Wiki pages under a root. Counting walks the whole wiki tree (thousands
+    of files) and the page refreshes every second on the Qt thread, so the
+    count is kept by a background refresher (qt_bg.BgValue, 15 s): None until
+    the first count lands."""
     if not path:
         return None
+    from tray.qt_bg import BgValue
+    bv = _WIKI_COUNTS.get(path)
+    if bv is None:
+        bv = _WIKI_COUNTS[path] = BgValue(lambda p=path: _wiki_page_count_now(p), ttl=15.0,
+                                         key=f"wiki-count:{path}")
+    return bv.get()
+
+
+def _wiki_page_count_now(path: str) -> int | None:
     try:
         from pathlib import Path as _Path
         wiki_dir = _Path(path).expanduser() / ".docgraph" / "wiki"

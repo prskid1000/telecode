@@ -1454,28 +1454,57 @@ _MODELS_STATUS_CACHE: dict = {"ts": 0.0, "value": None}
 _MODELS_STATUS_TTL_SEC = 2.0
 
 
+_MODELS_STATUS_FETCHING = False
+
+
 def _fetch_models_status_sync() -> Optional[dict]:
-    """Blocking probe of the docgraph host. Returns None when the host
-    is unreachable / disabled / 500s. Called from the tray refresh
-    thread; never raises."""
+    """The docgraph host's model status, never blocking: answers the last
+    fetched value (None until there is one, or while the host is down) and
+    refreshes it on a daemon thread when older than the TTL. The tray calls
+    this through status_snapshot() on its Qt thread every second, and a busy
+    host (indexing) used to hold that thread for up to the 1 s HTTP timeout."""
+    global _MODELS_STATUS_FETCHING
     if _HOST is None or not _HOST.alive() or not _HOST.port():
         return None
-    now = time.time()
     cached = _MODELS_STATUS_CACHE
-    if cached["value"] is not None and (now - cached["ts"]) < _MODELS_STATUS_TTL_SEC:
-        return cached["value"]
-    import urllib.request
-    url = f"http://{dg_cfg.host_host()}:{_HOST.port()}/api/admin/models_status"
-    try:
-        with urllib.request.urlopen(url, timeout=1.0) as resp:
-            if resp.status != 200:
-                return None
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception:
-        return None
-    _MODELS_STATUS_CACHE["ts"] = now
-    _MODELS_STATUS_CACHE["value"] = payload
-    return payload
+    if (time.time() - cached["ts"]) >= _MODELS_STATUS_TTL_SEC and not _MODELS_STATUS_FETCHING:
+        _MODELS_STATUS_FETCHING = True
+        _MODELS_STATUS_REQ["url"] = f"http://{dg_cfg.host_host()}:{_HOST.port()}/api/admin/models_status"
+        _models_status_worker().set()
+    return cached["value"]
+
+
+# One long-lived fetcher, woken per request: starting a thread from the
+# caller's (Qt) thread would itself wait on the GIL.
+_MODELS_STATUS_REQ: dict = {"url": "", "wake": None}
+
+
+def _models_status_worker():
+    import threading
+    if _MODELS_STATUS_REQ["wake"] is None:
+        wake = threading.Event()
+        _MODELS_STATUS_REQ["wake"] = wake
+
+        def _loop() -> None:
+            global _MODELS_STATUS_FETCHING
+            import urllib.request
+            while True:
+                wake.wait()
+                wake.clear()
+                payload = None
+                try:
+                    with urllib.request.urlopen(_MODELS_STATUS_REQ["url"], timeout=1.0) as resp:
+                        if resp.status == 200:
+                            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                except Exception:
+                    payload = None
+                finally:
+                    _MODELS_STATUS_CACHE["ts"] = time.time()
+                    _MODELS_STATUS_CACHE["value"] = payload
+                    _MODELS_STATUS_FETCHING = False
+
+        threading.Thread(target=_loop, name="docgraph-models-status", daemon=True).start()
+    return _MODELS_STATUS_REQ["wake"]
 
 
 def status_snapshot() -> dict:

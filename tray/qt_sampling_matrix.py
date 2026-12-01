@@ -467,31 +467,6 @@ class SamplingMatrix(QWidget):
         bl.setContentsMargins(0, 0, 0, 0)
         bl.setSpacing(0)
         self._cells = []
-        for n, r in enumerate(ROWS):
-            stripe = _ROW_A if n % 2 == 0 else _ROW_B
-            kc = QFrame()
-            kc.setObjectName("smk")
-            kc.setFixedSize(KEY_W, ROW_H)
-            kc.setStyleSheet(f"QFrame#smk {{ background: {stripe}; border: none; border-right: 1px solid {BORDER}; }}")
-            kv = QVBoxLayout(kc)
-            kv.setContentsMargins(14, 4, 8, 4)
-            kv.setSpacing(0)
-            kv.addWidget(_label(r.label, size=12))
-            kv.addWidget(_label(r.key, size=9.5, color=FG_MUTE, mono=True))
-            kc.setToolTip(f"<b>{r.label}</b><br>{r.help}<br><br><span style='font-family:Consolas'>"
-                          f"Global: llamacpp.inference.{r.key}<br>Per model: llamacpp.models.&lt;m&gt;"
-                          f".inference_defaults.{r.key} (set = overrides, unset = inherits)</span>")
-            kl.addWidget(kc)
-            rw = QWidget()
-            rl = QHBoxLayout(rw)
-            rl.setContentsMargins(0, 0, 0, 0)
-            rl.setSpacing(0)
-            for col in cols:
-                cell = _Cell(self, r, col, stripe)
-                self._cells.append(cell)
-                rl.addWidget(cell)
-            rw.setFixedSize(width, ROW_H)
-            bl.addWidget(rw)
         total = len(ROWS) * ROW_H
         keys.setFixedSize(KEY_W, total + _SB)
         body.setFixedSize(width, total)
@@ -501,8 +476,49 @@ class SamplingMatrix(QWidget):
         h = min(total, MAX_BODY_H) + _SB
         self.keys.setFixedHeight(h)
         self.body.setFixedHeight(h)
-        self.sync(snap)
-        self.body.horizontalScrollBar().setValue(hpos)
+
+        # one row per event-loop slice (qt_bg.drive): ~35 cells of real widgets
+        # in one go held the Qt thread for 150+ ms
+        def _rows():
+            for n, r in enumerate(ROWS):
+                stripe = _ROW_A if n % 2 == 0 else _ROW_B
+                kc = QFrame()
+                kc.setObjectName("smk")
+                kc.setFixedSize(KEY_W, ROW_H)
+                kc.setStyleSheet(f"QFrame#smk {{ background: {stripe}; border: none; border-right: 1px solid {BORDER}; }}")
+                kv = QVBoxLayout(kc)
+                kv.setContentsMargins(14, 4, 8, 4)
+                kv.setSpacing(0)
+                kv.addWidget(_label(r.label, size=12))
+                kv.addWidget(_label(r.key, size=9.5, color=FG_MUTE, mono=True))
+                kc.setToolTip(f"<b>{r.label}</b><br>{r.help}<br><br><span style='font-family:Consolas'>"
+                              f"Global: llamacpp.inference.{r.key}<br>Per model: llamacpp.models.&lt;m&gt;"
+                              f".inference_defaults.{r.key} (set = overrides, unset = inherits)</span>")
+                kl.addWidget(kc)
+                rw = QWidget()
+                rl = QHBoxLayout(rw)
+                rl.setContentsMargins(0, 0, 0, 0)
+                rl.setSpacing(0)
+                cur = read_settings()
+                self.syncing = True
+                try:
+                    for col in cols:
+                        cell = _Cell(self, r, col, stripe)
+                        self._cells.append(cell)
+                        rl.addWidget(cell)
+                        cell.sync(cur)
+                finally:
+                    self.syncing = False
+                rw.setFixedSize(width, ROW_H)
+                bl.addWidget(rw)
+                yield
+            self.body.horizontalScrollBar().setValue(hpos)
+
+        from tray.qt_bg import drive
+        prev = getattr(self, "_rows_drive", None)
+        if prev is not None:
+            prev.cancel()
+        self._rows_drive = drive(_rows(), owner=self, budget_ms=25)
 
     def sync(self, snap: dict | None = None) -> None:
         snap = snap if snap is not None else read_settings()

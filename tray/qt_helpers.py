@@ -18,14 +18,62 @@ log = logging.getLogger("telecode.tray.helpers")
 
 # ── Settings I/O ─────────────────────────────────────────────────────
 
+_PATH_CACHE: dict[str, Path] = {}
+# settings.json text keyed by (path, mtime_ns, size). A page build reads the
+# settings once per row; re-opening and re-resolving the file each time cost
+# ~1 ms a call on Windows (realpath alone) and added up to whole seconds on
+# the Qt thread. The parse still happens per call, so every caller gets its
+# own dict and may mutate it freely.
+_TEXT_CACHE: dict[str, Any] = {"key": None, "text": "", "pending": 0}
+# Serialises read-modify-write: a write may come from a tray worker thread.
+_WRITE_LOCK = threading.RLock()
+# Write-behind: a tray edit updates the in-memory settings (config.raw() and
+# the text read_settings() parses) at once and announces the change; the file
+# write (temp file + fsync + replace, 20-200 ms, more while another program
+# loads the disk) happens on a tray worker. Writes coalesce: the worker always
+# writes the newest state, once. `pending` counts edits not yet on disk.
+_DISK: dict[str, Any] = {"queued": False, "version": 0, "written": 0}
+
+
 def settings_path() -> Path:
-    return Path(os.environ.get("TELECODE_SETTINGS", "settings.json")).resolve()
+    raw = os.environ.get("TELECODE_SETTINGS", "settings.json")
+    p = _PATH_CACHE.get(raw)
+    if p is None:
+        p = _PATH_CACHE[raw] = Path(raw).resolve()
+    return p
+
+
+def _settings_text() -> str:
+    if _TEXT_CACHE["pending"]:
+        return _TEXT_CACHE["text"]          # newer than the file: an edit is being written
+    sp = settings_path()
+    for attempt in range(3):
+        try:
+            st = os.stat(sp)
+            key = (str(sp), st.st_mtime_ns, st.st_size)
+            if _TEXT_CACHE["key"] != key:
+                with open(sp, encoding="utf-8") as f:
+                    text = f.read()
+                _TEXT_CACHE.update(key=key, text=text)
+            return _TEXT_CACHE["text"]
+        except PermissionError:
+            # a tray worker's os.replace is swapping the file in right now
+            # (Windows refuses the open for that instant): the last good text
+            # is at most one write old, and the write announces itself
+            if _TEXT_CACHE["text"]:
+                return _TEXT_CACHE["text"]
+            time.sleep(0.005)
+    with open(sp, encoding="utf-8") as f:
+        return f.read()
+
+
+def _invalidate_settings_cache() -> None:
+    _TEXT_CACHE["key"] = None
 
 
 def read_settings() -> dict:
     try:
-        with open(settings_path(), encoding="utf-8") as f:
-            return json.load(f)
+        return json.loads(_settings_text())
     except Exception as exc:
         log.error("failed to read settings from %s: %s", settings_path(), exc)
         return {}
@@ -105,44 +153,128 @@ def _set_nested(root: dict, path: str, value: Any) -> None:
 
 
 def _reload_from_disk(app_config) -> None:
-    """Re-read settings.json before a tray write: the in-memory copy is from the last reload, and writing it back would
-    silently drop every change made to the file since (by hand, by another tool, by a script)."""
+    """Re-read settings.json before a tray write when the file changed since we
+    last read or wrote it: writing the in-memory copy back would silently drop
+    every change made to the file meanwhile (by hand, by another tool, by a
+    script). Skipped while one of our own edits is still being written — the
+    memory is newer than the file then."""
+    if _TEXT_CACHE["pending"]:
+        return
+    try:
+        st = os.stat(settings_path())
+        if _TEXT_CACHE["key"] == (str(settings_path()), st.st_mtime_ns, st.st_size):
+            return                          # unchanged since we last saw it
+    except OSError:
+        pass
     try:
         app_config.reload()
     except Exception as exc:  # a broken file: keep the in-memory copy rather than lose the user's edit
         log.warning("settings reload before write failed, writing the in-memory copy: %s", exc)
+    try:
+        _settings_text()                    # remember what we loaded
+    except Exception:
+        pass
+
+
+def _commit_in_memory(app_config) -> None:
+    """After an edit of app_config.raw(): make read_settings() see it now and
+    queue the disk write (caller holds _WRITE_LOCK)."""
+    raw = app_config.raw()
+    _TEXT_CACHE["text"] = json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
+    _TEXT_CACHE["pending"] += 1
+    _DISK["version"] += 1
+    if not _DISK["queued"]:
+        _DISK["queued"] = True
+        _queue_disk_write(app_config)
+
+
+def _queue_disk_write(app_config) -> None:
+    def _write() -> None:
+        while True:
+            with _WRITE_LOCK:
+                version = _DISK["version"]
+                snapshot = json.loads(json.dumps(app_config.raw()))   # the newest state
+            for attempt in range(40):
+                try:
+                    app_config.write_settings_file(settings_path(), snapshot)
+                    break
+                except PermissionError:
+                    # Windows refuses os.replace while any process (a reader,
+                    # an editor, the antivirus) has the file open: try again
+                    time.sleep(0.025)
+                except Exception as exc:
+                    log.error("settings write failed: %s", exc, exc_info=True)
+                    break
+            else:
+                log.error("settings write failed: settings.json stayed locked for 1 s")
+            with _WRITE_LOCK:
+                if _DISK["version"] != version:
+                    continue                # edited while we wrote: write again
+                _DISK["queued"] = False
+                _DISK["written"] = version
+                _TEXT_CACHE["pending"] = 0
+                try:
+                    st = os.stat(settings_path())
+                    _TEXT_CACHE["key"] = (str(settings_path()), st.st_mtime_ns, st.st_size)
+                except OSError:
+                    _TEXT_CACHE["key"] = None
+                return
+    try:
+        from tray.qt_bg import submit
+        submit(_write)
+    except Exception:                        # no Qt (scripts): write now
+        _write()
+
+
+def replace_settings(data: dict) -> None:
+    """Replace the whole settings (the Raw editor): in memory now, on disk behind."""
+    import config as app_config
+    with _WRITE_LOCK:
+        raw = app_config.raw()
+        raw.clear()
+        raw.update(data)
+        _commit_in_memory(app_config)
+    _emit_setting_changed("")
+
+
+def flush_settings(timeout: float = 5.0) -> bool:
+    """Wait until every tray edit is on disk (tests, shutdown). Never call it
+    from the Qt thread in the app."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        with _WRITE_LOCK:
+            if not _DISK["queued"]:
+                return True
+        time.sleep(0.005)
+    return False
 
 
 def patch_settings(path: str, value: Any) -> None:
-    """Atomic write + config.reload(). Safe to call from the Qt thread."""
+    """Set a dotted key: config.raw() and read_settings() see it at once, the
+    file is written behind (atomic, on a tray worker). Safe from the Qt thread
+    or a worker (serialised; the change signal is queued to Qt)."""
     import config as app_config
-    sp = settings_path()
-    _reload_from_disk(app_config)
-    raw = app_config.raw()
-    _set_nested(raw, path, value)
-    app_config.write_settings_file(sp, raw)
-    try:
-        app_config.reload()
-    except Exception as exc:
-        log.error("reload failed: %s", exc, exc_info=True)
+    with _WRITE_LOCK:
+        _reload_from_disk(app_config)
+        _set_nested(app_config.raw(), path, value)
+        _commit_in_memory(app_config)
     _emit_setting_changed(path)
 
 
 def remove_path(path: str) -> None:
     """Delete a dotted key from settings.json (atomic write + reload)."""
     import config as app_config
-    sp = settings_path()
-    _reload_from_disk(app_config)
-    raw = app_config.raw()
-    keys = _split_path(path)
-    node: Any = raw
-    for k in keys[:-1]:
-        if not isinstance(node, dict) or k not in node:
-            return
-        node = node[k]
-    if isinstance(node, dict):
-        node.pop(keys[-1], None)
-    app_config.write_settings_file(sp, raw)
+    with _WRITE_LOCK:
+        _reload_from_disk(app_config)
+        keys = _split_path(path)
+        node: Any = app_config.raw()
+        for k in keys[:-1]:
+            if not isinstance(node, dict) or k not in node:
+                return
+            node = node[k]
+        if isinstance(node, dict):
+            node.pop(keys[-1], None)
+        _commit_in_memory(app_config)
     _emit_setting_changed(path)
 
 
@@ -373,7 +505,8 @@ def tailscale_status(force: bool = False) -> dict[str, Any]:
                 _TS_CACHE["fetched_at"] = time.time()
                 _TS_FETCHING = False
 
-    threading.Thread(target=_worker, name="ts-status", daemon=True).start()
+    from tray.qt_bg import submit
+    submit(_worker)
     return data if data is not None else {"connected": False, "pending": True}
 
 

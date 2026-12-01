@@ -26,9 +26,17 @@ _DEFAULT: dict[str, Any] = {
 }
 
 
+_PATHS: dict[str, Path] = {}
+
+
 def _path() -> Path:
-    settings_path = Path(os.environ.get("TELECODE_SETTINGS", "settings.json")).resolve()
-    return settings_path.parent / "data" / "runtime-overrides.json"
+    # resolve() is a realpath walk (milliseconds on Windows) and the tray reads
+    # this file every second on its UI thread: resolve once per settings path
+    raw = os.environ.get("TELECODE_SETTINGS", "settings.json")
+    p = _PATHS.get(raw)
+    if p is None:
+        p = _PATHS[raw] = Path(raw).resolve().parent / "data" / "runtime-overrides.json"
+    return p
 
 
 def load() -> dict[str, Any]:

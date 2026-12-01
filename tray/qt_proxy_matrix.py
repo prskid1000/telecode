@@ -1371,45 +1371,61 @@ class BehaviorMatrix(QWidget):
         bl.setSpacing(0)
         self._cells = []
         self._keycells = {}
-        total_h = 0
-        n = 0
-        for spec in _ROWS:
-            if isinstance(spec, _Group):
-                kl.addWidget(_group_band(spec, KEY_W, True))
-                bl.addWidget(_group_band(spec, width, False))
-                total_h += GROUP_H
-                n = 0
-                continue
-            stripe = _ROW_A if n % 2 == 0 else _ROW_B
-            n += 1
-            kc = _KeyCell(self, spec, stripe)
-            self._keycells[spec.key] = kc
-            kl.addWidget(kc)
-            rw = QWidget()
-            rl = QHBoxLayout(rw)
-            rl.setContentsMargins(0, 0, 0, 0)
-            rl.setSpacing(0)
-            for col in range(-1, len(profs)):
-                cell = _Cell(self, spec, col, stripe)
-                self._cells.append(cell)
-                rl.addWidget(cell)
-            rw.setFixedSize(width, ROW_H)
-            bl.addWidget(rw)
-            total_h += ROW_H
+        total_h = sum(GROUP_H if isinstance(s, _Group) else ROW_H for s in _ROWS)
         keys.setFixedSize(KEY_W, total_h + _SB)
         body.setFixedSize(width, total_h)
-
         self.head.setWidget(head)
         self.keys.setWidget(keys)
         self.body.setWidget(body)
         h = min(total_h, MAX_BODY_H) + _SB
         self.keys.setFixedHeight(h)
         self.body.setFixedHeight(h)
-        self.sync(snap)
-        if self._sel:
-            self.select_row(self._sel)
-        self.body.horizontalScrollBar().setValue(hpos)
-        self.body.verticalScrollBar().setValue(vpos)
+
+        # ~90 cells of real widgets take most of a second: the rows are added
+        # in event-loop slices (qt_bg.drive) so the page never freezes; a new
+        # rebuild cancels one still in progress.
+        def _rows():
+            n = 0
+            for spec in _ROWS:
+                if isinstance(spec, _Group):
+                    kl.addWidget(_group_band(spec, KEY_W, True))
+                    bl.addWidget(_group_band(spec, width, False))
+                    n = 0
+                    yield
+                    continue
+                stripe = _ROW_A if n % 2 == 0 else _ROW_B
+                n += 1
+                kc = _KeyCell(self, spec, stripe)
+                self._keycells[spec.key] = kc
+                kl.addWidget(kc)
+                rw = QWidget()
+                rl = QHBoxLayout(rw)
+                rl.setContentsMargins(0, 0, 0, 0)
+                rl.setSpacing(0)
+                cur = read_settings()
+                self.syncing = True
+                try:
+                    for col in range(-1, len(profs)):
+                        cell = _Cell(self, spec, col, stripe)
+                        self._cells.append(cell)
+                        rl.addWidget(cell)
+                        cell.sync(cur)
+                finally:
+                    self.syncing = False
+                rw.setFixedSize(width, ROW_H)
+                bl.addWidget(rw)
+                yield
+            self.sync()
+            if self._sel:
+                self.select_row(self._sel)
+            self.body.horizontalScrollBar().setValue(hpos)
+            self.body.verticalScrollBar().setValue(vpos)
+
+        from tray.qt_bg import drive
+        prev = getattr(self, "_rows_drive", None)
+        if prev is not None:
+            prev.cancel()
+        self._rows_drive = drive(_rows(), owner=self, budget_ms=25)
 
     def _global_header(self) -> QWidget:
         f = QFrame()

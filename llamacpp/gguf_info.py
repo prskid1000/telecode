@@ -122,6 +122,42 @@ def _read_value(r: _Reader, t: int, depth: int = 0) -> Any:
     raise ValueError(f"unknown value type {t}")
 
 
+def expert_count_quick(path: str) -> int:
+    """`<arch>.expert_count` from the metadata, stopping as soon as it is found
+    (it comes before the tokenizer arrays, whose 150k strings are what makes a
+    full header read cost a second of pure Python). 0 = no such key, i.e. a
+    dense model. Used by the tray to tell MoE from dense without hogging the
+    GIL the UI thread needs. ValueError on a file that is not a GGUF."""
+    size = os.path.getsize(path)
+    if size < 24:
+        raise ValueError("file too small to be a GGUF")
+    with open(path, "rb", buffering=1 << 20) as f:
+        r = _Reader(f, size)
+        if r.read(4) != _MAGIC:
+            raise ValueError("not a GGUF file (bad magic)")
+        if r.u32() not in (2, 3):
+            raise ValueError("unsupported GGUF version")
+        _n_tensors, n_kv = r.u64(), r.u64()
+        if n_kv > MAX_KV:
+            raise ValueError(f"{n_kv} metadata entries exceeds the {MAX_KV} cap")
+        seen_arch = False
+        for _ in range(n_kv):
+            key = r.string() or ""
+            if key.startswith("tokenizer.") and seen_arch:
+                # the converters write every <arch>.* parameter before the
+                # tokenizer: past them with no expert_count = a dense model
+                return 0
+            val = _read_value(r, r.u32())
+            if key.endswith(".block_count"):
+                seen_arch = True
+            if key.endswith(".expert_count"):
+                try:
+                    return int(val)
+                except (TypeError, ValueError):
+                    return 0
+    return 0
+
+
 def read_header(path: str) -> dict[str, Any]:
     """{version, kv, tensors:[{name, dims, type, offset}], file_size, data_start}.
     Header only. ValueError on anything that is not a sane GGUF v2/v3 file."""

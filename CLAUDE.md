@@ -130,6 +130,29 @@ Child refuses to die: check `tasklist /FI "IMAGENAME eq llama-server.exe"` — s
 Qt tray + settings window in a daemon thread inside the bot process. No separate process, webview, or PyInstaller.
 
 - Sync actions on tray thread; async via `asyncio.run_coroutine_threadsafe(coro, bot_loop)`.
+- **Nothing blocking on the Qt thread — ever.** No subprocess / git / `--help` or `--version` probe / nvidia-smi /
+  GGUF header read / HTTP or socket / large file read / `time.sleep` / `.result()` wait in a page builder, a
+  card's refresh, a `settings_bus` slot, a button handler or a `_dependent` predicate. Use `tray/qt_bg.py`:
+  `run_in_bg(fn, on_done, key=…, owner=widget)` runs `fn` on a long-lived worker pool and calls `on_done(result,
+  error)` on the Qt thread (keyed jobs coalesce: a request while one runs is run once more after it; pollers
+  check `is_running(key)` instead), `submit(fn)` is fire-and-forget, `BgValue(fn, ttl, key=…)` is a cached
+  probe whose `.get()` never blocks. Show a placeholder ("checking…") until the result lands, never touch
+  widgets from `fn`, never start a `threading.Thread` from the Qt thread (`Thread.start()` waits for the GIL —
+  measured 150-1800 ms behind a busy worker; the pool exists so that never happens). Big widget trees are
+  generators: a page builder `yield`s the page first, then between cards, and `qt_sections.build()` fills it
+  in 25 ms slices (`qt_bg.drive`); the per-model form and the Proxy → Behavior rows are driven the same way.
+  `read_settings()` is cached on the file's (mtime, size). `patch_settings` / `remove_path` are **write-behind**:
+  `config.raw()` and `read_settings()` see the edit at once and `settings_bus` fires, the file (temp + fsync +
+  replace, retried while Windows holds it open) is written by a tray worker, coalesced to the newest state
+  (`qt_helpers.flush_settings()` waits for it; the Raw editor saves through `replace_settings`). Writes are
+  serialised, so a worker may write too. Only the page on screen is refreshed by the 1 s tick. Slow probes
+  outside tray/ follow suit: `docgraph.process._fetch_models_status_sync` and `docgraph.config.resolve_binary`
+  answer from caches refreshed off-thread, `gguf_info.expert_count_quick` decides MoE vs dense without
+  parsing the tokenizer arrays, `patcher._sha256` caches per (path, size, mtime).
+- **Stall watchdog** (`tray/qt_stall.py`, installed with the window): a 100 ms heartbeat on the Qt thread plus a
+  monitor thread; a beat late by > 250 ms logs `UI stall: the Qt thread was blocked for N ms` to telecode.log
+  with the Qt thread's stack (sampled during the stall) and the top frames of every other thread (a GIL
+  holder shows up there), one line per distinct stack per minute. A WARNING from it is a bug to fix.
 - Quit → `app.bot_data["_request_stop"]()` → `_STOP_EVENT` → clean shutdown.
 - Submenus refresh every 2s; toggles persist via `patch_settings` (atomic write + `config.reload()`). Managed/MCP toggles → `data/runtime-overrides.json`; last-active llama model → `data/llama-state.json`.
 - **Pages** (`qt_window.SECTIONS`): llama.cpp · Models · Proxy · Tool servers · TeleDesign · DocGraph · Tools · Telegram · Diagnostics. Live status (llama / proxy / MCP / sessions / DocGraph / Telegram) is a pill strip under the title bar (`build_status_strip`, refreshed by the window's 1 s tick), not a page.

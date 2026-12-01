@@ -1,0 +1,126 @@
+"""UI stall watchdog: logs where the Qt thread was when it stopped answering.
+
+A QTimer on the Qt thread beats every `interval_ms`; a daemon thread checks
+the beat. When the Qt thread has not beaten for `threshold_ms`, the monitor
+samples that thread's stack (`sys._current_frames()`), and when the beat
+comes back the stall is reported once, on the Qt thread: a WARNING in
+telecode.log with the duration and the top frames, rate-limited to one line
+per distinct stack per minute. Listeners (tests) get every stall.
+
+Cheap by design: one timer tick per 100 ms and one dict lookup per monitor
+pass. Nothing here may block — it exists to catch things that do.
+"""
+from __future__ import annotations
+
+import logging
+import sys
+import threading
+import time
+import traceback
+from typing import Callable, Optional
+
+from PySide6.QtCore import QObject, QTimer
+
+log = logging.getLogger("telecode.tray.stall")
+
+_INSTANCE: Optional["StallWatchdog"] = None
+
+
+class StallWatchdog(QObject):
+    def __init__(self, interval_ms: int = 100, threshold_ms: int = 250,
+                 rate_limit_s: float = 60.0, depth: int = 14, other_threads: bool = True) -> None:
+        super().__init__()
+        self.interval = interval_ms / 1000.0
+        self.threshold = threshold_ms / 1000.0
+        self.rate_limit_s = rate_limit_s
+        self.depth = depth
+        # A Qt thread blocked in a plain acquire can mean another thread holds
+        # the GIL: then the busy Python thread is the real culprit, so the
+        # report lists what every other thread was running too (top frames).
+        self.other_threads = other_threads
+        self.listeners: list[Callable[[float, str], None]] = []
+        self._qt_ident = threading.get_ident()
+        self._beat = time.monotonic()
+        self._sample: Optional[str] = None      # stack captured during the current stall
+        self._sample_at = 0.0
+        self._lock = threading.Lock()
+        self._last_logged: dict[str, float] = {}
+        self._stop = threading.Event()
+        self._timer = QTimer(self)
+        self._timer.setInterval(interval_ms)
+        self._timer.timeout.connect(self._on_beat)
+        self._timer.start()
+        self._thread = threading.Thread(target=self._monitor, name="ui-stall-watchdog", daemon=True)
+        self._thread.start()
+
+    # ── Qt thread ───────────────────────────────────────────────────
+    def _on_beat(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            gap = now - self._beat
+            self._beat = now
+            stack, self._sample = self._sample, None
+        # the timer itself is late by up to one interval under normal load
+        stall = gap - self.interval
+        if stall < self.threshold:
+            return
+        stack = stack or "(stack not captured: the stall ended before the monitor sampled it)"
+        for cb in list(self.listeners):
+            try:
+                cb(stall, stack)
+            except Exception:
+                pass
+        # one log line per distinct place on the Qt thread (the other threads'
+        # frames vary from sample to sample and must not defeat the rate limit)
+        own = stack.split("Other threads at that moment:")[0].strip()
+        key = "\n".join(own.splitlines()[-2:]) if own else ""
+        last = self._last_logged.get(key, 0.0)
+        if now - last >= self.rate_limit_s:
+            self._last_logged[key] = now
+            log.warning("UI stall: the Qt thread was blocked for %.0f ms. Where it was:\n%s",
+                        stall * 1000, stack)
+
+    # ── monitor thread ──────────────────────────────────────────────
+    def _monitor(self) -> None:
+        # Sample from half the threshold on and keep the latest sample, so even
+        # a stall just over the threshold is reported with where it was.
+        poll = max(0.01, min(0.02, self.threshold / 8))
+        while not self._stop.wait(poll):
+            with self._lock:
+                late = time.monotonic() - self._beat - self.interval
+                have = self._sample is not None
+            if late < self.threshold / 2:
+                continue
+            frames = sys._current_frames()
+            frame = frames.get(self._qt_ident)
+            if frame is None:
+                continue
+            stack = "".join(traceback.format_stack(frame)[-self.depth:])
+            if self.other_threads:
+                names = {t.ident: t.name for t in threading.enumerate()}
+                me = threading.get_ident()
+                others = []
+                for ident, fr in frames.items():
+                    if ident in (self._qt_ident, me):
+                        continue
+                    top = traceback.format_stack(fr)[-2:]
+                    others.append(f"  [{names.get(ident, ident)}]\n" + "".join("    " + l for l in top))
+                if others:
+                    stack += "Other threads at that moment:\n" + "\n".join(others)
+            with self._lock:
+                # only if the stall is still the same one
+                if time.monotonic() - self._beat - self.interval >= self.threshold / 2:
+                    self._sample = stack
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._timer.stop()
+
+
+def install(**kw) -> StallWatchdog:
+    """Start the watchdog once, on the Qt thread (call after QApplication exists)."""
+    global _INSTANCE
+    if _INSTANCE is None:
+        _INSTANCE = StallWatchdog(**kw)
+        log.info("UI stall watchdog on (threshold %d ms)", int(_INSTANCE.threshold * 1000))
+    return _INSTANCE

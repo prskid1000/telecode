@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from tray.qt_widgets import Toggle, NumberEditor, WrapLabel, row_label
+from tray.qt_bg import run_in_bg, is_running, BgValue, drive, submit
 from tray.qt_helpers import (
     read_settings, get_path, patch_settings, remove_path, schedule,
     humanize, format_protocol, build_status, settings_bus,
@@ -80,18 +81,12 @@ def _is_moe_model(model_path: str, model_key: str = "") -> bool:
         _MOE_CACHE[cache_key] = True
         return True
     if model_path:
-        import os
-        from llamacpp import config as _lcfg, gguf_info
-        try:
-            resolved = _lcfg.resolve_path(model_path)
-            if os.path.exists(resolved):
-                info = gguf_info.summarize(resolved)
-                exp_count = info.get("expert_count") or 0
-                is_moe = bool(exp_count > 1 or info.get("expert_bytes_total", 0) > 0)
-                _MOE_CACHE[cache_key] = is_moe
-                return is_moe
-        except Exception:
-            pass
+        # Reading the GGUF header takes up to seconds on a cold file: a worker
+        # reads it, stores the answer and re-announces the model's path so
+        # every row that depends on it re-evaluates. Until then the answer
+        # below (from the settings) stands, uncached.
+        _read_gguf_moe_in_bg(model_path, model_key, cache_key)
+        return _moe_from_settings(model_key)
     if model_key:
         snap = read_settings()
         ek = model_key.replace(".", r"\.")
@@ -101,6 +96,39 @@ def _is_moe_model(model_path: str, model_key: str = "") -> bool:
             return True
     _MOE_CACHE[cache_key] = False
     return False
+
+def _moe_from_settings(model_key: str) -> bool:
+    if not model_key:
+        return False
+    ek = model_key.replace(".", r"\.")
+    mcfg = get_path(read_settings(), f"llamacpp.models.{ek}", {}) or {}
+    try:
+        return int(mcfg.get("n_cpu_moe", 0) or 0) > 0 or bool(mcfg.get("moe_hybrid"))
+    except (TypeError, ValueError):
+        return bool(mcfg.get("moe_hybrid"))
+
+
+def _read_gguf_moe_in_bg(model_path: str, model_key: str, cache_key: str) -> None:
+    def _read():
+        import os
+        from llamacpp import config as _lcfg, gguf_info
+        resolved = _lcfg.resolve_path(model_path)
+        if not os.path.exists(resolved):
+            return None
+        # stops at <arch>.expert_count: a full header parse is a second of pure
+        # Python that competes with the UI thread for the GIL
+        return gguf_info.expert_count_quick(resolved) > 1
+
+    def _done(is_moe, err) -> None:
+        if err is not None or is_moe is None:
+            is_moe = _moe_from_settings(model_key)      # unreadable file: the settings decide
+        _MOE_CACHE[cache_key] = bool(is_moe)
+        if model_key:
+            from tray.qt_helpers import _emit_setting_changed
+            _emit_setting_changed(f"llamacpp.models.{model_key.replace('.', chr(92) + '.')}.path")
+
+    run_in_bg(_read, _done, key=f"gguf-moe:{cache_key}")
+
 
 def _bind_patch_toggle_visibility(widget: QWidget, patch_prefix: str) -> None:
     """Dynamically enable/disable (grey out) `widget` based on whether the patch matching `patch_prefix` is enabled."""
@@ -940,7 +968,8 @@ def _gguf_inspector_card(p: str) -> QWidget:
         inspect_btn.setEnabled(False)
         apply_btn.setEnabled(False)
         _show("Reading…")
-        threading.Thread(target=_run, args=(_lcfg.resolve_path(raw), ctx), daemon=True).start()
+        _path_ctx = (_lcfg.resolve_path(raw), ctx)
+        submit(lambda: _run(*_path_ctx))
 
     def _apply() -> None:
         if suggestion:
@@ -1287,10 +1316,20 @@ def _idle_unload_row(path: str, default_sec: int = 300) -> QWidget:
 # ══════════════════════════════════════════════════════════════════════
 
 def build(section_id: str, window) -> QWidget:
+    """Build a page. A builder may be a generator: it yields the (empty) page
+    first and then `yield`s between cards, and the rest is filled in time
+    slices on the event loop (qt_bg.drive) so the window never freezes while
+    a big page is constructed."""
+    import inspect as _inspect
     fn = _BUILDERS.get(section_id)
     if fn is None:
         return _placeholder(section_id)
-    return fn(window)
+    res = fn(window)
+    if _inspect.isgenerator(res):
+        page = next(res)
+        drive(res, owner=page, first_now=False)
+        return page
+    return res
 
 
 def _placeholder(name: str) -> QWidget:
@@ -1669,6 +1708,32 @@ def _refresh_telegram(tile: _StatusPill) -> None:
 # llama.cpp
 # ══════════════════════════════════════════════════════════════════════
 
+# GPU vendor / CUDA major for the updater's auto-detect: nvidia-smi, seconds.
+# The hardware does not change while telecode runs, so once is enough.
+_DETECTED_VARIANT = None
+
+
+def _detected_variant() -> BgValue:
+    global _DETECTED_VARIANT
+    if _DETECTED_VARIANT is None:
+        from llamacpp import updater as _u
+        _DETECTED_VARIANT = BgValue(_u.detect_variant, ttl=float("inf"), key="updater.detect_variant")
+    return _DETECTED_VARIANT
+
+
+def _installed_build_info() -> dict:
+    """llama-server --version + the patch marker (hashes the installed files):
+    seconds — worker thread only."""
+    from llamacpp import updater as _u
+    info: dict = {"version": _u.installed_version(), "install_dir": str(_u.install_dir()), "patch": {}}
+    try:
+        from llamacpp import patcher as _patcher
+        info["patch"] = _patcher.installed_patch_info()
+    except Exception as exc:
+        log.debug("patch-state lookup for updater card failed: %s", exc)
+    return info
+
+
 def _llama_updater_card(window) -> QWidget:
     """Updater card — check GitHub releases + overlay new binaries.
 
@@ -1706,17 +1771,25 @@ def _llama_updater_card(window) -> QWidget:
                 break
 
     def _resolved_variant() -> str:
+        """Worker thread only: auto-detect runs nvidia-smi."""
         chosen = variant_box.currentData() or ""
         return chosen if chosen else upd.detect_variant()
 
-    auto_hint = QLabel("")
+    auto_hint = QLabel("Auto-detect → checking…")
     auto_hint.setStyleSheet(f"color: {FG_MUTE}; font-size: 11px; padding-top: 2px;")
 
-    def _refresh_auto_hint() -> None:
-        detected = upd.detect_variant()
-        label = next((lbl for k, lbl in variants if k == detected), detected)
-        auto_hint.setText(f"Auto-detect → {label}")
-    _refresh_auto_hint()
+    def _show_auto_hint(detected) -> None:
+        try:
+            label = next((lbl for k, lbl in variants if k == detected), detected)
+            auto_hint.setText(f"Auto-detect → {label}")
+        except RuntimeError:
+            pass
+    _dv = _detected_variant()
+    if _dv.value is not None:
+        _show_auto_hint(_dv.value)
+    else:
+        _dv.on_update(_show_auto_hint)
+        _dv.get()
 
     variant_col = QWidget()
     vc = QVBoxLayout(variant_col)
@@ -1804,15 +1877,25 @@ def _llama_updater_card(window) -> QWidget:
     bridge.status.connect(_on_status)
 
     def _refresh_installed() -> None:
-        v = upd.installed_version()
+        # --version + hashing the installed files: on a worker, never here
+        if not cur_label.text() or cur_label.text() == "—":
+            cur_label.setText("checking…")
+        run_in_bg(_installed_build_info, lambda res, err: _show_installed(res, err),
+                  key="updater.installed", owner=cur_label)
+
+    def _show_installed(res, err) -> None:
+        if err is not None or not isinstance(res, dict):
+            cur_label.setText(f"(could not read the installed build: {err})")
+            return
+        v = res.get("version")
+        _state["installed"] = v
         # A patched build reports the same b-number as the stock release it was
         # built from, so the number alone cannot distinguish them — say which.
         # It matters here specifically because Update Now REPLACES a patched
         # build with the stock release, silently reverting the custom binary.
         suffix = ""
         try:
-            from llamacpp import patcher as _patcher
-            info = _patcher.installed_patch_info()
+            info = res.get("patch") or {}
             if info.get("patched"):
                 # Naming every patch stopped fitting once a vendored fork
                 # arrived (ten patches, one line each). The build id is a
@@ -1832,7 +1915,7 @@ def _llama_updater_card(window) -> QWidget:
             cur_label.setText(f"b{v}{suffix}")
         else:
             cur_label.setText("(unknown — run `llama-server --version` to check)")
-        install_dir_label.setText(str(upd.install_dir()))
+        install_dir_label.setText(res.get("install_dir") or "")
 
     def _on_check_done(res: dict) -> None:
         check_btn.setEnabled(True)
@@ -1852,7 +1935,7 @@ def _llama_updater_card(window) -> QWidget:
             if companions:
                 display += "\n  + " + "\n  + ".join(companions)
             asset_label.setText(display)
-            cur = upd.installed_version()
+            cur = _state.get("installed")
             # Companions don't count: a CUDA build always lists its cudart zip,
             # which kept the button live on the build already installed.
             already_latest = bool(cur and build and cur == build)
@@ -1905,8 +1988,11 @@ def _llama_updater_card(window) -> QWidget:
         progress.hide()
         progress.setValue(0)
         status_lbl.setText("Fetching latest release info…")
-        variant_key = _resolved_variant()
+        # auto-detect may run nvidia-smi: resolve the variant on a worker, then go
+        run_in_bg(_resolved_variant, lambda vk, err: _start_check(vk or ""),
+                  key="updater.variant", owner=check_btn)
 
+    def _start_check(variant_key: str) -> None:
         async def _do() -> None:
             try:
                 release = await upd.fetch_latest_release()
@@ -1949,7 +2035,7 @@ def _llama_updater_card(window) -> QWidget:
         if not asset:
             status_lbl.setText("Run \"Check for Updates\" first.")
             return
-        cur = upd.installed_version()
+        cur = _state.get("installed")
         latest = _state.get("latest_build") or ""
         companions = _state.get("companions") or []
         total_size = (int(asset.get("size") or 0)
@@ -2120,11 +2206,9 @@ def _llama_version_manager_card(window) -> QWidget:
             return (str(binp) if binp else None, sel.get("version") or "")
         return (None, "")
 
-    def _refresh_info(v: dict | None = None) -> None:
+    def _refresh_info(v: dict | None, path: str = "") -> None:
         try:
-            if v is None:
-                v = fa.detect_version()
-            info.setText(f"{fa.binary_path()}\nb{v['version'] or '?'} ({v['build'] or '?'})")
+            info.setText(f"{path}\nb{v['version'] or '?'} ({v['build'] or '?'})")
         except Exception as exc:
             info.setText(f"binary probe failed: {exc}")
 
@@ -2181,8 +2265,14 @@ def _llama_version_manager_card(window) -> QWidget:
         what = ("the active build" if sel.get("kind") != "backup"
                 else f"backup b{sel.get('version') or '?'}")
         _set_status(f"Checking {what}…", ok=None)
-        _threading.Thread(target=_check_job, args=(gen, sel, _selected_target(), force),
-                          daemon=True, name="version-manager-check").start()
+
+        def _job() -> None:
+            target = (None, "")
+            if sel.get("kind") == "backup":
+                binp = upd.backup_binary(sel["ts"])
+                target = (str(binp) if binp else None, sel.get("version") or "")
+            _check_job(gen, sel, target, force)
+        submit(_job)
 
     def _on_checked(gen: int, out: dict) -> None:
         if gen != _gen[0]:
@@ -2236,26 +2326,42 @@ def _llama_version_manager_card(window) -> QWidget:
             return ()
 
     def _reload_versions(force: bool = False) -> None:
-        # Skip the rebuild (and the relatively expensive `--version` probe)
-        # when the on-disk backup set is unchanged — lets this run cheaply on
-        # every page tick so a backup created by an "Update Now" after this
-        # card was built still shows up without restarting telecode.
-        sig = _backup_sig()
-        if not force and sig == _last_backup_sig[0]:
+        # Runs on every page tick so a backup created by an "Update Now" after
+        # this card was built still shows up without restarting telecode. The
+        # backup scan and the `--version` probe both run on a worker; the probe
+        # only when the on-disk backup set changed. A tick while one runs is
+        # dropped (the next tick asks again).
+        if is_running("vm.versions") and not force:
             return
-        _last_backup_sig[0] = sig
+        last = _last_backup_sig[0]
+
+        def _scan():
+            sig = _backup_sig()
+            if not force and sig == last:
+                return None
+            return {"sig": sig, "active": fa.detect_version(), "path": fa.binary_path(),
+                    "backups": upd.list_backups()}
+        run_in_bg(_scan, lambda res, err: _show_versions(res, err),
+                  key="vm.versions", owner=version_box)
+
+    def _show_versions(res, err) -> None:
+        if err is not None:
+            _set_status(f"Could not list versions: {err}", ok=False)
+            return
+        if res is None:
+            return                              # nothing changed on disk
+        _last_backup_sig[0] = res["sig"]
         version_box.blockSignals(True)
         prev = _selected()
         version_box.clear()
-        av = fa.detect_version()
+        av = res["active"]
         # The active binary changes exactly when the .bak-* set does (update /
-        # restore), so refresh the "Active" label here too — reuse this probe
-        # rather than spawning `--version` a second time.
-        _refresh_info(av)
+        # restore), so refresh the "Active" label here too.
+        _refresh_info(av, res["path"])
         version_box.addItem(f"Active · b{av['version'] or '?'} ({av['build'] or '?'})",
                             {"kind": "active"})
         import datetime as _dt
-        for b in upd.list_backups():
+        for b in res["backups"]:
             when = _dt.datetime.fromtimestamp(b["mtime"]).strftime("%Y-%m-%d %H:%M") \
                 if b.get("mtime") else b["ts"]
             run = "" if b["has_binary"] else "  [no binary]"
@@ -2286,30 +2392,37 @@ def _llama_version_manager_card(window) -> QWidget:
         if sel.get("kind") != "backup":
             return
         ts = sel["ts"]
-        try:
+        loop = getattr(window, "bot_loop", None)
+        _set_status("Restoring… (llama-server is stopped first)")
+        restore_btn.setEnabled(False)
+        delete_btn.setEnabled(False)
+
+        def _job() -> dict:
             # Stop the supervisor first — Windows locks the running exe/DLLs.
-            loop = getattr(window, "bot_loop", None)
+            # The wait for the bot loop happens here, on the worker.
             try:
                 from process import _SUPERVISOR  # type: ignore
                 if _SUPERVISOR and loop is not None and _SUPERVISOR.alive():
-                    _set_status("Stopping llama-server before restore…")
-                    fut = _asyncio.run_coroutine_threadsafe(_SUPERVISOR.stop(), loop)
-                    fut.result(timeout=20)
+                    _asyncio.run_coroutine_threadsafe(_SUPERVISOR.stop(), loop).result(timeout=20)
             except Exception as exc:
                 log.warning("supervisor stop before restore failed: %s", exc)
-            res = upd.restore_backup(ts)
-            _refresh_info()
+            return upd.restore_backup(ts)
+
+        def _done(res, err) -> None:
+            _sync_buttons()
+            if err is not None:
+                _set_status(f"Restore failed: {err}", ok=False)
+                results.setPlainText(str(err))
+                results.setVisible(True)
+                return
             redo = res.get("redo_backup")
             tail = f" (previous build saved to {redo})" if redo else ""
             version_box.setCurrentIndex(0)     # show the (new) active build's check
-            _reload_versions()
+            _reload_versions(force=True)
             _set_status(f"Restored b{res.get('restored_version') or '?'} — "
                         f"{res['files_restored']} files{tail}. Reload the model to use it.",
                         ok=True)
-        except Exception as exc:
-            _set_status(f"Restore failed: {exc}", ok=False)
-            results.setPlainText(str(exc))
-            results.setVisible(True)
+        run_in_bg(_job, _done, key="vm.restore", owner=version_box)
 
     def _on_delete() -> None:
         sel = _selected() or {}
@@ -2321,12 +2434,13 @@ def _llama_version_manager_card(window) -> QWidget:
                 f"Delete backup b{sel.get('version') or '?'} ({ts})? "
                 "It can no longer be restored.") != QMessageBox.StandardButton.Yes:
             return
-        try:
-            upd.delete_backup(ts)
-            _reload_versions()
+        def _done(_res, err) -> None:
+            if err is not None:
+                _set_status(f"Delete failed: {err}", ok=False)
+                return
+            _reload_versions(force=True)
             _set_status(f"Deleted backup {ts}.", ok=None)
-        except Exception as exc:
-            _set_status(f"Delete failed: {exc}", ok=False)
+        run_in_bg(lambda: upd.delete_backup(ts), _done, key="vm.delete", owner=version_box)
 
     restore_btn.clicked.connect(_on_restore)
     delete_btn.clicked.connect(_on_delete)
@@ -2497,10 +2611,16 @@ def _llama_patch_build_card(window) -> QWidget:
         return f"{len(applied_pats)}/{len(all_pats)} applied ({', '.join(parts)})"
 
     def _refresh() -> None:
-        try:
-            st = patcher.status()
-        except Exception as exc:
-            status.setText(f"status failed: {exc}")
+        # git, cmake / VS / CUDA discovery and hashing the installed files:
+        # seconds, so a worker computes it and _show_status paints it
+        if status.text() in ("…", ""):
+            status.setText("checking…")
+        run_in_bg(patcher.status, lambda st, err: _show_status(st, err),
+                  key="patcher.status", owner=status)
+
+    def _show_status(st, err) -> None:
+        if err is not None:
+            status.setText(f"status failed: {err}")
             status.setToolTip("")
             return
         tc = st["toolchain"]
@@ -2621,7 +2741,7 @@ def _llama_patch_build_card(window) -> QWidget:
                 res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             bridge.done.emit(step, res)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        submit(_worker)
 
     def _tag() -> str:
         return str(get_path(read_settings(), "llamacpp.custom_build.tag", "") or "").strip()
@@ -2817,14 +2937,18 @@ def _speed_test_card(window) -> tuple[QFrame, Callable[[], None]]:
 
 def _llama(window) -> QWidget:
     scroll, content, layout = _page()
+    yield scroll
 
     # Master card: Enabled + active model + actions
     master, body = _card("llama.cpp", "Local model supervisor")
+    yield
     # Enabled toggle
     body.addWidget(_toggle_row("llamacpp.enabled",
                                "Enabled",
                                "Master switch. Disabling does not stop an already-running model — restart telecode."))
+    yield
     body.addWidget(_section_header("Active Model"))
+    yield
 
     # Model swap dropdown
     model_box = QComboBox()
@@ -2872,6 +2996,7 @@ def _llama(window) -> QWidget:
         _user_selected_model[0] = m
     model_box.currentIndexChanged.connect(_on_model_chosen)
     body.addWidget(_row(row_label("Model", "Pick a registered model, then press Load Now to swap to it."), model_box))
+    yield
 
     # Actions row
     action_row = QWidget()
@@ -2910,35 +3035,48 @@ def _llama(window) -> QWidget:
     restart_btn.clicked.connect(_restart)
 
     ar.addWidget(load_btn)
+    yield
     ar.addWidget(unload_btn)
+    yield
     ar.addWidget(restart_btn)
+    yield
     ar.addStretch(1)
     body.addWidget(action_row)
+    yield
 
     body.addWidget(_section_header("Lifecycle"))
+    yield
     body.addWidget(_load_at_startup_row())
+    yield
     body.addWidget(_row(row_label("Idle Unload",
         "Stop llama-server after N seconds of no requests. Next request "
         "(proxy or tray Load) respawns it. Checkbox = master on/off; the "
         "spinbox is remembered across toggles.",
         "llamacpp.idle_unload_sec"),
         _idle_unload_row("llamacpp.idle_unload_sec", 300)))
+    yield
     body.addWidget(_number_row("llamacpp.ready_timeout_sec", "Ready Timeout",
                                30, 900, 30, 0, "s",
                                "Max time to wait for /health to return ok after spawn."))
+    yield
 
     layout.addWidget(master)
+    yield
 
     # ── Builds: Updater / Version Manager / Patched Build as tabs ─────
     updater_card = _llama_updater_card(window)
+    yield
     version_manager_card = _llama_version_manager_card(window)
+    yield
     patch_build_card = _llama_patch_build_card(window)
+    yield
     # Installing a patched build changes what the Updater card reports, so let
     # it push a refresh up rather than leaving a stale build number on screen.
     patch_build_card._on_installed = getattr(  # type: ignore[attr-defined]
         updater_card, "_refresh_installed", None)
     builds_card, builds_body = _card("Builds",
                                      "llama.cpp releases, the installed version and its backups, and the patched build")
+    yield
     from PySide6.QtWidgets import QTabBar
     # A QTabBar over plain show/hide pages rather than a QTabWidget: a stacked
     # widget is as tall as its tallest page and breaks the wrapped labels'
@@ -2957,8 +3095,10 @@ def _llama(window) -> QWidget:
     builds_body.setContentsMargins(6, 4, 6, 6)
     builds_body.setSpacing(0)
     builds_body.addWidget(builds_bar)
+    yield
     for _bc in builds_pages:
         builds_body.addWidget(_bc)
+    yield
 
     def _show_builds_tab(i: int) -> None:
         for k, w in enumerate(builds_pages):
@@ -2966,57 +3106,79 @@ def _llama(window) -> QWidget:
     builds_bar.currentChanged.connect(_show_builds_tab)
     _show_builds_tab(0)
     layout.addWidget(builds_card)
+    yield
 
     # Advanced: rarely changed server settings, collapsed by default.
     _adv_box, _adv_l = _expander("Advanced",
                                  "scheduling · timeouts · server defaults · structured output")
+    yield
     adv_card, adv_body = _card("Advanced Server Settings", "llamacpp.* — rarely changed (restart required)")
+    yield
     _sched_w, sched = _group("Scheduling — do not change without measuring")
+    yield
     _tmo_w, tmo = _group("Timeouts & watchdog")
+    yield
     _sdef_w, sdef = _group("Server defaults")
+    yield
     for _w in (_sdef_w, _tmo_w, _sched_w):
         adv_body.addWidget(_w)
+    yield
     _adv_l.addWidget(adv_card)
+    yield
 
     # Server (binary + binding)
     srv_card, srv_body = _card("Server", "llamacpp.* — binary + binding (restart required)")
+    yield
     srv_body.addWidget(_line_row("llamacpp.binary", "Binary Path", "llama-server",
                                   "Path to llama-server executable. Bare name = use PATH."))
+    yield
     srv_body.addWidget(_line_row("llamacpp.host", "Host", "127.0.0.1",
                                   "0.0.0.0 to expose on LAN. Internal callers always use 127.0.0.1."))
+    yield
     srv_body.addWidget(_number_row("llamacpp.port", "Port", 1024, 65535, 1, 0))
+    yield
     srv_body.addWidget(_password_row("llamacpp.api_key", "API Key",
                                       "leave empty to disable",
                                       "Optional --api-key. Clients must send Authorization: Bearer <key>."))
+    yield
     srv_body.addWidget(_number_row("llamacpp.timeout", "HTTP Timeout", 0, 86400, 30, 0, "s",
                                     "--timeout: server read/write timeout. 0 = use llama-server default (600s)."))
+    yield
     srv_body.addWidget(_pair_list_row("llamacpp.extra_args", "Extra CLI Args",
                                   "Global — appended to every model's spawn, after that model's own "
                                   'Extra Args (Models → Advanced → Extra CLI Args), so for a flag set in both the '
                                   'global one usually wins. One [flag, value] pair per row '
                                   '— leave value empty for flag-only switches.'))
+    yield
     srv_body.addWidget(_kv_row("llamacpp.env", "Environment Variables",
                                "Set on every llama-server process; a model's own Environment (Models → "
                                "Advanced) merges on top and wins. " + _ENV_HELP,
                                key_placeholder="NAME", value_placeholder="value", suggestions=_ENV_SUGGEST))
+    yield
     layout.addWidget(srv_card)
+    yield
 
     # Spawn / compute card — server-wide, not per-model
     spawn_card, spawn_body = _card("Spawn / Compute",
                                     "llamacpp.* — CPU, batching, memory, GPU layout (restart required)")
+    yield
     spawn_body.addWidget(_number_row("llamacpp.threads",        "Threads",           1,  128, 1, 0, "",
                                       "--threads: CPU threads for generation."))
+    yield
     spawn_body.addWidget(_number_row("llamacpp.threads_batch",  "Threads (batch)",   0,  128, 1, 0, "",
                                       "--threads-batch: CPU threads for prompt processing. 0 = match --threads."))
+    yield
     sdef.addWidget(_enum_row("llamacpp.numa",             "NUMA Strategy",
                                     [("(no tweaks)", ""),
                                      ("Distribute", "distribute"),
                                      ("Isolate", "isolate"),
                                      ("Numactl", "numactl")],
                                     "--numa: attempt optimizations that help on some NUMA systems."))
+    yield
     spawn_body.addWidget(_toggle_row("llamacpp.async_decode",   "Async Scheduling Pipeline",
                                       "DeepInfer Zero-Overhead Scheduling (Patch 0002): defers GPU-blocking synchronization to sampling, "
                                       "allowing the CPU worker thread to process task queues and token routing concurrently with GPU forward kernels."))
+    yield
     # One setting replaces --mlock / --no-mmap / --direct-io, all three of which
     # upstream deprecated. The values are a closed set, verified by probing the
     # binary: combinations beyond mmap+mlock are rejected outright, so this is a
@@ -3033,50 +3195,62 @@ def _llama(window) -> QWidget:
                                       "deprecated Mlock / No mmap / Direct I/O toggles. mlock keeps the "
                                       "weights resident so they are never paged out; dio bypasses the OS "
                                       "page cache during load and is mutually exclusive with mlock."))
+    yield
 
     sdef.addWidget(_number_row("llamacpp.seed",           "Seed",             -1, 2147483647, 1, 0, "",
                                       "--seed: -1 = random."))
+    yield
     sdef.addWidget(_number_row("llamacpp.keep",           "Keep Tokens",       0, 8192, 32, 0, "tok",
                                       "--keep: tokens from prompt always kept when truncating."))
+    yield
 
     spawn_body.addWidget(_section_header("Power / Safety"))
+    yield
     spawn_body.addWidget(_toggle_row("llamacpp.prevent_sleep", "Prevent Sleep While Running",
                                       "Keeps Windows awake (no sleep or idle suspend) while llama-server is working "
                                       "on at least one request, and lets it sleep again as soon as it is idle or the "
                                       "model unloads. Off by default; no effect on other systems."))
+    yield
     spawn_body.addWidget(_toggle_row("llamacpp.win_power_throttle_off", "Windows: No Power Throttling",
                                       "Opts llama-server out of Windows power throttling (EcoQoS) after it starts. On hybrid "
                                       "Intel CPUs Windows can park a background-looking process on the E-cores; Strata measured "
                                       "+18% decode with it off. Off by default; Windows only."))
+    yield
     spawn_body.addWidget(_enum_row_strs("llamacpp.win_process_priority", "Windows: Process Priority",
                                          [("Leave as is (default)", ""), ("Normal", "normal"), ("Above normal", "above_normal"),
                                           ("High", "high"), ("Below normal", "below_normal"), ("Idle", "idle")],
                                          "Priority class set on llama-server after it starts (not the --prio thread priority). "
                                          "Normal is what Strata uses; a process started from Task Scheduler can inherit a low class "
                                          "and load models far slower."))
+    yield
     tmo.addWidget(_number_row("llamacpp.watchdog_sec", "Watchdog: Restart After", 0, 3600, 10, 0, "s",
                                       "Restart llama-server when its /health has not answered for this many seconds (checked every 5 s). A server that is busy "
                                       "loading or generating still answers; one hung in the driver does not, and without this every request would wait on it. "
                                       "0 = off."))
+    yield
     tmo.addWidget(_number_row("llamacpp.switch_max_wait_sec", "Model Switch: Max Wait", 0, 3600, 10, 0, "s",
                                       "A request for another model waits until the loaded model's requests in flight finish (they are never "
                                       "cut). New requests for the loaded model still start meanwhile, until the switch has waited this long; "
                                       "then they queue behind it. 0 = switch as soon as the in-flight requests end."))
+    yield
     tmo.addWidget(_number_row("llamacpp.unload_confirm_timeout_sec", "Unload: Confirm Within", 1, 600, 5, 0, "s",
                                       "After stopping llama-server, wait up to this long for the process to exit and nvidia-smi to show "
                                       "its GPU memory released. The next model never starts while the old one still holds the GPU: "
                                       "the load fails with an error instead."))
+    yield
     spawn_body.addWidget(_number_row("llamacpp.min_free_vram_mib", "Min Free VRAM Before Load", 0, 262144, 256, 0, "MiB",
                                       "Do not start llama-server unless the first NVIDIA GPU has at least this much free "
                                       "memory; the request fails with a clear error instead of the driver spilling the model "
                                       "into shared system memory (much slower). 0 = no check. Skipped (logged once) when "
                                       "nvidia-smi is not available."))
+    yield
 
     spawn_body.addWidget(_number_row("llamacpp.vram_ceiling_mib", "VRAM Ceiling (kill above)", 0, 262144, 256, 0, "MiB",
                                       "Kill llama-server the moment the memory in use on the first NVIDIA GPU passes this value, checked every half "
                                       "second from the start on (the model load included). A GPU that runs full can hard-crash a machine; a killed "
                                       "server only costs a reload (the request that was waiting fails, the next one starts it again). Counts the whole "
                                       "GPU, other programs included. 11878 = 11.6 GB. 0 = off. Needs nvidia-smi."))
+    yield
 
     spawn_body.addWidget(_dependent(
         _toggle_row("llamacpp.preflight_vram", "Check the Memory Plan Before Start",
@@ -3086,70 +3260,93 @@ def _llama(window) -> QWidget:
                     "The plan is for exactly this command line, so it counts the parallel slots, the compute buffers and the draft context. "
                     "Costs a few seconds per start. Needs the VRAM Ceiling above and nvidia-smi."),
         ["llamacpp.vram_ceiling_mib"], lambda c: float(c or 0) > 0))
+    yield
     spawn_body.addWidget(_dependent(
         _number_row("llamacpp.preflight_overhead_mib", "Memory Plan: CUDA Runtime", 0, 4096, 64, 0, "MiB",
                     "Added to the plan by the check above: the memory the CUDA runtime itself takes (context, cuBLAS workspaces, graph pools) which llama.cpp's "
                     "plan does not count. Measured 440-450 MiB with the 27B on this machine.", default=512),
         ["llamacpp.preflight_vram"], lambda c: bool(c)))
+    yield
 
     sched.addWidget(_line_row("llamacpp.cpu_mask", "CPU Mask",
                                     "hex, e.g. c03c03 — empty = all cores",
                                     "--cpu-mask: hex affinity mask for the generation thread pool. Bit 0 = CPU 0. "
                                     "On hybrid Intel CPUs the P-cores are not contiguous, so a mask is needed where "
                                     "a range won't do. Empty = every core."))
+    yield
     sched.addWidget(_line_row("llamacpp.cpu_range", "CPU Range",
                                     "lo-hi, e.g. 0-7",
                                     "--cpu-range: contiguous CPU range for the generation pool. Complements CPU Mask; "
                                     "leave empty if using a mask."))
+    yield
     sched.addWidget(_line_row("llamacpp.cpu_mask_batch", "CPU Mask (batch)",
                                     "hex — empty = same as CPU Mask",
                                     "--cpu-mask-batch: affinity mask for the prompt-processing pool. "
                                     "WARNING: llama-server defaults this to --cpu-mask. If CPU Mask pins generation to "
                                     "P-cores only, set this explicitly (e.g. ffffff) or prefill loses the E-cores too."))
+    yield
     sched.addWidget(_line_row("llamacpp.cpu_range_batch", "CPU Range (batch)",
                                     "lo-hi, e.g. 0-23",
                                     "--cpu-range-batch: contiguous CPU range for the prompt-processing pool."))
+    yield
     sched.addWidget(_toggle_row("llamacpp.cpu_strict", "CPU Strict",
                                       "--cpu-strict <0|1>: pin threads strictly to selected cores (default 0)."))
+    yield
     sched.addWidget(_toggle_row("llamacpp.cpu_strict_batch", "CPU Strict (batch)",
                                       "--cpu-strict-batch: same as --cpu-strict but for prompt-processing threads."))
+    yield
     sched.addWidget(_cpu_detect_row())
+    yield
     sched.addWidget(_number_row("llamacpp.prio",             "Priority",         -1, 3, 1, 0, "",
                                       "--prio: process/thread priority. -1=low, 0=normal, 1=medium, 2=high, 3=realtime."))
+    yield
     sched.addWidget(_number_row("llamacpp.prio_batch",       "Priority (batch)", -1, 3, 1, 0, "",
                                       "--prio-batch: priority for prompt-processing threads."))
+    yield
     sched.addWidget(_number_row("llamacpp.poll",             "Polling",           0, 100, 5, 0, "",
                                       "--poll <0..100>: polling intensity when waiting for work. 0=no polling, 50=default."))
+    yield
     sched.addWidget(_number_row("llamacpp.poll_batch",       "Polling (batch)",   0, 100, 5, 0, "",
                                       "--poll-batch: polling for the batch pool."))
+    yield
     sdef.addWidget(_toggle_row("llamacpp.repack",           "Weight Repack",
                                       "--repack / --no-repack: pack weights for faster CPU kernels (default enabled).", default=True))
+    yield
     sdef.addWidget(_toggle_row("llamacpp.op_offload",       "Op Offload",
                                       "--op-offload / --no-op-offload: offload host tensor ops to device (default enabled).", default=True))
+    yield
     sdef.addWidget(_number_row("llamacpp.n_predict",         "N-Predict (default)", -1, 1048576, 64, 0, "tok",
                                       "--n-predict: server-wide default cap on tokens generated. -1 = unlimited."))
+    yield
     sdef.addWidget(_toggle_row("llamacpp.prefill_assistant", "Prefill Assistant",
                                       "--prefill-assistant / --no-prefill-assistant: when the last message of a request is "
                                       "an assistant message, continue it (Claude-style prefill) instead of starting a new "
                                       "turn. Server default: enabled.", default=True))
+    yield
     sdef.addWidget(_toggle_row("llamacpp.perf", "Performance Timings",
                                       "--perf / --no-perf: print libllama's internal timing breakdown to the llama log "
                                       "(server default: off). Cheap, handy when tuning."))
+    yield
     layout.addWidget(spawn_card)
+    yield
 
 
     # Caching policy card — server-wide
     cache_card, cache_body = _card("Caching",
                                     "llamacpp.* — KV cache & slot / checkpoint policy")
+    yield
     sdef.addWidget(_toggle_row("llamacpp.kv_offload",     "KV Offload (GPU)",
                                       "--kv-offload / --no-kv-offload: keep KV cache on GPU. Toggle off to stay on CPU.", default=True))
+    yield
     cache_body.addWidget(_toggle_row("llamacpp.swa_full",       "Full-size SWA Cache",
                                       "--swa-full / --no-swa-full: give sliding-window-attention layers a KV cache of the full "
                                       "context instead of the window. On lets a long prompt be reused after its start has slid "
                                       "out of the window, at a large VRAM cost on long contexts; off (the server default) keeps "
                                       "those layers at window size."))
+    yield
     cache_body.addWidget(_toggle_row("llamacpp.cache_prompt",   "Cache Prompt",
                                       "--cache-prompt / --no-cache-prompt: reuse KV across requests with shared prefixes.", default=True))
+    yield
     # cache_idle_slots needs a positive cache_ram (and the model's Unified KV, which is per model now).
     cache_body.addWidget(_dependent(
         _toggle_row("llamacpp.cache_idle_slots", "Cache Idle Slots",
@@ -3157,22 +3354,30 @@ def _llama(window) -> QWidget:
                      "(Renamed from --clear-idle in upstream b9145.) Requires Cache RAM > 0 and the model's Unified KV."),
         ["llamacpp.cache_ram"],
         lambda cr: int(cr or 0) > 0))
+    yield
     sdef.addWidget(_toggle_row("llamacpp.context_shift",  "Context Shift",
                                       "--context-shift / --no-context-shift: rotate the KV ring buffer instead of erroring on context overflow."))
+    yield
     sdef.addWidget(_toggle_row("llamacpp.warmup",         "Warmup",
                                       "--warmup / --no-warmup: run a token-less warmup pass at load (default enabled).", default=True))
+    yield
     sdef.addWidget(_number_row("llamacpp.sleep_idle_seconds", "Sleep Idle After", 0, 86400, 60, 0, "s",
                                       "--sleep-idle-seconds: send the server to a low-power sleep after N seconds of idleness. "
                                       "Note: telecode's own idle_unload still runs and will fully stop llama-server first."))
+    yield
     cache_body.addWidget(_number_row("llamacpp.cache_ram",      "Cache RAM Ceiling", 0, 524288, 128, 0, "MiB",
                                       "-cram, --cache-ram: maximum host-memory cache size. 0 = unset."))
+    yield
     cache_body.addWidget(_number_row("llamacpp.ctx_checkpoints",           "Ctx Checkpoints",          0, 256, 1, 0, "",
                                       "--ctx-checkpoints: max number of context checkpoints per slot."))
+    yield
     cache_body.addWidget(_number_row("llamacpp.checkpoint_min_step",       "Checkpoint Min Step",      0, 100000, 256, 0, "tok",
                                       "--checkpoint-min-step: minimum token spacing between context checkpoints (0 = no minimum)."))
+    yield
     sdef.addWidget(_line_row("llamacpp.slot_save_path",   "Slot Save Path",
                                     "./data/slots",
                                     "--slot-save-path: directory for /slots/save & /slots/restore."))
+    yield
     # Agent turn checkpoints (patch 0003): MoE and dense models with a recurrent state (Qwen3.5-3.8) or SWA
     _gck_row = _dependent(
         _toggle_row("llamacpp.ctx_checkpoint_tool_call", "Checkpoint at Tool Calls (patched build)",
@@ -3185,67 +3390,82 @@ def _llama(window) -> QWidget:
         ["llamacpp.ctx_checkpoints"], lambda n: int(n or 0) > 0)
     _bind_patch_toggle_visibility(_gck_row, "0003-lmcache-and-server-tool-checkpoints")
     cache_body.addWidget(_gck_row)
+    yield
     layout.addWidget(cache_card)
+    yield
 
     # LMCache card (patched build) — pure speed acceleration & CacheBlend
     lmcache_card, lmcache_body = _card("LMCache: Saved Conversations",
                                        "--lmcache: keep finished conversations and continue new prompts from them, across slots and restarts",
                                        patch="0003-lmcache-and-server-tool-checkpoints")
+    yield
     lmcache_body.addWidget(_toggle_row("llamacpp.lmcache", "Enable LMCache Speedup",
                                        "--lmcache: keep finished conversations and continue new prompts from them, across slots and restarts"))
+    yield
     _lmc_on = lambda on: bool(on)
     lmcache_body.addWidget(_dependent(
         _number_row("llamacpp.lmcache_chunk_size", "Chunk Size", 16, 8192, 64, 0, "tok",
                     help_text="--lmcache-chunk-size: token granularity for hashing and caching (default: 256).",
                     default=256),
         ["llamacpp.lmcache"], _lmc_on))
+    yield
     lmcache_body.addWidget(_dependent(
         _number_row("llamacpp.lmcache_ram_mb", "Host RAM Cache (L2)", 0, 524288, 512, 0, "MiB",
                     help_text="--lmcache-ram-mb: RAM for the saved conversations (default: 8192 MiB). 0 = off.",
                     default=8192),
         ["llamacpp.lmcache"], _lmc_on))
+    yield
     lmcache_body.addWidget(_dependent(
         _number_row("llamacpp.lmcache_checkpoints", "Checkpoints per Entry", 0, 32, 1, 0, "",
                     help_text="--lmcache-checkpoints: context checkpoints kept with each saved conversation, half the earliest and half "
                               "the latest. A prompt that changes inside a saved conversation (compacted, edited) resumes at the last one "
                               "before the change. ~70 MB each on Qwen3.6 (default 4).", default=4),
         ["llamacpp.lmcache"], _lmc_on))
+    yield
     lmcache_body.addWidget(_dependent(
         _toggle_row("llamacpp.lmcache_disk", "Enable NVMe Disk Tier (L3)",
                     "--lmcache-disk: also keep them on disk, they survive restarts."),
         ["llamacpp.lmcache"], _lmc_on))
+    yield
     _lmc_disk = lambda on, disk: bool(on) and bool(disk)
     lmcache_body.addWidget(_dependent(
         _line_row("llamacpp.lmcache_disk_dir", "NVMe Cache Directory", "./data/lmcache",
                   "--lmcache-disk-dir: folder path for binary chunk storage."),
         ["llamacpp.lmcache", "llamacpp.lmcache_disk"], _lmc_disk))
+    yield
     lmcache_body.addWidget(_dependent(
         _number_row("llamacpp.lmcache_disk_max_mb", "NVMe Cache Limit", 0, 2097152, 1024, 0, "MiB",
                     help_text="--lmcache-disk-max-mb: maximum disk allocation in MiB (default: 65536 MiB = 64 GB).",
                     default=65536),
         ["llamacpp.lmcache", "llamacpp.lmcache_disk"], _lmc_disk))
+    yield
     lmcache_body.addWidget(_dependent(
         _number_row("llamacpp.lmcache_disk_idle_sec", "Disk Write Delay", 0, 3600, 5, 0, "s",
                     help_text="--lmcache-disk-idle-sec: new conversations are written to disk only after this many seconds without "
                               "requests, and at shutdown; earlier turns of a conversation are not written. Saves SSD wear (default 30).",
                     default=30),
         ["llamacpp.lmcache", "llamacpp.lmcache_disk"], _lmc_disk))
+    yield
     layout.addWidget(lmcache_card)
+    yield
 
     # Structured output card
     so_card, so_body = _card("Structured Output",
                              "llamacpp.inference.structured_output.* — global: the proxy adds this JSON "
                              "schema / GBNF grammar to every request for every model, overriding a model's "
                              "own --grammar (Models → Advanced → Grammar). A schema the client sends wins over this.")
+    yield
     so_body.addWidget(_toggle_row("llamacpp.inference.structured_output.enabled",
                                    "Enabled",
                                    "Force JSON schema or GBNF grammar on every generation."))
+    yield
     # Inert unless structured output is enabled.
     so_body.addWidget(_dependent(
         _json_row("llamacpp.inference.structured_output.schema",
                                  "JSON Schema", default=None, height=140,
                                  help_text="JSON Schema object — overrides response shape via response_format."),
         ["llamacpp.inference.structured_output.enabled"], lambda e: bool(e)))
+    yield
     # Inert unless structured output is enabled.
     so_body.addWidget(_dependent(
         _code_row("llamacpp.inference.structured_output.grammar",
@@ -3253,7 +3473,9 @@ def _llama(window) -> QWidget:
                                  "Inline GBNF — alternative to JSON Schema.",
                                  height=180, highlighter=_GbnfHighlighter),
         ["llamacpp.inference.structured_output.enabled"], lambda e: bool(e)))
+    yield
     _adv_l.addWidget(so_card)
+    yield
 
     # (Reasoning card removed — its drop_prior_thinking toggle moved into the
     # Proxy Behavior card; reasoning.enabled and reasoning.emit_thinking_blocks
@@ -3271,6 +3493,7 @@ def _llama(window) -> QWidget:
         "vocabulary is model-specific, so it lives on the Models tab. Global; "
         "a model's own --reasoning-budget (Models → Reasoning → Server "
         "flags) takes precedence.")
+    yield
 
     map_body.addWidget(_toggle_row("llamacpp.inference.thinking_budget.enabled",
         "Enable Token Budget",
@@ -3278,6 +3501,7 @@ def _llama(window) -> QWidget:
         "and llama.cpp's own default applies (unrestricted). Turn on only to "
         "impose a hard cap on reasoning tokens per request. The presets below "
         "have no effect while this is off."))
+    yield
 
     # The presets only mean anything while the budget layer is on, so grey the
     # whole lot out with it. setEnabled propagates to children, so wrapping the
@@ -3290,6 +3514,7 @@ def _llama(window) -> QWidget:
     rows_layout.setContentsMargins(0, 0, 0, 0)
     rows_layout.setSpacing(8)
     map_body.addWidget(_dependent(rows_host, [_budget_path], _budget_on))
+    yield
 
     add_bar = QWidget()
     ab = QHBoxLayout(add_bar)
@@ -3302,9 +3527,12 @@ def _llama(window) -> QWidget:
     add_preset_btn.setProperty("class", "primary")
     add_preset_btn.setMaximumWidth(80)
     ab.addWidget(add_key_edit, 1)
+    yield
     ab.addWidget(add_preset_btn)
+    yield
     ab.addStretch(1)
     map_body.addWidget(_dependent(add_bar, [_budget_path], _budget_on))
+    yield
 
     from config import STANDARD_EFFORT_KEYS as _STD_EFFORT_KEYS
 
@@ -3480,9 +3708,16 @@ def _llama(window) -> QWidget:
 
 
         sorted_keys = sorted(emap.keys(), key=_sort_key)
-        for k in sorted_keys:
-            v = emap[k]
-            rows_layout.addWidget(_build_effort_row(k, v if isinstance(v, dict) else {}))
+
+        def _rows():
+            for k in sorted_keys:
+                v = emap[k]
+                rows_layout.addWidget(_build_effort_row(k, v if isinstance(v, dict) else {}))
+                yield
+        prev = getattr(rows_host, "_rows_drive", None)
+        if prev is not None:
+            prev.cancel()
+        rows_host._rows_drive = drive(_rows(), owner=rows_host)   # a row per slice
 
     def _on_add_preset() -> None:
         key = (add_key_edit.text() or "").strip()
@@ -3516,10 +3751,15 @@ def _llama(window) -> QWidget:
     from tray.qt_sampling_matrix import build_sampling_matrix
     sm_card, sm_body = _card("Sampling Defaults",
                              "llamacpp.inference.* (Global) · llamacpp.models.<m>.inference_defaults.* (per model override)")
+    yield
     sm_body.addWidget(build_sampling_matrix())
+    yield
     layout.addWidget(sm_card)
+    yield
     layout.addWidget(map_card)
+    yield
     layout.addWidget(_adv_box)
+    yield
 
 
     layout.addStretch(1)
@@ -3548,6 +3788,7 @@ def _llama(window) -> QWidget:
 
 def _proxy(window) -> QWidget:
     scroll, _, layout = _page()
+    yield scroll
 
     # One card per group, matching the llama.cpp pages. This page used to be
     # a single "Proxy" card with eight bare section-header labels inside it.
@@ -3557,16 +3798,23 @@ def _proxy(window) -> QWidget:
         return _b
 
     master, body = _card("Proxy", "proxy.enabled — Anthropic + OpenAI HTTP surface")
+    yield
     body.addWidget(_toggle_row("proxy.enabled", "Enabled",
                                 "Serves /v1/messages and /v1/chat/completions. Port change needs restart."))
+    yield
     body.addWidget(_toggle_row("proxy.debug", "Debug Logging",
                                 "Write a record of every finished request to data/logs/requests/req_*.json — headers, model, timing, and the intercepts the proxy performed. This is where to look when ToolSearch or a managed tool did not fire. Note the directory is cleared on every telecode start, so reproduce the problem before restarting."))
+    yield
 
     layout.addWidget(master)
+    yield
 
     body = _sec("Network", "proxy.host / proxy.port / proxy.protocols — where the proxy listens")
+    yield
     body.addWidget(_line_row("proxy.host", "Host", "127.0.0.1"))
+    yield
     body.addWidget(_number_row("proxy.port", "Port", 1024, 65535, 1, 0))
+    yield
 
     # Protocols — multi-checkbox
     proto_row = QWidget()
@@ -3598,15 +3846,18 @@ def _proxy(window) -> QWidget:
         lbl.setProperty("class", "toggle_label")
         cl.addWidget(lbl)
         prl.addWidget(cell)
+    yield
     prl.addStretch(1)
     body.addWidget(_row(row_label("Protocols",
                                   "Which client APIs to serve. Anthropic is /v1/messages, "
                                   "OpenAI is /v1/chat/completions + /v1/responses, "
                                   "Gemini is /v1beta/models/*.", "proxy.protocols"),
                         proto_row))
+    yield
     body.addWidget(_list_row("proxy.cors_origins", "CORS Origins",
                               "Allowed origins for the proxy HTTP server (one per line).",
                               "https://example.com"))
+    yield
 
     # Every request-transform setting in one matrix: rows = settings, columns =
     # Global + one per client profile (match order), key column and header
@@ -3617,53 +3868,70 @@ def _proxy(window) -> QWidget:
     body = _sec("Behavior",
                 "proxy.* and proxy.client_profiles[] — how a request is transformed on its way "
                 "upstream, globally and per client")
+    yield
     behavior_matrix = build_behavior_matrix()
     body.addWidget(behavior_matrix)
+    yield
 
     body = _sec("Limits", "proxy.max_roundtrips / proxy.ping_interval / proxy.max_request_mb — per-request ceilings")
+    yield
     body.addWidget(_number_row("proxy.max_roundtrips", "Max Round-Trips",
                                 1, 50, 1, 0, "",
                                 "How many intercept/tool rounds before giving up per request."))
+    yield
     body.addWidget(_number_row("proxy.ping_interval", "Ping Interval",
                                 1, 60, 1, 0, "s",
                                 "Anthropic `event: ping` frame cadence during long generations."))
+    yield
     body.addWidget(_number_row("proxy.max_request_mb", "Max Request Size",
                                 1, 1024, 1, 0, "MiB",
                                 "Largest request body accepted (default 32 = the Anthropic API's own "
                                 "limit, enough for any Claude Code request; 200k tokens of text is ~1 MB). "
                                 "Raise it for clients sending base64 video. Applies on restart."))
+    yield
 
     body = _sec("Model Mapping", "proxy.model_mapping — rewrite body.model on each request")
+    yield
     body.addWidget(_kv_row("proxy.model_mapping", "Aliases",
                             "One ALIAS=target per line. Useful for pointing Claude/OpenAI "
                             "clients at your local model without changing the client.",
                             typed=False))
+    yield
     body.addWidget(_toggle_row(
         "proxy.claude_alias_to_loaded", "Claude Names → Loaded Model",
         "Any claude-* model name (mapped or not) goes to the model already "
         "running, so subagents and workflow agents never force a swap. The "
         "aliases above only decide when nothing is loaded.", default=True))
+    yield
 
     # Triggers — the one scheduler; its thread runs inside the proxy.
     hb_card, hb = _card("Triggers",
                          "triggers.* / heartbeat.* — the one scheduler (schedules, webhooks, file watch)")
+    yield
     hb.addWidget(_toggle_row("heartbeat.enabled", "Fire HEARTBEAT.md triggers",
                               "Agents' HEARTBEAT.md entries compile to triggers; they fire on their schedule "
                               "only while this is on. Other triggers always fire while the proxy runs."))
+    yield
     hb.addWidget(_number_row("triggers.tick_seconds", "Tick Interval",
                              5, 600, 5, 0, "s",
                              "How often the scheduler checks for due triggers (file watch polls every 2 s)."))
+    yield
     hb.addWidget(_number_row("triggers.max_fires_per_tick", "Max Fires / Tick",
                              1, 50, 1, 0, "",
                              "At most this many scheduled fires start per tick; the rest wait for the next."))
+    yield
     hb.addWidget(_number_row("heartbeat.ephemeral_ttl_seconds", "Fresh Session TTL",
                              60, 86400, 60, 0, "s",
                              "A fire with session: fresh runs in a throwaway session deleted after this long."))
+    yield
     layout.addWidget(hb_card)
+    yield
 
     # Tailscale Funnel — public HTTPS URL for this machine + copy + live status
     ts_card, ts_refresh = _tailscale_funnel_card()
+    yield
     layout.addWidget(ts_card)
+    yield
 
     layout.addStretch(1)
     # Window calls refresh() every 1s; tailscale_status is TTL-cached so this is cheap.
@@ -4522,17 +4790,23 @@ def _logs(window) -> QWidget:
     top.setSpacing(8)
 
     picker = QComboBox()
-    def _refresh_picker():
+
+    def _fill_picker(files) -> None:
         cur = picker.currentText()
         picker.blockSignals(True)
         picker.clear()
-        files = _get_log_files()
         for n in files:
             picker.addItem(n)
         if cur in files:
             picker.setCurrentText(cur)
         picker.blockSignals(False)
 
+    def _refresh_picker():
+        # task_logs/ holds a file per task (thousands): list it on a worker
+        run_in_bg(_get_log_files, lambda files, err: _fill_picker(files or list(LOG_FILES)),
+                  key=f"logs.list.{id(picker)}", owner=picker)
+
+    _fill_picker(list(LOG_FILES))       # the standard logs at once, the rest when listed
     _refresh_picker()
     picker.setMinimumWidth(240)
 
@@ -4618,75 +4892,106 @@ def _logs(window) -> QWidget:
                 out.append(line)
         return "\n".join(out)
 
-    def _load_initial(path):
-        viewer.clear()
-        if not path.exists():
-            viewer.setPlainText(f"[file not found: {path}]")
-            state["pos"] = 0
-            state["size"] = 0
-            size_label.setText("—")
-            return
-        size = path.stat().st_size
-        state["size"] = size
-        start = max(0, size - MAX_TAIL_BYTES)
-        try:
-            with open(path, "rb") as f:
-                f.seek(start)
-                if start > 0:
-                    f.readline()  # drop partial line
-                data = f.read()
-                state["pos"] = f.tell()
-            text = data.decode("utf-8", errors="replace")
-            if path.suffix in (".json", ".jsonl"):
-                text = _pretty_json(text)
-            if start > 0:
-                text = f"… (showing last {_human_bytes(len(data))} of {_human_bytes(size)}) …\n" + text
-            viewer.setPlainText(text)
-            if follow_cb.isChecked():
-                viewer.moveCursor(QTextCursor.MoveOperation.End)
-            size_label.setText(_human_bytes(size))
-        except Exception as e:
-            viewer.setPlainText(f"[error reading {path}: {e}]")
+    # File reads and the JSON pretty-print run on a worker; the text goes into
+    # the viewer in ~24 KB slices (qt_bg.drive), because the level highlighter
+    # styles every inserted line in Python and 512 KB at once froze the window.
+    _gen = [0]
 
-    def _tail():
-        path = state.get("path")
-        if path is None or not path.exists():
-            return
-        try:
-            size = path.stat().st_size
-        except OSError:
-            return
-        # rotation/truncation: reload from scratch
-        if size < state["pos"]:
-            _load_initial(path)
-            return
-        if size == state["pos"]:
-            return
-        try:
-            with open(path, "rb") as f:
-                f.seek(state["pos"])
-                data = f.read()
-                state["pos"] = f.tell()
-                state["size"] = size
-        except Exception:
-            return
-        if not data:
-            return
+    def _read_initial(path):
+        if not path.exists():
+            return {"missing": True}
+        size = path.stat().st_size
+        start = max(0, size - MAX_TAIL_BYTES)
+        with open(path, "rb") as f:
+            f.seek(start)
+            if start > 0:
+                f.readline()  # drop partial line
+            data = f.read()
+            pos = f.tell()
         text = data.decode("utf-8", errors="replace")
         if path.suffix in (".json", ".jsonl"):
             text = _pretty_json(text)
-        # preserve scroll unless follow is on
-        at_bottom = follow_cb.isChecked() or (
-            viewer.verticalScrollBar().value() >= viewer.verticalScrollBar().maximum() - 2
-        )
-        cursor = viewer.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        if not viewer.toPlainText().endswith("\n") and text:
-             cursor.insertText("\n")
-        cursor.insertText(text)
-        size_label.setText(_human_bytes(size))
-        if at_bottom:
-            viewer.moveCursor(QTextCursor.MoveOperation.End)
+        if start > 0:
+            text = f"… (showing last {_human_bytes(len(data))} of {_human_bytes(size)}) …\n" + text
+        return {"text": text, "size": size, "pos": pos}
+
+    def _append_slices(text: str, gen: int, replace: bool):
+        if replace:
+            viewer.clear()
+        step = 24 * 1024
+        for i in range(0, len(text), step):
+            if gen != _gen[0]:
+                return                     # another file was picked meanwhile
+            at_bottom = follow_cb.isChecked() or (
+                viewer.verticalScrollBar().value() >= viewer.verticalScrollBar().maximum() - 2)
+            cursor = viewer.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.insertText(text[i:i + step])
+            if at_bottom:
+                viewer.moveCursor(QTextCursor.MoveOperation.End)
+            yield
+
+    def _load_initial(path):
+        _gen[0] += 1
+        gen = _gen[0]
+        viewer.clear()
+        size_label.setText("loading…")
+
+        def _done(res, err) -> None:
+            if gen != _gen[0]:
+                return
+            if err is not None:
+                viewer.setPlainText(f"[error reading {path}: {err}]")
+                return
+            if res.get("missing"):
+                viewer.setPlainText(f"[file not found: {path}]")
+                state["pos"] = 0
+                state["size"] = 0
+                size_label.setText("—")
+                return
+            state["pos"], state["size"] = res["pos"], res["size"]
+            size_label.setText(_human_bytes(res["size"]))
+            drive(_append_slices(res["text"], gen, replace=True), owner=viewer)
+        run_in_bg(lambda: _read_initial(path), _done, key=f"logs.read.{id(viewer)}", owner=viewer)
+
+    def _read_tail(path, pos):
+        if not path.exists():
+            return None
+        size = path.stat().st_size
+        if size < pos:
+            return {"reload": True}        # rotation / truncation
+        if size == pos:
+            return None
+        with open(path, "rb") as f:
+            f.seek(pos)
+            data = f.read(4 * MAX_TAIL_BYTES)
+            new_pos = f.tell()
+        text = data.decode("utf-8", errors="replace")
+        if path.suffix in (".json", ".jsonl"):
+            text = _pretty_json(text)
+        return {"text": text, "size": size, "pos": new_pos}
+
+    def _tail():
+        path = state.get("path")
+        key = f"logs.read.{id(viewer)}"
+        if path is None or is_running(key):
+            return
+        gen = _gen[0]
+        pos = state.get("pos", 0)
+
+        def _done(res, err) -> None:
+            if err is not None or res is None or gen != _gen[0]:
+                return
+            if res.get("reload"):
+                _load_initial(path)
+                return
+            state["pos"], state["size"] = res["pos"], res["size"]
+            size_label.setText(_human_bytes(res["size"]))
+            text = res["text"]
+            if text and not viewer.toPlainText().endswith("\n"):
+                text = "\n" + text
+            drive(_append_slices(text, gen, replace=False), owner=viewer)
+        run_in_bg(lambda: _read_tail(path, pos), _done, key=key, owner=viewer)
 
     def _on_pick(idx: int):
         name = picker.itemText(idx)
@@ -4725,8 +5030,9 @@ def _logs(window) -> QWidget:
 
     picker.currentIndexChanged.connect(_on_pick)
     clear_btn.clicked.connect(viewer.clear)
-    open_btn.clicked.connect(_open_external)
-    reveal_btn.clicked.connect(_reveal)
+    # the shell / explorer can take a while to answer: never on the Qt thread
+    open_btn.clicked.connect(lambda: submit(_open_external))
+    reveal_btn.clicked.connect(lambda: submit(_reveal))
 
     # Initial load
     _on_pick(0)
@@ -4967,11 +5273,26 @@ def _models(window) -> QWidget:
     def _clear_form():
         # Flush pending debounced edits so typing isn't lost on picker change
         _flush_pending(form_host)
+        old = []
         while form_layout.count():
             item = form_layout.takeAt(0)
             w = item.widget()
             if w is not None:
-                w.deleteLater()
+                w.hide()
+                old.append(w)
+        # Destroying ~150 rows at once (deleteLater runs them all in one pass)
+        # held the Qt thread for 150+ ms: one card per event-loop slice instead.
+        if old:
+            def _destroy():
+                import shiboken6
+                for w in old:
+                    try:
+                        if shiboken6.isValid(w):
+                            shiboken6.delete(w)
+                    except RuntimeError:
+                        pass
+                    yield
+            drive(_destroy(), budget_ms=20, first_now=False)
 
     def _build_form(key: str):
         _clear_form()
@@ -4985,6 +5306,7 @@ def _models(window) -> QWidget:
         # it lands inside that card without touching the ~90 addWidget calls.
         _adv_box, _adv_l = _expander(
             "Advanced", "RoPE / YaRN · LoRA · Control Vectors · Grammar · Placement · Environment · Extra CLI Args")
+        yield
 
         def _sec(title: str, sub: str = "", patched: bool = False, patch: str = "", adv: bool = False):
             _c, _b = _card(title, sub, patched, patch)
@@ -5000,29 +5322,39 @@ def _models(window) -> QWidget:
             if _moe_memo.get("path") != pth:
                 for _ck in [k for k in _MOE_CACHE if k.startswith(f"{key}:")]:
                     _MOE_CACHE.pop(_ck, None)
-                _moe_memo.update(path=pth, val=_is_moe_model(pth, key))
-            return bool(_moe_memo["val"])
+                _moe_memo["path"] = pth
+            # cached once the header was read; until then the settings' guess
+            return _is_moe_model(pth, key)
 
         # One Reasoning card, filled from several places below; added to the
         # page where the old Reasoning Parser card was.
         _rc, _rb = _card("Reasoning",
                          "server flags (--reasoning*) · the template's thinking switch · effort strings · "
                          "chat-template kwargs · the proxy's <think> parser")
+        yield
         _rs_srv_w, _rs_srv = _group("Server — llama-server flags")
+        yield
         _rs_think_w, _rs_think = _group("Thinking switch — chat template (proxy, per request)")
+        yield
         _rs_eff_w, _rs_eff = _group("Reasoning effort → template string (proxy, per request)")
+        yield
         _rs_kw_w, _rs_kw = _group("Chat template kwargs")
+        yield
         for _w in (_rs_srv_w, _rs_think_w, _rs_eff_w, _rs_kw_w):
             _rb.addWidget(_w)
+        yield
         _budget_note = QLabel("Per-request token budgets (thinking_budget_tokens) are global: "
                               "llama.cpp page → Reasoning Effort Map.")
         _budget_note.setStyleSheet(f"color: {FG_MUTE}; font-size: 10.5px;")
         _budget_note.setWordWrap(True)
         _rs_eff.addWidget(_budget_note)
+        yield
         _parse_box, _rs_parse = _expander("Advanced: <think> parser",
                                           "how the proxy finds and surfaces thinking")
+        yield
         _rs_parse.setSpacing(12)
         _rb.addWidget(_parse_box)
+        yield
 
         def _sec_card(title: str, sub: str = "", patched: bool = False, patch: str = "") -> tuple[QFrame, QVBoxLayout]:
             _c, _b = _card(title, sub, patched, patch)
@@ -5032,60 +5364,78 @@ def _models(window) -> QWidget:
         _sl = form_layout   # anything before the first card (there is none today)
         _sl = _sec("Paths",
                     "llamacpp.models.<m>.path — GGUF file on disk")
+        yield
         _sl.addWidget(_line_row(f"{p}.path",   "GGUF Path",
                                          "D:/models/foo.gguf",
                                          "Absolute path to the model .gguf file."))
+        yield
         form_layout.addWidget(_gguf_inspector_card(p))
+        yield
         form_layout.addWidget(_model_load_card(window, p, key))
+        yield
         _sl = _sec("Vision",
                     "llamacpp.models.<m>.mmproj — multimodal projector; leave empty for text-only models")
+        yield
         _sl.addWidget(_line_row(f"{p}.mmproj", "mmproj Path",
                                          "D:/models/mmproj.gguf",
                                          "Optional — only needed for vision-capable GGUFs (Qwen-VL etc)."))
+        yield
         _has_mmproj = lambda v: bool(str(v or "").strip())
         _sl.addWidget(_dependent(
             _toggle_row(f"{p}.mmproj_offload",  "mmproj on GPU",
                          "--mmproj-offload / --no-mmproj-offload: keep the vision projector in VRAM (default enabled). "
                          "Disable to save ~1 GiB VRAM at the cost of slower per-image prefill.", default=True),
             [f"{p}.mmproj"], _has_mmproj))
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.image_min_tokens", "Image Min Tokens",  0, 16384, 64, 0, "tok",
                          "--image-min-tokens: minimum tokens each image consumes (dynamic-resolution vision models). 0 = read from model."),
             [f"{p}.mmproj"], _has_mmproj))
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.image_max_tokens", "Image Max Tokens",  0, 16384, 64, 0, "tok",
                          "--image-max-tokens: maximum tokens per image. 0 = read from model. Lower = less prefill compute."),
             [f"{p}.mmproj"], _has_mmproj))
+        yield
         _sl.addWidget(_toggle_row(f"{p}.mmproj_auto", "Auto-detect mmproj",
                                            "--mmproj-auto / --no-mmproj-auto: use a projector file found next to the model "
                                            "(mostly for -hf downloads). Turn off to run a vision GGUF as text-only. "
                                            "Server default: enabled.", default=True))
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.mtmd_batch_max_tokens", "Image Batch Max Tokens", 0, 65536, 128, 0, "tok",
                          "--mtmd-batch-max-tokens: most image tokens encoded in one batch. Raise for fewer, larger "
                          "encode passes (more VRAM); 0 = server default (1024).", default=0),
             [f"{p}.mmproj"], _has_mmproj))
+        yield
         _sl.addWidget(_dependent(
             _line_row(f"{p}.mmproj_device", "mmproj Device",
                       "none",
                       "--mmproj-device: which device runs the multimodal projector. 'none' keeps it off the GPU entirely."),
             [f"{p}.mmproj"], _has_mmproj))
+        yield
 
         _sl = _sec("Capacity",
                     "llamacpp.models.<m>.* — context window, batching, and layer placement")
+        yield
         _sl.addWidget(_number_row(f"{p}.ctx_size",     "Context Size",       512, 1048576, 256, 0, "tok"))
+        yield
         _sl.addWidget(_number_row(f"{p}.batch_size",   "Batch Size",         0,   8192,    32,  0, "tok",
                                   "--batch-size: logical batch size for this model. 0 = use server default."))
+        yield
         _sl.addWidget(_number_row(f"{p}.ubatch_size",  "Micro-Batch Size",   0,   8192,    32,  0, "tok",
                                   "--ubatch-size: physical sub-batch for this model. 0 = use server default."))
+        yield
         _sl.addWidget(_number_row(f"{p}.parallel",     "Parallel Slots",     1,   32,      1,   0, "",
                                   "--parallel: concurrent request slots for this model. Each slot adds its own recurrent state "
                                   "(and, without Unified KV, its own KV cache), so check the VRAM plan before raising it.", default=1))
+        yield
         # Unified KV only matters with multiple slots.
         _sl.addWidget(_dependent(
             _toggle_row(f"{p}.kv_unified",   "Unified KV",
                         "--kv-unified / --no-kv-unified: single KV buffer shared across all slots.", default=True),
             [f"{p}.parallel"], lambda n: int(n or 1) != 1))
+        yield
         # Only meaningful once the KV buffer is actually shared.
         _sl.addWidget(_dependent(
             _number_row(f"{p}.kv_unified_per_slot", "Unified KV per Slot", 0, 1048576, 1024, 0, "tok",
@@ -5093,6 +5443,7 @@ def _models(window) -> QWidget:
                         "shared KV buffer. 0 = unset, behaviour unchanged. Stops one long conversation "
                         "starving the others.", default=0),
             [f"{p}.kv_unified", f"{p}.parallel"], lambda u, n: (u is None or bool(u)) and int(n or 1) != 1))
+        yield
         # n_gpu_layers is greyed when fit is on — the auto-fitter aborts if it
         # sees a user-pinned ngl, so argv.build_argv() suppresses --n-gpu-layers
         # in that case. This dependency mirrors that suppression in the UI.
@@ -5101,84 +5452,107 @@ def _models(window) -> QWidget:
             _number_row(f"{p}.n_gpu_layers", "GPU Layers",         0,   200,     1,   0, "",
                                                "Layers offloaded to GPU. Higher = faster, more VRAM."),
             [f"{p}.fit"], _fit_off))
+        yield
         _moe_rows = QWidget()
         _mrl = QVBoxLayout(_moe_rows)
         _mrl.setContentsMargins(0, 0, 0, 0)
         _mrl.setSpacing(12)
         _mrl.addWidget(_moe_mode_row(p))
+        yield
         _mrl.addWidget(_number_row(f"{p}.moe_threshold", "Dynamic Expert Prune Threshold", 0.0, 0.20, 0.005, 3, "",
                                    "GPU Dynamic Expert Pruning (Patch 0001): skip loading weights from VRAM for experts with router "
                                    "softmax weight below this threshold (e.g. 0.02 drops tail experts with <2% contribution, saving 25-40% "
                                    "GPU memory bandwidth on 8x7B, 8x22B, Qwen MoE, DeepSeek). 0 = off (default: 0.0).", default=0.0))
+        yield
         _sl.addWidget(_shown_when(_moe_rows, [f"{p}.path"], _moe_for))
+        yield
         _sl.addWidget(_shown_when(
             _number_row(f"{p}.n_cpu_ffn",    "CPU Dense FFN Layers", 0,   200,     1,   0, "",
                         "--n-cpu-ffn: keep the dense FFN weights of the first N layers on the CPU. 0 = off."),
             [f"{p}.path"], lambda pth: not _moe_for(pth)))
+        yield
         _sl.addWidget(_line_row(f"{p}.device",         "Devices",
                                          "e.g. CUDA0,CUDA1 / Vulkan0 / none",
                                          "--device: explicit comma-separated device list. Empty = let llama-server pick (split-mode applies)."))
+        yield
 
         _sl = _sec("Context Fitting",
                     "--fit — auto-shrink ctx_size to what the GPU can hold")
+        yield
         _sl.addWidget(_tristate_row(f"{p}.fit", "Fit Context",
                                     "--fit on|off: auto-shrink ctx_size to what the model + KV actually fits in "
                                     "available memory. Server default = no flag, llama-server's own default (on).",
                                     "Server default (on)"))
+        yield
         # absent = llama-server's own default, which is on
         _fit_on = lambda f: f is None or (bool(f) and str(f).lower() != "off")
         _sl.addWidget(_dependent(
             _number_row(f"{p}.fit_ctx",      "Fit Ctx Ceiling",    0,   2097152, 1024, 0, "tok",
                          "--fit-ctx: max ctx the fitter is allowed to grow to. 0 = use ctx_size."),
             [f"{p}.fit"], _fit_on))
+        yield
         _sl.addWidget(_dependent(_headroom_row(p), [f"{p}.fit"], _fit_on))
+        yield
 
         _sl = _sec("Cache",
                     "--cache-type-* — KV cache quantisation and reuse")
+        yield
         _sl.addWidget(_enum_row_strs(f"{p}.cache_type_k", "Cache Type (K)", _CACHE_TYPES))
+        yield
         _sl.addWidget(_enum_row_strs(f"{p}.cache_type_v", "Cache Type (V)", _CACHE_TYPES))
+        yield
         _sl.addWidget(_number_row(f"{p}.cache_reuse",     "Cache Reuse",          0,   8192, 32, 0, "tok",
                                            "--cache-reuse: tokens to retain when reusing an existing slot."))
+        yield
 
         _sl = _sec("Flags",
                     "llamacpp.models.<m>.* — per-model llama-server switches")
+        yield
         _sl.addWidget(_enum_row_strs(f"{p}.flash_attn", "Flash Attention",
                                               [("On (recommended)", "on"),
                                                ("Auto", "auto"),
                                                ("Off", "off")],
                                               "--flash-attn: Flash Attention mode. 'on' enables fused banded relative-bias attention (PR #33063) and quantized KV cache acceleration; required for long contexts without memory spikes."))
+        yield
         _c_hy, _sl_hy = _sec_card("MoE Hybrid Mode",
                                   "--moe-hybrid-* — each layer keeps its most used experts on the GPU; the CPU computes the others at the same time (MoE only)",
                                   patch="0001-moe-hybrid-strata-and-pruning")
+        yield
         _hy_on = lambda on: bool(on)
         _sl_hy.addWidget(_dependent(
             _toggle_row(f"{p}.moe_hybrid_auto", "Auto Slot Memory",
                         "Size the slots at every start from the free VRAM (minus the Auto Cache Headroom below) and retry smaller after an "
                         "out-of-memory start. Slot Memory, when set, becomes a ceiling. Needs nvidia-smi.", default=False),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_mib", "Slot Memory", 0, 262144, 256, 0, "MiB",
                         "--moe-hybrid-mib: VRAM for expert slots (~78 MiB per slot per layer on Qwen3.6-35B-A3B Q4). With Auto Slot "
                         "Memory on: the ceiling, 0 = none.", default=0),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_max_tokens", "Max Batch", 1, 64, 1, 0, "tok",
                         "--moe-hybrid-max-tokens: the largest batch that uses the hybrid form (decoding is 1 token, speculative "
                         "verification a few). Larger batches (prompts) copy the experts to the GPU (default 16).", default=16),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_swap_every", "Rebalance Every", 1, 4096, 8, 0, "tok",
                         "--moe-hybrid-swap-every: generated tokens between two rebalances of the slots (default 32).", default=32),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_swap_max", "Moves per Rebalance", 0, 4096, 1, 0, "experts",
                         "--moe-hybrid-swap-max: experts moved per rebalance while generating, over all layers (default 32). After a prompt "
                         "up to 2048 move at once.", default=32),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_skip_weight", "Tail Skip Weight", 0.0, 0.5, 0.005, 3, "",
                         help_text="--moe-hybrid-skip-weight: skip CPU computation of non-resident experts whose router weight is below this threshold, 0 = off (default: 0.04).", default=0.04),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_cache_bias", "Prefer GPU Experts", 0.0, 4.0, 0.05, 2, "",
                         help_text="--moe-hybrid-cache-bias: while generating, the routing picks experts already in the GPU slots more easily "
@@ -5186,15 +5560,18 @@ def _models(window) -> QWidget:
                                   "the GPU, so decoding gets faster, but the answer can change (lossy, like Tail Skip). PolyStrata used 0.5. "
                                   "Check quality (e.g. the OCR bench) before keeping it. 0 = off.", default=0.0),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_tail_skip", "Tail Skip Rank", 0, 32, 1, 0, "",
                         help_text="--moe-hybrid-tail-skip: skip CPU computation of non-resident experts ranked N or higher, 0 = off (default: 6).", default=6),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _toggle_row(f"{p}.moe_hybrid_gpu_only", "GPU-Only Resident MoE",
                         "--moe-hybrid-gpu-only: only compute resident experts on GPU and skip host CPU fallback entirely. "
                         "Eliminates CPU OpenMP thread bottleneck and achieves 45+ tok/s throughput during parallel generation.", default=False),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         # additions of 2026-11-24 (inferzero / FreeToken ideas): all off by default, none adds VRAM
         _hy_cpu = lambda on, gpu_only: bool(on) and not bool(gpu_only)
         _sl_hy.addWidget(_dependent(
@@ -5204,6 +5581,7 @@ def _models(window) -> QWidget:
                                   "instead of waiting for the next rebalance. Each move is one expert over PCIe (~1.8 MB on Qwen3.6-35B-A3B Q4). Try 4-16; "
                                   "0 = rebalances only (default).", default=0),
             [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], _hy_cpu))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_fill_spec", "Fill: Draft Position Decay", 0.0, 1.0, 0.05, 2, "",
                         help_text="--moe-hybrid-fill-spec D: with speculative decoding, a miss of draft token t in a verify batch ranks "
@@ -5212,6 +5590,7 @@ def _models(window) -> QWidget:
                         default=0.0),
             [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only", f"{p}.moe_hybrid_fill"],
             lambda on, gpu_only, fill: _hy_cpu(on, gpu_only) and bool(fill)))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_prompt_max", "Short Prompts in Hybrid", 0, 8192, 64, 0, "tok",
                         help_text="--moe-hybrid-prompt-max: prompt batches above Max Batch and up to this many tokens (tool results, "
@@ -5219,6 +5598,7 @@ def _models(window) -> QWidget:
                                   "(no tail skip) - instead of copying every expert of every layer to the GPU. Try 512-2048; "
                                   "0 = off (default).", default=0),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_prefetch", "Prefetch Prompt Experts", 0, 65536, 256, 0, "tok",
                         help_text="--moe-hybrid-prefetch: prompt batches of at least this many tokens copy the next layer's experts on a "
@@ -5226,38 +5606,46 @@ def _models(window) -> QWidget:
                                   "Its staging buffer (~220 MiB on Qwen3.6-35B-A3B) is taken from Slot Memory, so VRAM use does not grow. "
                                   "Try 1024; 0 = off (default).", default=0),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _toggle_row(f"{p}.moe_hybrid_fused_cpu", "Fused CPU Experts",
                         "--moe-hybrid-fused-cpu: the CPU experts of a generated token run as two fused CPU steps (gate+up+activation, "
                         "then down+weights+sum) instead of a chain of ops: fewer thread barriers per layer, the same output. Needs a "
                         "build with the CPU backend linked in (telecode's patched build is).", default=False),
             [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], _hy_cpu))
+        yield
         _sl_hy.addWidget(_dependent(
             _toggle_row(f"{p}.moe_hybrid_remember", "Remember Slots",
                         "--moe-hybrid-state: keep which experts sit in the GPU slots (and their routing counts) in "
                         "data/moe-hybrid/<model>.state, written at most every 30 s, so the next start begins with the experts this "
                         "model used last instead of the first ones of each layer.", default=False),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _line_row(f"{p}.moe_hybrid_state", "Slot State File", "data/moe-hybrid/<model>.state",
                       "--moe-hybrid-state: a file of your own for the slot state instead of Remember Slots' default path; "
                       "set = used even with Remember Slots off. Empty = Remember Slots decides."),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
 
         _c_ec, _sl_ec = _sec_card("MoE Expert Cache",
                                   "llama.cpp --moe-cache-mib + telecode's automatic sizing — keep the hottest experts of CPU-resident layers in VRAM (MoE only)")
+        yield
         _sl_ec.addWidget(_number_row(f"{p}.moe_cache_mib", "Cache Size", 0, 262144, 256, 0, "MiB",
                                            "--moe-cache-mib: VRAM for the experts of layers kept on the CPU (--n-cpu-moe / --cpu-moe), "
                                            "split among GPUs like the layers. 0 = off. Without CPU-miss mode a missing expert is uploaded "
                                            "before the layer runs (upstream behaviour)."))
+        yield
         _sl_ec.addWidget(_toggle_row(f"{p}.moe_cache_auto", "Auto Cache Size",
                                            "Size the cache at every start from the VRAM that is free then, minus the dense weights, the KV cache for the "
                                            "context in use and the headroom below, and start again with a smaller cache if the server still runs out of GPU "
                                            "memory (up to 3 times, 20% smaller each). Cache Size above, when set, becomes a ceiling. Needs nvidia-smi."))
+        yield
         _sl_ec.addWidget(_dependent(
             _number_row(f"{p}.moe_cache_auto_headroom_mib", "Auto Cache Headroom", 0, 16384, 128, 0, "MiB",
                          "VRAM kept free for compute buffers, the CUDA context and other programs when the cache size is chosen automatically.", default=1500),
             [f"{p}.moe_cache_auto"], lambda a: bool(a)))
+        yield
 
         # Shown only for the MoE mode they belong to; hidden (not greyed) on a dense model.
         _mode_paths = [f"{p}.moe_hybrid", f"{p}.cpu_moe", f"{p}.n_cpu_moe"]
@@ -5270,30 +5658,38 @@ def _models(window) -> QWidget:
         _c_ds, _sl_ds = _sec_card("Dense Optimizations (Head & Layer Pruning)",
                                   "--head-subset and ShortGPT layer pruning — optimize dense models (27B/32B/70B) for 12GB VRAM",
                                   patch="0001-moe-hybrid-strata-and-pruning")
+        yield
         _sl_ds.addWidget(_number_row(f"{p}.head_subset", "Head Subset", 0, 152064, 256, 0, "rows",
                                      "--head-subset: GPU-resident vocabulary rows (Patch 0001). Keeps top N rows + 1024 special tokens in VRAM. "
                                      "Accelerates dense models when lm_head is offloaded to host RAM, eliminating PCIe/DRAM bandwidth bottleneck. "
                                      "Works standalone without MTP or as default for MTP. 0 = off."))
+        yield
         _sl_ds.addWidget(_line_row(f"{p}.head_subset_ids", "Head Subset Token IDs",
                                    "path/to/tokens.txt",
                                    "--head-subset-ids: optional text file with specific token IDs (one per line, ranked by frequency) to keep in VRAM."))
+        yield
         _sl_ds.addWidget(_number_row(f"{p}.layer_prune_ratio", "Layer Keep Ratio (ShortGPT)", 0.50, 1.00, 0.05, 2, "",
                                      "ShortGPT layer pruning: fraction of layers to retain (e.g. 0.75 keeps 75% of layers, "
                                      "dropping the redundant 25% middle layers to fit a 27B-32B model 100% in 12GB VRAM at 40+ tok/s). "
                                      "1.00 = keep all layers (off).", default=1.00))
+        yield
         _sl_ds.addWidget(_line_row(f"{p}.layer_drop_range", "Custom Drop Layer Range",
                                    "e.g. 16..23",
                                    "Optional explicit middle layer range to drop (e.g. '16..23' or '14,15,16,17'). Empty = use Keep Ratio."))
+        yield
 
         _sl = _sec("Chat Template", "--jinja / --chat-template-file / --chat-template — how the conversation is turned into a prompt")
+        yield
         _sl.addWidget(_code_row(f"{p}.chat_template",   "Chat Template Override",
                                          "(empty = use model's built-in)",
                                          "--chat-template: override the GGUF's chat template by name "
                                          "or paste an inline jinja template.",
                                          height=200, highlighter=_JinjaHighlighter))
+        yield
         _sl.addWidget(_line_row(f"{p}.chat_template_file", "Chat Template File",
                                          "/path/to/template.jinja",
                                          "--chat-template-file: load the jinja template from a file (alternative to the inline override above)."))
+        yield
         _rs_kw.addWidget(_code_row(f"{p}.chat_template_kwargs", "Server kwargs (--chat-template-kwargs)",
                                          '{"enable_thinking": false}',
                                          "--chat-template-kwargs: a JSON object of extra variables for the chat template, as the "
@@ -5301,74 +5697,94 @@ def _models(window) -> QWidget:
                                          "proxy are covered by the Proxy kwargs below. "
                                          "Invalid JSON is skipped with a log warning.",
                                          height=80))
+        yield
 
         _sl = _sec("RoPE",
                     "--rope-* — position-embedding scaling to stretch context past training length", adv=True)
+        yield
         _sl.addWidget(_enum_row(
             f"{p}.rope_scaling", "RoPE Scaling",
             [("Model default", ""), ("none", "none"), ("linear", "linear"), ("yarn", "yarn")],
             "--rope-scaling. Empty = model default.",
             max_width=360))
+        yield
         _has_rope_scaling = lambda rs: bool(str(rs or "").strip()) and str(rs).strip().lower() != "none"
         _yarn_active = lambda rs: str(rs or "").strip().lower() == "yarn"
         _sl.addWidget(_dependent(
             _number_row(f"{p}.rope_freq_base", "RoPE Freq Base",       0, 10000000, 1000, 0, "",
                          "--rope-freq-base. 0 = model default."),
             [f"{p}.rope_scaling"], _has_rope_scaling))
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.rope_freq_scale","RoPE Freq Scale",      0, 4.0, 0.05, 2, "",
                          "--rope-freq-scale. 0 = model default."),
             [f"{p}.rope_scaling"], _has_rope_scaling))
+        yield
 
         _sl = _sec("YaRN",
                     "--yarn-* — only applied when RoPE Scaling is set to yarn", adv=True)
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.yarn_orig_ctx",  "YaRN Orig Ctx",        0, 1048576, 1024, 0, "tok",
                          "--yarn-orig-ctx: original training context for YaRN scaling."),
             [f"{p}.rope_scaling"], _yarn_active))
+        yield
         # YaRN fine-tuning — defaults are -1.0 (auto) upstream; 0 here means
         # "skip flag emission, use server default".
         _sl.addWidget(_dependent(
             _number_row(f"{p}.yarn_ext_factor",  "YaRN Ext Factor",  -1.0, 4.0, 0.05, 2, "",
                          "--yarn-ext-factor: extrapolation mix factor. 0 = use server default (auto)."),
             [f"{p}.rope_scaling"], _yarn_active))
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.yarn_attn_factor", "YaRN Attn Factor", -1.0, 4.0, 0.05, 2, "",
                          "--yarn-attn-factor: scale sqrt(t) or attention magnitude. 0 = default."),
             [f"{p}.rope_scaling"], _yarn_active))
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.yarn_beta_slow",   "YaRN Beta Slow",   -1.0, 4.0, 0.05, 2, "",
                          "--yarn-beta-slow: high correction dim (alpha). 0 = default."),
             [f"{p}.rope_scaling"], _yarn_active))
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.yarn_beta_fast",   "YaRN Beta Fast",   -1.0, 64.0, 0.5, 2, "",
                          "--yarn-beta-fast: low correction dim (beta). 0 = default."),
             [f"{p}.rope_scaling"], _yarn_active))
+        yield
 
         _sl = _sec("Draft Model (Speculative)",
                     "--spec-* / --draft-* — speculative decoding algorithm & draft tuning for this model")
+        yield
         _mutex_spec_default_vs_type(f"{p}.spec_default", f"{p}.spec_type")
         _sl.addWidget(_dependent(
             _spec_type_multi_row(f"{p}.spec_type", "Spec Type"),
             [f"{p}.spec_default"],
             lambda sd: not bool(sd),
         ))
+        yield
         _sl.addWidget(_dependent(
             _toggle_row(f"{p}.spec_default", "Spec Default (auto-pick)",
                         "--spec-default: let llama-server auto-pick a working spec config for this model (e.g. enables draft-mtp automatically if model has MTP heads)."),
             [f"{p}.spec_type"],
             lambda st: not _spec_value_is_active(st),
         ))
+        yield
         _sl.addWidget(_line_row(f"{p}.draft_model", "Draft Model (GGUF)",
                                          "D:/models/draft-0.6b.gguf",
                                          "--model-draft: separate small LM for draft tokens. "
                                          "Leave empty + Spec Type=ngram-simple for prompt-lookup self-speculation, "
                                          "or Spec Type=draft-mtp to use the main model's MTP heads."))
+        yield
         _gd_w, _gd = _group("Draft model / MTP")
+        yield
         _gns_w, _gns = _group("N-gram (simple / map-k)")
+        yield
         _gnm_w, _gnm = _group("N-gram mod")
+        yield
         _gsx_w, _gsx = _group("Suffix drafter (patched build)")
+        yield
         _gnc_w, _gnc = _group("N-gram cache")
+        yield
         # Draft knobs are active when either: a draft GGUF is set, OR a draft-*
         # spec strategy is active (draft-mtp uses model's own heads, no draft GGUF).
         _draft_knobs_active = lambda dm, st: bool(str(dm or "").strip()) or _has_spec(st, "draft-simple", "draft-eagle3", "draft-mtp")
@@ -5377,96 +5793,118 @@ def _models(window) -> QWidget:
             _number_row(f"{p}.n_gpu_layers_draft", "Draft GPU Layers", 0, 200, 1, 0, "",
                          "--n-gpu-layers-draft / -ngld: layers of the draft model on GPU.")
         )
+        yield
         _gd.addWidget(
             _enum_row_strs(f"{p}.cache_type_k_draft", "Draft Cache (K)", [("(default)", "")] + _CACHE_TYPES,
                             "--cache-type-k-draft: K-cache dtype for the draft model.")
         )
+        yield
         _gd.addWidget(
             _enum_row_strs(f"{p}.cache_type_v_draft", "Draft Cache (V)", [("(default)", "")] + _CACHE_TYPES,
                             "--cache-type-v-draft: V-cache dtype for the draft model.")
         )
+        yield
         _gd.addWidget(
             _line_row(f"{p}.device_draft",         "Draft Devices",
                        "e.g. CUDA0,CUDA1",
                        "--device-draft / -devd: comma-separated device list for draft offload.")
         )
+        yield
         _draft_moe_active = lambda dm, st: _draft_knobs_active(dm, st) and _is_moe_model(str(dm or ""), "")
         _gd.addWidget(_dependent(
             _toggle_row(f"{p}.cpu_moe_draft",      "Draft CPU MoE (all)",
                          "--cpu-moe-draft: keep ALL MoE expert layers of the draft model on CPU. (Disabled for dense draft models)"),
             _draft_paths, _draft_moe_active))
+        yield
         _gd.addWidget(_dependent(
             _number_row(f"{p}.n_cpu_moe_draft",    "Draft CPU MoE Layers", 0, 200, 1, 0, "",
                          "--n-cpu-moe-draft: first N MoE layers of the draft model on CPU. (Disabled for dense draft models)"),
             _draft_paths, _draft_moe_active))
+        yield
         _gd.addWidget(
             _number_row(f"{p}.draft_n",     "Draft Max Tokens",  0, 32,   1,    0, "",
                          "--spec-draft-n-max: max draft tokens per step. v9243 default 3 (was 16).")
         )
+        yield
         _gd.addWidget(
             _number_row(f"{p}.draft_n_min", "Draft Min Tokens",  0, 32,   1,    0, "",
                          "--spec-draft-n-min: minimum draft length before accepting. Typical: 0–2.")
         )
+        yield
         _gd.addWidget(
             _number_row(f"{p}.draft_p_min", "Draft Min Probability", 0.0, 1.0, 0.05, 2, "",
                          "--spec-draft-p-min: reject draft tokens below this probability. "
                          "v9243 default 0.00 (was 0.75). Draft-model: 0.5–0.75. N-gram: 0.1.")
         )
+        yield
         _gd.addWidget(
             _number_row(f"{p}.draft_p_split", "Draft P-Split", 0.0, 1.0, 0.05, 2, "",
                          "--spec-draft-p-split: speculative decoding split probability (default 0.10).")
         )
+        yield
         _gd.addWidget(
             _number_row(f"{p}.spec_draft_head_subset", "Draft Head Subset (MTP Override)", 0, 152064, 256, 0, "rows",
                          "--spec-draft-head-subset: GPU-resident draft vocabulary rows (Patch 0001) specifically for MTP draft steps. "
                          "When set, leaves base target model verification full-head and exact. If 0, inherits --head-subset.")
         )
+        yield
         _gd.addWidget(
             _line_row(f"{p}.spec_draft_head_subset_ids", "Draft Head Subset IDs (MTP)", "path/to/draft-tokens.txt",
                       "--spec-draft-head-subset-ids: optional token IDs file specifically for draft steps.")
         )
+        yield
         _gd.addWidget(
             _number_row(f"{p}.spec_draft_n_ubatch", "Draft Micro-Batch", 0, 8192, 64, 0, "tok",
                          "--spec-draft-n-ubatch: draft micro-batch size. 0 = same as main ubatch.")
         )
+        yield
         _gd.addWidget(
             _line_row(f"{p}.spec_draft_override_tensor", "Draft Tensor Override",
                        "blk\\.[0-9]+\\.ffn_.*=CPU",
                        "--spec-draft-override-tensor: per-tensor buffer override for the draft model. Pattern=buffer (regex).")
         )
+        yield
         _gd.addWidget(
             _enum_row_strs(f"{p}.spec_draft_sampling", "Draft Sampling",
                            [("Default", ""), ("greedy", "greedy"), ("probabilistic", "probabilistic")],
                            "--spec-draft-sampling: how the draft is sampled. Empty = server default.")
         )
+        yield
         _gd.addWidget(
             _line_row(f"{p}.spec_draft_cpu_mask", "Draft CPU Mask", "hex -- empty = default",
                        "--spec-draft-cpu-mask: affinity mask for the draft model threads.")
         )
+        yield
         _gd.addWidget(
             _number_row(f"{p}.spec_draft_prio", "Draft Priority", 0, 3, 1, 0, "",
                          "--spec-draft-prio: draft thread priority. 0=normal, 1=med, 2=high, 3=realtime.")
         )
+        yield
         _gd.addWidget(
             _toggle_row(f"{p}.spec_draft_poll", "Draft Polling",
                          "--spec-draft-poll <0|1>: busy-poll for draft work.")
         )
+        yield
         _gd.addWidget(
             _number_row(f"{p}.threads_draft", "Draft Threads", 0, 128, 1, 0, "",
                          "--threads-draft: CPU threads for draft-model generation. 0 = match --threads.")
         )
+        yield
         _gd.addWidget(
             _number_row(f"{p}.threads_batch_draft", "Draft Batch Threads", 0, 128, 1, 0, "",
                          "--threads-batch-draft: CPU threads for draft-model prompt processing.")
         )
+        yield
         _gd.addWidget(
             _line_row(f"{p}.spec_synth_rates", "Spec Synth Rates (SpecExec)", "e.g. 0.9,0.8,0.7",
                       "--spec-synth-rates: synthetic candidate acceptance rates for evaluating tree speculation forward passes.")
         )
+        yield
         _gd.addWidget(
             _number_row(f"{p}.spec_synth_len", "Spec Synth Length", 0, 128, 1, 0, "tok",
                          "--spec-synth-len: mean synthetic speculation acceptance length (benchmarking SpecExec). 0 = off.")
         )
+        yield
 
         # N-gram knobs for spec_type=ngram-simple / ngram-map-k / ngram-mod
         _ngram_simple_active = lambda st: _has_spec(st, "ngram-simple", "ngram-map-k", "ngram-map-k4v")
@@ -5474,24 +5912,29 @@ def _models(window) -> QWidget:
             _number_row(f"{p}.spec_ngram_size_n", "N-gram N (size-n)", 0, 64, 1, 0, "",
                          "Lookup key length for ngram-simple / ngram-map-k. 0 = default.")
         )
+        yield
         _gns.addWidget(
             _number_row(f"{p}.spec_ngram_size_m", "N-gram M (size-m)", 0, 64, 1, 0, "",
                          "Draft length per match for ngram-simple / ngram-map-k. 0 = default.")
         )
+        yield
         _ngram_mod_active = lambda st: _has_spec(st, "ngram-mod")
         _gnm.addWidget(
             _number_row(f"{p}.spec_ngram_mod_n_match", "N-gram Mod Match", 0, 256, 1, 0, "tok",
                          "--spec-ngram-mod-n-match: lookup length for ngram-mod (default 24).")
         )
+        yield
         _gnm.addWidget(
             _number_row(f"{p}.spec_ngram_mod_n_min", "N-gram Mod Min Draft", 0, 1024, 1, 0, "tok",
                          "--spec-ngram-mod-n-min: a match must give at least this many tokens or nothing is drafted (default 48). "
                          "High = drafts only on long repeats (edits, rewrites), where nearly all tokens are accepted.")
         )
+        yield
         _gnm.addWidget(
             _number_row(f"{p}.spec_ngram_mod_n_max", "N-gram Mod Max Draft", 0, 1024, 1, 0, "tok",
                          "--spec-ngram-mod-n-max: longest ngram-mod draft (default 64).")
         )
+        yield
 
         # ngram-suffix (patch 0005)
         _suffix_active = lambda st: _has_spec(st, "ngram-suffix")
@@ -5499,29 +5942,35 @@ def _models(window) -> QWidget:
             _number_row(f"{p}.spec_suffix_n_max", "Suffix Max Draft", 0, 1024, 1, 0, "tok",
                          "PATCHED BUILD. --spec-suffix-n-max: longest ngram-suffix draft (default 32).")
         )
+        yield
         _gsx.addWidget(
             _number_row(f"{p}.spec_suffix_n_min", "Suffix Min Draft", 0, 1024, 1, 0, "tok",
                          "PATCHED BUILD. --spec-suffix-n-min: shorter drafts are dropped (default 2). Raise it on a MoE with experts on "
                          "the CPU, where a short wrong draft costs extra expert loads.")
         )
+        yield
         _gsx.addWidget(
             _number_row(f"{p}.spec_suffix_key_min", "Suffix Min Match", 0, 64, 1, 0, "tok",
                          "PATCHED BUILD. --spec-suffix-key-min: shortest suffix that counts as a match (default 4).")
         )
+        yield
         _gsx.addWidget(
             _number_row(f"{p}.spec_suffix_factor", "Suffix Length Factor", 0.0, 64.0, 0.5, 2, "x",
                          "PATCHED BUILD. --spec-suffix-factor: a draft is at most this many times the match length (default 1.0).")
         )
+        yield
         _gsx.addWidget(
             _number_row(f"{p}.spec_suffix_p_min", "Suffix Min Vote Share", 0.0, 1.0, 0.05, 2, "",
                          "PATCHED BUILD. --spec-suffix-p-min: the draft stops where the most frequent next token among the earlier "
                          "matches has less than this share (default 0.10).")
         )
+        yield
         _gsx.addWidget(
             _number_row(f"{p}.spec_suffix_history", "Suffix History", 0, 16777216, 65536, 0, "tok",
                          "PATCHED BUILD. --spec-suffix-history: tokens of earlier outputs kept for every request (host RAM, about "
                          "60 bytes per token with the index; default 262144). 0 = the request only.")
         )
+        yield
 
         # draft length control (patch 0005)
         _sl.addWidget(_dependent(
@@ -5533,6 +5982,7 @@ def _models(window) -> QWidget:
                            "from its acceptance by position and the measured time of verify batches by size; with experts on the CPU a "
                            "long verify batch costs more, so drafts get shorter or are skipped."),
             [f"{p}.spec_type"], _spec_value_is_active))
+        yield
 
         # Lookup caches only matter for spec_type=ngram-cache.
         _ngram_cache_active = lambda st: _has_spec(st, "ngram-cache")
@@ -5542,19 +5992,26 @@ def _models(window) -> QWidget:
                        "--lookup-cache-static. Only used when Spec Type = ngram-cache. "
                        "Precomputed via llama-lookup-create; read-only at runtime.")
         )
+        yield
         _gnc.addWidget(
             _line_row(f"{p}.lookup_cache_dynamic", "Lookup Cache (dynamic)",
                        "./data/lookup-dyn.bin",
                        "--lookup-cache-dynamic. Only loaded when Spec Type = ngram-cache. "
                        "NOTE: llama-server does not persist writes — file will not be created or updated.")
         )
+        yield
 
         # each group shows only while its spec type (or a draft GGUF) is selected
         _sl.addWidget(_shown_when(_gd_w, _draft_paths, _draft_knobs_active))
+        yield
         _sl.addWidget(_shown_when(_gns_w, [f"{p}.spec_type"], _ngram_simple_active))
+        yield
         _sl.addWidget(_shown_when(_gnm_w, [f"{p}.spec_type"], _ngram_mod_active))
+        yield
         _sl.addWidget(_shown_when(_gsx_w, [f"{p}.spec_type"], _suffix_active))
+        yield
         _sl.addWidget(_shown_when(_gnc_w, [f"{p}.spec_type"], _ngram_cache_active))
+        yield
 
         # Per-model Inference Defaults — proxy-applied per-request body fields.
         # Override hierarchy: request body > this > top-level llamacpp.inference.
@@ -5562,23 +6019,28 @@ def _models(window) -> QWidget:
         # sampling + context_overflow + drop_prior_thinking: Sampling Defaults matrix (top of the page)
 
         form_layout.addWidget(_rc)
+        yield
         _sl = _rs_parse     # inference_defaults.reasoning.*: detection only, does not change what the model generates
         rp = f"{ip}.reasoning"
         # Absent per model = the global llamacpp.inference.reasoning.* (code default on).
         _g_reason = get_path(read_settings(), "llamacpp.inference.reasoning", {}) or {}
         _sl.addWidget(_toggle_row(f"{rp}.enabled",              "Parse <think> Blocks",
                                   default=bool(_g_reason.get("enabled", True))))
+        yield
         _think_enabled = lambda en: bool(en)
         _sl.addWidget(_dependent(
             _line_row(f"{rp}.start",                  "Start Tag", "<think>"),
             [f"{rp}.enabled"], _think_enabled))
+        yield
         _sl.addWidget(_dependent(
             _line_row(f"{rp}.end",                    "End Tag",   "</think>"),
             [f"{rp}.enabled"], _think_enabled))
+        yield
         _sl.addWidget(_dependent(
             _toggle_row(f"{rp}.emit_thinking_blocks", "Emit Thinking Blocks",
                         default=bool(_g_reason.get("emit_thinking_blocks", True))),
             [f"{rp}.enabled"], _think_enabled))
+        yield
 
         _sl = _rs_think     # inference_defaults.thinking.*: empty key leaves it to the template
         tkp = f"{ip}.thinking"
@@ -5588,6 +6050,7 @@ def _models(window) -> QWidget:
             "- the toggle below only takes effect once a key is set. Models whose lever "
             "is an effort string rather than a boolean are handled by the Reasoning "
             "Effort map below."))
+        yield
         _sl.addWidget(_dependent(
             _toggle_row(f"{tkp}.enabled", "Thinking",
                 "On sends <key>=true, off sends <key>=false. Sets the model own "
@@ -5596,12 +6059,14 @@ def _models(window) -> QWidget:
                 "proxy surfaces thinking while the model still generates it and still "
                 "pays the context."),
             [f"{tkp}.template_key"], lambda k: bool(str(k or "").strip())))
+        yield
 
         _sl = _rs_eff       # inference_defaults.reasoning_effort.*: Claude Code level -> this model's vocabulary
         rep = f"{ip}.reasoning_effort"
         _sl.addWidget(_line_row(f"{rep}.template_key", "Template Key", "reasoning_effort",
             "Which chat-template variable carries the effort string. Qwen 3.x / "
             "GPT-OSS both call it `reasoning_effort`."))
+        yield
         # Dynamic list, same affordances as the token budget card on the
         # llama.cpp page: framed row per entry, inline value, Remove, and an
         # Add bar for custom effort keys. Standard Claude Code keys are seeded
@@ -5620,6 +6085,7 @@ def _models(window) -> QWidget:
         # switch this off for such a model.
         _eff_key_set = lambda k: bool(str(k or "").strip())
         _sl.addWidget(_dependent(_eff_rows_host, [f"{rep}.template_key"], _eff_key_set))
+        yield
 
         _eff_add_bar = QWidget()
         _eab = QHBoxLayout(_eff_add_bar)
@@ -5632,9 +6098,12 @@ def _models(window) -> QWidget:
         _eff_add_btn.setProperty("class", "primary")
         _eff_add_btn.setMaximumWidth(80)
         _eab.addWidget(_eff_add_key, 1)
+        yield
         _eab.addWidget(_eff_add_btn)
+        yield
         _eab.addStretch(1)
         _sl.addWidget(_dependent(_eff_add_bar, [f"{rep}.template_key"], _eff_key_set))
+        yield
 
         def _build_model_effort_row(ekey: str, value) -> QWidget:
             path = f"{rep}.map.{ekey}"
@@ -5772,88 +6241,112 @@ def _models(window) -> QWidget:
             "layer 2 of the prior-reasoning chain, overridden by both the "
             "--reasoning-preserve flag and Drop Prior-Turn Thinking (llama.cpp → Sampling Defaults).",
             typed=True))
+        yield
 
         _sl = _sec("LoRA",
                     "--lora — adapter applied on top of the base model", adv=True)
+        yield
         _sl.addWidget(_line_row(f"{p}.lora",        "LoRA Adapter (path)",
                                          "/path/to/adapter.gguf",
                                          "--lora: GGUF LoRA adapter file."))
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.lora_scale", "LoRA Scale",
                          0.0, 4.0, 0.05, 2, "",
                          "--lora-scaled: blend strength (1.0 = full)."),
             [f"{p}.lora"], lambda l: bool(str(l or "").strip())))
+        yield
         _sl.addWidget(_dependent(
             _toggle_row(f"{p}.lora_init_without_apply", "Load LoRA Unapplied",
                         "--lora-init-without-apply: load LoRA adapters but do not apply them; scale them later through POST /lora-adapters."),
             [f"{p}.lora"], lambda l: bool(str(l or "").strip())))
+        yield
 
         _sl = _sec("Control Vectors",
                     "--control-vector* - steer the model's activations with trained vectors", adv=True)
+        yield
         _sl.addWidget(_line_row(f"{p}.control_vector", "Control Vector (path)",
                                          "/path/a.gguf,/path/b.gguf",
                                          "--control-vector: control vector GGUF file; comma-separate several to add them together."))
+        yield
         _sl.addWidget(_line_row(f"{p}.control_vector_scaled", "Control Vector (scaled)",
                                          "/path/a.gguf:0.8,/path/b.gguf:-0.5",
                                          "--control-vector-scaled: path:scale pairs, comma-separated. Scale 1.0 = full strength; "
                                          "negative flips the direction."))
+        yield
         _cv_set = lambda a, b: bool(str(a or "").strip()) or bool(str(b or "").strip())
         _sl.addWidget(_dependent(
             _line_row(f"{p}.control_vector_layer_range", "Control Vector Layers", "START END, e.g. 10 20",
                        "--control-vector-layer-range: first and last layer (inclusive) the vectors apply to. "
                        "Empty = all layers."),
             [f"{p}.control_vector", f"{p}.control_vector_scaled"], _cv_set))
+        yield
 
         _sl = _sec("Grammar",
                     "--grammar / --grammar-file — this model's default GBNF (server flag). A grammar "
                     "or schema sent with a request overrides it — including the global "
                     "llama.cpp → Advanced → Structured Output while that is enabled.", adv=True)
+        yield
         _sl.addWidget(_code_row(f"{p}.grammar",       "GBNF Grammar (inline)",
                                          "(empty)",
                                          "--grammar: inline GBNF for constrained decoding.",
                                          height=180, highlighter=_GbnfHighlighter))
+        yield
         _sl.addWidget(_line_row(f"{p}.grammar_file",  "Grammar File",
                                          "/path/to/grammar.gbnf",
                                          "--grammar-file: load GBNF from disk."))
+        yield
 
         _sl = _sec("Advanced Placement",
                     "--override-* / --device — tensor and KV placement overrides", adv=True)
+        yield
         _sl.addWidget(_enum_row(f"{p}.split_mode", "Split Mode",
                                 [("Layer (default)", "layer"),
                                  ("Row",             "row"),
                                  ("Tensor (EXPERIMENTAL)", "tensor"),
                                  ("None",            "none")],
                                 "--split-mode: how layers are sharded across GPUs."))
+        yield
         _sl.addWidget(_number_row(f"{p}.main_gpu", "Main GPU", 0, 16, 1, 0, "",
                                   "--main-gpu: index of the primary CUDA/ROCm device."))
+        yield
         _sl.addWidget(_line_row(f"{p}.tensor_split", "Tensor Split",
                                 "e.g. 0.5,0.5",
                                 "--tensor-split: comma-separated weights for multi-GPU split."))
+        yield
         _sl.addWidget(_line_row(f"{p}.override_tensor", "Override Tensor",
                                          "blk\\.[0-9]+\\.ffn_.*=CPU",
                                          "--override-tensor: per-tensor buffer placement. Pattern=buffer (regex), comma-separated. "
                                          "Common use: pin specific layer weights to CPU/GPU."))
+        yield
         _sl.addWidget(_toggle_row(f"{p}.core_layer_protect", "Protect Core MoE Layers",
                                   "--override-tensor: Pin core/recurrent MoE layers on GPU and offload boundary layer experts to CPU "
                                   "to prevent Windows WDDM VRAM spillover without throughput collapse."))
+        yield
         _sl.addWidget(_toggle_row(f"{p}.backend_sampling", "GPU Backend Sampling (-bs)",
                                   "-bs, --backend-sampling: evaluate token argmax sampling on the GPU, avoiding copying ~0.8 MB of logits over PCIe every decode step."))
+        yield
         _sl.addWidget(_line_row(f"{p}.override_kv", "Override KV",
                                          "tokenizer.ggml.add_bos_token=bool:false",
                                          "--override-kv: override GGUF metadata at load. Format KEY=TYPE:VALUE, comma-separated."))
+        yield
 
         _sl = _sec("Environment",
                     "llamacpp.models.<m>.env — variables for this model's llama-server; merges with and overrides global Environment", adv=True)
+        yield
         _sl.addWidget(_kv_row(f"{p}.env", "Environment Variables",
                               "This model only; merged over the global ones (llama.cpp → Server) and wins. " + _ENV_HELP,
                               key_placeholder="NAME", value_placeholder="value", suggestions=_ENV_SUGGEST))
+        yield
 
         _sl = _sec("Extra CLI Args",
                     "llamacpp.models.<m>.extra_args — raw flags appended to the spawn argv", adv=True)
+        yield
         _sl.addWidget(_pair_list_row(f"{p}.extra_args", "Extra Args",
             'Per-model escape hatch — one [flag, value] pair per row. '
             'The global llamacpp.extra_args (llama.cpp → Server) is appended after these, '
             'so for a flag set in both the global one usually wins.'))
+        yield
 
         _sl = _rs_srv       # --reasoning*: server-side reasoning flags for this model
         _sl.addWidget(_enum_row_strs(f"{p}.reasoning", "Reasoning",
@@ -5862,6 +6355,7 @@ def _models(window) -> QWidget:
                                                ("off",  "off"),
                                                ("auto", "auto")],
                                               "--reasoning: master toggle for thinking. 'auto' detects from template."))
+        yield
         # Budgets are meaningless once thinking is forced off.
         _reason_not_off = lambda r: str(r or "").strip().lower() != "off"
         _sl.addWidget(_dependent(
@@ -5870,10 +6364,12 @@ def _models(window) -> QWidget:
                          "flag: while it is emitted, the per-request token budget from the global "
                          "llama.cpp → Reasoning Effort Map is not honoured."),
             [f"{p}.reasoning"], _reason_not_off))
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.reasoning_budget_message","Reasoning Budget (per message)", -1, 1048576, 256, 0, "tok",
                          "--reasoning-budget-message. Per-turn cap."),
             [f"{p}.reasoning"], _reason_not_off))
+        yield
         # Same --reasoning gate as the budget rows above.
         _sl.addWidget(_dependent(
             _enum_row_strs(f"{p}.reasoning_format", "Reasoning Format",
@@ -5886,6 +6382,7 @@ def _models(window) -> QWidget:
                                               "The proxy reads both shapes — inline <think> and a separate "
                                               "reasoning_content field — so this is free to set."),
             [f"{p}.reasoning"], _reason_not_off))
+        yield
         _sl.addWidget(_dependent(
             _enum_row_strs(f"{p}.reasoning_effort", "Reasoning Effort (server)",
                                               [("(server default)", ""), ("default", "default"),
@@ -5895,6 +6392,7 @@ def _models(window) -> QWidget:
                                               "carries none; 'default' keeps the template's own. Requests through the proxy get "
                                               "their level from the Reasoning Effort Map / per-model Reasoning Effort instead."),
             [f"{p}.reasoning"], _reason_not_off))
+        yield
         # Layer 1 of the prior-reasoning chain (drop_prior_thinking, Sampling
         # Defaults matrix) strips the content before llama.cpp ever sees it, so
         # while it is in force this switch has nothing to preserve -- grey it.
@@ -5911,6 +6409,7 @@ def _models(window) -> QWidget:
             [f"{p}.reasoning", f"{ip}.drop_prior_thinking", f"{p}.drop_prior_thinking",
              "llamacpp.inference.drop_prior_thinking"],
             lambda r, *_d: _reason_not_off(r) and not _drop_prior_effective()))
+        yield
         form_layout.addWidget(_adv_box)
 
     def _refresh_picker(preserve_key: str | None = None):
@@ -5924,14 +6423,28 @@ def _models(window) -> QWidget:
         picker.blockSignals(False)
         default_lbl.setText(f"default: {get_path(read_settings(), 'llamacpp.default_model', '—') or '—'}")
         if picker.count():
-            _build_form(picker.currentData() or picker.itemData(0))
+            _start_form(picker.currentData() or picker.itemData(0))
         else:
+            _cancel_form()
             _clear_form()
+
+    # The per-model form is ~150 rows: built in slices (qt_bg.drive), and a
+    # model picked while one is still building cancels the old one.
+    _form_drive: list = [None]
+
+    def _cancel_form() -> None:
+        if _form_drive[0] is not None:
+            _form_drive[0].cancel()
+            _form_drive[0] = None
+
+    def _start_form(key: str) -> None:
+        _cancel_form()
+        _form_drive[0] = drive(_build_form(key), owner=form_host)
 
     def _on_pick(_i: int):
         key = picker.currentData()
         if key:
-            _build_form(key)
+            _start_form(key)
 
     def _on_add():
         import copy
@@ -7137,7 +7650,8 @@ def _raw(window) -> QWidget:
     def _load_into_editor() -> None:
         try:
             p = _sp()
-            text = p.read_text(encoding="utf-8")
+            from tray.qt_helpers import _settings_text
+            text = _settings_text()       # includes an edit still being written behind
             editor.setPlainText(text)
             status.setText(f"loaded from {p} ({len(text)} bytes)")
             status.setStyleSheet(f"color: {FG_DIM}; font-size: 11px;")
@@ -7157,21 +7671,11 @@ def _raw(window) -> QWidget:
             status.setText("top-level must be a JSON object")
             status.setStyleSheet(f"color: {ERR}; font-size: 11px;")
             return
-        # Atomic write + reload via the same path as patch_settings
-        import os as _os
-        p = _sp()
+        # The same path as patch_settings (serialised, written behind), so a
+        # pending tray edit can never land on top of this save afterwards.
         try:
-            tmp = p.with_suffix(".json.tmp")
-            tmp.write_text(_json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-                           encoding="utf-8")
-            _os.replace(tmp, p)
-            try:
-                import config as app_config
-                app_config.reload()
-            except Exception as exc:
-                status.setText(f"saved but reload failed: {exc}")
-                status.setStyleSheet(f"color: {WARN}; font-size: 11px;")
-                return
+            from tray.qt_helpers import replace_settings
+            replace_settings(data)
             status.setText(f"saved + reloaded ({len(text)} bytes)")
             status.setStyleSheet(f"color: {OK}; font-size: 11px;")
         except Exception as exc:
@@ -7211,6 +7715,7 @@ def _teledesign(window) -> QWidget:
     from PySide6.QtCore import QObject, Signal as _Signal
 
     scroll, _, layout = _page()
+    yield scroll
 
     class _Bridge(QObject):
         models = _Signal(str, list)        # engine id | "local", [(id, label)]
@@ -7223,16 +7728,20 @@ def _teledesign(window) -> QWidget:
     card, body = _card("New chat defaults",
                        "What a new TeleDesign chat starts with. Every chat can change engine, model, "
                        "local mode and effort from its composer; switching engine starts a fresh session.")
+    yield
     body.addWidget(_enum_row("design.default_engine", "Engine", _TD_ENGINES,
                              "The CLI that does the designing.", max_width=260))
+    yield
     body.addWidget(_enum_row("design.default_is_local", "Run on",
                              [("Cloud (the engine's own provider)", False),
                               ("Local model (llama.cpp through the proxy)", True)],
                              "Local routes Claude Code → /v1/messages, Codex → /v1/responses, "
                              "Antigravity → the Gemini endpoint, all on your llama.cpp model.",
                              max_width=360))
+    yield
 
     body.addWidget(_section_header("Default model"))
+    yield
     combos: dict[str, QComboBox] = {}
 
     def _model_row(key: str, label: str, help_text: str) -> QWidget:
@@ -7262,10 +7771,15 @@ def _teledesign(window) -> QWidget:
         return _row(row_label(label, help_text, path), _wrap_align(cb, Qt.AlignmentFlag.AlignLeft))
 
     body.addWidget(_model_row("claude_code", "Claude Code", "Alias (fable / opus / sonnet / haiku) or a full model name."))
+    yield
     body.addWidget(_model_row("codex", "Codex", "From `codex debug models`."))
+    yield
     body.addWidget(_model_row("antigravity", "Antigravity", "From `agy models`."))
+    yield
     body.addWidget(_model_row("local", "Local", "A model from llama.cpp → Models. Empty = the loaded / last active one."))
+    yield
     layout.addWidget(card)
+    yield
 
     def _fill(key: str, items: list) -> None:
         cb = combos.get(key)
@@ -7303,54 +7817,72 @@ def _teledesign(window) -> QWidget:
             _emit(bridge.models, "local", [(m, m) for m in llama])
         except Exception as exc:  # the tray must never die on a CLI probe
             logging.getLogger("telecode.tray").warning("teledesign: model probe failed: %s", exc)
-    threading.Thread(target=_load_models, daemon=True).start()
+    submit(_load_models)
 
     # ── Behaviour ────────────────────────────────────────────────────
     card, body = _card("After each turn")
+    yield
     body.addWidget(_toggle_row("design.verifier.enabled", "Verifier",
                                "Render every changed page in headless Edge and report console errors, overflow, "
                                "tiny text and small hit targets.", default=True))
+    yield
     body.addWidget(_toggle_row("design.local_helpers", "Use the local model for helpers",
                                "Lets the verifier's review pass, auto-title and jury critics call the local model. "
                                "Off by default: with it off, a cloud turn never loads llama.cpp.", default=False))
+    yield
     body.addWidget(_toggle_row("design.telegram_notify", "Telegram notification",
                                "Post a message with the thumbnail when a turn started from the web UI finishes."))
+    yield
     layout.addWidget(card)
+    yield
 
     # ── Turn cost (Claude Code) — services/design/engine_opts.py ─────
     card, body = _card("Turn cost (Claude Code)",
                        "What each design turn's CLI loads besides TeleDesign's own brief. Every API call of "
                        "a turn re-sends it, so the defaults keep only what design needs (measured: ~99k → "
                        "~37k tokens per call on a trivial turn).")
+    yield
     body.addWidget(_toggle_row("design.claude.strict_mcp", "Only telecode's MCP server",
                                "--strict-mcp-config: your other MCP servers and claude.ai connectors are not "
                                "loaded into design turns.", default=True))
+    yield
     body.addWidget(_enum_row("design.claude.setting_sources", "Settings files",
                              [("User only (skip the project's CLAUDE.md chain)", "user"),
                               ("All (CLI default)", "all"), ("None", "")],
                              "--setting-sources. Design projects live inside telecode's folder, so 'All' "
                              "loads telecode's developer CLAUDE.md into every turn.", max_width=360))
+    yield
     body.addWidget(_toggle_row("design.claude.claude_md", "Load your CLAUDE.md",
                                "Your global CLAUDE.md in design turns.", default=False))
+    yield
     body.addWidget(_toggle_row("design.claude.auto_memory", "Auto-memory", "Claude Code's auto-memory.",
                                default=False))
+    yield
     body.addWidget(_toggle_row("design.claude.skills", "Skills", "Your skills listing in design turns.",
                                default=False))
+    yield
     body.addWidget(_enum_row("design.brief_mode", "Brief delivery",
                              [("System prompt", "system"), ("First message", "message")],
                              "Where a new chat's brief goes (Claude Code only; the others always use the "
                              "message).", max_width=260))
+    yield
     body.addWidget(_toggle_row("design.brief_select", "Lean brief for edits",
                                "Comment, mention, auto-fix and short change turns skip the kind skill, tweaks "
                                "and craft rules (still in .td/brief.md).", default=True))
+    yield
     layout.addWidget(card)
+    yield
 
     card, body = _card("Preview & sharing")
+    yield
     body.addWidget(_number_row("design.preview_port", "Preview port", 1024, 65535, 1, 0,
                                "Separate origin for generated pages, so they can never call the API. Restart required."))
+    yield
     body.addWidget(_toggle_row("design.share.enabled", "Share links",
                                "Allow view / comment / edit links. They only reach other machines if the proxy is bound beyond 127.0.0.1."))
+    yield
     layout.addWidget(card)
+    yield
 
     # ── Design tools for local models ───────────────────────────────
     # Off unregisters the design_* managed tools (managed_tools.set_design_local),
@@ -7358,17 +7890,21 @@ def _teledesign(window) -> QWidget:
     # DocGraph's do when its host is down. TeleDesign's own turns get the tools
     # over MCP and are unaffected.
     card, body = _card("Local models")
+    yield
     body.addWidget(_toggle_row("design.local_tools", "Offer design tools to local models",
                                "Off = the design_* tools are removed from the proxy (gone from Managed "
                                "Tools and from every local-model request). TeleDesign's own turns get "
                                "them over MCP instead — keep the MCP server below on.", default=True))
+    yield
     layout.addWidget(card)
+    yield
     _design_local_hook()
 
     # ── MCP registration ─────────────────────────────────────────────
     card, body = _card("Use TeleDesign from other CLIs",
                        "Registers telecode's MCP server so the design_* tools and the /design prompt work "
                        "inside these CLIs.")
+    yield
     rows: dict[str, tuple[QLabel, QPushButton]] = {}
     from services.design import mcp_registration as _reg
     # Status only — the switch lives on the MCP page (one place per setting).
@@ -7382,11 +7918,14 @@ def _teledesign(window) -> QWidget:
     srl.setSpacing(12)
     srv_state.setFixedHeight(22)         # a pill, not a box the row's height
     srl.addWidget(srv_state, 0, Qt.AlignmentFlag.AlignVCenter)
+    yield
     srl.addStretch(1)
     srl.addWidget(recheck)
+    yield
     body.addWidget(_row(row_label("MCP server", "Serves the design tools to TeleDesign's own turns and to "
                                                 "the CLIs below. Turn it on under Tool servers → MCP Server → Enabled.", ""),
                         srv_right))
+    yield
 
     def _badge(text: str, color: str, tip: str = "") -> None:
         srv_state.setText(text)
@@ -7403,8 +7942,7 @@ def _teledesign(window) -> QWidget:
         def _do(_=False, c=client, b=btn, s=state) -> None:
             b.setEnabled(False)
             s.setText("registering…")
-            threading.Thread(target=lambda: _emit(bridge.reg, c, _reg.register_sync(c, force=True)),
-                             daemon=True).start()
+            submit(lambda: _emit(bridge.reg, c, _reg.register_sync(c, force=True)))
         btn.clicked.connect(_do)
         right = QWidget()
         rl = QHBoxLayout(right)
@@ -7414,7 +7952,9 @@ def _teledesign(window) -> QWidget:
         rl.addWidget(btn)
         body.addWidget(_row(row_label(info["label"], "", ""), right))
         rows[client] = (state, btn)
+    yield
     layout.addWidget(card)
+    yield
     layout.addStretch(1)
 
     def _show(client: str, res: dict) -> None:
@@ -7464,10 +8004,10 @@ def _teledesign(window) -> QWidget:
             state.setText("checking…")
             state.setStyleSheet(f"color: {FG_MUTE};")
             btn.setEnabled(False)
-        threading.Thread(target=_probe_all, daemon=True).start()
+        submit(_probe_all)
     recheck.clicked.connect(_recheck)
     recheck.setEnabled(False)
-    threading.Thread(target=_probe_all, daemon=True).start()
+    submit(_probe_all)
 
     def _recheck_if_alive() -> None:
         try:
@@ -7522,16 +8062,21 @@ def _mcp_live_start() -> None:
     def _on(path: str) -> None:
         if path != "mcp_server.enabled":
             return
-        try:
-            import threading
-            import config as app_config
-            from mcp_server.server import start_mcp_background, stop_mcp_server
-            if get_path(read_settings(), path, False):
-                start_mcp_background(app_config.mcp_server_host(), app_config.mcp_server_port())
-            else:                        # stop joins the server thread — keep it off the Qt thread
-                threading.Thread(target=stop_mcp_server, daemon=True, name="mcp-stop").start()
-        except Exception as exc:
-            log.error("MCP server live start/stop failed: %s", exc, exc_info=True)
+        on = bool(get_path(read_settings(), path, False))
+
+        def _apply() -> None:
+            # importing the server pulls in FastMCP and every tool module, and
+            # stop joins the server thread: both on a worker, never the Qt thread
+            try:
+                import config as app_config
+                from mcp_server.server import start_mcp_background, stop_mcp_server
+                if on:
+                    start_mcp_background(app_config.mcp_server_host(), app_config.mcp_server_port())
+                else:
+                    stop_mcp_server()
+            except Exception as exc:
+                log.error("MCP server live start/stop failed: %s", exc, exc_info=True)
+        submit(_apply)
     settings_bus().settingChanged.connect(_on)
 
 
@@ -7552,12 +8097,14 @@ def _tool_servers(window) -> QWidget:
     endpoints: every switch that decides which tool reaches a model, in the
     order a tool passes them (CLAUDE.md "Tool exposure layers")."""
     scroll, _, layout = _page()
+    yield scroll                      # a generator: one section per event-loop slice
     kept, refreshers = [], []
     for fn in (_mcp, _managed, _audio):
         sub, ref = _absorb(window, layout, fn)
         kept.append(sub)
         if callable(ref):
             refreshers.append(ref)
+        yield
     layout.addStretch(1)
     scroll._parts = kept  # type: ignore[attr-defined]
 
@@ -7572,6 +8119,7 @@ def _diagnostics(window) -> QWidget:
     """Sessions / Requests / Logs / Raw settings / Speed test as tabs."""
     from PySide6.QtWidgets import QTabWidget
     host = QWidget()
+    yield host
     host.setObjectName("content")
     v = QVBoxLayout(host)
     v.setContentsMargins(0, 10, 0, 0)     # the tab pages keep their own page margins
@@ -7580,6 +8128,7 @@ def _diagnostics(window) -> QWidget:
     tabs.setDocumentMode(True)
     tabs.setStyleSheet("QTabWidget::tab-bar { left: 26px; }")
     v.addWidget(tabs, 1)
+    yield
     refreshers: dict[int, Any] = {}
 
     def _add(title: str, w: QWidget) -> None:
@@ -7589,25 +8138,34 @@ def _diagnostics(window) -> QWidget:
             refreshers[i] = ref
 
     _add("Sessions", _sessions(window))
+    yield
     _add("Requests", _requests(window))
+    yield
 
     # Logs: where they are written (paths.logs_dir, moved from Telegram) + the viewer.
     logs_page = _logs(window)
     ld_card, ld_body = _card("Log Files", "paths.logs_dir — relative paths anchor to the settings.json directory")
+    yield
     ld_body.addWidget(_line_row("paths.logs_dir", "Logs Dir", "./data/logs",
                                 "Where telecode/llama/proxy/mcp/voice logs are written."))
+    yield
     ld_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
     logs_page.widget().layout().insertWidget(0, ld_card)
     _add("Logs", logs_page)
+    yield
 
     _add("Raw settings", _raw(window))
+    yield
 
     sp_scroll, sp_content, sp_layout = _page()
     sp_card, sp_refresh = _speed_test_card(window)
+    yield
     sp_layout.addWidget(sp_card)
+    yield
     sp_layout.addStretch(1)
     sp_scroll.refresh = sp_refresh  # type: ignore[attr-defined]
     _add("Speed test", sp_scroll)
+    yield
 
     def refresh() -> None:
         # only the tab on screen: the logs tail and the request list re-read files

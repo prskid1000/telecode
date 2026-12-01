@@ -48,6 +48,26 @@ SECTIONS: list[tuple[str, str, str]] = [
 ]
 
 
+def submit_warmup() -> None:
+    """Import, on a tray worker, the modules the pages pull in lazily. The first
+    import of e.g. proxy.managed_tools (and every tool module behind it) took
+    1-3 s, which landed on the Qt thread when a page was opened first. Imports
+    already done (main.py loads most of these) cost nothing."""
+    from tray.qt_bg import submit
+
+    def _warm() -> None:
+        import importlib
+        for name in ("proxy.managed_tools", "proxy.runtime_state", "docgraph.process",
+                     "llamacpp.updater", "llamacpp.patcher", "llamacpp.flag_audit",
+                     "llamacpp.gguf_info", "llamacpp.load_bench", "llamacpp.benchmark",
+                     "mcp_server.tools", "services.design.mcp_registration"):
+            try:
+                importlib.import_module(name)
+            except Exception as exc:
+                log.debug("warm-up import %s failed: %s", name, exc)
+    submit(_warm)
+
+
 class TitleBar(QWidget):
     """Custom frameless titlebar: drag region + minimize / maximize / close."""
     minimize_clicked = Signal()
@@ -134,6 +154,13 @@ class SettingsWindow(QMainWindow):
         self._titlebar.maximize_clicked.connect(self._toggle_maximize)
         self._titlebar.close_clicked.connect(self.hide)
         root_layout.addWidget(self._titlebar)
+        # Tray workers first (nothing is busy yet), then the stall watchdog.
+        from tray.qt_bg import start_pool
+        from tray import qt_stall
+        start_pool()
+        qt_stall.install()
+        # after the window has settled: imports hold the GIL while they compile
+        QTimer.singleShot(8000, submit_warmup)
         # Live status pills (llama / proxy / MCP / sessions / DocGraph / Telegram).
         self._status_strip = sections.build_status_strip()
         root_layout.addWidget(self._status_strip)
@@ -226,11 +253,16 @@ class SettingsWindow(QMainWindow):
             self._stack.addWidget(self._page_cache[sid])
         self._stack.setCurrentWidget(self._page_cache[sid])
         # Persist last-viewed section so the next launch lands on the same
-        # page. Best-effort — settings write failures shouldn't break nav.
-        try:
-            patch_settings("tray.last_section", sid)
-        except Exception:
-            pass
+        # page. Best-effort, and on a worker: the write fsyncs settings.json,
+        # which must not hold up the page switch.
+        from tray.qt_bg import run_in_bg
+        run_in_bg(lambda: patch_settings("tray.last_section", sid), key="tray.last_section")
+        refresh = getattr(self._page_cache[sid], "refresh", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:
+                pass
 
     def _tick(self) -> None:
         """Let each loaded section refresh itself if it wants to."""
@@ -238,7 +270,9 @@ class SettingsWindow(QMainWindow):
             self._status_strip.refresh()
         except Exception:
             pass
-        for page in self._page_cache.values():
+        # Only the page on screen: a hidden page refreshes when it is shown.
+        page = self._stack.currentWidget()
+        if page is not None:
             refresh = getattr(page, "refresh", None)
             if callable(refresh):
                 try:
