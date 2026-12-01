@@ -54,11 +54,26 @@ _RESOLVE_CACHE: dict = {"key": None, "at": 0.0, "value": None}
 
 
 def resolve_binary() -> str | None:
-    """Cached for 10 s per (setting, PATH): it walks PATH and a few install
-    folders, and the tray asks every second on its Qt thread."""
+    """Cached per (setting, PATH): it walks PATH and a few install folders,
+    and the tray asks every second on its Qt thread. After 10 s the cached
+    value is still returned and re-resolved on a tray worker (inline when
+    there is no tray); only a changed setting / PATH resolves inline."""
+    import sys as _sys
     import time as _t
     key = (binary_setting(), os.environ.get("PATH", ""), os.environ.get("TELECODE_SETTINGS", ""))
-    if _RESOLVE_CACHE["key"] == key and _t.monotonic() - _RESOLVE_CACHE["at"] < 10.0:
+    if _RESOLVE_CACHE["key"] == key:
+        if _t.monotonic() - _RESOLVE_CACHE["at"] >= 10.0 and not _RESOLVE_CACHE.get("busy"):
+            def _refresh() -> None:
+                try:
+                    _RESOLVE_CACHE.update(value=_resolve_binary_uncached(), at=_t.monotonic())
+                finally:
+                    _RESOLVE_CACHE["busy"] = False
+            _RESOLVE_CACHE["busy"] = True
+            qb = _sys.modules.get("tray.qt_bg")
+            if qb is not None and getattr(qb, "_POOL_Q", None) is not None:
+                qb.submit(_refresh)
+            else:
+                _refresh()
         return _RESOLVE_CACHE["value"]
     value = _resolve_binary_uncached()
     _RESOLVE_CACHE.update(key=key, at=_t.monotonic(), value=value)

@@ -52,6 +52,16 @@ def _set_app_user_model_id(app_id: str) -> None:
 
 def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
     log.info("tray: Qt thread starting")
+    # The UI thread gets above-normal priority: with the CPU pegged by other
+    # programs, Windows otherwise left it unscheduled for 300-700 ms while
+    # every thread of ours was idle (seen by the stall watchdog).
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.SetThreadPriority(k32.GetCurrentThread(), 1)   # THREAD_PRIORITY_ABOVE_NORMAL
+        except Exception:
+            pass
     # Import Qt only inside the thread that'll own it — keeps qApp bound here.
     from PySide6.QtCore import Qt, QCoreApplication
     from PySide6.QtGui import QIcon, QPixmap, QAction

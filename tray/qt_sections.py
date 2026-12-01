@@ -1425,71 +1425,6 @@ def build_status_strip() -> QFrame:
     return strip
 
 
-def _make_dots(total: int, on: int, *, on_color: str, off_color: str | None = None,
-               max_dots: int = 24) -> QWidget:
-    """Tiny dot strip — renders up to `max_dots` dots; collapses with "+ N"
-    suffix when total exceeds the cap."""
-    off_color = off_color or FG_MUTE
-    w = QWidget()
-    h = QHBoxLayout(w)
-    h.setContentsMargins(0, 0, 0, 0)
-    h.setSpacing(3)
-    show = min(total, max_dots)
-    for i in range(show):
-        dot = QLabel("●")
-        color = on_color if i < on else off_color
-        dot.setStyleSheet(f"color: {color}; font-size: 9px;")
-        h.addWidget(dot)
-    if total > max_dots:
-        more = QLabel(f"+{total - max_dots}")
-        more.setStyleSheet(f"color: {FG_MUTE}; font-size: 10px;")
-        h.addWidget(more)
-    h.addStretch(1)
-    return w
-
-
-def _make_progress(ratio: float, label: str = "") -> QWidget:
-    """Thin progress bar. ratio in [0, 1]."""
-    w = QWidget()
-    v = QVBoxLayout(w)
-    v.setContentsMargins(0, 0, 0, 0)
-    v.setSpacing(2)
-    if label:
-        cap = QLabel(label)
-        cap.setStyleSheet(f"color: {FG_MUTE}; font-size: 10px;")
-        v.addWidget(cap)
-    track = QFrame()
-    track.setFixedHeight(4)
-    track.setStyleSheet(f"background: {BG_ELEV}; border-radius: 2px;")
-    fill_h = QHBoxLayout(track)
-    fill_h.setContentsMargins(0, 0, 0, 0)
-    fill_h.setSpacing(0)
-    fill = QFrame()
-    fill.setStyleSheet(f"background: {WARN}; border-radius: 2px;")
-    fill_h.addWidget(fill, max(1, int(round(max(0.0, min(1.0, ratio)) * 100))))
-    fill_h.addStretch(max(1, 100 - int(round(max(0.0, min(1.0, ratio)) * 100))))
-    v.addWidget(track)
-    return w
-
-
-def _make_chips(items: list[str]) -> QWidget:
-    """Small label chips (e.g. proxy protocols)."""
-    w = QWidget()
-    h = QHBoxLayout(w)
-    h.setContentsMargins(0, 0, 0, 0)
-    h.setSpacing(4)
-    for item in items[:6]:
-        chip = QLabel(item)
-        chip.setStyleSheet(
-            f"background: {BG_ELEV}; color: {FG_DIM}; "
-            f"border: 1px solid {BORDER}; border-radius: 3px; "
-            f"padding: 1px 6px; font-size: 10px;"
-        )
-        h.addWidget(chip)
-    h.addStretch(1)
-    return w
-
-
 # ── Per-section refreshers ────────────────────────────────────────────────
 
 def _refresh_llama(tile: _StatusPill, llama: dict) -> None:
@@ -1509,13 +1444,9 @@ def _refresh_llama(tile: _StatusPill, llama: dict) -> None:
         else:
             bits.append("Ready")
         tile.set_sub(" · ".join(bits))
-        idle_limit = float(llama.get("idle_unload_sec", 0) or 0)
-        idle_rem = float(llama.get("idle_remaining_sec", 0) or 0)
-        if idle_limit > 0 and idle_rem > 0 and not inflight:
-            ratio = max(0.0, min(1.0, idle_rem / idle_limit))
-            tile.set_viz(_make_progress(ratio, f"Auto-unload in {int(idle_rem)}s"))
-        else:
-            tile.set_viz(None)
+        # (the pill has no room for the auto-unload bar; building it every
+        # second only to discard it cost the Qt thread time)
+        tile.set_viz(None)
     else:
         tile.set_state("mute")
         tile.set_value("○ Idle")
@@ -1533,8 +1464,7 @@ def _refresh_proxy(tile: _StatusPill, proxy: dict) -> None:
     tile.set_state("ok")
     tile.set_value(f"● :{proxy.get('port', '?')}")
     tile.set_sub("")
-    protocols = [format_protocol(p) for p in proxy.get("protocols", [])]
-    tile.set_viz(_make_chips(protocols) if protocols else None)
+    tile.set_viz(None)
 
 
 def _refresh_mcp(tile: _StatusPill, mcp: dict) -> None:
@@ -1548,7 +1478,7 @@ def _refresh_mcp(tile: _StatusPill, mcp: dict) -> None:
     tile.set_value(f"● :{mcp.get('port', '?')}")
     tools = mcp.get("registered_tools", []) or []
     tile.set_sub(f"{len(tools)} tools registered")
-    tile.set_viz(_make_dots(len(tools), len(tools), on_color=ACCENT))
+    tile.set_viz(None)
 
 
 def _refresh_sessions(tile: _StatusPill, sessions: list[dict]) -> None:
@@ -1560,10 +1490,7 @@ def _refresh_sessions(tile: _StatusPill, sessions: list[dict]) -> None:
         tile.set_state("ok" if alive else "warn")
     tile.set_value(f"{alive} / {total}")
     tile.set_sub("Active / Total")
-    if total > 0:
-        tile.set_viz(_make_dots(total, alive, on_color=OK, off_color=FG_MUTE))
-    else:
-        tile.set_viz(None)
+    tile.set_viz(None)
 
 
 def _model_chip(label: str, loaded: bool, idle_for: float,
