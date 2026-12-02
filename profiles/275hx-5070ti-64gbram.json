@@ -39,10 +39,9 @@
     "host": "127.0.0.1",
     "port": 1234,
     "auto_start": false,
-    "idle_unload_sec": 150,
-    "ready_timeout_sec": 300,
+    "idle_unload_sec": 600,
+    "ready_timeout_sec": 450,
     "default_model": "qwen3.8-27b",
-    "video_fps": 1,
     "threads": 8,
     "threads_batch": 8,
     "cont_batching": true,
@@ -55,10 +54,10 @@
     "cache_idle_slots": true,
     "context_shift": true,
     "warmup": true,
-    "cache_ram": 16384,
+    "cache_ram": 8192,
     "swa_full": false,
     "ctx_checkpoints": 32,
-    "checkpoint_min_step": 8192,
+    "checkpoint_min_step": 4096,
     "sleep_idle_seconds": 0,
     "cpu_mask": "c03c03",
     "cpu_mask_batch": "c03c03",
@@ -112,13 +111,28 @@
           "thinking": {
             "template_key": "enable_thinking",
             "enabled": true
+          },
+          "reasoning_effort": {
+            "template_key": "reasoning_effort",
+            "map": {
+              "none": "low",
+              "minimal": "low",
+              "low": "low",
+              "medium": "medium",
+              "high": "high",
+              "xhigh": "high",
+              "max": "high",
+              "adaptive": "medium"
+            }
           }
         },
         "reasoning_preserve": true,
         "moe_hybrid": true,
         "moe_hybrid_auto": true,
         "moe_hybrid_mib": 4096,
-        "env": "GGML_OP_OFFLOAD_MIN_BATCH=64",
+        "env": {
+          "GGML_OP_OFFLOAD_MIN_BATCH": "64"
+        },
         "moe_hybrid_max_tokens": 64,
         "moe_hybrid_swap_every": 8,
         "moe_hybrid_swap_max": 32,
@@ -132,14 +146,16 @@
         "parallel": 3,
         "kv_unified": true,
         "moe_hybrid_prefetch": 1024,
-        "moe_hybrid_cache_bias": 0,
         "load_readers": 4,
         "load_chunk_mb": 64,
         "backend_sampling": true,
         "head_subset_ids": "data/head-ids.txt",
         "spec_ngram_mod_n_min": 16,
         "spec_ngram_mod_n_max": 48,
-        "spec_ngram_mod_n_match": 24
+        "spec_ngram_mod_n_match": 24,
+        "moe_cache_auto_headroom_mib": 600,
+        "cache_ram": 0,
+        "cache_idle_slots": false
       },
       "qwen3.8-27b": {
         "path": "D:/.models/qwen3.8/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",
@@ -203,7 +219,8 @@
         "draft_p_min": 0.6,
         "spec_ngram_mod_n_min": 24,
         "spec_ngram_mod_n_max": 64,
-        "spec_ngram_mod_n_match": 24
+        "spec_ngram_mod_n_match": 24,
+        "lmcache": false
       }
     },
     "inference": {
@@ -258,7 +275,7 @@
     },
     "extra_args": [],
     "update": {
-      "variant": ""
+      "variant": "cuda-13"
     },
     "load_mode": "mlock",
     "custom_build": {
@@ -271,7 +288,17 @@
     "preflight_overhead_mib": 450,
     "win_power_throttle_off": true,
     "win_process_priority": "high",
-    "prevent_sleep": true
+    "prevent_sleep": true,
+    "lmcache": true,
+    "lmcache_chunk_size": 256,
+    "lmcache_ram_mb": 8192,
+    "lmcache_disk": false,
+    "lmcache_disk_max_mb": 16384,
+    "lmcache_checkpoints": 4,
+    "lmcache_disk_idle_sec": 30,
+    "watchdog_sec": 5,
+    "min_free_vram_mib": 0,
+    "env": {}
   },
   "heartbeat": {
     "enabled": false,
@@ -406,7 +433,7 @@
   "tools": {
     "claude": {
       "name": "Claude Code",
-      "icon": "\ud83d\udfe3",
+      "icon": "🟣",
       "startup_cmd": [
         "claude"
       ],
@@ -423,7 +450,7 @@
     },
     "claude-local": {
       "name": "Claude Code (Local)",
-      "icon": "\ud83d\udfe4",
+      "icon": "🟤",
       "startup_cmd": [
         "claude"
       ],
@@ -452,7 +479,7 @@
     },
     "computer": {
       "name": "Computer Control",
-      "icon": "\ud83d\udda5\ufe0f",
+      "icon": "🖥️",
       "api": {
         "base_url": "http://localhost:1235/v1",
         "api_key": "local",

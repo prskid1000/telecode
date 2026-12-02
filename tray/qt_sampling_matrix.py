@@ -142,6 +142,73 @@ def unset(col: str | None, key: str) -> None:
         remove_path(f"llamacpp.models.{_ek(col)}.{key}")
 
 
+class MatrixSpec:
+    """What a matrix edits. The default is Sampling Defaults (the functions above);
+    ServerMatrixSpec below edits server flags (`llamacpp.<k>` / `llamacpp.models.<m>.<k>`)."""
+    rows: list = ROWS
+    legend = "Applied by the proxy to every request; a value the request sends wins."
+    global_sub = "llamacpp.inference.*"
+    model_sub = "…inference_defaults.*"
+    bus_prefixes: tuple = ("llamacpp.inference", "llamacpp.models")
+
+    def tip_paths(self, key: str) -> str:
+        return (f"Global: llamacpp.inference.{key}<br>Per model: llamacpp.models.&lt;m&gt;"
+                f".inference_defaults.{key} (set = overrides, unset = inherits)")
+
+    def effective(self, snap: dict, col: str | None, key: str) -> tuple[Any, bool]:
+        return effective(snap, col, key)
+
+    def write(self, col: str | None, key: str, value: Any) -> None:
+        write(col, key, value)
+
+    def unset(self, col: str | None, key: str) -> None:
+        unset(col, key)
+
+
+class ServerMatrixSpec(MatrixSpec):
+    """Server flags that may differ per model: Global = `llamacpp.<k>` (absent = the server's default),
+    a model overrides while `llamacpp.models.<m>.<k>` is present, exactly as `argv.build_argv` reads them."""
+
+    def __init__(self, rows: list, defaults: dict, legend: str) -> None:
+        self.rows = rows
+        self.defaults = defaults
+        self.legend = legend
+        self.global_sub = "llamacpp.*"
+        self.model_sub = "llamacpp.models.<m>.*"
+        self.bus_prefixes = tuple(f"llamacpp.{r.key}" for r in rows) + ("llamacpp.models",)
+
+    def tip_paths(self, key: str) -> str:
+        return (f"Global: llamacpp.{key}<br>Per model: llamacpp.models.&lt;m&gt;.{key} "
+                f"(set = overrides, unset = inherits)")
+
+    def _global(self, snap: dict, key: str) -> Any:
+        g = get_path(snap, "llamacpp", {}) or {}
+        if isinstance(g, dict) and key in g:
+            return g[key]
+        return self.defaults.get(key)
+
+    def effective(self, snap: dict, col: str | None, key: str) -> tuple[Any, bool]:
+        if col is None:
+            return self._global(snap, key), False
+        m = (get_path(snap, "llamacpp.models", {}) or {}).get(col) or {}
+        if key in m:
+            return m[key], True
+        return self._global(snap, key), False
+
+    def write(self, col: str | None, key: str, value: Any) -> None:
+        patch_settings(f"llamacpp.{key}" if col is None else f"llamacpp.models.{_ek(col)}.{key}", value)
+
+    def unset(self, col: str | None, key: str) -> None:
+        if col is None:
+            return
+        m = (get_path(read_settings(), "llamacpp.models", {}) or {}).get(col) or {}
+        if key in m:
+            remove_path(f"llamacpp.models.{_ek(col)}.{key}")
+
+
+SAMPLING_SPEC = MatrixSpec()
+
+
 def _fmt(row: _Row, v: Any) -> str:
     if row.kind == "bool":
         return "on" if v else "off"
@@ -228,7 +295,7 @@ class _Cell(QFrame):
             self.reset.setStyleSheet(
                 f"QToolButton {{ color: {FG_DIM}; background: transparent; border: 1px solid {BORDER};"
                 f" border-radius: 4px; padding: 0 5px; }} QToolButton:hover {{ color: {FG}; border-color: {ACCENT}; }}")
-            self.reset.clicked.connect(lambda: unset(self.col, self.row.key))
+            self.reset.clicked.connect(lambda: self.m.spec.unset(self.col, self.row.key))
             lay.addWidget(self.inh)
             lay.addWidget(self.reset)
             self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -236,7 +303,7 @@ class _Cell(QFrame):
 
     def _commit(self, v: Any) -> None:
         if not self.m.syncing:
-            write(self.col, self.row.key, v)
+            self.m.spec.write(self.col, self.row.key, v)
 
     def _spin_done(self) -> None:
         if self.m.syncing:
@@ -248,34 +315,34 @@ class _Cell(QFrame):
             v = int(v)
         else:
             v = round(float(v), self.row.dec)
-        cur, ovr = effective(read_settings(), self.col, self.row.key)
+        cur, ovr = self.m.spec.effective(read_settings(), self.col, self.row.key)
         # editingFinished also fires on focus-out with nothing typed: only an
         # actual change pins an override.
         if v != cur or (self.col is None and ovr):
-            write(self.col, self.row.key, v)
+            self.m.spec.write(self.col, self.row.key, v)
 
     def _edit_list(self) -> None:
-        cur, _ = effective(read_settings(), self.col, self.row.key)
+        cur, _ = self.m.spec.effective(read_settings(), self.col, self.row.key)
         who = "Global" if self.col is None else self.col
         note = ("Inherited from Global until you change it here." if self.col is not None else "")
         d = _StopDialog(self, f"Stop Strings — {who}", list(cur or []), note)
         if d.exec() == QDialog.DialogCode.Accepted and d.values() != list(cur or []):
-            write(self.col, self.row.key, d.values())
+            self.m.spec.write(self.col, self.row.key, d.values())
 
     def _menu(self, pos) -> None:
         snap = read_settings()
-        val, ovr = effective(snap, self.col, self.row.key)
+        val, ovr = self.m.spec.effective(snap, self.col, self.row.key)
         menu = QMenu(self)
         if ovr:
             menu.addAction("Inherit Global (drop override)").triggered.connect(
-                lambda: unset(self.col, self.row.key))
+                lambda: self.m.spec.unset(self.col, self.row.key))
         else:
             menu.addAction("Override with this value").triggered.connect(
-                lambda: write(self.col, self.row.key, copy.deepcopy(val)))
+                lambda: self.m.spec.write(self.col, self.row.key, copy.deepcopy(val)))
         menu.exec(self.mapToGlobal(pos))
 
     def sync(self, snap: dict) -> None:
-        val, ovr = effective(snap, self.col, self.row.key)
+        val, ovr = self.m.spec.effective(snap, self.col, self.row.key)
         c, r = self.ctl, self.row
         c.blockSignals(True)
         try:
@@ -315,8 +382,9 @@ class _Cell(QFrame):
 
 
 class SamplingMatrix(QWidget):
-    def __init__(self) -> None:
+    def __init__(self, spec: MatrixSpec | None = None) -> None:
         super().__init__()
+        self.spec = spec or SAMPLING_SPEC
         self.syncing = False
         self._cells: list[_Cell] = []
         self._sig: tuple = ()
@@ -324,8 +392,7 @@ class SamplingMatrix(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(8)
-        legend = QLabel(f"<span style='color:{FG_DIM}'>Applied by the proxy to every request; a value the "
-                        f"request sends wins.</span>&nbsp;&nbsp;<span style='color:{ACCENT}'>▌</span>"
+        legend = QLabel(f"<span style='color:{FG_DIM}'>{self.spec.legend}</span>&nbsp;&nbsp;<span style='color:{ACCENT}'>▌</span>"
                         f"<span style='color:{FG_DIM}'> model override</span>&nbsp;&nbsp;"
                         f"<span style='color:{FG_MUTE}'>faded = inherited from Global</span>&nbsp;&nbsp;"
                         f"<span style='color:{FG_DIM}'>↺ inherit again</span>")
@@ -390,7 +457,7 @@ class SamplingMatrix(QWidget):
         bus = settings_bus()
 
         def _on(path: str) -> None:
-            if path == "llamacpp" or path.startswith("llamacpp.inference") or path.startswith("llamacpp.models"):
+            if path == "llamacpp" or path.startswith(self.spec.bus_prefixes):
                 try:
                     if not self._pending:
                         self._pending = True
@@ -447,7 +514,7 @@ class SamplingMatrix(QWidget):
             name.setToolTip("Global" if col is None else col)
             v.addWidget(name)
             sub = _label("", size=9.5, color=FG_MUTE, mono=True)
-            _elide(sub, "llamacpp.inference.*" if col is None else "…inference_defaults.*", COL_W - 20)
+            _elide(sub, self.spec.global_sub if col is None else self.spec.model_sub, COL_W - 20)
             v.addWidget(sub)
             hl.addWidget(f)
         pad = QWidget()
@@ -467,7 +534,8 @@ class SamplingMatrix(QWidget):
         bl.setContentsMargins(0, 0, 0, 0)
         bl.setSpacing(0)
         self._cells = []
-        total = len(ROWS) * ROW_H
+        rows = self.spec.rows
+        total = len(rows) * ROW_H
         keys.setFixedSize(KEY_W, total + _SB)
         body.setFixedSize(width, total)
         self.head.setWidget(head)
@@ -480,7 +548,7 @@ class SamplingMatrix(QWidget):
         # one row per event-loop slice (qt_bg.drive): ~35 cells of real widgets
         # in one go held the Qt thread for 150+ ms
         def _rows():
-            for n, r in enumerate(ROWS):
+            for n, r in enumerate(rows):
                 stripe = _ROW_A if n % 2 == 0 else _ROW_B
                 kc = QFrame()
                 kc.setObjectName("smk")
@@ -492,8 +560,7 @@ class SamplingMatrix(QWidget):
                 kv.addWidget(_label(r.label, size=12))
                 kv.addWidget(_label(r.key, size=9.5, color=FG_MUTE, mono=True))
                 kc.setToolTip(f"<b>{r.label}</b><br>{r.help}<br><br><span style='font-family:Consolas'>"
-                              f"Global: llamacpp.inference.{r.key}<br>Per model: llamacpp.models.&lt;m&gt;"
-                              f".inference_defaults.{r.key} (set = overrides, unset = inherits)</span>")
+                              f"{self.spec.tip_paths(r.key)}</span>")
                 kl.addWidget(kc)
                 rw = QWidget()
                 rl = QHBoxLayout(rw)
@@ -532,3 +599,57 @@ class SamplingMatrix(QWidget):
 
 def build_sampling_matrix() -> SamplingMatrix:
     return SamplingMatrix()
+
+
+# -- Conversation caches: server flags per model ------------------------------
+
+CACHE_ROWS: list[_Row] = [
+    _Row("cache_ram", "Prompt Cache RAM", "int",
+         "--cache-ram (MiB): llama.cpp's host-RAM prompt cache. Keeps a conversation when another request takes the "
+         "slot, so it is not processed again. 0 = off, -1 = no limit. The only conversation cache of a model with an "
+         "MTP head or a draft model (LMCache cannot save there).", -1, 524288, 1024, 0),
+    _Row("cache_idle_slots", "Cache Idle Slots", "bool",
+         "--cache-idle-slots: save an idle slot into the prompt cache when a new task takes it. Needs Prompt Cache RAM > 0."),
+    _Row("ctx_checkpoints", "Ctx Checkpoints", "int",
+         "--ctx-checkpoints: context checkpoints per slot. A model whose state cannot be cut back (Qwen3.5-3.8 DeltaNet, "
+         "SWA) resumes a changed prompt only from a checkpoint; plain attention models need none.", 0, 256, 1, 0),
+    _Row("checkpoint_min_step", "Checkpoint Min Step", "int",
+         "--checkpoint-min-step (tokens): minimum spacing between context checkpoints. 0 = no minimum.", 0, 100000, 256, 0),
+    _Row("swa_full", "Full-size SWA Cache", "bool",
+         "--swa-full: give sliding-window layers a KV cache of the full context, so a long prompt can be reused after "
+         "its start slid out of the window. Large VRAM cost on long contexts; only matters for SWA models."),
+    _Row("lmcache", "LMCache", "bool",
+         "--lmcache (patched build): keep finished conversations and continue new prompts from them, in steps of the "
+         "chunk size, across slots (and restarts, with the disk tier). It holds the same conversations as the prompt "
+         "cache: use one of the two per model. Left out automatically for a model with a draft context (MTP, draft-*, "
+         "a draft model), where it cannot save."),
+    _Row("lmcache_ram_mb", "LMCache RAM", "int", "--lmcache-ram-mb (MiB): ceiling for LMCache's saved states (grows on use).",
+         0, 524288, 1024, 0),
+    _Row("lmcache_chunk_size", "LMCache Chunk", "int", "--lmcache-chunk-size (tokens): prompts are matched in steps of this.",
+         16, 8192, 64, 0),
+    _Row("lmcache_checkpoints", "LMCache Checkpoints", "int",
+         "--lmcache-checkpoints: context checkpoints kept with each saved conversation (half the earliest, half the "
+         "latest). A changed prompt resumes at the last one before the change. ~70 MB each on Qwen3.6.", 0, 32, 1, 0),
+    _Row("lmcache_disk", "LMCache Disk Tier", "bool",
+         "--lmcache-disk: also keep the conversations on disk (folder below the table); they survive restarts."),
+    _Row("lmcache_disk_max_mb", "LMCache Disk Limit", "int", "--lmcache-disk-max-mb (MiB).", 0, 2097152, 1024, 0),
+    _Row("lmcache_disk_idle_sec", "LMCache Disk Delay", "int",
+         "--lmcache-disk-idle-sec: write new conversations to disk only after this many seconds without requests "
+         "(and at shutdown). Saves SSD wear.", 0, 3600, 5, 0),
+    _Row("ctx_checkpoint_tool_call", "Checkpoint at Tool Calls", "bool",
+         "--ctx-checkpoint-tool-call (patched build): also checkpoint just before </think> and the first tool call of a "
+         "reply, so an agent's next request does not process the reply again on a model whose state cannot be cut back "
+         "(Qwen3.5-3.8 DeltaNet, SWA). RAM only, one checkpoint each (counted in Ctx Checkpoints)."),
+]
+
+# llama-server's own defaults (common.h), shown while llamacpp.<k> is absent
+CACHE_DEFAULTS = {"cache_ram": 8192, "cache_idle_slots": True, "ctx_checkpoints": 32, "checkpoint_min_step": 8192,
+                  "swa_full": False, "lmcache": False, "lmcache_ram_mb": 8192,
+                  "lmcache_chunk_size": 256, "lmcache_checkpoints": 4, "lmcache_disk": False,
+                  "lmcache_disk_max_mb": 65536, "lmcache_disk_idle_sec": 30, "ctx_checkpoint_tool_call": False}
+
+
+def build_cache_matrix() -> SamplingMatrix:
+    return SamplingMatrix(ServerMatrixSpec(
+        CACHE_ROWS, CACHE_DEFAULTS,
+        "Server flags, used at the next model load (a running model is not restarted)."))

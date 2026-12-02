@@ -3258,29 +3258,18 @@ def _llama(window) -> QWidget:
     yield
 
 
-    # Caching policy card — server-wide
+    # Caching card: Cache Prompt is server-wide; everything that depends on the model's architecture (checkpoints for
+    # DeltaNet / SWA, the SWA cache size, which conversation cache can work with an MTP / draft context) is in the
+    # per-model matrix below it, which is THE control for llamacpp.<k> and llamacpp.models.<m>.<k> of its rows.
     cache_card, cache_body = _card("Caching",
-                                    "llamacpp.* — KV cache & slot / checkpoint policy")
+                                    "llamacpp.* (Global) · llamacpp.models.<m>.* (per model override) - prompt cache, "
+                                    "checkpoints, LMCache")
     yield
     sdef.addWidget(_toggle_row("llamacpp.kv_offload",     "KV Offload (GPU)",
                                       "--kv-offload / --no-kv-offload: keep KV cache on GPU. Toggle off to stay on CPU.", default=True))
     yield
-    cache_body.addWidget(_toggle_row("llamacpp.swa_full",       "Full-size SWA Cache",
-                                      "--swa-full / --no-swa-full: give sliding-window-attention layers a KV cache of the full "
-                                      "context instead of the window. On lets a long prompt be reused after its start has slid "
-                                      "out of the window, at a large VRAM cost on long contexts; off (the server default) keeps "
-                                      "those layers at window size."))
-    yield
     cache_body.addWidget(_toggle_row("llamacpp.cache_prompt",   "Cache Prompt",
                                       "--cache-prompt / --no-cache-prompt: reuse KV across requests with shared prefixes.", default=True))
-    yield
-    # cache_idle_slots needs a positive cache_ram (and the model's Unified KV, which is per model now).
-    cache_body.addWidget(_dependent(
-        _toggle_row("llamacpp.cache_idle_slots", "Cache Idle Slots",
-                     "--cache-idle-slots / --no-cache-idle-slots: save and clear idle slots when a new task arrives. "
-                     "(Renamed from --clear-idle in upstream b9145.) Requires Cache RAM > 0 and the model's Unified KV."),
-        ["llamacpp.cache_ram"],
-        lambda cr: int(cr or 0) > 0))
     yield
     sdef.addWidget(_toggle_row("llamacpp.context_shift",  "Context Shift",
                                       "--context-shift / --no-context-shift: rotate the KV ring buffer instead of erroring on context overflow."))
@@ -3292,88 +3281,18 @@ def _llama(window) -> QWidget:
                                       "--sleep-idle-seconds: send the server to a low-power sleep after N seconds of idleness. "
                                       "Note: telecode's own idle_unload still runs and will fully stop llama-server first."))
     yield
-    cache_body.addWidget(_number_row("llamacpp.cache_ram",      "Cache RAM Ceiling", 0, 524288, 128, 0, "MiB",
-                                      "-cram, --cache-ram: maximum host-memory cache size. 0 = unset."))
-    yield
-    cache_body.addWidget(_number_row("llamacpp.ctx_checkpoints",           "Ctx Checkpoints",          0, 256, 1, 0, "",
-                                      "--ctx-checkpoints: max number of context checkpoints per slot."))
-    yield
-    cache_body.addWidget(_number_row("llamacpp.checkpoint_min_step",       "Checkpoint Min Step",      0, 100000, 256, 0, "tok",
-                                      "--checkpoint-min-step: minimum token spacing between context checkpoints (0 = no minimum)."))
-    yield
     sdef.addWidget(_line_row("llamacpp.slot_save_path",   "Slot Save Path",
                                     "./data/slots",
                                     "--slot-save-path: directory for /slots/save & /slots/restore."))
     yield
-    # Agent turn checkpoints (patch 0003): MoE and dense models with a recurrent state (Qwen3.5-3.8) or SWA
-    _gck_row = _dependent(
-        _toggle_row("llamacpp.ctx_checkpoint_tool_call", "Checkpoint at Tool Calls (patched build)",
-                    "--ctx-checkpoint-tool-call: also make a context checkpoint just before the token that ends the reasoning "
-                    "(</think>) and before the first tool-call token of a reply. An agent sends the reply back in its next request; "
-                    "a model whose state cannot be cut back (Qwen3.5-3.8 DeltaNet, SWA) otherwise resumes from the last prompt "
-                    "checkpoint and processes the whole reply, reasoning included, again on every tool turn. Costs RAM only: one "
-                    "checkpoint each (~60-150 MiB on Qwen3.x), counted in Ctx Checkpoints above. No effect on other models.",
-                    default=False),
-        ["llamacpp.ctx_checkpoints"], lambda n: int(n or 0) > 0)
-    _bind_patch_toggle_visibility(_gck_row, "0003-lmcache-and-server-tool-checkpoints")
-    cache_body.addWidget(_gck_row)
+    from tray.qt_sampling_matrix import build_cache_matrix
+    cache_body.addWidget(build_cache_matrix())
+    yield
+    cache_body.addWidget(_line_row("llamacpp.lmcache_disk_dir", "LMCache Disk Folder", "./data/lmcache",
+                                   "--lmcache-disk-dir: folder for LMCache's disk tier (used by the models whose LMCache Disk "
+                                   "Tier is on)."))
     yield
     layout.addWidget(cache_card)
-    yield
-
-    # LMCache card (patched build) — pure speed acceleration & CacheBlend
-    lmcache_card, lmcache_body = _card("LMCache: Saved Conversations",
-                                       "--lmcache: keep finished conversations and continue new prompts from them, across slots and restarts",
-                                       patch="0003-lmcache-and-server-tool-checkpoints")
-    yield
-    lmcache_body.addWidget(_toggle_row("llamacpp.lmcache", "Enable LMCache Speedup",
-                                       "--lmcache: keep finished conversations and continue new prompts from them, across slots and restarts"))
-    yield
-    _lmc_on = lambda on: bool(on)
-    lmcache_body.addWidget(_dependent(
-        _number_row("llamacpp.lmcache_chunk_size", "Chunk Size", 16, 8192, 64, 0, "tok",
-                    help_text="--lmcache-chunk-size: token granularity for hashing and caching (default: 256).",
-                    default=256),
-        ["llamacpp.lmcache"], _lmc_on))
-    yield
-    lmcache_body.addWidget(_dependent(
-        _number_row("llamacpp.lmcache_ram_mb", "Host RAM Cache (L2)", 0, 524288, 512, 0, "MiB",
-                    help_text="--lmcache-ram-mb: RAM for the saved conversations (default: 8192 MiB). 0 = off.",
-                    default=8192),
-        ["llamacpp.lmcache"], _lmc_on))
-    yield
-    lmcache_body.addWidget(_dependent(
-        _number_row("llamacpp.lmcache_checkpoints", "Checkpoints per Entry", 0, 32, 1, 0, "",
-                    help_text="--lmcache-checkpoints: context checkpoints kept with each saved conversation, half the earliest and half "
-                              "the latest. A prompt that changes inside a saved conversation (compacted, edited) resumes at the last one "
-                              "before the change. ~70 MB each on Qwen3.6 (default 4).", default=4),
-        ["llamacpp.lmcache"], _lmc_on))
-    yield
-    lmcache_body.addWidget(_dependent(
-        _toggle_row("llamacpp.lmcache_disk", "Enable NVMe Disk Tier (L3)",
-                    "--lmcache-disk: also keep them on disk, they survive restarts."),
-        ["llamacpp.lmcache"], _lmc_on))
-    yield
-    _lmc_disk = lambda on, disk: bool(on) and bool(disk)
-    lmcache_body.addWidget(_dependent(
-        _line_row("llamacpp.lmcache_disk_dir", "NVMe Cache Directory", "./data/lmcache",
-                  "--lmcache-disk-dir: folder path for binary chunk storage."),
-        ["llamacpp.lmcache", "llamacpp.lmcache_disk"], _lmc_disk))
-    yield
-    lmcache_body.addWidget(_dependent(
-        _number_row("llamacpp.lmcache_disk_max_mb", "NVMe Cache Limit", 0, 2097152, 1024, 0, "MiB",
-                    help_text="--lmcache-disk-max-mb: maximum disk allocation in MiB (default: 65536 MiB = 64 GB).",
-                    default=65536),
-        ["llamacpp.lmcache", "llamacpp.lmcache_disk"], _lmc_disk))
-    yield
-    lmcache_body.addWidget(_dependent(
-        _number_row("llamacpp.lmcache_disk_idle_sec", "Disk Write Delay", 0, 3600, 5, 0, "s",
-                    help_text="--lmcache-disk-idle-sec: new conversations are written to disk only after this many seconds without "
-                              "requests, and at shutdown; earlier turns of a conversation are not written. Saves SSD wear (default 30).",
-                    default=30),
-        ["llamacpp.lmcache", "llamacpp.lmcache_disk"], _lmc_disk))
-    yield
-    layout.addWidget(lmcache_card)
     yield
 
     # Structured output card

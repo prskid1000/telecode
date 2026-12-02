@@ -610,6 +610,17 @@ def _emit_flag(argv: list[str], cfg_dict: dict, key: str, flag: object, kind: st
     argv += [str(flag), sval]
 
 
+_GLOBAL_ONLY_KEYS: frozenset = frozenset(k for k, _, _ in _GLOBAL_FLAG_SPECS) - frozenset(k for k, _, _ in _MODEL_FLAG_SPECS)
+
+
+def _has_draft_ctx(gcfg: dict, mcfg: dict) -> bool:
+    """A second (draft) llama context: a draft model, --spec-default or a draft-* spec type (MTP included).
+    The n-gram drafters have none."""
+    if mcfg.get("draft_model") or (gcfg.get("spec_default") and not _spec_types(gcfg)):
+        return True
+    return any(t.startswith("draft-") for t in _spec_types(gcfg))
+
+
 def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     """Produce the full llama-server argv for a given registered model.
 
@@ -643,6 +654,12 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
 
     # Top-level llamacpp.* block, for server-wide flags
     gcfg = app_config.get_nested("llamacpp", {}) or {}
+    # Any server-wide key may be set per model (llamacpp.models.<m>.<key>), which wins for that model:
+    # e.g. cache_ram / lmcache_* differ between a model with an MTP head and one without.
+    # Keys that also have a per-model row are emitted by the model table instead.
+    for k in _GLOBAL_ONLY_KEYS:
+        if k in mcfg:
+            gcfg = {**gcfg, k: mcfg[k]}
     if "spec_type" in mcfg:
         gcfg = {**gcfg, "spec_type": mcfg["spec_type"]}
     if "spec_default" in mcfg:
@@ -683,14 +700,18 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         suppressed_global.add("spec_default")
     if not (spec_active or gcfg.get("spec_default")):
         suppressed_global.add("spec_draft_n_ubatch")
+    # LMCache saves and restores only without a draft context (server-context.cpp: slot.ctx_dft == nullptr), so with
+    # draft-mtp / draft-* / a draft model it is inert: leave it out (no RAM reserved for it, no "held twice" warning)
+    if gcfg.get("lmcache") and _has_draft_ctx(gcfg, mcfg):
+        gcfg = {**gcfg, "lmcache": False}
     if not gcfg.get("lmcache"):
         suppressed_global.update({"lmcache", "lmcache_chunk_size", "lmcache_ram_mb", "lmcache_checkpoints", "lmcache_disk",
                                   "lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec"})
     elif not gcfg.get("lmcache_disk"):
         suppressed_global.update({"lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec"})
     for k, flag, kind in _GLOBAL_FLAG_SPECS:
-        if k in mcfg:
-            suppressed_global.add(k)
+        if k in mcfg and k not in _GLOBAL_ONLY_KEYS:
+            suppressed_global.add(k)      # the model table emits it
         if k in suppressed_global:
             continue
         _emit_flag(argv, gcfg, k, flag, kind)

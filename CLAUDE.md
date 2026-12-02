@@ -156,7 +156,7 @@ Qt tray + settings window in a daemon thread inside the bot process. No separate
 - Quit → `app.bot_data["_request_stop"]()` → `_STOP_EVENT` → clean shutdown.
 - Submenus refresh every 2s; toggles persist via `patch_settings` (atomic write + `config.reload()`). Managed/MCP toggles → `data/runtime-overrides.json`; last-active llama model → `data/llama-state.json`.
 - **Pages** (`qt_window.SECTIONS`): llama.cpp · Models · Proxy · Tool servers · TeleDesign · DocGraph · Tools · Telegram · Diagnostics. Live status (llama / proxy / MCP / sessions / DocGraph / Telegram) is a pill strip under the title bar (`build_status_strip`, refreshed by the window's 1 s tick), not a page.
-  - **llama.cpp**: master card (Enabled, model, Load at Startup = `llamacpp.auto_start` + per-model `preload` as one choice, idle unload) · **Builds** (Updater / Versions / Patched build as tabs of one card; a `QTabBar` over show/hide pages, because a `QTabWidget` is as tall as its tallest page) · Server (incl. `llamacpp.env`) · Spawn · Caching (incl. Agent Turn Checkpoints) · LMCache · Reasoning Effort Map · **Advanced** expander (scheduling, the three timeouts, server defaults such as numa/seed/keep/n_predict/repack/op_offload/warmup/context_shift/kv_offload/sleep/slot_save_path/perf/prefill_assistant, Structured Output).
+  - **llama.cpp**: master card (Enabled, model, Load at Startup = `llamacpp.auto_start` + per-model `preload` as one choice, idle unload) · **Builds** (Updater / Versions / Patched build as tabs of one card; a `QTabBar` over show/hide pages, because a `QTabWidget` is as tall as its tallest page) · Server (incl. `llamacpp.env`) · Spawn · **Caching** (Cache Prompt, then a per-model matrix: `qt_sampling_matrix.build_cache_matrix`, the same widget as Sampling Defaults with a `ServerMatrixSpec` — rows cache_ram, cache_idle_slots, ctx_checkpoints, checkpoint_min_step, swa_full, lmcache*, ctx_checkpoint_tool_call; Global = `llamacpp.<k>`, a model column overrides with `llamacpp.models.<m>.<k>`; it is the ONLY control for those keys; the LMCache disk folder stays global) · Reasoning Effort Map · **Advanced** expander (scheduling, the three timeouts, server defaults such as numa/seed/keep/n_predict/repack/op_offload/warmup/context_shift/kv_offload/sleep/slot_save_path/perf/prefill_assistant, Structured Output).
   - **llama.cpp** carries the **Sampling Defaults** matrix (`qt_sampling_matrix.py`: rows temperature … drop_prior_thinking, columns Global = `llamacpp.inference.<k>` (absent = `_INFERENCE_DEFAULTS`) + one per model = `models.<m>.inference_defaults.<k>`; present = override, absent = inherit — exactly `llamacpp.config.inference_for`, incl. the legacy model-level `context_overflow` / `drop_prior_thinking`); the Models page is per model only. **Models**, per model: **MoE Offload** dropdown (none / first N layers / all on CPU / hybrid; writes only `moe_hybrid` / `cpu_moe` / `n_cpu_moe`; the hybrid card shows for hybrid, the expert-cache card for the two CPU modes; all MoE rows/cards are hidden on a dense model, `_is_moe_model`), **Headroom** row (`fit_target` free MiB or `vram_budget_mib` total; switching clears the other because the budget only applies while `fit_target` is 0), Fit Context tri-state (unset = server default on), draft/spec knobs grouped by spec type and hidden when the type is not selected (`_shown_when`), one **Reasoning** card (server `--reasoning*` flags, thinking switch, effort → template map, server vs proxy chat-template kwargs, `<think>` parser in an expander), and an **Advanced** expander (RoPE/YaRN, LoRA, Control Vectors, Grammar, Placement, Environment, Extra CLI Args). Expanders open collapsed every time.
   - **Tool servers**: MCP server card (enabled / host / port / CORS + module switches, read at startup) → Managed Tools (live, proxy only) → STT / TTS endpoints, in the order a tool passes them.
   - **Tools**: CLI entries + the `computer` entry (its `api.*`, `max_history`, `system_prompt` are edited there).
@@ -442,6 +442,11 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
 the slot instead of destroying it. With both off, a single short request evicts a long conversation and
 forces a full re-prefill — measured 2026-09-03: a 2,206-token session-title call took the one slot
 (`parallel: 1`) from a 67,883-token conversation, costing 50 s to rebuild. Costs host RAM, not VRAM.
+**One conversation cache per model.** LMCache (patch 0003) and the prompt cache hold the same conversations, but
+LMCache saves and restores only without a draft context (`server-context.cpp`: `slot.ctx_dft == nullptr`), so on a
+model with MTP / draft-* / a draft model it does nothing and `argv` leaves `--lmcache` out (`_has_draft_ctx`). Set
+per model: 27B (MTP) = prompt cache, `lmcache: false`; 35B (n-gram only) = LMCache, `cache_ram: 0`,
+`cache_idle_slots: false` (2026-12-02).
 
 **Settings layout (no duplicates):**
 - `llamacpp.*` — server-wide CLI flags (threads, batch, load_mode, kv_*, spec_type, cache_ram, endpoints,
@@ -458,7 +463,10 @@ forces a full re-prefill — measured 2026-09-03: a 2,206-token session-title ca
 
 **Thinking on/off is per-model and KEY-GATED** (`inference_defaults.thinking.{template_key,enabled}`). The key gates it, not the toggle: empty/absent `template_key` emits nothing and the template decides — so "leave it alone" needs no third state. With a key set, the toggle picks the value (on→`true`, off→`false`), which is why it both enables and disables. Per-model because the switch differs: Qwen 3.x/3.8 read `enable_thinking` (false makes the template prefill an empty `<think></think>`, so nothing is generated); models whose lever is an effort string use `reasoning_effort` instead. Distinct from `reasoning.enabled`, which only controls whether the proxy *parses* `<think>` — the model still generates it and still pays the context.
 
-Server-wide flags must NOT appear in `_MODEL_DEFAULTS` — `argv.py` ignores them per-model.
+Server-wide flags must NOT appear in `_MODEL_DEFAULTS`. Any server-wide key (`_GLOBAL_FLAG_SPECS` row without a
+per-model row, `argv._GLOBAL_ONLY_KEYS`) may still be set per model as `llamacpp.models.<m>.<k>`: `build_argv` lifts it
+over the global value for that model. Patched-build settings are per model unless they are truly server-wide (a
+folder, a port); a setting gets one editable control in the tray (a per-model matrix when it has both levels).
 
 ---
 

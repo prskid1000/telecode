@@ -25,6 +25,11 @@ _PATH_CACHE: dict[str, Path] = {}
 # the Qt thread. The parse still happens per call, so every caller gets its
 # own dict and may mutate it freely.
 _TEXT_CACHE: dict[str, Any] = {"key": None, "text": "", "pending": 0}
+# The file version (path, mtime, size) that config.raw() was loaded from or last written as. Separate from
+# _TEXT_CACHE["key"]: read_settings() refreshes the text cache from a changed file every second without
+# reloading config.raw(), so that key cannot tell whether the in-memory config is current. Using it once let a
+# tray click write a stale config over an edit made to the file outside the tray.
+_RAW_KEY: dict[str, Any] = {"key": None}
 # Serialises read-modify-write: a write may come from a tray worker thread.
 _WRITE_LOCK = threading.RLock()
 # Write-behind: a tray edit updates the in-memory settings (config.raw() and
@@ -160,14 +165,17 @@ def _reload_from_disk(app_config) -> None:
     memory is newer than the file then."""
     if _TEXT_CACHE["pending"]:
         return
+    key = None
     try:
         st = os.stat(settings_path())
-        if _TEXT_CACHE["key"] == (str(settings_path()), st.st_mtime_ns, st.st_size):
-            return                          # unchanged since we last saw it
+        key = (str(settings_path()), st.st_mtime_ns, st.st_size)
+        if _RAW_KEY["key"] == key:
+            return                          # config.raw() is this file version
     except OSError:
         pass
     try:
         app_config.reload()
+        _RAW_KEY["key"] = key
     except Exception as exc:  # a broken file: keep the in-memory copy rather than lose the user's edit
         log.warning("settings reload before write failed, writing the in-memory copy: %s", exc)
     try:
@@ -215,9 +223,9 @@ def _queue_disk_write(app_config) -> None:
                 _TEXT_CACHE["pending"] = 0
                 try:
                     st = os.stat(settings_path())
-                    _TEXT_CACHE["key"] = (str(settings_path()), st.st_mtime_ns, st.st_size)
+                    _TEXT_CACHE["key"] = _RAW_KEY["key"] = (str(settings_path()), st.st_mtime_ns, st.st_size)
                 except OSError:
-                    _TEXT_CACHE["key"] = None
+                    _TEXT_CACHE["key"] = _RAW_KEY["key"] = None
                 return
     try:
         from tray.qt_bg import submit
