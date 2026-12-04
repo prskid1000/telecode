@@ -130,6 +130,36 @@ def _read_gguf_moe_in_bg(model_path: str, model_key: str, cache_key: str) -> Non
     run_in_bg(_read, _done, key=f"gguf-moe:{cache_key}")
 
 
+_TABLE_CACHE: dict[str, bool] = {}
+
+
+def _has_lookup_table(model_path: str, model_key: str = "") -> bool:
+    """Does the model carry a large lookup table that llama.cpp reads by row (Qwen4 / DeepSeek V4.1 n-gram tables, Gemma 4's
+    per-layer embedding: gguf_info.lookup_table)? The GGUF headers are read on a worker; False until it answers, then the
+    model's path is re-announced so the rows that depend on it re-evaluate."""
+    model_path = str(model_path or "")
+    if not model_path:
+        return False
+    cache_key = f"{model_key}:{model_path}"
+    if cache_key in _TABLE_CACHE:
+        return _TABLE_CACHE[cache_key]
+
+    def _read():
+        import os
+        from llamacpp import config as _lcfg, gguf_info
+        resolved = _lcfg.resolve_path(model_path)
+        return os.path.exists(resolved) and gguf_info.lookup_table(resolved) is not None
+
+    def _done(has, err) -> None:
+        _TABLE_CACHE[cache_key] = bool(has) and err is None
+        if model_key and _TABLE_CACHE[cache_key]:
+            from tray.qt_helpers import _emit_setting_changed
+            _emit_setting_changed(f"llamacpp.models.{model_key.replace('.', chr(92) + '.')}.path")
+
+    run_in_bg(_read, _done, key=f"gguf-table:{cache_key}")
+    return False
+
+
 def _bind_patch_toggle_visibility(widget: QWidget, patch_prefix: str) -> None:
     """Dynamically enable/disable (grey out) `widget` based on whether the patch matching `patch_prefix` is enabled."""
     try:
@@ -1023,6 +1053,18 @@ def _model_load_card(window, p: str, key: str) -> QWidget:
                        "left in the file cache after unload. Benchmark & tune finds the fastest readers and read size "
                        "for this model on its drive; 0 = llama-server picks them while it loads.",
                        patch="0004-fast-load-and-cpu-kernels")
+    body.addWidget(_shown_when(
+        _enum_row_strs(f"{p}.table_memory", "N-gram Table",
+                       [("(manual: Load Mode / Large Table Reading)", ""),
+                        ("On disk: least RAM, full speed", "disk"),
+                        ("In RAM: no disk reads while running", "ram"),
+                        ("In RAM, locked: steady when RAM is short", "locked")],
+                       "This model has a large lookup table (over 4 GiB, read by row) that never needs the GPU. One choice sets "
+                       "--load-mode, --lazy-mode and the CPU tensor override together; none of them mmaps the weights "
+                       "(mmap read prompts 3.3x slower on Qwen4-35B-A3B). On disk reads table rows from the file when "
+                       "needed: same speed, about 11 GB less RAM, fastest load. In RAM loads the table whole. Locked "
+                       "also pins the model's RAM, so the speed holds when other programs take memory."),
+        [f"{p}.path"], lambda pth: _has_lookup_table(pth, key)))
     on = lambda v: v is not False and v != 0
     body.addWidget(_toggle_row(f"{p}.fast_load", "Fast Loader",
                                "Read the weights with parallel unbuffered workers (LLAMA_FAST_READ). Off = llama.cpp's "
@@ -6164,6 +6206,21 @@ def _models(window) -> QWidget:
                                          "blk\\.[0-9]+\\.ffn_.*=CPU",
                                          "--override-tensor: per-tensor buffer placement. Pattern=buffer (regex), comma-separated. "
                                          "Common use: pin specific layer weights to CPU/GPU."))
+        yield
+        _sl.addWidget(_line_row(f"{p}.shard", "Extra Model Files",
+                                "D:/.models/35B/engram-Q8_0.gguf",
+                                "--shard (alias --ple): extra GGUF files of this model, comma separated, any drive. "
+                                "Qwen4: the per-layer n-gram table at another precision; the model's own table file "
+                                "(-00002-of-00002) may then be missing."))
+        yield
+        _sl.addWidget(_dependent(_enum_row(f"{p}.lazy_mode", "Large Table Reading",
+                                [("Auto (default)", "auto"),
+                                 ("On demand from disk", "on"),
+                                 ("Keep in RAM", "off")],
+                                "--lazy-mode: tensors such as Qwen4's per-layer n-gram table (10+ GiB). Auto / On read "
+                                "their rows from disk when needed (needs an mmap load mode); Keep in RAM loads them whole: "
+                                "more RAM, no disk reads while generating. Set by Model Load -> N-gram Table when that has a choice."),
+                                [f"{p}.table_memory"], lambda v: not v))
         yield
         _sl.addWidget(_toggle_row(f"{p}.core_layer_protect", "Protect Core MoE Layers",
                                   "--override-tensor: Pin core/recurrent MoE layers on GPU and offload boundary layer experts to CPU "

@@ -1,6 +1,7 @@
 Title: LMCache tiered prefix restore, server tool checkpoints, and deferred tool loading
 Add-on: Enables instant restoration of conversations from host RAM/disk cache, generation state checkpoints at tool calls, and on-demand deferred loading of server tools.
-Base: upstream b12891
+Base: upstream b12973
+Requires: 0002-cuda-graph-keys-blackwell-mmvq-and-gqa-packing.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index e8fb9860786fba88de463c28f22fc6339fefed14..502eb94d11e8fc7dad0f5060f408d088e80a92af 100644
@@ -143,7 +144,7 @@ index 696b9e5e66b5434ce2b69248b864e23c95b66d08..efe7d96c612f93bf7adec17232b45bc1
      json                                  json_schema;
      bool                                  parallel_tool_calls = true;
 diff --git a/common/chat.cpp b/common/chat.cpp
-index 7ec670f3097d40f9071f7a223847f72e5e3bde49..e93fe98e42c9738e938407cd92d170d09424ad9c 100644
+index c29948e2ae77f242eb8964c867a41bd856bc6959..8812ae4e0c98ecbc03a4fa0295af3e01359b70ee 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -568,7 +568,8 @@ struct messages_inp_normalizer {
@@ -222,7 +223,7 @@ index 7ec670f3097d40f9071f7a223847f72e5e3bde49..e93fe98e42c9738e938407cd92d170d0
      }
      if (inputs.extra_context.is_object()) {
          // TODO: do we need to merge, or replacing is fine?
-@@ -1586,6 +1604,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
+@@ -1599,6 +1617,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
      return tmpl.params_init(tmpl, params);
  }
  
@@ -262,7 +263,7 @@ index 7ec670f3097d40f9071f7a223847f72e5e3bde49..e93fe98e42c9738e938407cd92d170d0
  static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                              const struct common_chat_templates_inputs & inputs) {
      autoparser::generation_params params;
-@@ -1594,6 +1645,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1607,6 +1658,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
      const auto & src             = tmpl.source();
      const auto & caps            = tmpl.original_caps();
@@ -277,7 +278,7 @@ index 7ec670f3097d40f9071f7a223847f72e5e3bde49..e93fe98e42c9738e938407cd92d170d0
      std::vector<common_chat_msg>        trimmed_messages;
      const std::vector<common_chat_msg> * messages_to_render = &inputs.messages;
      if (src.find("You have access to the following functions in JSONSchema format") != std::string::npos) {
-@@ -1603,6 +1662,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1616,6 +1675,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          workaround::trim_all_content(trimmed_messages);
          messages_to_render = &trimmed_messages;
      }
@@ -305,7 +306,7 @@ index fae6b62ef41856563b62cc6fa378ae76c39df967..b4460170d986a6978e74b57190f98675
  // The parameters schema of a function tool. A tool without parameters, or with an empty {}, takes zero arguments.
  common_json common_chat_tool_parameters(const common_json & function);
 diff --git a/common/common.h b/common/common.h
-index 80a0679590db49d6230f8b69b0b517cd568c3872..e33046a5cc54f53ffa98ea6f732e7e5453b4dedc 100644
+index 8997892162209964727807ed7eecd1c7c0abb534..917676affa0d3ee639b7672c03e8f064b98025aa 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -394,6 +394,18 @@ struct common_params_speculative_ngram_cache {
@@ -477,7 +478,7 @@ index f231309e6d1b1572d03040e4e8cc6c42bd6e20a6..9438aa1d62a0f0be5ebde97a03dabd1a
      std::map<std::string, bool> to_map() const;
  
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index 7726473d02b02d8b985e4870969469f80bf88324..1990e774c743583d2ce00700be2ec640d809fd32 100644
+index fcd9bde5eb2c9a346ab41c8132adc209f053cebe..a3a3ee1bf51ffd0e9a12ea971211114b29bdfa40 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
 @@ -1976,6 +1976,203 @@ static void test_tools_oaicompat_json_conversion() {
@@ -684,7 +685,7 @@ index 7726473d02b02d8b985e4870969469f80bf88324..1990e774c743583d2ce00700be2ec640
  static void test_convert_responses_to_chatcmpl() {
      LOG_DBG("%s\n", __func__);
  
-@@ -9592,6 +9789,7 @@ int main(int argc, char ** argv) {
+@@ -10062,6 +10259,7 @@ int main(int argc, char ** argv) {
          test_msgs_oaicompat_json_conversion();
          test_msg_token_delimiters_split();
          test_tools_oaicompat_json_conversion();
@@ -706,7 +707,7 @@ index 9f9393f983846cc02d5c59fcf14f8de6358efb5c..224a2d1e8f7f79371a497b2cff73b81e
      server-stream.h
      server-tools.cpp
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 62cc57551d768e6978cdb46672290fb25c7a64ec..522733754e2de1ded4f069bf31d1b57c2ddd863a 100644
+index f43490ee25c81d1106d3268898b644d1960f3a23..40ff832a493d1acf297cfa0541bf061761e6ff49 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -1476,6 +1476,24 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
@@ -735,7 +736,7 @@ index 62cc57551d768e6978cdb46672290fb25c7a64ec..522733754e2de1ded4f069bf31d1b57c
  
  For multimodal input (typed content, `messages[i].content[j]`):
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e2c1b39fc 100644
+index 77112a59a22ce2d4db03c856e16e7a9db28018e9..633ef85d8570730df4a66d1b04ef068fdbb6ca70 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,7 @@
@@ -746,7 +747,7 @@ index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e
  #include "server-task.h"
  #include "server-queue.h"
  #include "server-realtime.h"
-@@ -25,6 +26,7 @@
+@@ -26,6 +27,7 @@
  #include "base64.hpp"
  
  #include <algorithm>
@@ -754,7 +755,7 @@ index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e
  #include <cstddef>
  #include <cinttypes>
  #include <deque>
-@@ -270,6 +272,8 @@ struct server_slot {
+@@ -274,6 +276,8 @@ struct server_slot {
      llama_context * ctx_tgt = nullptr;
      llama_context * ctx_dft = nullptr;
  
@@ -763,7 +764,7 @@ index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e
      common_memory mem;
  
      // multimodal
-@@ -307,6 +311,9 @@ struct server_slot {
+@@ -311,6 +315,9 @@ struct server_slot {
      llama_tokens spec_prompt;
      std::vector<int32_t> spec_i_batch;
      common_prompt_checkpoint spec_ckpt;
@@ -773,7 +774,7 @@ index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e
      bool spec_is_replay = false;
      std::mt19937 spec_synth_rng;
  
-@@ -674,6 +681,11 @@ struct server_slot {
+@@ -689,6 +696,11 @@ struct server_slot {
  
              SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
  
@@ -785,7 +786,7 @@ index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e
              t_last_used = ggml_time_us();
  
              state = SLOT_STATE_IDLE;
-@@ -1132,6 +1144,7 @@ private:
+@@ -1147,6 +1159,7 @@ private:
      int n_empty_consecutive = 0;
  
      std::unique_ptr<server_prompt_cache> prompt_cache;
@@ -793,7 +794,7 @@ index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e
  
      server_metrics metrics;
  
-@@ -1635,6 +1648,18 @@ private:
+@@ -1650,6 +1663,18 @@ private:
          }
          SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
  
@@ -812,7 +813,7 @@ index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e
          if (params_base.n_ctx_checkpoints > 0) {
              SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                      params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
-@@ -2693,6 +2718,30 @@ private:
+@@ -2711,6 +2736,30 @@ private:
          return true;
      }
  
@@ -843,7 +844,7 @@ index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e
      // n_tokens_cur: the number of tokens added to the batch for the current slot
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
-@@ -3945,6 +3994,38 @@ private:
+@@ -3963,6 +4012,38 @@ private:
              }
          });
  
@@ -882,7 +883,7 @@ index 8a62f8c30f7333c830649ec59329df0e3516e66d..56b437c2eaad8b9efa00a0049bcb014e
          // update the batch with the sampled/drafted tokens
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
-@@ -4087,6 +4168,39 @@ private:
+@@ -4105,6 +4186,39 @@ private:
                                  // reuse any previously computed tokens that are common with the new prompt
                                  n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
  

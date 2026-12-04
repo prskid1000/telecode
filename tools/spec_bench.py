@@ -13,6 +13,7 @@ Prints one JSON line per configuration and appends it to --out. Run with telecod
 
 usage: telecode-venv/Scripts/python.exe tools/spec_bench.py --config CASES.json [--out data/bench/spec.jsonl] [--only LABEL,...]
 CASES.json: [{"label": "27b-mtp2", "model": "qwen3.8-27b", "set": {"draft_n": 2}}, ...]
+  optional per case: "exe" (another llama-server), "extra" (more args, a list), "env" (more environment), "known_peak_mib"
 """
 from __future__ import annotations
 
@@ -115,8 +116,11 @@ def run_case(case: dict, vram_max: int, vram_kill: int, tasks: list[dict]) -> di
     model, label = case["model"], case["label"]
     res: dict = {"label": label, "model": model, "set": case.get("set", {}), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
     argv = _argv(model, case.get("set", {}))
+    if case.get("exe"):          # another build (a scratch tree) on the same command line
+        argv[0] = case["exe"]
+    argv += [str(x) for x in case.get("extra", [])]
     res["argv"] = " ".join(argv[1:])
-    env = cfg.spawn_env(model)
+    env = {**cfg.spawn_env(model), **{k: str(v) for k, v in (case.get("env") or {}).items()}}
     plan = preflight.planned_mib(list(argv), env)
     base = vram.used_vram_mib() or 0
     overhead = cfg.preflight_overhead_mib()

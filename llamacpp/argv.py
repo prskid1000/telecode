@@ -269,6 +269,33 @@ def _spec_types(gcfg: dict) -> list[str]:
     return [s for s in out if s.lower() != "none"]
 
 
+# table_memory: one choice for a model with a large lookup table (gguf_info.lookup_table), instead of three settings that only
+# work together. The table never goes to the GPU; the choice is where its rows come from. The weights are never mmap'd in any
+# of them: with mmap the prompt is read 3.3x slower (measured on Qwen4-35B-A3B, 2026-12-04: 690 vs 2,250 tok/s), whatever the
+# table does. llama.cpp maps a row-read table by itself, without an mmap load mode.
+#   disk   rows read from the file when needed: full speed, least RAM (18.8 GB vs 29.8 GB on that model), fastest load
+#   ram    table loaded whole: no disk reads while running, the table's size in RAM (Windows may page it out under pressure)
+#   locked as ram, pinned (mlock): never paged out; held its speed when other programs took the RAM, where the other two dipped
+_TABLE_MEMORY = {
+    "disk":   {"load_mode": "none",  "lazy_mode": "on"},
+    "ram":    {"load_mode": "none",  "lazy_mode": "off"},
+    "locked": {"load_mode": "mlock", "lazy_mode": "off"},
+}
+
+
+def _apply_table_memory(mcfg: dict) -> dict:
+    """Turn `table_memory` into load_mode / lazy_mode / the CPU tensor override. Empty or unknown = the model's own keys stand."""
+    plan = _TABLE_MEMORY.get(str(mcfg.get("table_memory") or "").strip().lower())
+    if not plan:
+        return mcfg
+    from llamacpp.gguf_info import LOOKUP_TABLE_TENSORS
+    have = [s.strip() for s in str(mcfg.get("override_tensor") or "").split(",") if s.strip()]
+    for name in LOOKUP_TABLE_TENSORS:
+        if not any(h.split("=", 1)[0] == name for h in have):
+            have.append(f"{name}=CPU")
+    return {**mcfg, **plan, "override_tensor": ",".join(have)}
+
+
 def _emit_load_mode(argv: list[str], gcfg: dict, mcfg: dict | None = None) -> None:
     """Emit --load-mode (empty = omit, llama-server's own default).
 
@@ -494,6 +521,9 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
 
     # Advanced placement
     ("override_tensor",  "--override-tensor",  "value"),
+    # extra GGUF files of the model given by path (b12973+): e.g. Qwen4's per-layer n-gram table at another precision or on
+    # another drive. Comma separated; --ple is an alias. The model's own table file may then be missing.
+    ("shard",            "--shard",            "value"),
     ("override_kv",      "--override-kv",      "value"),
 
     # Context fitter
@@ -642,6 +672,7 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         # Remember Slots: the slot contents survive restarts in data/moe-hybrid/<model>.state (an explicit moe_hybrid_state path wins)
         if mcfg.get("moe_hybrid_remember") and not mcfg.get("moe_hybrid_state"):
             mcfg = {**mcfg, "moe_hybrid_state": str(moe_hybrid_state_path(resolved))}
+    mcfg = _apply_table_memory(mcfg)
     # Core MoE / selective expert protect: when a model uses override_tensor or core_layer_protect,
     # disable the context fitter so manual layer placement is never wiped out.
     if mcfg.get("core_layer_protect") or mcfg.get("override_tensor"):

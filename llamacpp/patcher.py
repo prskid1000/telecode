@@ -934,12 +934,28 @@ def install(progress: Progress = _noop) -> dict[str, Any]:
         log.warning("patched install rolled back (%s): restoring %d copied + "
                     "%d quarantined file(s)", reason, len(copied), len(quarantined))
         progress(f"!! {reason} — rolling back {len(copied)} file(s)")
+        # The lock that stopped the install can still be held while we undo it (seen 2026-12-04: a `--help` probe of the
+        # binary held its DLLs for a moment). A rollback that raises leaves two builds mixed in one folder, so each file
+        # is retried, and when one still cannot be put back the backup is KEPT: it is the only copy of the old build.
+        left: list[str] = []
         for name in copied + quarantined:
             b = backup / name
-            if b.is_file():
-                shutil.copy2(b, target / name)
-            elif name in copied:
-                (target / name).unlink(missing_ok=True)
+            for attempt in range(20):
+                try:
+                    if b.is_file():
+                        shutil.copy2(b, target / name)
+                    elif name in copied:
+                        (target / name).unlink(missing_ok=True)
+                    break
+                except PermissionError:
+                    time.sleep(0.5)
+            else:
+                left.append(name)
+        if left:
+            log.error("patched install rollback incomplete, %d file(s) still locked: %s. The old build is in %s: "
+                      "use Version Manager -> Restore on it.", len(left), ", ".join(left), backup.name)
+            progress(f"!! rollback incomplete ({', '.join(left)} locked): restore {backup.name} from Version Manager")
+            return
         shutil.rmtree(backup, ignore_errors=True)
 
     try:

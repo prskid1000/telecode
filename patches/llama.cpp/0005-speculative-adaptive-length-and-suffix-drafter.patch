@@ -1,6 +1,7 @@
 Title: Speculative decoding: adaptive draft length (accept / cost, expert-aware) and the ngram-suffix drafter
 Add-on: --spec-adaptive accept steps the MTP / draft-model length +1 after a fully accepted draft and -1 after an early miss (ggml-org/llama.cpp#27210 idea, per sequence); --spec-adaptive cost picks per drafter and step the length with the most expected accepted tokens per second from per-position acceptance and the measured time of verify batches by size (the server times pure generation batches), so on a CPU-offloaded MoE long drafts get shorter or skipped; ngram-suffix (SuffixDecoding, arXiv 2411.04975) drafts from the longest earlier match in the request and in a history of earlier outputs, voted across matches, length <= factor x match. Unit test tests/test-spec-adaptive.cpp (no model).
-Base: upstream b12891
+Base: upstream b12973
+Requires: 0004-fast-load-and-cpu-kernels.patch
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..69352f8cb0b426ac9b891885ae2fcb7df24b1a53 100644
@@ -111,7 +112,7 @@ index 502eb94d11e8fc7dad0f5060f408d088e80a92af..9ebec00285da944f90d208e2edfe714b
          {"--spec-ngram-simple-size-n"}, "N",
          string_format("ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_simple.size_n),
 diff --git a/common/common.h b/common/common.h
-index e33046a5cc54f53ffa98ea6f732e7e5453b4dedc..097135ea6aec4e69d67064742ab77555db7d49f9 100644
+index 917676affa0d3ee639b7672c03e8f064b98025aa..ae9068ef34f13c6c8c40ea0079601a077e0d7d1d 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -187,6 +187,7 @@ enum common_speculative_type {
@@ -701,7 +702,7 @@ index 0000000000000000000000000000000000000000..799908d8e7607277a39ec99b1f3b2ae6
 +    void commit(seq_state & s);
 +};
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a567cb3d9ff 100644
+index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..4d99789fcec43d26bd0b1424938f9f6ca6aa910e 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -9,6 +9,8 @@
@@ -800,7 +801,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
  struct common_speculative {
      common_speculative_draft_params_vec dparams;
  
-@@ -2887,8 +2942,44 @@ struct common_speculative {
+@@ -2887,8 +2942,49 @@ struct common_speculative {
      std::vector<common_speculative_impl *> impl_last;
  
      std::vector<double> synth_probs;
@@ -837,7 +838,12 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
 +    if (spec->adaptive == COMMON_SPEC_ADAPTIVE_ACCEPT) {
 +        return common_speculative_is_model_drafter(impl->type) ? c.cur[seq] : -1;
 +    }
-+    // cost: one step in 16 may try one token more than the best when that batch size has not been measured
++    // cost: the drafters that run the model only. An n-gram draft costs nothing to make and is long when it is right; capped at the
++    // best measured length it grew by one token per 16 steps and never reached its own n_max
++    if (!common_speculative_is_model_drafter(impl->type)) {
++        return -1;
++    }
++    // one step in 16 may try one token more than the best when that batch size has not been measured
 +    c.n_steps++;
 +    return common_spec_best_len(c.acc, spec->cost, impl->n_max, std::max(n_drafting - 1, 0), c.t_draft_tok, c.n_steps % 16 == 0);
 +}
@@ -845,7 +851,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
  static common_ngram_map get_common_ngram_map(
          common_speculative_type type,
          const common_params_speculative_ngram_map & config) {
-@@ -2947,6 +3038,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+@@ -2947,6 +3043,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
          case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
@@ -853,7 +859,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
          default:                                     return "unknown";
      }
  }
-@@ -3050,6 +3142,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+@@ -3050,6 +3147,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                  n_max = std::max(n_max, (int32_t) 8);
                  break;
@@ -863,7 +869,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
              case COMMON_SPECULATIVE_TYPE_NONE:
              case COMMON_SPECULATIVE_TYPE_COUNT:
                  break;
-@@ -3341,10 +3436,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3341,10 +3441,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
@@ -876,7 +882,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
-@@ -3456,6 +3552,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3456,6 +3557,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  impls.push_back(create_state_ngram_cache(config, n_seq));
                  break;
              }
@@ -887,7 +893,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
              default:
                  break;
          }
-@@ -3475,6 +3575,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3475,6 +3580,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
              case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
              case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
@@ -895,7 +901,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
                  return false;
              default:
                  return true;
-@@ -3493,6 +3594,18 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3493,6 +3599,18 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          /* .synth_probs = */ {},
      });
  
@@ -914,7 +920,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
      const int32_t n_max_configured = common_speculative_n_max(&params);
      const int32_t n_max_effective  = common_speculative_n_max(result.get());
      const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
-@@ -3571,28 +3684,55 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3571,28 +3689,55 @@ void common_speculative_draft(common_speculative * spec) {
  
      auto & dparams = spec->dparams;
  
@@ -981,7 +987,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
  
          int n_drafting = 0;
  
-@@ -3631,6 +3771,10 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3631,6 +3776,10 @@ void common_speculative_draft(common_speculative * spec) {
  
                      impl->n_gen_drafts++;
                      impl->n_gen_tokens += result.size();
@@ -992,7 +998,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
                  }
              }
  
-@@ -3639,6 +3783,21 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3639,6 +3788,21 @@ void common_speculative_draft(common_speculative * spec) {
              }
          }
  
@@ -1014,7 +1020,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
          if (n_drafting == 0) {
              break;
          }
-@@ -3682,6 +3841,20 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3682,6 +3846,20 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
          impl->n_call_accept++;
      }
  
@@ -1035,7 +1041,7 @@ index 4de7ce1d8277e20ec71045fdc6d7b7eb3c2ca1f8..663351ee809248feff7746d6deb31a56
      // accept with the rest of the implementations, using is_other == true
      for (auto & impl_other : spec->impls) {
          if (impl_other.get() != impl) {
-@@ -3690,6 +3863,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3690,6 +3868,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
      }
  }
  
@@ -1064,13 +1070,13 @@ index 949114f356096c5e54352783ad279ed3fba96819..1f4dfc46591a8f5766c01d4be130ceb1
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
  void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 470be5206f371800b1160ca3cd574b97130b6cd6..bbab12aa25bba7749202eecf875b16742fca566a 100644
+index 21ade17f0808d005b790589597e94380aba7a679..905723e5e096bd668262314e93b6634adead7bf6 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -184,6 +184,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
- # the MoE hybrid mode's fused CPU expert ops against the ggml chain (CPU only, no model, public ggml API: also with shared libraries)
+@@ -185,6 +185,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
  if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
      llama_build_and_test(test-moe-hybrid-fused.cpp  LABEL behavior  LINK ggml ggml-cpu)
+     llama_build_and_test(test-vec-dot-x4.cpp        LABEL behavior  LINK ggml ggml-cpu)
 +    llama_build_and_test(test-spec-adaptive.cpp     LABEL behavior)
  endif()
  
@@ -1245,10 +1251,10 @@ index 0000000000000000000000000000000000000000..800e675cad0f93cd00b06de1966cde8c
 +    return 0;
 +}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 56b437c2eaad8b9efa00a0049bcb014e2c1b39fc..ca205dc2f5723a74dd132042fd1229cc7b13c20e 100644
+index 633ef85d8570730df4a66d1b04ef068fdbb6ca70..c17ab2f7cfaa3396e6a04ba583af59297cdcd34f 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1143,6 +1143,9 @@ private:
+@@ -1158,6 +1158,9 @@ private:
  
      int n_empty_consecutive = 0;
  
@@ -1258,7 +1264,7 @@ index 56b437c2eaad8b9efa00a0049bcb014e2c1b39fc..ca205dc2f5723a74dd132042fd1229cc
      std::unique_ptr<server_prompt_cache> prompt_cache;
      std::unique_ptr<server_lmcache>      lmcache;
  
-@@ -4030,6 +4033,7 @@ private:
+@@ -4048,6 +4051,7 @@ private:
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
          });
@@ -1266,7 +1272,7 @@ index 56b437c2eaad8b9efa00a0049bcb014e2c1b39fc..ca205dc2f5723a74dd132042fd1229cc
  
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
-@@ -4774,7 +4778,10 @@ private:
+@@ -4782,7 +4786,10 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -1277,7 +1283,7 @@ index 56b437c2eaad8b9efa00a0049bcb014e2c1b39fc..ca205dc2f5723a74dd132042fd1229cc
              ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
              if (ret == 0 && has_output) {
                  // DeepInfer-style Asynchronous Scheduling Pipeline (ZOS):
-@@ -4787,6 +4794,9 @@ private:
+@@ -4795,6 +4802,9 @@ private:
                  }();
                  if (!defer_sync) {
                      llama_synchronize(ctx_tgt);

@@ -82,6 +82,11 @@ def plan(model_name: str, scale: float = 1.0) -> Optional[dict]:
     path = mcfg.get("path")
     if not path:
         return None
+    # what other programs hold right now (the previous server is gone by the time a spawn plans)
+    base = vram.used_vram_mib() or 0
+    _BASE[model_name] = base
+    # the most the whole server may take, CUDA runtime included: what the checks against a real plan or a measured peak use
+    room = free
     # Respect vram_budget_mib and vram_ceiling_mib
     overhead = cfg.preflight_overhead_mib()
     ceiling = cfg.vram_ceiling_mib()
@@ -89,10 +94,14 @@ def plan(model_name: str, scale: float = 1.0) -> Optional[dict]:
     limit = budget if budget > 0 else ceiling
     if limit > 0:
         free = min(free, max(0, limit - overhead))
+        room = min(room, max(0, limit - base))  # both limits count the whole GPU
     # Windows: the per-process WDDM budget (shrinks as other apps take GPU memory) is the real limit, not NVML's free memory
     wddm = vram.wddm_budget_mib()
     if wddm:
         free = min(free, max(0, wddm - overhead))
+        # the peak itself may reach the budget (the margin is taken off the room later): above it Windows may page the
+        # server's memory (2026-11-24: 0.55 tok/s at 154 MiB over), though a run 230 MiB over kept its speed on 2026-12-04
+        room = min(room, wddm + _CALIB_MARGIN_MIB)
 
     headroom = headroom_mib(model_name)
     ubatch = cfg.as_int(mcfg.get("ubatch_size")) or cfg.as_int(app_config.get_nested("llamacpp.ubatch_size")) or 512
@@ -130,20 +139,48 @@ def plan(model_name: str, scale: float = 1.0) -> Optional[dict]:
         avail -= max(0, n_moe - n_cpu) * float(s["expert_bytes_total"]) / n_moe / (1 << 20)
     factor = 0.88 if mcfg.get("moe_hybrid") else 0.7
     mib = int(max(0.0, avail) * factor * max(0.05, min(1.0, scale)))
-    measured = measured_other_mib(model_name)
-    if measured:
-        # what this setup really used besides the slots, measured on an earlier run
-        mib = min(mib, int(max(0, free - measured - _CALIB_MARGIN_MIB) * max(0.05, min(1.0, scale))))
-    mib = (mib // 64) * 64
     cap = cfg.as_int(mcfg.get(key))
     if cap > 0:
         mib = min(mib, cap)
+    measured = measured_other_mib(model_name)
+    if measured:
+        # what this setup really used besides the slots, measured on an earlier run: runtime and draft context included,
+        # so it is held against the whole room, not against the room minus the runtime
+        mib = min(mib, int(max(0, room - measured - _CALIB_MARGIN_MIB) * max(0.05, min(1.0, scale))))
+    else:
+        mib = _fit_to_server_plan(model_name, key, mib, room)
+    mib = (mib // 64) * 64
     if mib < 256:
         mib = 0
     _LOG.info("auto cache: %d MiB free, ctx %d, headroom %d, scale %.2f -> %s %d%s%s",
               free, sg["ctx_size"], headroom, scale, key, mib, f" (ceiling {cap})" if cap > 0 else "",
               f" (measured {measured} MiB besides the slots)" if measured else "")
     return {key: mib}
+
+
+def _fit_to_server_plan(model_name: str, key: str, mib: int, room: int) -> int:
+    """No measured peak yet: hold the size against llama-server's own memory plan of this command line (preflight, no
+    weights loaded; it counts the draft / MTP context, which the GGUF estimate does not). The plan is linear in the slots."""
+    if mib <= 0 or not cfg.preflight_vram():
+        return mib
+    try:
+        import shutil
+        from llamacpp import preflight
+        from llamacpp.argv import build_argv
+        argv = build_argv(model_name, {key: mib})
+        argv[0] = shutil.which(argv[0]) or argv[0]
+        p = preflight.planned_mib(argv, cfg.spawn_env(model_name))
+    except Exception as exc:  # noqa: BLE001
+        _LOG.debug("auto cache: no server plan: %s", exc)
+        return mib
+    if not p:
+        return mib
+    need = p["total"] + cfg.preflight_overhead_mib() + (_DRAFT_UNPLANNED_MIB if p.get("draft") else 0) + _CALIB_MARGIN_MIB
+    if need <= room:
+        return mib
+    _LOG.info("auto cache: the server plans %d MiB (draft context %d), %d MiB over the room: slots %d -> %d",
+              p["total"], p.get("draft") or 0, need - room, mib, max(0, mib - (need - room)))
+    return max(0, mib - (need - room))
 
 
 def log_says_oom(log_path: str, tail_bytes: int = 96 * 1024) -> bool:
@@ -169,6 +206,11 @@ def log_says_oom(log_path: str, tail_bytes: int = 96 * 1024) -> bool:
 # and plan() keeps the slots below free - that measured figure - a margin. Kept as the maximum seen: one prompt that
 # ran a big batch sets it. data/moe-auto-calib.json; delete an entry to measure again.
 _CALIB_MARGIN_MIB = 256
+# A draft / MTP context used more than the server planned for it (Qwen4-35B, MTP depth 2, 2026-12-04: peak 315-423 MiB over
+# plan + runtime, against 110 MiB without a draft context, which the margin covers). Only until a peak is measured.
+_DRAFT_UNPLANNED_MIB = 256
+# used VRAM of other programs when plan() last ran, per model: taken out of the recorded peak
+_BASE: dict = {}
 
 
 def _calib_path() -> Path:
@@ -178,7 +220,23 @@ def _calib_path() -> Path:
 def _calib_key(model_name: str) -> str:
     m = cfg.model_cfg(model_name)
     ub = cfg.as_int(m.get("ubatch_size")) or cfg.as_int(app_config.get_nested("llamacpp.ubatch_size")) or 512
-    return f"{model_name}|ctx={cfg.effective_ctx_size(model_name)}|ub={ub}|np={cfg.as_int(m.get('parallel')) or 1}"
+    return f"{model_name}|ctx={cfg.effective_ctx_size(model_name)}|ub={ub}|np={cfg.as_int(m.get('parallel')) or 1}{_draft_sig(model_name)}"
+
+
+def _draft_sig(model_name: str) -> str:
+    """A draft / MTP context is a different setup (its KV, hidden states and compute buffer): '' without one, so the
+    n-gram-only entries keep their key."""
+    try:
+        from llamacpp import preflight
+        from llamacpp.argv import build_argv
+        argv = build_argv(model_name)
+        if not preflight._expects_draft(argv):
+            return ""
+        val = lambda f: next((argv[i + 1] for i in range(len(argv) - 1) if argv[i] == f), "")  # noqa: E731
+        types = "+".join(t.strip() for t in val("--spec-type").split(",") if t.strip().startswith("draft-")) or "model"
+        return f"|draft={types}|dn={val('--spec-draft-n-max') or 0}|dub={val('--spec-draft-n-ubatch') or 0}"
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _calib_load() -> dict:
@@ -200,7 +258,8 @@ def record_peak(model_name: str, peak_used_mib: int, slots_mib: int) -> None:
     import os
     if not model_name or not enabled(model_name) or peak_used_mib <= 0 or slots_mib <= 0:
         return
-    other = peak_used_mib - slots_mib
+    # the peak counts the whole GPU: what other programs held at the spawn is not this server's
+    other = peak_used_mib - slots_mib - int(_BASE.get(model_name) or 0)
     data = _calib_load()
     key = _calib_key(model_name)
     old = data.get(key) if isinstance(data.get(key), dict) else {}

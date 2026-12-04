@@ -347,12 +347,30 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
   trusting a flag. Deliberately shaped as *verify a patch before proposing it upstream*, not *maintain a
   fork* — the last attempt at a permanent fork was abandoned, and the cost was never the patch, it was
   keeping it alive across upstream churn.
-   **Base: upstream b12891** (`llamacpp.custom_build.tag`; rebased 2026-12-01 from b12767). The series is now five area patches (`patches/llama.cpp/series.json`):
+   **Base: upstream b12973** (`llamacpp.custom_build.tag`; rebased 2026-12-04 from b12891 for Qwen4, upstream #33626: arch `qwen4exp`,
+   `--shard` / `--ple`, `--lazy-mode`; only `mmvq.cu` conflicted, where upstream's Pascal DP4A table and our Blackwell table are both kept).
+   The series is six patches (`patches/llama.cpp/series.json`). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
+   experts; the layer skip spares the per-layer-embedding layers and the last one); `0002` SIGMOID -> SCALE -> DSV4_HC_POST as one kernel
+   (Qwen4 GGUFs ship a merged `hc_*_down_inject` weight, a graph shape upstream's own hc_post fusion does not match); `0004` CPU MUL_MAT_ID
+   kernels: a leaner IQ4_XS row kernel (+16% on one P-core) and generated four-row Q4_0 / Q4_1 / Q5_0 (`arch/x86/quants-x4.inc`, written by
+   `tools/gen_vec_dot_x4.py`: run it again after a rebase), all bit-identical (`tests/test-vec-dot-x4.cpp`, `--bench [threads]`),
+   `GGML_CPU_VEC_DOT_X4=0` = off; **the four-row Q4_K / Q5_K kernels were removed, measured 13-29% slower than single-row** (the single-row
+   kernels are bound by instructions per weight, so more rows per call only adds register pressure: time a kernel pinned to a P-core and
+   with 8 threads before keeping it); `0006` upstream draft #33007 (Qwen4 sparse attention reads the selected K/V cells through row lists;
+   on only with a unified KV cache or a single slot, so keep `kv_unified` on a multi-slot Qwen4 profile; leaves when upstream merges it).
+   The five area patches:
    `0001` MoE hybrid + head subset (+ `--moe-hybrid-fill-spec`), `0002` CUDA graph per batch size + MMVQ sm_120 rows + vec-FA GQA head packing +
-   `GGML_CUDA_DISABLE_VMM` + opt-in async decode, `0003` LMCache + tool checkpoints + defer_loading, `0004` fast load + AVX2 Q4_K/Q5_K, `0005`
+   `GGML_CUDA_DISABLE_VMM` + opt-in async decode, `0003` LMCache + tool checkpoints + defer_loading, `0004` fast load + CPU kernels, `0005`
    speculative decoding: `--spec-adaptive none|accept|cost` (accept = MTP length +1/-1 by acceptance; cost = length with the most expected
    tokens per second from per-position acceptance and measured verify-batch times, which makes it expert-aware on a CPU-offloaded MoE) and the
    `ngram-suffix` drafter (SuffixDecoding: request + history of earlier outputs, `--spec-suffix-*`), unit test `tests/test-spec-adaptive.cpp`.
+   **2026-12-04 (speculative decoding next to the hybrid):** `0002` CUDA graphs are keyed by the shape of the first and last node (the old key
+   collided across batch sizes on MoE expert outputs) and `ggml_backend_sched_set_stable_layout` gives every rebuilt batch of <= 64 tokens a
+   layout of its own (sizes in 256 KiB steps), so the verify batches of varying draft lengths stop re-capturing (13% captured / 27-39% run
+   directly -> 1.4-1.9% / 3-4%). `0005` the `cost` mode caps model drafters only (it had cut n-gram drafts to 3). The draft context inherits
+   the main ubatch: set `spec_draft_n_ubatch` small (256) or MTP costs a 2,100 MiB compute buffer at ubatch 2048. Qwen4-35B profile: MTP
+   depth 2 + ngram-mod (code +45%, prose/deep +10%, edit equal, prefill -13% against n-gram only); depth 1 / 3, p_min 0.5 / 0.75, a q8_0
+   draft KV and both adaptive modes were worse. Decode is CPU-bound on the missed experts: other processes on the P-cores halve it.
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
    SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
    live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree
@@ -421,6 +439,14 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    `llamacpp.vram_ceiling_mib` kills llama-server above a memory level (checked every 0.5 s from the spawn on), `vram_budget_mib` (with `fit`) sets
    `--fit-target` from the card's total memory. The 27B with MTP hard-crashed the machine 3 times near 11.9 GB: do not run it as a test
    without a ceiling below 10.8 GB.
+   **Expert-slot auto size = the memory gate** (`llamacpp/auto_cache.py`, `moe_hybrid_auto` / `moe_cache_auto`; a configured size is a
+   ceiling). Order of trust: (1) the peak this exact setup reached before (`data/moe-auto-calib.json`: whole-GPU peak - slots - other
+   programs, kept as the maximum; the key is model, ctx, ubatch, slots and, with a draft / MTP context, its type, depth and ubatch, because
+   that context costs ~1.3 GB here) held against the whole room = min(free, `vram_budget_mib` or the ceiling - other programs, WDDM budget
+   + margin) - 256 MiB, so the planned peak stays at or below the WDDM budget; (2) no peak yet: llama-server's own dry-run plan of the
+   command line (`preflight`, linear in the slots) + `preflight_overhead_mib` + 256 MiB for a draft context (it used 315-423 MiB more than
+   planned) + the margin; (3) the GGUF estimate. The preflight refusal uses the measured peak too when it is above the plan. Delete an
+   entry to measure again; the entry of a profile that changed draft settings is simply a new key.
 
 - **A subdirectory of `patches/llama.cpp/` is a whole third-party fork, vendored.** Different kind of
   thing from a top-level patch: not awaiting upstream, and thousands of lines or nothing — some GGUFs
@@ -462,6 +488,15 @@ per model: 27B (MTP) = prompt cache, `lmcache: false`; 35B (n-gram only) = LMCac
 **`context_overflow` is implemented in the proxy, not llama.cpp.** llama.cpp has no prompt-truncation flag at all — `--context-shift` covers generation running past the context (and is disabled for many models), while an oversized *prompt* is rejected at admission with `exceed_context_size_error`. `_apply_context_overflow` runs last in `_prepare_internal_body`, tokenizes via `/apply-template` + `/tokenize`, and drops whole messages (never the leading system block, never the last two, tool_calls→tool groups move together). `truncate_middle` is the cache-friendly policy: the head stays byte-identical so the prefix cache survives.
 
 **Thinking on/off is per-model and KEY-GATED** (`inference_defaults.thinking.{template_key,enabled}`). The key gates it, not the toggle: empty/absent `template_key` emits nothing and the template decides — so "leave it alone" needs no third state. With a key set, the toggle picks the value (on→`true`, off→`false`), which is why it both enables and disables. Per-model because the switch differs: Qwen 3.x/3.8 read `enable_thinking` (false makes the template prefill an empty `<think></think>`, so nothing is generated); models whose lever is an effort string use `reasoning_effort` instead. Distinct from `reasoning.enabled`, which only controls whether the proxy *parses* `<think>` — the model still generates it and still pays the context.
+
+**Lookup-table models: `llamacpp.models.<m>.table_memory` = `disk | ram | locked`** (empty = the manual keys stand). A model whose
+GGUF holds `per_layer_token_embd` larger than 4 GiB (Qwen4's n-gram table, DeepSeek V4.1's Engram, ...; `gguf_info.lookup_table`
+mirrors llama.cpp's own `TENSOR_READ_LAZY` + 4 GiB rule and looks through every split file) gets one choice instead of
+`load_mode` + `lazy_mode` + `override_tensor` (`argv._apply_table_memory`; tray: Model Load → N-gram Table, shown only for such
+models). None of the three mmaps the weights: measured on Qwen4-35B-A3B (2026-12-04), mmap read prompts 3.3x slower (690 vs
+2,250 tok/s) whatever the table did. `disk` = `--load-mode none --lazy-mode on` (llama.cpp maps a row-read table by itself):
+full speed, 18.8 GB server RAM, 10.6 s load. `ram` = table loaded whole (29.8 GB, no faster). `locked` = mlock: same RAM, held
+its speed while another program took memory, where the other two dipped.
 
 Server-wide flags must NOT appear in `_MODEL_DEFAULTS`. Any server-wide key (`_GLOBAL_FLAG_SPECS` row without a
 per-model row, `argv._GLOBAL_ONLY_KEYS`) may still be set per model as `llamacpp.models.<m>.<k>`: `build_argv` lifts it

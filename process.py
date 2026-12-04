@@ -891,6 +891,12 @@ class LlamaSupervisor:
                 base = (await loop.run_in_executor(None, vram.used_vram_mib)) or 0
                 overhead = cfg.preflight_overhead_mib()
                 needed = plan["total"] + overhead + base
+                # a peak measured on an earlier run of this setup beats the plan (a draft / MTP context uses more than planned)
+                measured = auto_cache.measured_other_mib(model_name) if self._planned_mib else None
+                if measured and measured + self._planned_mib + base > needed:
+                    _LLAMA_LOG.info("llama.cpp: '%s' measured %d MiB besides its %d MiB of expert slots on an earlier run: %d MiB, above the plan",
+                                    model_name, measured, self._planned_mib, measured + self._planned_mib + base)
+                    needed = measured + self._planned_mib + base
                 _LLAMA_LOG.info("llama.cpp: '%s' plans %d MiB of GPU memory (model, KV of every slot and compute buffers %d, draft context %d, vision projector %d), "
                                 "CUDA runtime %d, other programs %d: %d MiB of the %d MiB ceiling",
                                 model_name, plan["total"], plan["target"], plan["draft"], plan["mmproj"], overhead, base, needed, ceiling)

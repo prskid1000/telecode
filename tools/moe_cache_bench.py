@@ -7,7 +7,7 @@ and patched builds; it does not touch settings.json or the running telecode.
         --exe D:/llama/llama-server.exe --set n_cpu_moe=99 --set moe_cache_mib=3000 \\
         --set moe_cache_cpu_miss=true --extra "--no-warmup"
 
-Prints ONE json line: {label, pp_tok_s, tg_tok_s, runs, outputs_sha256, peak_vram_mib}.
+Prints ONE json line: {label, pp_tok_s, tg_tok_s, runs, outputs_sha256, peak_vram_mib, ready_s, server_ram_mib, ram_free_mib}.
   runs             per-prompt generation tok/s
   outputs_sha256   hash of the generated texts — equal hashes = identical output (greedy, seed 1)
   peak_vram_mib    highest GPU memory in use (nvidia-smi, first GPU, 1 s polling; the whole GPU,
@@ -201,7 +201,8 @@ def main() -> int:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 env=lcfg.spawn_env(args.model),
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        peak.kill = lambda: kill_process_tree(proc.pid)
+        # force: nothing graceful ends a windowless llama-server (a run once went on to 11,895 MiB past the limit)
+        peak.kill = lambda: kill_process_tree(proc.pid, force=True)
         peak.start()
         t0 = time.time()
         while True:
@@ -219,6 +220,8 @@ def main() -> int:
                 pass
             time.sleep(2)
 
+        ready_s = round(time.time() - t0, 1)
+        from llamacpp import ram
         filler = "The archive keeps a ledger of shipments, one line per crate. " * args.pad
         _post(args.port, "/completion", {"prompt": filler + PROMPTS[0], "n_predict": 16, "temperature": 0, "cache_prompt": False})
         outs, tg, pp, probs = [], [], [], []
@@ -242,6 +245,9 @@ def main() -> int:
             "runs": [round(x, 1) for x in tg],
             "outputs_sha256": hashlib.sha256(json.dumps(outs).encode("utf-8")).hexdigest(),
             "peak_vram_mib": peak.peak,
+            "ready_s": ready_s,
+            "server_ram_mib": ram.process_mib(proc.pid),
+            "ram_free_mib": ram.available_mib(),
         }))
         return 0
     finally:

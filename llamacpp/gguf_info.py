@@ -158,6 +158,52 @@ def expert_count_quick(path: str) -> int:
     return 0
 
 
+# Lookup tables read by row (Qwen4's per-layer n-gram embedding, DeepSeek V4.1's Engram, Gemma 4's per-layer embedding, ...).
+# The detection is llama.cpp's own rule, not a list of architectures: every architecture that has such a table stores it as
+# this one tensor and marks it TENSOR_READ_LAZY, and `--lazy-mode auto` reads it by row once it is larger than 4 GiB
+# (llama-model-loader.cpp lazy_read::add). Rows are picked by the input tokens alone, so the table never needs the GPU.
+LOOKUP_TABLE_TENSORS = ("per_layer_token_embd",)
+LOOKUP_TABLE_MIN_BYTES = 4 << 30
+_SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_TABLE_MEMO: dict[tuple, Optional[dict[str, Any]]] = {}
+
+
+def split_files(path: str) -> list[str]:
+    """Every file of a split GGUF (`-00001-of-00003.gguf`), in order; [path] for a single file. Missing parts are left out."""
+    m = _SPLIT_RE.match(path)
+    if not m:
+        return [path]
+    n = int(m.group(3))
+    files = [f"{m.group(1)}-{i:05d}-of-{n:05d}.gguf" for i in range(1, n + 1)]
+    return [f for f in files if os.path.exists(f)] or [path]
+
+
+def lookup_table(path: str) -> Optional[dict[str, Any]]:
+    """{name, bytes, file} of the model's lookup table when it has one that llama.cpp would read by row (see above), else None.
+    Looks through every file of a split model, last first: converters put the table in the last file, whose header is tiny.
+    A file without it costs a full header parse (up to a second of Python), so call this off the UI thread; the answer is
+    kept per (file, size, mtime)."""
+    files = split_files(path)
+    try:
+        memo_key = tuple((f, os.path.getsize(f), os.path.getmtime(f)) for f in files)
+    except OSError:
+        return None
+    if memo_key in _TABLE_MEMO:
+        return _TABLE_MEMO[memo_key]
+    found = None
+    for f in reversed(files):
+        h = read_header(f)
+        sizes = _tensor_bytes(h["tensors"], h["file_size"], h["data_start"])
+        for t, n in zip(h["tensors"], sizes):
+            base = t["name"].rsplit(".", 1)[0] if t["name"].endswith(".weight") else t["name"]
+            if base in LOOKUP_TABLE_TENSORS and n > LOOKUP_TABLE_MIN_BYTES and (found is None or n > found["bytes"]):
+                found = {"name": base, "bytes": n, "file": f}
+        if found:
+            break
+    _TABLE_MEMO[memo_key] = found
+    return found
+
+
 def read_header(path: str) -> dict[str, Any]:
     """{version, kv, tensors:[{name, dims, type, offset}], file_size, data_start}.
     Header only. ValueError on anything that is not a sane GGUF v2/v3 file."""

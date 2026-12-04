@@ -13,18 +13,20 @@
     "common/spec-adaptive.h",
     "common/spec-suffix.cpp",
     "common/spec-suffix.h",
-    "tests/test-spec-adaptive.cpp"
+    "tests/test-spec-adaptive.cpp",
+    "ggml/src/ggml-cpu/arch/x86/quants-x4.inc",
+    "tests/test-vec-dot-x4.cpp"
   ],
   "patches": [
     {
       "file": "0001-moe-hybrid-strata-and-pruning.patch",
       "exact": true,
-      "description": "MoE Hybrid strata, routing thresholds, layer prune, cache bias, and dense head subset"
+      "description": "MoE Hybrid strata, routing thresholds, layer prune, cache bias, dense head subset, qwen4exp hooks"
     },
     {
       "file": "0002-cuda-graph-keys-blackwell-mmvq-and-gqa-packing.patch",
       "exact": true,
-      "description": "CUDA graph per batch size, MMVQ Blackwell rows, GQA head packing in the vec flash attention, opt-in async decode"
+      "description": "CUDA graph per batch size, MMVQ Blackwell rows, GQA head packing in the vec flash attention, opt-in async decode, hc_post gate and hc_mix scale+SiLU fusions for the merged Qwen4 weight, CUDA graphs kept across alternating batch sizes"
     },
     {
       "file": "0003-lmcache-and-server-tool-checkpoints.patch",
@@ -34,13 +36,18 @@
     {
       "file": "0004-fast-load-and-cpu-kernels.patch",
       "exact": true,
-      "description": "Fast parallel model loader and CPU AVX2 Q4_K/Q5_K dot product acceleration"
+      "description": "Fast parallel model loader; CPU MUL_MAT_ID kernels: leaner IQ4_XS, four-row Q4_0 / Q4_1 / Q5_0 (bit-identical)"
     },
     {
       "file": "0005-speculative-adaptive-length-and-suffix-drafter.patch",
       "exact": true,
-      "description": "Speculative decoding: --spec-adaptive accept|cost (expert-aware draft length) and the ngram-suffix drafter"
+      "description": "Speculative decoding: --spec-adaptive accept|cost (expert-aware draft length, model drafters only) and the ngram-suffix drafter"
+    },
+    {
+      "file": "0006-qsa-attend-through-kv-row-lists.patch",
+      "exact": true,
+      "description": "Qwen4 sparse attention reads only the selected K/V cells (upstream draft #33007)"
     }
   ],
-  "tag": "b12891"
+  "tag": "b12973"
 }
