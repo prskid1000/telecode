@@ -1059,11 +1059,8 @@ def _model_load_card(window, p: str, key: str) -> QWidget:
                         ("On disk: least RAM, full speed", "disk"),
                         ("In RAM: no disk reads while running", "ram"),
                         ("In RAM, locked: steady when RAM is short", "locked")],
-                       "This model has a large lookup table (over 4 GiB, read by row) that never needs the GPU. One choice sets "
-                       "--load-mode, --lazy-mode and the CPU tensor override together; none of them mmaps the weights "
-                       "(mmap read prompts 3.3x slower on Qwen4-35B-A3B). On disk reads table rows from the file when "
-                       "needed: same speed, about 11 GB less RAM, fastest load. In RAM loads the table whole. Locked "
-                       "also pins the model's RAM, so the speed holds when other programs take memory."),
+                       "Where this model's lookup table (over 4 GiB, CPU only) lives. Sets load mode, table "
+                       "reading and the CPU override together. On disk = about 11 GB less RAM at the same speed."),
         [f"{p}.path"], lambda pth: _has_lookup_table(pth, key)))
     on = lambda v: v is not False and v != 0
     body.addWidget(_toggle_row(f"{p}.fast_load", "Fast Loader",
