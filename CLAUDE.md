@@ -349,7 +349,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
   keeping it alive across upstream churn.
    **Base: upstream b12973** (`llamacpp.custom_build.tag`; rebased 2026-12-04 from b12891 for Qwen4, upstream #33626: arch `qwen4exp`,
    `--shard` / `--ple`, `--lazy-mode`; only `mmvq.cu` conflicted, where upstream's Pascal DP4A table and our Blackwell table are both kept).
-   The series is six patches (`patches/llama.cpp/series.json`). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
+   The series is seven patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
    experts; the layer skip spares the per-layer-embedding layers and the last one); `0002` SIGMOID -> SCALE -> DSV4_HC_POST as one kernel
    (Qwen4 GGUFs ship a merged `hc_*_down_inject` weight, a graph shape upstream's own hc_post fusion does not match); `0004` CPU MUL_MAT_ID
    kernels: a leaner IQ4_XS row kernel (+16% on one P-core) and generated four-row Q4_0 / Q4_1 / Q5_0 (`arch/x86/quants-x4.inc`, written by
@@ -371,6 +371,47 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    the main ubatch: set `spec_draft_n_ubatch` small (256) or MTP costs a 2,100 MiB compute buffer at ubatch 2048. Qwen4-35B profile: MTP
    depth 2 + ngram-mod (code +45%, prose/deep +10%, edit equal, prefill -13% against n-gram only); depth 1 / 3, p_min 0.5 / 0.75, a q8_0
    draft KV and both adaptive modes were worse. Decode is CPU-bound on the missed experts: other processes on the P-cores halve it.
+   **2026-12-05 (`0007` slot lending + K/V cache in RAM; both off by default, both bit-exact: same greedy hash as without them at
+   `moe_hybrid_swap_every=1000000`):** `--moe-hybrid-lend` (`moe_hybrid_lend`, tray "Lend Slots to Prompts"): the scheduler's CUDA compute
+   buffer is a view into the hybrid's slot buffer (`ggml_backend_buffer_new_view` + `ggml_backend_sched_set_external_buffer`), laid out
+   `[tables + fixed banks][small scratch][lendable banks of the last layers]`; a prompt batch takes the banks its layout reaches
+   (`lend_mark`) and they are refilled after (`lend_refill`); the draft / MTP context computes in the same memory
+   (`llama_moe_hybrid_share_arena`), so neither context owns a compute buffer. `--kv-host` (`kv_host`, tray "KV Cache in RAM"): K/V
+   tensors live in pinned host memory mapped into the device (a CUDA buffer type reached with
+   `ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_mapped_host_buffer_type")`; the Qwen4 indexer cache stays in VRAM). A kernel
+   reads mapped memory at 25-40 GB/s in 16-byte words and ~3 GB/s byte by byte, so flash attention stages what it reads in device memory
+   first (the listed rows packed when the list is at most half the cache, else one copy of the prefix into a grow-only buffer capped at
+   320 MiB per tensor, else in place) and SET_ROWS builds rows in device scratch and scatters them with wide stores; the q4_0 -> f16
+   conversion converts only the listed rows (it converted the whole cache on every MTP verify batch). `print_timing` logs
+   `moe hybrid = X of the selected experts on the GPU` (`llama_moe_hybrid_stats`). Measured (weak charger, one session, 200k context,
+   MTP depth 2): 3,520 MiB slots without either = 61-75% hits, 87 tok/s average, peak 11,127 MiB; both on with 6,800-7,300 MiB slots =
+   87-92% hits, 114-120 tok/s, same peak. 500k context loads and runs (5,500 MiB slots, 96 tok/s, 25.8 GB server RAM). Cost: with
+   ~100k tokens in the cache decode is ~20% slower than K/V in VRAM at equal slots (the per-token row gather crosses PCIe; a resident-row
+   cache would remove it, not done). MTP depth 3 / 4 and a q4_0 draft cache were worse again at the larger slots. The gate's calibration
+   key carries `|lend` / `|kvhost`, and with either on an unmeasured setup may grow the slots up to the configured size from the server's
+   dry-run plan. **MSVC trap:** the linker folds identical functions (ICF), so a buffer type must not be identified by a `get_name`
+   pointer; `ggml_backend_buft_is_cuda_mapped` compares `alloc_buffer`. Tray: a row's help text now spans the row under the
+   label | control line instead of wrapping inside the 280 px label column (`qt_sections._row`).
+   **Same day, second pass (ideas from Basalt, a Strata fork):** `--moe-hybrid-prompt-seed N` (`moe_hybrid_prompt_seed`, tray "Prompt
+   Weight"): after the rebalance of a prompt each layer's routing counts are scaled down to what N tokens select. A 135k-token prompt
+   left counts so large that generated tokens could not re-rank the slots for ~150 tokens: 3 prompts after a full 135k prefill went
+   133 / 34 / 37 tok/s (hits 91 / 74 / 82%) -> 114 / 95 / 123 (92 / 90 / 92%) with N = 64. Exact (placement only). With the larger slots
+   the rebalance wants to run more often: `moe_hybrid_swap_every` 4 / `swap_max` 48 gave 94 / 93 / 95 / 93% hits where 8 / 32 gave
+   93 / 92 / 85 / 74% (2 / 64 and 4 / 96 were worse, fill-on-miss 8 much worse). Profile now: 6,800 MiB slots, lend, kv_host, seed 64,
+   swap 4 / 48, MTP depth 2; installed profile after a 135k prefill: 155 / 125 / 87 tok/s, prefill 1,200 tok/s, peak 10,873 MiB.
+   **Resident K/V pool** (`ggml-cuda/kv-pool.cu`, opt-in `GGML_CUDA_KV_POOL=1`, `_ROWS` 32768, `_STATS`, `_CHECK`): per (K, V) pair a
+   pool of row slots in device memory, cell -> slot map, three kernels per attention op (probe / fetch / settle, all device state so a
+   CUDA graph replays them), SET_ROWS copies a stored row into its slot, any other writer of mapped memory bumps an epoch. Checked
+   exact with `_CHECK` (0 mismatched rows; 2.5% of the rows fetched per step at 135k) but **not faster**: GPU-bound decode at 135k was
+   217-229 tok/s with it and 220-223 without, and it costs ~250 MiB, so it is off. Two things it uncovered stay fixed: SET_ROWS on a
+   mapped tensor with 8-byte-aligned rows (the Qwen4 indexer keys, 144 B) now takes the wide-store path, and upstream's
+   ROPE + VIEW + SET_ROWS fusion writes an f16 cache directly (it is skipped for mapped tensors only while the pool is on).
+   **Benchmarks here are not deterministic run to run** (the slots are refilled and rebalanced on a timing that varies, and CPU-computed
+   experts round differently from GPU ones), so two output hashes differing proves nothing: compare hit rates, and time the GPU side
+   with `--set moe_hybrid_gpu_only=true`. `moe_cache_bench.py --cache-prompt` keeps the cached prefix between prompts (one long prefill,
+   then decode at that context). Looked at and not taken from Basalt: int8 K/V (lossy, larger than our q4_0), elastic K/V in VRAM (moot
+   with K/V in RAM), next-layer router warm-up and the cumulative draft rule (our foresight and `--spec-adaptive` equivalents measured
+   slower here).
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
    SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
    live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree

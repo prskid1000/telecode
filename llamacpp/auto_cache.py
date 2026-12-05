@@ -148,7 +148,7 @@ def plan(model_name: str, scale: float = 1.0) -> Optional[dict]:
         # so it is held against the whole room, not against the room minus the runtime
         mib = min(mib, int(max(0, room - measured - _CALIB_MARGIN_MIB) * max(0.05, min(1.0, scale))))
     else:
-        mib = _fit_to_server_plan(model_name, key, mib, room)
+        mib = _fit_to_server_plan(model_name, key, mib, room, cap)
     mib = (mib // 64) * 64
     if mib < 256:
         mib = 0
@@ -158,9 +158,12 @@ def plan(model_name: str, scale: float = 1.0) -> Optional[dict]:
     return {key: mib}
 
 
-def _fit_to_server_plan(model_name: str, key: str, mib: int, room: int) -> int:
+def _fit_to_server_plan(model_name: str, key: str, mib: int, room: int, cap: int = 0) -> int:
     """No measured peak yet: hold the size against llama-server's own memory plan of this command line (preflight, no
-    weights loaded; it counts the draft / MTP context, which the GGUF estimate does not). The plan is linear in the slots."""
+    weights loaded; it counts the draft / MTP context, which the GGUF estimate does not). The plan is linear in the slots.
+
+    With moe_hybrid_lend the prompt compute buffer lies inside the slots, and with kv_host the K/V cache is in host
+    memory; the GGUF estimate knows neither: there the plan may also raise the size up to the room (and the ceiling)."""
     if mib <= 0 or not cfg.preflight_vram():
         return mib
     try:
@@ -177,6 +180,14 @@ def _fit_to_server_plan(model_name: str, key: str, mib: int, room: int) -> int:
         return mib
     need = p["total"] + cfg.preflight_overhead_mib() + (_DRAFT_UNPLANNED_MIB if p.get("draft") else 0) + _CALIB_MARGIN_MIB
     if need <= room:
+        if _lend(model_name) or _kv_host(model_name):
+            grown = mib + (room - need)
+            if cap > 0:
+                grown = min(grown, cap)
+            if grown > mib:
+                _LOG.info("auto cache: the server plans %d MiB, %d MiB under the room: slots %d -> %d",
+                          p["total"], room - need, mib, grown)
+            return grown
         return mib
     _LOG.info("auto cache: the server plans %d MiB (draft context %d), %d MiB over the room: slots %d -> %d",
               p["total"], p.get("draft") or 0, need - room, mib, max(0, mib - (need - room)))
@@ -217,10 +228,19 @@ def _calib_path() -> Path:
     return Path(cfg.resolve_path("./data/moe-auto-calib.json"))
 
 
+def _lend(model_name: str) -> bool:
+    m = cfg.model_cfg(model_name)
+    return bool(m.get("moe_hybrid") and m.get("moe_hybrid_lend"))
+
+
+def _kv_host(model_name: str) -> bool:
+    return bool(cfg.model_cfg(model_name).get("kv_host"))
+
+
 def _calib_key(model_name: str) -> str:
     m = cfg.model_cfg(model_name)
     ub = cfg.as_int(m.get("ubatch_size")) or cfg.as_int(app_config.get_nested("llamacpp.ubatch_size")) or 512
-    return f"{model_name}|ctx={cfg.effective_ctx_size(model_name)}|ub={ub}|np={cfg.as_int(m.get('parallel')) or 1}{_draft_sig(model_name)}"
+    return f"{model_name}|ctx={cfg.effective_ctx_size(model_name)}|ub={ub}|np={cfg.as_int(m.get('parallel')) or 1}{_draft_sig(model_name)}{'|lend' if _lend(model_name) else ''}{'|kvhost' if _kv_host(model_name) else ''}"
 
 
 def _draft_sig(model_name: str) -> str:

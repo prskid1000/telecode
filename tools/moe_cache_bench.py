@@ -160,6 +160,8 @@ def main() -> int:
     ap.add_argument("--extra", default="", help="extra llama-server args, one quoted string")
     ap.add_argument("--vram-limit", type=int, default=11600, help="kill the server when the GPU memory in use passes this many MiB (0 = off)")
     ap.add_argument("--probs", type=int, default=0, help="also record the top-N token probabilities of every generated token (tc_<label>_probs.json)")
+    ap.add_argument("--cache-prompt", action="store_true",
+                    help="let the server reuse the cached prefix between the prompts (long --pad: one prefill, then decode at that context)")
     ap.add_argument("--pad", type=int, default=0, help="prepend this many filler sentences (about 12 tokens each) so prompts reach the prompt-batch paths")
     ap.add_argument("--prompts", type=int, default=len(PROMPTS), help="how many prompts to run (cycles the 4 built-in)")
     ap.add_argument("--n-predict", type=int, default=192)
@@ -223,12 +225,12 @@ def main() -> int:
         ready_s = round(time.time() - t0, 1)
         from llamacpp import ram
         filler = "The archive keeps a ledger of shipments, one line per crate. " * args.pad
-        _post(args.port, "/completion", {"prompt": filler + PROMPTS[0], "n_predict": 16, "temperature": 0, "cache_prompt": False})
+        _post(args.port, "/completion", {"prompt": filler + PROMPTS[0], "n_predict": 16, "temperature": 0, "cache_prompt": bool(args.cache_prompt)})
         outs, tg, pp, probs = [], [], [], []
         for i in range(max(1, args.prompts)):
             r = _post(args.port, "/completion",
                       {"prompt": filler + PROMPTS[i % len(PROMPTS)], "n_predict": args.n_predict, "temperature": 0,
-                       "top_k": 1, "seed": 1, "cache_prompt": False, **({"n_probs": args.probs} if args.probs else {})})
+                       "top_k": 1, "seed": 1, "cache_prompt": bool(args.cache_prompt), **({"n_probs": args.probs} if args.probs else {})})
             outs.append(r["content"])
             probs.append(r.get("completion_probabilities"))
             tg.append(r["timings"]["predicted_per_second"])

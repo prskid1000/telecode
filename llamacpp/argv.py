@@ -375,6 +375,7 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("parallel",      "--parallel",        "value"),
     ("kv_unified",    ("--kv-unified", "--no-kv-unified"), "bool_pair"),
     ("kv_unified_per_slot", "--kv-unified-per-slot", "value_nz"),
+    ("kv_host",       "--kv-host",                         "flag"),
 
     # Attention
     ("flash_attn",    "--flash-attn",      "value"),
@@ -406,6 +407,9 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("moe_hybrid_prompt_max",           "--moe-hybrid-prompt-max",           "value_nz"),
     ("moe_hybrid_prefetch",             "--moe-hybrid-prefetch",             "value_nz"),
     ("moe_hybrid_fused_cpu",            "--moe-hybrid-fused-cpu",            "flag"),
+    ("moe_hybrid_lend",                 "--moe-hybrid-lend",                 "flag"),
+    # patch 0007: after a prompt the routing counts weigh as N tokens, so generation re-ranks the slots quickly; 0 = off
+    ("moe_hybrid_prompt_seed",          "--moe-hybrid-prompt-seed",          "value_nz"),
     ("moe_hybrid_state",                "--moe-hybrid-state",                "path"),
     ("head_subset",                     "--head-subset",                     "value_nz"),
     ("head_subset_ids",                 "--head-subset-ids",                 "path"),
@@ -780,7 +784,8 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         suppressed_model.update({"moe_hybrid_mib", "moe_hybrid_max_tokens", "moe_hybrid_swap_every", "moe_hybrid_swap_max",
                                  "moe_hybrid_skip_weight", "moe_hybrid_cache_bias", "moe_hybrid_tail_skip", "moe_hybrid_gpu_only",
                                  "moe_hybrid_fill", "moe_hybrid_prompt_max", "moe_hybrid_prefetch", "moe_hybrid_fused_cpu",
-                                 "moe_hybrid_state", "moe_hybrid_fill_spec"})
+                                 "moe_hybrid_state", "moe_hybrid_fill_spec", "moe_hybrid_lend",
+                                 "moe_hybrid_prompt_seed"})
     if hybrid and mcfg.get("moe_hybrid_gpu_only"):
         # no CPU branch: nothing to fuse, nothing missed to fill
         suppressed_model.update({"moe_hybrid_fused_cpu", "moe_hybrid_fill"})
@@ -830,7 +835,7 @@ def moe_hybrid_state_path(model_name: str):
 
 
 # flags that only a patched llama.cpp (llamacpp/patcher.py) or a recent build has: a binary that does not list them in --help refuses to start
-_PATCHED_PREFIXES = ("--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
+_PATCHED_PREFIXES = ("--kv-host", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
                      "--ctx-checkpoint-tool-call", "--spec-adaptive", "--spec-suffix-")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}
 

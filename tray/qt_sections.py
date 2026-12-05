@@ -311,13 +311,28 @@ def _row(left: QWidget, right: QWidget) -> QWidget:
     the row can shrink along with the card on narrow windows instead
     of forcing the page to a horizontal scrollbar."""
     w = QWidget()
-    l = QHBoxLayout(w)
+    outer = QVBoxLayout(w)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(2)
+    line = QWidget()
+    l = QHBoxLayout(line)
     l.setContentsMargins(0, 0, 0, 0)
     l.setSpacing(14)
     left.setMinimumWidth(160)
     left.setMaximumWidth(280)
     l.addWidget(left, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
     l.addWidget(right, 1)
+    outer.addWidget(line)
+    # the help text and the key path leave the capped label column and take the whole width of the row, under it:
+    # in the column a sentence wrapped into a tall strip of three or four words per line
+    ll = left.layout()
+    if ll is not None:
+        for i in range(ll.count() - 1, -1, -1):
+            item = ll.itemAt(i)
+            c = item.widget() if item is not None else None
+            if c is not None and c.property("class") in ("row_help", "key_path"):
+                ll.removeWidget(c)
+                outer.insertWidget(1, c)
     return w
 
 
@@ -5329,6 +5344,11 @@ def _models(window) -> QWidget:
                         "starving the others.", default=0),
             [f"{p}.kv_unified", f"{p}.parallel"], lambda u, n: (u is None or bool(u)) and int(n or 1) != 1))
         yield
+        _sl.addWidget(_toggle_row(f"{p}.kv_host", "KV Cache in RAM",
+                                  "--kv-host (patched build): the attention K/V cache lives in pinned RAM that the GPU reads directly, so "
+                                  "it takes no VRAM at any context size (about 5.8 KB of RAM per token on Qwen4-35B). For models that "
+                                  "attend to selected cells only (Qwen4).", default=False))
+        yield
         # n_gpu_layers is greyed when fit is on — the auto-fitter aborts if it
         # sees a user-pinned ngl, so argv.build_argv() suppresses --n-gpu-layers
         # in that case. This dependency mirrors that suppression in the UI.
@@ -5498,6 +5518,20 @@ def _models(window) -> QWidget:
                         "then down+weights+sum) instead of a chain of ops: fewer thread barriers per layer, the same output. Needs a "
                         "build with the CPU backend linked in (telecode's patched build is).", default=False),
             [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], _hy_cpu))
+        yield
+        _sl_hy.addWidget(_dependent(
+            _toggle_row(f"{p}.moe_hybrid_lend", "Lend Slots to Prompts",
+                        "--moe-hybrid-lend: prompt batches compute inside the slot memory of the last layers instead of a "
+                        "buffer of their own (about 2 GB at ubatch 2048), so Slot Memory can be that much larger. Those "
+                        "layers' experts are copied back before the next generated token.", default=False),
+            [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        _sl_hy.addWidget(_dependent(
+            _number_row(f"{p}.moe_hybrid_prompt_seed", "Prompt Weight", 0, 4096, 16, 0, "tok",
+                        help_text="--moe-hybrid-prompt-seed N: after a prompt, its routing counts weigh as N tokens at most. "
+                                  "A long prompt otherwise decides the slots for the next few hundred generated tokens. "
+                                  "Output is unchanged. Try 64; 0 = off (default).", default=0),
+            [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_dependent(
             _toggle_row(f"{p}.moe_hybrid_remember", "Remember Slots",
