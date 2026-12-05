@@ -162,6 +162,13 @@ def main() -> int:
     ap.add_argument("--probs", type=int, default=0, help="also record the top-N token probabilities of every generated token (tc_<label>_probs.json)")
     ap.add_argument("--cache-prompt", action="store_true",
                     help="let the server reuse the cached prefix between the prompts (long --pad: one prefill, then decode at that context)")
+    ap.add_argument("--pad-file", action="append", default=[], metavar="PATH",
+                    help="real text as the filler instead of --pad's one repeated sentence (repeatable, read in order): a long prompt "
+                         "whose parts differ, as a real conversation's do; --pad-chars cuts it")
+    ap.add_argument("--pad-chars", type=int, default=0, help="keep this many characters of the --pad-file text (0 = all)")
+    ap.add_argument("--chat", action="store_true",
+                    help="send the prompts as chat turns (/v1/chat/completions): the model's own template, so thinking and the "
+                         "answer are both generated; the output kept is the reasoning plus the content")
     ap.add_argument("--pad", type=int, default=0, help="prepend this many filler sentences (about 12 tokens each) so prompts reach the prompt-batch paths")
     ap.add_argument("--prompts", type=int, default=len(PROMPTS), help="how many prompts to run (cycles the 4 built-in)")
     ap.add_argument("--n-predict", type=int, default=192)
@@ -225,9 +232,22 @@ def main() -> int:
         ready_s = round(time.time() - t0, 1)
         from llamacpp import ram
         filler = "The archive keeps a ledger of shipments, one line per crate. " * args.pad
+        if args.pad_file:
+            filler = "".join(open(f, encoding="utf-8", errors="replace").read() + "\n" for f in args.pad_file)
+            filler = (filler[:args.pad_chars] if args.pad_chars > 0 else filler) + "\n\n"
         _post(args.port, "/completion", {"prompt": filler + PROMPTS[0], "n_predict": 16, "temperature": 0, "cache_prompt": bool(args.cache_prompt)})
         outs, tg, pp, probs = [], [], [], []
         for i in range(max(1, args.prompts)):
+            if args.chat:
+                r = _post(args.port, "/v1/chat/completions",
+                          {"messages": [{"role": "user", "content": filler + PROMPTS[i % len(PROMPTS)]}], "max_tokens": args.n_predict,
+                           "temperature": 0, "top_k": 1, "seed": 1, "cache_prompt": bool(args.cache_prompt)})
+                msg = r["choices"][0]["message"]
+                outs.append((msg.get("reasoning_content") or "") + "\n---\n" + (msg.get("content") or ""))
+                probs.append(None)
+                tg.append(r["timings"]["predicted_per_second"])
+                pp.append(r["timings"]["prompt_per_second"])
+                continue
             r = _post(args.port, "/completion",
                       {"prompt": filler + PROMPTS[i % len(PROMPTS)], "n_predict": args.n_predict, "temperature": 0,
                        "top_k": 1, "seed": 1, "cache_prompt": bool(args.cache_prompt), **({"n_probs": args.probs} if args.probs else {})})

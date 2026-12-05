@@ -5534,6 +5534,13 @@ def _models(window) -> QWidget:
             [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_dependent(
+            _toggle_row(f"{p}.moe_hybrid_prompt_all", "Refill All Slots After a Prompt",
+                        "--moe-hybrid-prompt-all: after a prompt every slot may take another expert, so the reply starts with "
+                        "the experts the prompt used most. Off = only the colder half of each layer's slots changes and the "
+                        "rest follows over the next hundred or so tokens. Output is unchanged.", default=False),
+            [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        _sl_hy.addWidget(_dependent(
             _toggle_row(f"{p}.moe_hybrid_remember", "Remember Slots",
                         "--moe-hybrid-state: keep which experts sit in the GPU slots (and their routing counts) in "
                         "data/moe-hybrid/<model>.state, written at most every 30 s, so the next start begins with the experts this "

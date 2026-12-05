@@ -410,6 +410,8 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("moe_hybrid_lend",                 "--moe-hybrid-lend",                 "flag"),
     # patch 0007: after a prompt the routing counts weigh as N tokens, so generation re-ranks the slots quickly; 0 = off
     ("moe_hybrid_prompt_seed",          "--moe-hybrid-prompt-seed",          "value_nz"),
+    # patch 0007: after a prompt every slot may change, not only the colder half of each layer's
+    ("moe_hybrid_prompt_all",           "--moe-hybrid-prompt-all",           "flag"),
     ("moe_hybrid_state",                "--moe-hybrid-state",                "path"),
     ("head_subset",                     "--head-subset",                     "value_nz"),
     ("head_subset_ids",                 "--head-subset-ids",                 "path"),
@@ -785,7 +787,7 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
                                  "moe_hybrid_skip_weight", "moe_hybrid_cache_bias", "moe_hybrid_tail_skip", "moe_hybrid_gpu_only",
                                  "moe_hybrid_fill", "moe_hybrid_prompt_max", "moe_hybrid_prefetch", "moe_hybrid_fused_cpu",
                                  "moe_hybrid_state", "moe_hybrid_fill_spec", "moe_hybrid_lend",
-                                 "moe_hybrid_prompt_seed"})
+                                 "moe_hybrid_prompt_seed", "moe_hybrid_prompt_all"})
     if hybrid and mcfg.get("moe_hybrid_gpu_only"):
         # no CPU branch: nothing to fuse, nothing missed to fill
         suppressed_model.update({"moe_hybrid_fused_cpu", "moe_hybrid_fill"})

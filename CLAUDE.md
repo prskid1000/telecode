@@ -412,6 +412,25 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    then decode at that context). Looked at and not taken from Basalt: int8 K/V (lossy, larger than our q4_0), elastic K/V in VRAM (moot
    with K/V in RAM), next-layer router warm-up and the cumulative draft rule (our foresight and `--spec-adaptive` equivalents measured
    slower here).
+   **Same day, third pass (own ideas, judged by hit rate on a real 123k-token prompt: README + docs + source as the filler, chat turns):**
+   kept: `--moe-hybrid-prompt-all` (`moe_hybrid_prompt_all`, tray "Refill All Slots After a Prompt"): the rebalance after a prompt may
+   change every slot, where it changed only the colder half of each layer's slots and 2,048 experts at most (the rest followed at
+   `swap_max` per `swap_every` tokens); hits 87.8 / 86.7 / 88.1 / 87.0% -> 88.4 / 88.5 / 90.3 / 88.0%, exact. `LLAMA_MOE_HYBRID_LEND_TRACE=1`
+   logs every loan and refill of slot memory. **Tried and removed (no gain, so not in the series):** slots per layer shared out by
+   long-run routing (67..133 slots instead of 101 each: same hits), a half-life on the prompt's routing counts (2048 .. 32768 tokens:
+   noise, and nothing on top of prompt-all), routing counts kept per phase of the output (`<think>` / answer / tool call markers:
+   87.3% against 87.4%). Not built, by arithmetic: K/V writes of a prompt batch are ~50 MB against 1.7 s (0.3%), so one copy per
+   batch cannot be the 10% prefill cost of K/V in RAM; the QSA index is 1,584 B per cell (302 MiB at 200k, 755 MiB at 500k) and only
+   its raw-key half could leave VRAM without a PCIe read per token, 151 MiB at 200k where more slots measured no gain. The same
+   configuration gives the same output hash run to run; two configurations differ because CPU and GPU experts round differently, so
+   texts drift apart and only the first replies compare. **Bench:** `moe_cache_bench.py --pad-file F [--pad-chars N]` (real text as
+   the long prompt: the one repeated sentence of `--pad` routes to the same experts all along and hides prompt effects), `--chat`
+   (chat turns, thinking + answer), and Remember Slots there needs an explicit `moe_hybrid_state` path (the bench's settings live in
+   a temp folder). **500k:** profile `qwen4-35b-a3b-500k` (same GGUF, `ctx_size` 500000, `moe_hybrid_mib` 5500: peak 10,025 MiB,
+   25.8 GB RAM, 89-90% hits on short prompts). Raising `ctx_size` alone on the 200k profile does not load: the gate has no peak for
+   the new context, grows the slots to the 6,800 MiB ceiling from the dry-run plan, and the server exits. **Power:** on a weak charger
+   the GPU sat at ~44 W and decode fell from ~300 to 40-60 tok/s inside one run at unchanged hit rates: compare hit rates, not speeds,
+   unless `nvidia-smi` shows 130+ W.
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
    SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
    live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree
