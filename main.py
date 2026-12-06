@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 
 # PYTHONDONTWRITEBYTECODE is set machine-wide here. Without .pyc files every
 # start compiled telecode and its packages (mcp, aiohttp, PySide6 glue...) from
@@ -440,6 +441,13 @@ def main() -> None:
     except Exception as exc:
         log.critical("Bot crashed: %s", exc, exc_info=exc)
         raise
+    # A clean shutdown ends here. With the Qt tray alive on its (parked) thread, the interpreter's own teardown would
+    # destroy Qt objects from this thread, not the one that owns them: leave without it. Children are bound to the
+    # kill-on-close Job, settings were flushed by the tray's quit handler.
+    if any(t.name == "telecode-qt" and t.is_alive() for t in threading.enumerate()):
+        log.info("Telecode stopped.")
+        logging.shutdown()
+        os._exit(0)
 
 
 if __name__ == "__main__":

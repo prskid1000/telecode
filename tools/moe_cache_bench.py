@@ -166,6 +166,11 @@ def main() -> int:
                     help="real text as the filler instead of --pad's one repeated sentence (repeatable, read in order): a long prompt "
                          "whose parts differ, as a real conversation's do; --pad-chars cuts it")
     ap.add_argument("--pad-chars", type=int, default=0, help="keep this many characters of the --pad-file text (0 = all)")
+    ap.add_argument("--pad-tokens", type=int, default=0,
+                    help="cut the filler to about this many tokens (counted by the server's /tokenize)")
+    ap.add_argument("--slots", type=int, default=1,
+                    help="send every prompt to this many slots at once (id_slot 0..N-1), each with its own filler (the text "
+                         "rotated, so no prefix is shared): the load of N parallel conversations. Adds slot_runs and wall_tok_s")
     ap.add_argument("--chat", action="store_true",
                     help="send the prompts as chat turns (/v1/chat/completions): the model's own template, so thinking and the "
                          "answer are both generated; the output kept is the reasoning plus the content")
@@ -235,8 +240,41 @@ def main() -> int:
         if args.pad_file:
             filler = "".join(open(f, encoding="utf-8", errors="replace").read() + "\n" for f in args.pad_file)
             filler = (filler[:args.pad_chars] if args.pad_chars > 0 else filler) + "\n\n"
-        _post(args.port, "/completion", {"prompt": filler + PROMPTS[0], "n_predict": 16, "temperature": 0, "cache_prompt": bool(args.cache_prompt)})
+        if args.pad_tokens > 0:
+            n_tok = len(_post(args.port, "/tokenize", {"content": filler})["tokens"])
+            filler = filler[:int(len(filler) * min(1.0, args.pad_tokens / max(1, n_tok)))] + "\n\n"
         outs, tg, pp, probs = [], [], [], []
+        if args.slots > 1:
+            import concurrent.futures as cf
+            _post(args.port, "/completion", {"prompt": PROMPTS[0], "n_predict": 16, "temperature": 0})
+            cut = [len(filler) * k // args.slots for k in range(args.slots)]
+            fills = [f"Conversation {k + 1}.\n" + filler[cut[k]:] + filler[:cut[k]] for k in range(args.slots)]
+            slot_runs, wall = [], []
+
+            def one(k: int, i: int) -> dict:
+                return _post(args.port, "/completion",
+                             {"prompt": fills[k] + PROMPTS[(i + k) % len(PROMPTS)], "n_predict": args.n_predict, "temperature": 0,
+                              "top_k": 1, "seed": 1, "cache_prompt": bool(args.cache_prompt), "id_slot": k}, timeout=7200)
+
+            with cf.ThreadPoolExecutor(args.slots) as ex:
+                for i in range(max(1, args.prompts)):
+                    t1 = time.time()
+                    rs = list(ex.map(lambda k: one(k, i), range(args.slots)))
+                    dt = time.time() - t1
+                    outs += [r["content"] for r in rs]
+                    slot_runs.append([round(r["timings"]["predicted_per_second"], 1) for r in rs])
+                    tg.append(sum(r["timings"]["predicted_per_second"] for r in rs) / len(rs))
+                    pp.append(sum(r["timings"]["prompt_per_second"] for r in rs) / len(rs))
+                    wall.append({"s": round(dt, 1), "prompt_tokens": sum(r["timings"]["prompt_n"] for r in rs),
+                                 "tokens": sum(r["timings"]["predicted_n"] for r in rs),
+                                 "wall_tok_s": round(sum(r["timings"]["predicted_n"] for r in rs) / dt, 1)})
+            with open(os.path.join(args.out, f"tc_{args.label}.json"), "w", encoding="utf-8") as fh:
+                json.dump(outs, fh)
+            print(json.dumps({"label": args.label, "pp_tok_s": round(sum(pp) / len(pp), 1), "tg_tok_s": round(sum(tg) / len(tg), 2),
+                              "slot_runs": slot_runs, "rounds": wall, "peak_vram_mib": peak.peak, "ready_s": ready_s,
+                              "server_ram_mib": ram.process_mib(proc.pid), "ram_free_mib": ram.available_mib()}))
+            return 0
+        _post(args.port, "/completion", {"prompt": filler + PROMPTS[0], "n_predict": 16, "temperature": 0, "cache_prompt": bool(args.cache_prompt)})
         for i in range(max(1, args.prompts)):
             if args.chat:
                 r = _post(args.port, "/v1/chat/completions",

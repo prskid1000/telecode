@@ -431,6 +431,21 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    the new context, grows the slots to the 6,800 MiB ceiling from the dry-run plan, and the server exits. **Power:** on a weak charger
    the GPU sat at ~44 W and decode fell from ~300 to 40-60 tok/s inside one run at unchanged hit rates: compare hit rates, not speeds,
    unless `nvidia-smi` shows 130+ W.
+   **2026-12-06 (three conversations, smaller file):** three Claude Code conversations in the 3 slots overflowed the unified 200k
+   cache (`Context size has been exceeded` -> 502 -> the client retried from zero), so the profile is `ctx_size` 600000 shared by
+   3 slots (200k each when all are full), 5,000 MiB slots, `kv_unified` on, ubatch 2048, batch 4096. Micro-batch 4096 does not fit
+   there (plan 15.5 GB, 3072 = 12.6 GB); batch 8192 costs no VRAM and read no faster than 4096. The model file is now
+   `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (experts 11.7 GiB against 16.8): same session, short prompts, 93-96% hits against 80-90%, peak
+   10,109 against 10,487 MiB, 23.5 against 28.0 GB RAM, load 14.6 against 28.8 s. Its part 1 ships without the lookup table
+   (`per_layer_token_embd`, the one tensor of part 2), so `D:\.modelsB-IQ3` holds hard links: its part 1 and the IQ4 file's part
+   2 under the matching name. Measured full (3 slots x 193k tokens of real text, weak charger, GPU at 46 W): no error, peak
+   10,671 MiB, 29.3 GB RAM, cold prefill 840-945 tok/s per slot one after another (11 minutes for all three), decode 7-25 tok/s
+   per slot and 24 tok/s combined; one slot alone at 193k: prefill 1,095 tok/s, decode 24-31 tok/s on text the n-gram drafter
+   does not know (87 when it does) at 88-92% hits. So at that depth and power the GPU side is the limit, not the experts, and
+   three slots share one throughput. `moe_cache_bench.py --slots N --pad-tokens T` is that test (N conversations at once, each
+   with its own filler). **Tray quit crash:** the Qt thread returned after its loop, the interpreter dropped the application and
+   its widgets in any order (access violation in Qt6Gui.dll, in the middle of the shutdown); the thread now parks and `main`
+   leaves with `os._exit(0)` after a clean shutdown while the tray thread is alive (log line `Telecode stopped.`).
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
    SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
    live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree

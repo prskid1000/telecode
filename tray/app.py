@@ -434,3 +434,9 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
     # Block this thread on the Qt event loop
     app.exec()
     log.info("tray: Qt loop exited")
+    # Never return from here. Returning drops this frame's Qt objects (the application, the tray icon, the menu, the
+    # window) in whatever order the interpreter picks, and a QApplication destroyed before the widgets and pixmaps
+    # that need it is an access violation in Qt6Gui.dll (seen at every tray quit, in the middle of the shutdown of
+    # the main thread). Parked, the frame keeps them alive until the process exits; the thread is a daemon, so it
+    # does not hold the exit up.
+    threading.Event().wait()
