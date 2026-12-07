@@ -378,6 +378,7 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("kv_host",       "--kv-host",                         "flag"),
     ("kv_index_unshared", "--kv-index-unshared",           "flag"),
     ("kv_rows_per_token", "--kv-rows-per-token",           "value_nz"),
+    ("prompt_defer_steps", "--prompt-defer-steps",         "value_nz"),
 
     # Attention
     ("flash_attn",    "--flash-attn",      "value"),
@@ -839,7 +840,7 @@ def moe_hybrid_state_path(model_name: str):
 
 
 # flags that only a patched llama.cpp (llamacpp/patcher.py) or a recent build has: a binary that does not list them in --help refuses to start
-_PATCHED_PREFIXES = ("--kv-host", "--kv-index-unshared", "--kv-rows-per-token", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
+_PATCHED_PREFIXES = ("--kv-host", "--kv-index-unshared", "--kv-rows-per-token", "--prompt-defer-steps", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
                      "--ctx-checkpoint-tool-call", "--spec-adaptive", "--spec-suffix-")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}
 

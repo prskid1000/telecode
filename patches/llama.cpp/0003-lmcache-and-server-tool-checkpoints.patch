@@ -1,6 +1,6 @@
 Title: LMCache tiered prefix restore, server tool checkpoints, and deferred tool loading
 Add-on: Enables instant restoration of conversations from host RAM/disk cache, generation state checkpoints at tool calls, and on-demand deferred loading of server tools.
-Base: upstream b12973
+Base: upstream b13043
 Requires: 0002-cuda-graph-keys-blackwell-mmvq-and-gqa-packing.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -131,7 +131,7 @@ index e8fb9860786fba88de463c28f22fc6339fefed14..502eb94d11e8fc7dad0f5060f408d088
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
 diff --git a/common/chat-auto-parser.h b/common/chat-auto-parser.h
-index 696b9e5e66b5434ce2b69248b864e23c95b66d08..efe7d96c612f93bf7adec17232b45bc142f020e5 100644
+index 289ade8e3c6a60af688f992bc3307880d5d2edb2..9db133f671ba3547ebd0ff0628b5267b7a1974c3 100644
 --- a/common/chat-auto-parser.h
 +++ b/common/chat-auto-parser.h
 @@ -54,6 +54,8 @@ namespace autoparser {
@@ -144,7 +144,7 @@ index 696b9e5e66b5434ce2b69248b864e23c95b66d08..efe7d96c612f93bf7adec17232b45bc1
      json                                  json_schema;
      bool                                  parallel_tool_calls = true;
 diff --git a/common/chat.cpp b/common/chat.cpp
-index c29948e2ae77f242eb8964c867a41bd856bc6959..8812ae4e0c98ecbc03a4fa0295af3e01359b70ee 100644
+index a315a5260e18210839c6bfd1ed65d61acf964e49..7d9eaa88204f9f1c94f37524a9b2185398a6eb10 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -568,7 +568,8 @@ struct messages_inp_normalizer {
@@ -210,7 +210,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..8812ae4e0c98ecbc03a4fa0295af3e01
      }
      return result;
  }
-@@ -1185,8 +1201,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
+@@ -1251,8 +1267,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
          {"eos_token", tmpl.eos_token()},
          {"enable_thinking", inputs.enable_thinking},
      };
@@ -223,7 +223,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..8812ae4e0c98ecbc03a4fa0295af3e01
      }
      if (inputs.extra_context.is_object()) {
          // TODO: do we need to merge, or replacing is fine?
-@@ -1599,6 +1617,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
+@@ -1668,6 +1686,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
      return tmpl.params_init(tmpl, params);
  }
  
@@ -263,7 +263,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..8812ae4e0c98ecbc03a4fa0295af3e01
  static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                              const struct common_chat_templates_inputs & inputs) {
      autoparser::generation_params params;
-@@ -1607,6 +1658,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1676,6 +1727,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
      const auto & src             = tmpl.source();
      const auto & caps            = tmpl.original_caps();
@@ -278,7 +278,7 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..8812ae4e0c98ecbc03a4fa0295af3e01
      std::vector<common_chat_msg>        trimmed_messages;
      const std::vector<common_chat_msg> * messages_to_render = &inputs.messages;
      if (src.find("You have access to the following functions in JSONSchema format") != std::string::npos) {
-@@ -1616,6 +1675,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1685,6 +1744,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          workaround::trim_all_content(trimmed_messages);
          messages_to_render = &trimmed_messages;
      }
@@ -288,14 +288,14 @@ index c29948e2ae77f242eb8964c867a41bd856bc6959..8812ae4e0c98ecbc03a4fa0295af3e01
 +        resolve_tool_references(resolved_messages, inputs.tools, /* expand = */ !caps.supports_tool_reference);
 +        messages_to_render = &resolved_messages;
 +    }
+     params.media_markers = chat_collect_media_markers(*messages_to_render);
      params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
                                         render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
-                                        render_message_to_json(*messages_to_render, tmpl.original_caps());
 diff --git a/common/chat.h b/common/chat.h
-index fae6b62ef41856563b62cc6fa378ae76c39df967..b4460170d986a6978e74b57190f98675fe07eb8c 100644
+index e4e4aaf546316960143680d29cb8c2cb17540e1f..d9806d97414be9109bdf91ea640010a9b4181aeb 100644
 --- a/common/chat.h
 +++ b/common/chat.h
-@@ -495,7 +495,8 @@ common_chat_continuation common_chat_continuation_parse(const common_json & valu
+@@ -506,7 +506,8 @@ common_chat_continuation common_chat_continuation_parse(const common_json & valu
  // DEPRECATED: only used in tests
  common_json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msgs, bool concat_typed_text = false);
  
@@ -306,7 +306,7 @@ index fae6b62ef41856563b62cc6fa378ae76c39df967..b4460170d986a6978e74b57190f98675
  // The parameters schema of a function tool. A tool without parameters, or with an empty {}, takes zero arguments.
  common_json common_chat_tool_parameters(const common_json & function);
 diff --git a/common/common.h b/common/common.h
-index 8997892162209964727807ed7eecd1c7c0abb534..917676affa0d3ee639b7672c03e8f064b98025aa 100644
+index 692a7b6739b74b50296cb177612e100b06f31565..7aeae4d53e93e46fd199f9596b3d33f8915b1922 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -394,6 +394,18 @@ struct common_params_speculative_ngram_cache {
@@ -478,7 +478,7 @@ index f231309e6d1b1572d03040e4e8cc6c42bd6e20a6..9438aa1d62a0f0be5ebde97a03dabd1a
      std::map<std::string, bool> to_map() const;
  
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index fcd9bde5eb2c9a346ab41c8132adc209f053cebe..a3a3ee1bf51ffd0e9a12ea971211114b29bdfa40 100644
+index b4f252b4eaf61fb9740af58319b2921ca904188a..fed08ca4be79a7b398b63aa3c671c8a09afc1601 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
 @@ -1976,6 +1976,203 @@ static void test_tools_oaicompat_json_conversion() {
@@ -685,7 +685,7 @@ index fcd9bde5eb2c9a346ab41c8132adc209f053cebe..a3a3ee1bf51ffd0e9a12ea971211114b
  static void test_convert_responses_to_chatcmpl() {
      LOG_DBG("%s\n", __func__);
  
-@@ -10062,6 +10259,7 @@ int main(int argc, char ** argv) {
+@@ -10115,6 +10312,7 @@ int main(int argc, char ** argv) {
          test_msgs_oaicompat_json_conversion();
          test_msg_token_delimiters_split();
          test_tools_oaicompat_json_conversion();
@@ -736,7 +736,7 @@ index f43490ee25c81d1106d3268898b644d1960f3a23..40ff832a493d1acf297cfa0541bf0617
  
  For multimodal input (typed content, `messages[i].content[j]`):
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 77112a59a22ce2d4db03c856e16e7a9db28018e9..633ef85d8570730df4a66d1b04ef068fdbb6ca70 100644
+index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..62d910826acc89f69d031804831bf1b8142c50df 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,7 @@
@@ -794,7 +794,7 @@ index 77112a59a22ce2d4db03c856e16e7a9db28018e9..633ef85d8570730df4a66d1b04ef068f
  
      server_metrics metrics;
  
-@@ -1650,6 +1663,18 @@ private:
+@@ -1647,6 +1660,18 @@ private:
          }
          SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
  
@@ -813,7 +813,7 @@ index 77112a59a22ce2d4db03c856e16e7a9db28018e9..633ef85d8570730df4a66d1b04ef068f
          if (params_base.n_ctx_checkpoints > 0) {
              SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                      params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
-@@ -2711,6 +2736,30 @@ private:
+@@ -2708,6 +2733,30 @@ private:
          return true;
      }
  
@@ -844,7 +844,7 @@ index 77112a59a22ce2d4db03c856e16e7a9db28018e9..633ef85d8570730df4a66d1b04ef068f
      // n_tokens_cur: the number of tokens added to the batch for the current slot
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
-@@ -3963,6 +4012,38 @@ private:
+@@ -3960,6 +4009,38 @@ private:
              }
          });
  
@@ -883,7 +883,7 @@ index 77112a59a22ce2d4db03c856e16e7a9db28018e9..633ef85d8570730df4a66d1b04ef068f
          // update the batch with the sampled/drafted tokens
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
-@@ -4105,6 +4186,39 @@ private:
+@@ -4102,6 +4183,39 @@ private:
                                  // reuse any previously computed tokens that are common with the new prompt
                                  n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
  

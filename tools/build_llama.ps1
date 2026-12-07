@@ -55,6 +55,10 @@ for ($i = 1; $i -le $Repeat; $i++) {
     Write-Host "run $i exit $code : $($tail | Select-Object -Last 1)"
     if ($code -ne 0) { Write-Host "errors:"; Select-String -Path $Log -Pattern "error C|error:|FAILED" | Select-Object -First 8 | ForEach-Object { $_.Line }; exit $code }
     if (($tail -join "`n") -match "no work to do") { Write-Host "up to date"; exit 0 }
+    # since b13043 the UI asset step runs on every build, so ninja never says "no work to do": a run whose only steps
+    # are that one built nothing
+    $steps = @(Select-String -Path $Log -Pattern '^\[\d+/\d+\] ' | ForEach-Object { $_.Line })
+    if ($steps.Count -gt 0 -and -not ($steps | Where-Object { $_ -notmatch 'Provisioning UI assets' })) { Write-Host "up to date"; exit 0 }
 }
 Write-Host "still not up to date after $Repeat runs (run again)"
 exit 0

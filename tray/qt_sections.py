@@ -5363,6 +5363,14 @@ def _models(window) -> QWidget:
                                   "a graph about 1 GB larger that the generated-batch reserve then holds in VRAM. 0 = default.",
                                   default=0))
         yield
+        _sl.addWidget(_dependent(
+            _number_row(f"{p}.prompt_defer_steps", "Generation Steps between Prompt Chunks", 0, 64, 1, 0, "",
+                        "--prompt-defer-steps (patched build): while some slots generate, another slot's prompt joins the batch "
+                        "only every N+1 steps. A step with a prompt chunk takes seconds at long context, and every generating "
+                        "slot waits for it (1-2 tok/s while a 190k prompt was read). Higher = smoother replies, slower prompt "
+                        "reading. 0 = every step (upstream).", default=0),
+            [f"{p}.parallel"], lambda n: int(n or 1) != 1))
+        yield
         _sl.addWidget(_number_row(f"{p}.cuda_pool_trim_mib", "Trim CUDA Pool above", 0, 4096, 16, 0, "MiB",
                                   "GGML_CUDA_POOL_TRIM_MIB (patched build): when a temporary buffer of this size or more no longer "
                                   "fits, free the cached ones first instead of keeping every outgrown size. Attention buffers grow "

@@ -347,11 +347,14 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
   trusting a flag. Deliberately shaped as *verify a patch before proposing it upstream*, not *maintain a
   fork* — the last attempt at a permanent fork was abandoned, and the cost was never the patch, it was
   keeping it alive across upstream churn.
-   **Base: upstream b12973** (`llamacpp.custom_build.tag`; rebased 2026-12-04 from b12891 for Qwen4, upstream #33626: arch `qwen4exp`,
+   **Base: upstream b13043** (`llamacpp.custom_build.tag`; rebased 2026-12-07 from b12973: upstream took over the skip of expert id -1
+   in MUL_MAT_ID / ADD_ID (#33618) and the SIGMOID -> SCALE -> DSV4_HC_POST fusion (#33707), so those parts left `0001` / `0002`; the
+   build script now counts a run whose only step is "Provisioning UI assets" as up to date, a step that runs on every build since then.
+   b12973 was rebased 2026-12-04 from b12891 for Qwen4, upstream #33626: arch `qwen4exp`,
    `--shard` / `--ple`, `--lazy-mode`; only `mmvq.cu` conflicted, where upstream's Pascal DP4A table and our Blackwell table are both kept).
-   The series is eight patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
+   The series is nine patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below, `0008` / `0009` under 2026-12-07). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
    experts; the layer skip spares the per-layer-embedding layers and the last one); `0002` SIGMOID -> SCALE -> DSV4_HC_POST as one kernel
-   (Qwen4 GGUFs ship a merged `hc_*_down_inject` weight, a graph shape upstream's own hc_post fusion does not match); `0004` CPU MUL_MAT_ID
+   (Qwen4 GGUFs ship a merged `hc_*_down_inject` weight; upstream b13043 fuses that shape itself, so this part is gone); `0004` CPU MUL_MAT_ID
    kernels: a leaner IQ4_XS row kernel (+16% on one P-core) and generated four-row Q4_0 / Q4_1 / Q5_0 (`arch/x86/quants-x4.inc`, written by
    `tools/gen_vec_dot_x4.py`: run it again after a rebase), all bit-identical (`tests/test-vec-dot-x4.cpp`, `--bench [threads]`),
    `GGML_CPU_VEC_DOT_X4=0` = off; **the four-row Q4_K / Q5_K kernels were removed, measured 13-29% slower than single-row** (the single-row
@@ -461,6 +464,8 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    `GGML_CUDA_POOL_TRACE=1`. Seen and open: a slot generating while another reads a 190k prompt runs at 1-2 tok/s; the MTP context
    re-reads every prompt in 256-token batches; its K/V is f16 (1,172 MiB RAM at 600k). Full-power numbers (IQ3, 600k / 3 slots,
    5,000 MiB slots): short prompts 333 tok/s one slot, ~215 total for three; at 193k prefill 1,601 tok/s, decode 38-129.
+   `0009` `--prompt-defer-steps N` (`prompt_defer_steps`, tray "Generation Steps between Prompt Chunks", per model, 0 = off): while
+   slots generate, another slot's prompt chunk joins the batch only every N+1 steps, for the 1-2 tok/s above; unmeasured.
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
    SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
    live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree

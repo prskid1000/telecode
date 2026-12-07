@@ -1,6 +1,6 @@
 Title: MoE hybrid --moe-hybrid-lend, --kv-host (K/V cache in mapped host memory), per-request expert hit rate
 Add-on: Memory placement on a small GPU, both exact and off by default. --moe-hybrid-lend: the compute buffer of prompt batches is a view into the hybrid mode's slot memory (ggml_backend_buffer_new_view, ggml_backend_sched_set_external_buffer); a batch whose layout reaches the slots of the last layers takes them (those layers compute their experts from host memory meanwhile) and they are filled again before the next generated token; a draft / MTP context computes in the same memory (llama_moe_hybrid_share_arena). --kv-host: the attention K/V cache lives in pinned host memory mapped into the device (a CUDA buffer type reached through ggml_backend_reg_get_proc_address); flash attention brings what it reads into device memory with wide reads (the listed rows of a row list, or the used cache in one copy for prompt batches) and SET_ROWS builds rows in device memory before storing them, because byte-sized kernel reads of mapped memory are slow; the cache takes no device memory whatever the context. The indexer keys stay on the device. Also: a rows-only q4_0 -> f16 conversion for attention through row lists (a verify batch converted the whole cache), and llama_moe_hybrid_stats with one line per request in the server log (share of the selected experts found in the slots).
-Base: upstream b12973
+Base: upstream b13043
 Requires: 0006-qsa-attend-through-kv-row-lists.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -80,7 +80,7 @@ index 7b8b8777b163b476119e2c29e28aea4afcc25653..d7acd13073bdc7d5e020703481fd9f1e
      cparams.moe_hybrid_cache_bias  = params.moe_hybrid_cache_bias;
      cparams.moe_hybrid_tail_skip   = params.moe_hybrid_tail_skip;
 diff --git a/common/common.h b/common/common.h
-index ae9068ef34f13c6c8c40ea0079601a077e0d7d1d..96f2239b10d48c8aa17f3d5e816afa20d8097fce 100644
+index 8ac886407ed47c1ef1c19afb91e063b12330bf90..8a6c828ec76d55e0659e9d6cb238a828fbbdd91b 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -656,9 +656,13 @@ struct common_params {
@@ -624,7 +624,7 @@ index f19ed620357af4fbc2be4e3ecb2ba8d9c8d143f2..6a755c073980caba6bcb5eb99674ce75
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index f5f2de1410f8a8e3726dcd343f6465c8c8cb7535..7705ce8f980aa1de151e12fd7e852671977c3a43 100644
+index 4f5b7c523435c7144b5804e6cc5fc66b8d3310f9..09155f8517f8cfab2834d6287202fe225213400b 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -5,6 +5,7 @@
@@ -635,7 +635,7 @@ index f5f2de1410f8a8e3726dcd343f6465c8c8cb7535..7705ce8f980aa1de151e12fd7e852671
  #include "mmq.cuh"
  #include "mmq-few.cuh"
  #include "mmvf.cuh"
-@@ -2186,7 +2187,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2185,7 +2186,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      }
  
      //RoPE + view + set-rows
@@ -646,7 +646,7 @@ index f5f2de1410f8a8e3726dcd343f6465c8c8cb7535..7705ce8f980aa1de151e12fd7e852671
          ggml_tensor * rope     = cgraph->nodes[i];
          ggml_tensor * set_rows = cgraph->nodes[i + 2];
  
-@@ -2496,7 +2499,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2495,7 +2498,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          return fused_node_count - 1;
      }
  
@@ -657,7 +657,7 @@ index f5f2de1410f8a8e3726dcd343f6465c8c8cb7535..7705ce8f980aa1de151e12fd7e852671
          return 4;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1552c8bb3741f7cc83db7fb1e0f5b01576121473..78712bd30c91680ebda0ebdf6d6242ef57c1d378 100644
+index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd8791be44499 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -27,6 +27,7 @@
@@ -668,7 +668,7 @@ index 1552c8bb3741f7cc83db7fb1e0f5b01576121473..78712bd30c91680ebda0ebdf6d6242ef
  #include "ggml-cuda/fp8.cuh"
  #include "ggml-cuda/fusion.cuh"
  #include "ggml-cuda/fwht.cuh"
-@@ -1919,6 +1920,164 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+@@ -1925,6 +1926,164 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
      return &ggml_backend_cuda_buffer_type_host;
  }
  
@@ -833,7 +833,7 @@ index 1552c8bb3741f7cc83db7fb1e0f5b01576121473..78712bd30c91680ebda0ebdf6d6242ef
  //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
  //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  //}
-@@ -2705,6 +2864,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -2727,6 +2886,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
  }
  
  static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
@@ -845,7 +845,7 @@ index 1552c8bb3741f7cc83db7fb1e0f5b01576121473..78712bd30c91680ebda0ebdf6d6242ef
      switch (dst->op) {
          case GGML_OP_ARGMAX:
              ggml_cuda_argmax(ctx, dst);
-@@ -3105,6 +3269,13 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -3127,6 +3291,13 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -859,7 +859,7 @@ index 1552c8bb3741f7cc83db7fb1e0f5b01576121473..78712bd30c91680ebda0ebdf6d6242ef
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
-@@ -3114,6 +3285,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -3136,6 +3307,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -872,7 +872,7 @@ index 1552c8bb3741f7cc83db7fb1e0f5b01576121473..78712bd30c91680ebda0ebdf6d6242ef
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
-@@ -3124,6 +3301,15 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -3146,6 +3323,15 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -888,7 +888,7 @@ index 1552c8bb3741f7cc83db7fb1e0f5b01576121473..78712bd30c91680ebda0ebdf6d6242ef
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -3135,6 +3321,14 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -3157,6 +3343,14 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -903,7 +903,7 @@ index 1552c8bb3741f7cc83db7fb1e0f5b01576121473..78712bd30c91680ebda0ebdf6d6242ef
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -4838,7 +5032,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4860,7 +5054,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
      const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
@@ -913,7 +913,7 @@ index 1552c8bb3741f7cc83db7fb1e0f5b01576121473..78712bd30c91680ebda0ebdf6d6242ef
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -5019,6 +5214,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -5041,6 +5236,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_comm_init") == 0) {
          return (void *)ggml_backend_cuda_comm_init;
      }
@@ -1604,7 +1604,7 @@ index 6e5362b98ec4bc440f57d93d710cc2ea36052d53..82647065b030f886d51c956feaa3f419
      LLAMA_API struct llama_perf_sampler_data llama_perf_sampler      (const struct llama_sampler * chain);
      LLAMA_API void                           llama_perf_sampler_print(const struct llama_sampler * chain);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 291a2ca27f504506ea1a9a3c84dc9de9ebfe8b7f..2e30759ef45cbe56653166ffcc38da1ff7512dc7 100644
+index b4a680fd060485b9ecbdd7330e9a613e0580bfed..51318de4dafea6d0936c9fa22c1964034fb8d616 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -363,9 +363,13 @@ llama_context::llama_context(
@@ -1721,7 +1721,7 @@ index 291a2ca27f504506ea1a9a3c84dc9de9ebfe8b7f..2e30759ef45cbe56653166ffcc38da1f
      }
  
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-@@ -3266,6 +3333,14 @@ ggml_status llama_context::graph_compute(
+@@ -3274,6 +3341,14 @@ ggml_status llama_context::graph_compute(
  
      copy_experts.reset();
  
@@ -1736,7 +1736,7 @@ index 291a2ca27f504506ea1a9a3c84dc9de9ebfe8b7f..2e30759ef45cbe56653166ffcc38da1f
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
-@@ -4606,9 +4681,13 @@ llama_context_params llama_context_default_params() {
+@@ -4618,9 +4693,13 @@ llama_context_params llama_context_default_params() {
          /*.moe_hybrid_state            =*/ nullptr,
          /*.moe_hybrid_prompt_max       =*/ 0,
          /*.moe_hybrid_fill             =*/ 0,
@@ -1750,7 +1750,7 @@ index 291a2ca27f504506ea1a9a3c84dc9de9ebfe8b7f..2e30759ef45cbe56653166ffcc38da1f
          /*.moe_hybrid_skip_weight      =*/ 0.04f,
          /*.moe_hybrid_cache_bias       =*/ 0.0f,
          /*.moe_hybrid_tail_skip        =*/ 6,
-@@ -5008,6 +5087,59 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
+@@ -5020,6 +5099,59 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
      return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
  }
  
@@ -1916,10 +1916,10 @@ index acff46e19c5931eeb47120b44ea2cefb01b12282..78c2669813ae03c7d28ff73f900baa7c
          bool empty() const {
              assert(ssrc.size() == sdst.size());
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index b43ef709f9697c40cb01b79379c7feb23b48ffba..8a5de8ef60def0f86f886a1453698879c339a266 100644
+index 8482278a7d87206bdf300dcd277520785df495a5..f3ce08a95a1cd24de130583e605c5ee54b50b068 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3029,6 +3029,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3142,6 +3142,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
  
  llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
      llama_memory_i * res;
@@ -2445,7 +2445,7 @@ index ef118d0eb8bc01d066f71b50affbbb57048f2f5d..7e912495045ef260fc2020b15462a63e
      // prompt batches (the scheduler copies host expert tensor w to the device as dst): copy the experts from e on (up to last) that
      // are resident, from device memory, so only the others cross PCIe. Returns the number copied, 0 if expert e is not resident
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index c17ab2f7cfaa3396e6a04ba583af59297cdcd34f..2b73b2beb5c63dee01eb8ab3a31a74b77f6b2158 100644
+index ab122b95f56e342e9cf33ca1c2368915f4ac4fa0..43354747ae3af98b446b13bf8d907f5851c76e67 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -848,6 +848,24 @@ struct server_slot {
@@ -2473,7 +2473,7 @@ index c17ab2f7cfaa3396e6a04ba583af59297cdcd34f..2b73b2beb5c63dee01eb8ab3a31a74b7
          common_speculative_print_stats(spec);
      }
  
-@@ -1410,6 +1428,11 @@ private:
+@@ -1411,6 +1429,11 @@ private:
  
                  params_base.speculative.draft.ctx_tgt = ctx_tgt;
                  params_base.speculative.draft.ctx_dft = ctx_dft;

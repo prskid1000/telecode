@@ -26,7 +26,7 @@
     {
       "file": "0002-cuda-graph-keys-blackwell-mmvq-and-gqa-packing.patch",
       "exact": true,
-      "description": "CUDA graph per batch size, MMVQ Blackwell rows, GQA head packing in the vec flash attention, opt-in async decode, hc_post gate and hc_mix scale+SiLU fusions for the merged Qwen4 weight, CUDA graphs kept across alternating batch sizes"
+      "description": "CUDA graph per batch size, MMVQ Blackwell rows, GQA head packing in the vec flash attention, opt-in async decode, hc_mix scale+SiLU fusion for Qwen4, CUDA graphs kept across alternating batch sizes"
     },
     {
       "file": "0003-lmcache-and-server-tool-checkpoints.patch",
@@ -57,7 +57,12 @@
       "file": "0008-index-memory-and-pool-trim.patch",
       "exact": true,
       "description": "Qwen4 index memory by cache size (--kv-index-unshared), cell lists per token (--kv-rows-per-token), lent memory sized over the index fill, CUDA pool trim, step trace and op profile"
+    },
+    {
+      "file": "0009-prompt-defer-steps.patch",
+      "exact": true,
+      "description": "--prompt-defer-steps: while slots generate, prompt chunks join only every (N+1)-th step"
     }
   ],
-  "tag": "b12973"
+  "tag": "b13043"
 }

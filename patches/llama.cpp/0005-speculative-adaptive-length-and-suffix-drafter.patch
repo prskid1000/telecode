@@ -1,6 +1,6 @@
 Title: Speculative decoding: adaptive draft length (accept / cost, expert-aware) and the ngram-suffix drafter
 Add-on: --spec-adaptive accept steps the MTP / draft-model length +1 after a fully accepted draft and -1 after an early miss (ggml-org/llama.cpp#27210 idea, per sequence); --spec-adaptive cost picks per drafter and step the length with the most expected accepted tokens per second from per-position acceptance and the measured time of verify batches by size (the server times pure generation batches), so on a CPU-offloaded MoE long drafts get shorter or skipped; ngram-suffix (SuffixDecoding, arXiv 2411.04975) drafts from the longest earlier match in the request and in a history of earlier outputs, voted across matches, length <= factor x match. Unit test tests/test-spec-adaptive.cpp (no model).
-Base: upstream b12973
+Base: upstream b13043
 Requires: 0004-fast-load-and-cpu-kernels.patch
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
@@ -112,7 +112,7 @@ index 502eb94d11e8fc7dad0f5060f408d088e80a92af..9ebec00285da944f90d208e2edfe714b
          {"--spec-ngram-simple-size-n"}, "N",
          string_format("ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_simple.size_n),
 diff --git a/common/common.h b/common/common.h
-index 917676affa0d3ee639b7672c03e8f064b98025aa..ae9068ef34f13c6c8c40ea0079601a077e0d7d1d 100644
+index 7aeae4d53e93e46fd199f9596b3d33f8915b1922..8ac886407ed47c1ef1c19afb91e063b12330bf90 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -187,6 +187,7 @@ enum common_speculative_type {
@@ -1070,7 +1070,7 @@ index 949114f356096c5e54352783ad279ed3fba96819..1f4dfc46591a8f5766c01d4be130ceb1
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
  void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 21ade17f0808d005b790589597e94380aba7a679..905723e5e096bd668262314e93b6634adead7bf6 100644
+index 987af6f05c110cf6752b2da24d499eea10133130..6cbcfa8e6ccee8cba368f0889d302c5c248a1f93 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -185,6 +185,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
@@ -1251,7 +1251,7 @@ index 0000000000000000000000000000000000000000..800e675cad0f93cd00b06de1966cde8c
 +    return 0;
 +}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 633ef85d8570730df4a66d1b04ef068fdbb6ca70..c17ab2f7cfaa3396e6a04ba583af59297cdcd34f 100644
+index 62d910826acc89f69d031804831bf1b8142c50df..ab122b95f56e342e9cf33ca1c2368915f4ac4fa0 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1158,6 +1158,9 @@ private:
@@ -1264,7 +1264,7 @@ index 633ef85d8570730df4a66d1b04ef068fdbb6ca70..c17ab2f7cfaa3396e6a04ba583af5929
      std::unique_ptr<server_prompt_cache> prompt_cache;
      std::unique_ptr<server_lmcache>      lmcache;
  
-@@ -4048,6 +4051,7 @@ private:
+@@ -4045,6 +4048,7 @@ private:
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
          });
@@ -1272,7 +1272,7 @@ index 633ef85d8570730df4a66d1b04ef068fdbb6ca70..c17ab2f7cfaa3396e6a04ba583af5929
  
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
-@@ -4782,7 +4786,10 @@ private:
+@@ -4779,7 +4783,10 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -1283,7 +1283,7 @@ index 633ef85d8570730df4a66d1b04ef068fdbb6ca70..c17ab2f7cfaa3396e6a04ba583af5929
              ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
              if (ret == 0 && has_output) {
                  // DeepInfer-style Asynchronous Scheduling Pipeline (ZOS):
-@@ -4795,6 +4802,9 @@ private:
+@@ -4792,6 +4799,9 @@ private:
                  }();
                  if (!defer_sync) {
                      llama_synchronize(ctx_tgt);
