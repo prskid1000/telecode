@@ -77,8 +77,13 @@ class StallWatchdog(QObject):
         last = self._last_logged.get(key, 0.0)
         if now - last >= self.rate_limit_s:
             self._last_logged[key] = now
-            log.warning("UI stall: the Qt thread was blocked for %.0f ms. Where it was:\n%s",
-                        stall * 1000, stack)
+            # written by a worker: the log file's flush waited 2 s on a busy disk, on this (the Qt) thread
+            ms = stall * 1000
+            try:
+                from tray.qt_bg import submit
+                submit(lambda: log.warning("UI stall: the Qt thread was blocked for %.0f ms. Where it was:\n%s", ms, stack))
+            except Exception:
+                log.warning("UI stall: the Qt thread was blocked for %.0f ms. Where it was:\n%s", ms, stack)
 
     # ── monitor thread ──────────────────────────────────────────────
     def _monitor(self) -> None:

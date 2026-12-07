@@ -4818,7 +4818,9 @@ def _logs(window) -> QWidget:
     def _append_slices(text: str, gen: int, replace: bool):
         if replace:
             viewer.clear()
-        step = 24 * 1024
+        # small slices: every inserted line runs the highlighter's regexes on the Qt thread, and one 24 KiB slice of
+        # long lines (stack traces) held it for seconds on a busy machine
+        step = 4 * 1024
         for i in range(0, len(text), step):
             if gen != _gen[0]:
                 return                     # another file was picked meanwhile

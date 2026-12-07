@@ -39,20 +39,35 @@ def _path() -> Path:
     return p
 
 
+_CACHE: dict[str, Any] = {"key": None, "data": None}
+
+
+def _copy(d: dict[str, Any]) -> dict[str, Any]:
+    return {k: dict(v) for k, v in d.items()}
+
+
 def load() -> dict[str, Any]:
     p = _path()
-    if not p.exists():
-        return dict(_DEFAULT)
+    # the tray reads this every second on its UI thread: parse the file only when it changed (one stat otherwise;
+    # a read of it was seen to take 450 ms while the disk was busy)
+    try:
+        st = os.stat(p)
+    except OSError:
+        return _copy(_DEFAULT)
+    key = (str(p), st.st_mtime_ns, st.st_size)
+    if _CACHE["key"] == key:
+        return _copy(_CACHE["data"])
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        out = dict(_DEFAULT)
+        out = _copy(_DEFAULT)
         for k in _DEFAULT:
             if k in data and isinstance(data[k], dict):
                 out[k] = {str(kk): bool(vv) for kk, vv in data[k].items()}
-        return out
+        _CACHE["key"], _CACHE["data"] = key, out
+        return _copy(out)
     except Exception as exc:
         log.warning("could not read runtime-overrides.json: %s", exc)
-        return dict(_DEFAULT)
+        return _copy(_DEFAULT)
 
 
 def _save(data: dict[str, Any]) -> None:
