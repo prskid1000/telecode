@@ -479,7 +479,11 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    the expert copy loop, which the hybrid reaches without a MoE cache (access violation on the first prompt): guarded in `0001`.
    Profiled a 193k prefill (`GGML_CUDA_OP_PROFILE`): 79 of 124 s in GPU ops (attention + indexer + top-k ~23 s, expert matmuls ~24 s),
    so layer-major prompt reading could save ~10% at most: not built. `spec_draft_n_ubatch` 1024 read prompts no faster and took
-   +400 MiB: keep 256.
+   +400 MiB: keep 256. Second pass the same day (GPU heat-limited to 72-88 W at 85 C, so within-session only): slots 6,200 vs
+   5,000 MiB = short prompts +5% (86-88 vs 81-84 tok/s), 3 x 190k peak 10,493 MiB at 5,800 and 10,865 at 6,200 with equal speed;
+   the 600k profile's slot ceiling is now 5,800 (6,200 leaves ~300 MiB under the WDDM budget). 3 x 60k, two rounds each:
+   per-token lists off and pool trim off were within the spread of repeats (49-55 tok/s for all three) while lists off took
+   ~900 MiB more: both stay on.
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
    SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
    live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree
