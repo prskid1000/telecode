@@ -514,6 +514,13 @@ def extra_env(model_name: str = "") -> dict[str, str]:
             except (ValueError, TypeError):
                 pass
 
+        # CUDA temporary pool (patched build): free cached buffers of N MiB and more before allocating a larger one, so
+        # attention buffers that grow with long answers at depth do not all stay cached (Qwen4-35B, 3 x 190k, 400-token
+        # answers: peak 11,447 -> 10,028 MiB together with kv_rows_per_token). 0 / absent = keep them, as upstream.
+        m_trim = as_int(m_cfg.get("cuda_pool_trim_mib"))
+        if m_trim > 0 and "GGML_CUDA_POOL_TRIM_MIB" not in (m_cfg.get("env") or {}):
+            env["GGML_CUDA_POOL_TRIM_MIB"] = str(m_trim)
+
         m_async = m_cfg.get("async_decode")
         if m_async is not None and "LLAMA_SERVER_ASYNC_DECODE" not in (m_cfg.get("env") or {}):
             env["LLAMA_SERVER_ASYNC_DECODE"] = "1" if bool(m_async) else "0" 

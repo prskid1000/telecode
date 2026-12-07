@@ -349,7 +349,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
   keeping it alive across upstream churn.
    **Base: upstream b12973** (`llamacpp.custom_build.tag`; rebased 2026-12-04 from b12891 for Qwen4, upstream #33626: arch `qwen4exp`,
    `--shard` / `--ple`, `--lazy-mode`; only `mmvq.cu` conflicted, where upstream's Pascal DP4A table and our Blackwell table are both kept).
-   The series is seven patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
+   The series is eight patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
    experts; the layer skip spares the per-layer-embedding layers and the last one); `0002` SIGMOID -> SCALE -> DSV4_HC_POST as one kernel
    (Qwen4 GGUFs ship a merged `hc_*_down_inject` weight, a graph shape upstream's own hc_post fusion does not match); `0004` CPU MUL_MAT_ID
    kernels: a leaner IQ4_XS row kernel (+16% on one P-core) and generated four-row Q4_0 / Q4_1 / Q5_0 (`arch/x86/quants-x4.inc`, written by
@@ -437,7 +437,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    there (plan 15.5 GB, 3072 = 12.6 GB); batch 8192 costs no VRAM and read no faster than 4096. The model file is now
    `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (experts 11.7 GiB against 16.8): same session, short prompts, 93-96% hits against 80-90%, peak
    10,109 against 10,487 MiB, 23.5 against 28.0 GB RAM, load 14.6 against 28.8 s. Its part 1 ships without the lookup table
-   (`per_layer_token_embd`, the one tensor of part 2), so `D:\.modelsB-IQ3` holds hard links: its part 1 and the IQ4 file's part
+   (`per_layer_token_embd`, the one tensor of part 2), so `D:\.models\35B-IQ3` holds hard links: its part 1 and the IQ4 file's part
    2 under the matching name. Measured full (3 slots x 193k tokens of real text, weak charger, GPU at 46 W): no error, peak
    10,671 MiB, 29.3 GB RAM, cold prefill 840-945 tok/s per slot one after another (11 minutes for all three), decode 7-25 tok/s
    per slot and 24 tok/s combined; one slot alone at 193k: prefill 1,095 tok/s, decode 24-31 tok/s on text the n-gram drafter
@@ -446,6 +446,21 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    with its own filler). **Tray quit crash:** the Qt thread returned after its loop, the interpreter dropped the application and
    its widgets in any order (access violation in Qt6Gui.dll, in the middle of the shutdown); the thread now parks and `main`
    leaves with `os._exit(0)` after a clean shutdown while the tray thread is alive (log line `Telecode stopped.`).
+   **2026-12-07 (`0008`, memory with several slots; every option off by default):** the pooled index reserved its graph once per
+   sequence although the unified cache is shared (`--kv-index-unshared`, `kv_index_unshared`, tray "Index Memory by Cache Size": plan at
+   600k 10,395 -> 9,436 MiB for 3 slots, 12,248 -> ~9,500 for 4). The worst prompt graph is not the full index: it grows with the pools
+   the batch's sequences hold and drops 1.2 GB just before full (1,575 MiB at 1k pools, 3,280 at 144k, 2,107 at all 150k), so the
+   lent memory is now sized by walking 48 fill levels at start (~0.5 s; without it a second round at 3 x 190k failed with "layout does
+   not fit the external buffer"). Generation batches above 8 tokens per slot share a cell list per 8 tokens, a layout ~1 GB larger
+   than per-token lists (27 tokens: 1,190 vs 201 MiB): `--kv-rows-per-token 258` (`kv_rows_per_token`) cut the generated-batch
+   reserve 1,466 -> 558 MiB; why the shared form lays out larger is not known. Long answers at depth grew the CUDA temporary pool
+   200 -> 1,199 MiB (each outgrown attention buffer stays cached): `cuda_pool_trim_mib` -> `GGML_CUDA_POOL_TRIM_MIB`. Together at
+   3 x 190k, 400-token answers: peak 11,447 -> 10,028 MiB. Speed of per-token lists and of the trim (each trim re-captures CUDA
+   graphs) is unmeasured (GPU at 60-80 W that day). Diagnostics in 0008: `LLAMA_SERVER_STEP_TRACE=1` (per decode step: tokens, slots,
+   draft / target / draft-context ms), `GGML_CUDA_OP_PROFILE=1|2` with `GGML_CUDA_DISABLE_GRAPHS=1` (time per op, 2 = per shape),
+   `GGML_CUDA_POOL_TRACE=1`. Seen and open: a slot generating while another reads a 190k prompt runs at 1-2 tok/s; the MTP context
+   re-reads every prompt in 256-token batches; its K/V is f16 (1,172 MiB RAM at 600k). Full-power numbers (IQ3, 600k / 3 slots,
+   5,000 MiB slots): short prompts 333 tok/s one slot, ~215 total for three; at 193k prefill 1,601 tok/s, decode 38-129.
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
    SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
    live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree

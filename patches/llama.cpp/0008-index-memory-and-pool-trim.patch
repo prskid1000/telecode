@@ -1,0 +1,504 @@
+Title: Qwen4 index memory by cache size, cell lists per token, lent memory sized over the index fill, CUDA pool trim
+Add-on: Memory on a small GPU with several slots, every option off by default. --kv-index-unshared reserves the pooled index graph for
+the shared cache once instead of once per sequence. --kv-rows-per-token N gives every token of a batch up to N tokens its own cell list (the
+shared form lays out about 1 GB larger). --moe-hybrid-lend sizes the lent memory by walking the index fill (the full index is not the largest
+graph: 3,277 MiB at 96% against 2,107 at 100%, Qwen4-35B at 600k cells). GGML_CUDA_POOL_TRIM_MIB frees outgrown cached temporaries.
+Diagnostics: LLAMA_SERVER_STEP_TRACE=1, GGML_CUDA_OP_PROFILE=1|2 (with GGML_CUDA_DISABLE_GRAPHS=1), GGML_CUDA_POOL_TRACE=1.
+Measured: 3 slots x 190k, 400-token answers: peak 11,447 -> 10,028 MiB.
+Base: upstream b12973
+Requires: 0007-slot-lending-and-kv-cache-in-host-memory.patch
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 907972b25dc42c978921b9ec59378cccd51e3d3c..c3ade9be0412bc38d45ed8c8bf9c4d4350d178ed 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3078,6 +3078,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.kv_host = true;
+         }
+     ).set_env("LLAMA_ARG_KV_HOST"));
++    add_opt(common_arg(
++        {"--kv-index-unshared"},
++        "models with a pooled attention index (qwen4exp): reserve its graph memory for sequences that share no cache cells. "
++        "By default the reservation counts every pool once per sequence, because sequences copied from one another share cells, "
++        "so with a unified cache it grows with --parallel although the cache does not. With this flag it is sized by the cache alone. "
++        "A request that does share cells (n > 1 completions of one long prompt) can then need more than was reserved, and the "
++        "graph buffer grows at that moment",
++        [](common_params & params) {
++            params.kv_index_unshared = true;
++        }
++    ).set_env("LLAMA_ARG_KV_INDEX_UNSHARED"));
++    add_opt(common_arg(
++        {"--kv-rows-per-token"}, "N",
++        "models with a pooled attention index (qwen4exp): batches up to N tokens give every token its own list of selected cells. "
++        "By default only batches of at most 8 tokens per sequence (and 64 in all) do; larger ones share a list per 8 tokens, a graph "
++        "measured about 1 GB larger (Qwen4-35B at 600k cells), which the generated-batch reserve then holds. 0 = the default rule",
++        [](common_params & params, int value) {
++            params.kv_rows_per_token = (uint32_t) std::max(0, value);
++        }
++    ).set_env("LLAMA_ARG_KV_ROWS_PER_TOKEN"));
+     add_opt(common_arg(
+         {"--no-swa-full"},
+         "truncate SWA layers to bounded sliding window size (saves GBs of VRAM on long contexts)",
+diff --git a/common/common.cpp b/common/common.cpp
+index d7acd13073bdc7d5e020703481fd9f1eaec35944..077f820eea375d3ed1286e6a0d4789c041be359a 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1795,6 +1795,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.moe_hybrid_fused_cpu   = params.moe_hybrid_fused_cpu;
+     cparams.moe_hybrid_lend        = params.moe_hybrid_lend;
+     cparams.kv_host                = params.kv_host;
++    cparams.kv_index_unshared      = params.kv_index_unshared;
++    cparams.kv_rows_per_token      = params.kv_rows_per_token;
+     cparams.moe_hybrid_skip_weight = params.moe_hybrid_skip_weight;
+     cparams.moe_hybrid_cache_bias  = params.moe_hybrid_cache_bias;
+     cparams.moe_hybrid_tail_skip   = params.moe_hybrid_tail_skip;
+diff --git a/common/common.h b/common/common.h
+index 96f2239b10d48c8aa17f3d5e816afa20d8097fce..cf8517ffaf4bdd2022bdd9723307230f2e2ac5c0 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -663,6 +663,8 @@ struct common_params {
+     bool    moe_hybrid_fused_cpu   = false; // the CPU branch of a layer as one fused op
+     bool    moe_hybrid_lend        = false; // prompt compute buffer out of the slots of the last layers
+     bool    kv_host                = false; // attention K/V cache in mapped host memory
++    uint32_t kv_rows_per_token     = 0;     // batches up to this many tokens: one cell list per token (0 = upstream rule)
++    bool    kv_index_unshared      = false; // pooled attention index reserved for sequences that share no cells
+     float   moe_hybrid_skip_weight = 0.04f; // skip CPU execution of non-resident experts whose router weight < skip_weight
+     float   moe_hybrid_cache_bias  = 0.0f;  // routing bias towards the resident experts (+F on their router logit), 0 = off (lossy)
+     int32_t moe_hybrid_tail_skip   = 6;     // skip CPU execution of non-resident experts whose rank >= tail_skip
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 78712bd30c91680ebda0ebdf6d6242ef57c1d378..304fb703a09dc745c77d710ec2fb6293eb637218 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -632,6 +632,41 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+             b.size = 0;
+             return ptr;
+         }
++        // GGML_CUDA_POOL_TRIM_MIB=N: no cached buffer is large enough. Temporaries that grow with the context (a prompt
++        // batch of a filling cache asks for a little more every time) would leave every outgrown size cached for good;
++        // free the cached buffers of N MiB and more before allocating the larger one, so the pool holds what is in use
++        // at once instead of the sum of all sizes ever asked for. 0 (default) = keep everything, as upstream.
++        static const size_t trim_min = []() {
++            const char * env = getenv("GGML_CUDA_POOL_TRIM_MIB");
++            return env != nullptr ? (size_t) atoll(env) << 20 : (size_t) 0;
++        }();
++        static const bool pool_trace = getenv("GGML_CUDA_POOL_TRACE") != nullptr;
++        if (trim_min > 0 && size >= trim_min) {
++            size_t freed = 0;
++            for (int i = 0; i < MAX_BUFFERS; ++i) {
++                if (buffer_pool[i].ptr != nullptr && buffer_pool[i].size >= trim_min) {
++                    freed += buffer_pool[i].size;
++                }
++            }
++            if (freed > 0) {
++                ggml_cuda_set_device(device);
++                CUDA_CHECK(cudaDeviceSynchronize()); // kernels still queued may read them
++                for (int i = 0; i < MAX_BUFFERS; ++i) {
++                    ggml_cuda_buffer & b = buffer_pool[i];
++                    if (b.ptr != nullptr && b.size >= trim_min) {
++                        CUDA_CHECK(cudaFree(b.ptr));
++                        pool_size -= b.size;
++                        b.ptr  = nullptr;
++                        b.size = 0;
++                    }
++                }
++                invalidate_cuda_graphs();
++                if (pool_trace) {
++                    GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: freed %.1f MiB of outgrown buffers before a %.1f MiB one\n", device,
++                            freed/1048576.0, size/1048576.0);
++                }
++            }
++        }
+         void * ptr;
+         size_t look_ahead_size = (size_t) (1.05 * size);
+         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
+@@ -653,6 +688,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+         CUDA_CHECK(err);
+         *actual_size = look_ahead_size;
+         pool_size += look_ahead_size;
++        if (pool_trace && look_ahead_size >= ((size_t) 8 << 20)) {
++            GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: new buffer of %.1f MiB, pool %.1f MiB\n", device, look_ahead_size/1048576.0, pool_size/1048576.0);
++        }
+ #ifdef DEBUG_CUDA_MALLOC
+         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
+                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
+@@ -3617,6 +3655,39 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ }
+ #endif // USE_CUDA_GRAPH
+ 
++// GGML_CUDA_OP_PROFILE: time per op of the graph that is being computed
++static std::map<std::string, double> ggml_cuda_op_ms;
++static std::map<std::string, int>    ggml_cuda_op_n;
++
++static void ggml_cuda_op_profile_flush(int n_nodes) {
++    double total = 0;
++    for (const auto & kv : ggml_cuda_op_ms) {
++        total += kv.second;
++    }
++    static int n_graphs = 0;
++    n_graphs++;
++    if (total < 8.0 || n_nodes < 1000) {
++        return; // the small graphs between two CPU parts of a batch add up
++    }
++    {
++        std::vector<std::pair<double, std::string>> top;
++        for (const auto & kv : ggml_cuda_op_ms) {
++            top.push_back({kv.second, kv.first});
++        }
++        std::sort(top.rbegin(), top.rend());
++        std::string line;
++        for (size_t k = 0; k < top.size() && k < 28; ++k) {
++            char buf[160];
++            snprintf(buf, sizeof(buf), " %s %.1f/%d", top[k].second.c_str(), top[k].first, ggml_cuda_op_n[top[k].second]);
++            line += buf;
++        }
++        GGML_LOG_WARN("cuda op profile: %d graphs %.1f ms:%s\n", n_graphs, total, line.c_str());
++        n_graphs = 0;
++    }
++    ggml_cuda_op_ms.clear();
++    ggml_cuda_op_n.clear();
++}
++
+ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const ggml_cuda_graph_key & graph_key) {
+     bool graph_evaluated_or_captured = false;
+ 
+@@ -3802,16 +3873,45 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 GGML_UNUSED(integrated);
+ #endif  // NDEBUG
+ 
++                // GGML_CUDA_OP_PROFILE=1 (with GGML_CUDA_DISABLE_GRAPHS=1): time per op, the stream synchronized around every node
++                static const bool op_profile = []() {
++                    const char * env = getenv("GGML_CUDA_OP_PROFILE");
++                    return env != nullptr && atoi(env) != 0;
++                }();
++                int64_t t_op = 0;
++                if (op_profile && !use_cuda_graph) {
++                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++                    t_op = ggml_time_us();
++                }
+                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                 if (!ok) {
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+                 GGML_ASSERT(ok);
++                if (op_profile && !use_cuda_graph) {
++                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
++                    std::string key = ggml_op_name(node->op);
++                    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
++                        key += std::string(":") + ggml_type_name(node->src[0]->type);
++                    }
++                    static const bool op_shapes = atoi(getenv("GGML_CUDA_OP_PROFILE")) >= 2; // 2 = one entry per output shape too
++                    if (op_shapes) {
++                        char shp[96];
++                        snprintf(shp, sizeof(shp), "[%lld,%lld,%lld,%lld]", (long long) node->ne[0], (long long) node->ne[1],
++                            (long long) node->ne[2], (long long) node->ne[3]);
++                        key += shp;
++                    }
++                    ggml_cuda_op_ms[key] += (ggml_time_us() - t_op) / 1000.0;
++                    ggml_cuda_op_n[key]++;
++                }
+ 
+                 if (!is_concurrent_event_active) {
+                     try_launch_concurrent_event(node);
+                }
+             }
++            if (!ggml_cuda_op_ms.empty()) {
++                ggml_cuda_op_profile_flush(cgraph->n_nodes);
++            }
+         }
+ 
+ #ifdef USE_CUDA_GRAPH
+diff --git a/include/llama.h b/include/llama.h
+index 82647065b030f886d51c956feaa3f41949dc2ab2..72fdf7625121d12ae53389687feb0d94799f25c6 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -423,6 +423,8 @@ extern "C" {
+         bool    moe_hybrid_fused_cpu;   // the CPU branch of a layer as one fused op (gate, up, glu, down, weights, sum) [EXPERIMENTAL]
+         bool    moe_hybrid_lend;        // the compute buffer of prompt batches overlaps the slots of the last layers: no VRAM of its own [EXPERIMENTAL]
+         bool    kv_host;                // the attention K/V cache in pinned host memory the device reads directly: no VRAM, whatever the context [EXPERIMENTAL]
++        uint32_t kv_rows_per_token;     // pooled attention index: batches up to this many tokens give every token its own cell list (0 = up to 8 per sequence, at most 64) [EXPERIMENTAL]
++        bool    kv_index_unshared;      // reserve the pooled attention index for sequences that share no cells: its graph memory stops growing with n_seq_max [EXPERIMENTAL]
+         float   moe_hybrid_skip_weight; // skip CPU execution of non-resident experts whose router weight < skip_weight [EXPERIMENTAL]
+         float   moe_hybrid_cache_bias;  // routing bias towards resident experts (+F on their router logit, choice only), 0 = off [EXPERIMENTAL]
+         int32_t moe_hybrid_tail_skip;   // skip CPU execution of non-resident experts whose rank >= tail_skip [EXPERIMENTAL]
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 2e30759ef45cbe56653166ffcc38da1ff7512dc7..878c047d130a6aee767c9a76c963098fcdb8535e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -7,6 +7,7 @@
+ #include "llama-batch.h"
+ #include "llama-io.h"
+ #include "llama-memory.h"
++#include "llama-memory-hybrid-idx.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -370,6 +371,8 @@ llama_context::llama_context(
+     cparams.moe_hybrid_fused_cpu   = params.moe_hybrid_fused_cpu;
+     cparams.moe_hybrid_lend        = params.moe_hybrid_lend;
+     cparams.kv_host                = params.kv_host;
++    cparams.kv_index_unshared      = params.kv_index_unshared;
++    cparams.kv_rows_per_token      = params.kv_rows_per_token;
+     cparams.moe_hybrid_skip_weight = params.moe_hybrid_skip_weight;
+     cparams.moe_hybrid_cache_bias  = params.moe_hybrid_cache_bias;
+     cparams.moe_hybrid_tail_skip   = params.moe_hybrid_tail_skip;
+@@ -931,8 +934,49 @@ void llama_context::sched_reserve() {
+     if (moe_hybrid && moe_hybrid->lend_pending() && i_lend < backend_ptrs.size()) {
+         std::vector<size_t> sizes(backend_ptrs.size(), 0);
+         size_t need = 0;
+-        if (graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), true, sizes.data())) {
+-            need = sizes[i_lend];
++        // a ubatch of fewer sequences is a different graph, and not always a smaller one: measure every count
++        bool need_ok = true;
++        for (uint32_t s = 1; s <= n_seqs; ++s) {
++            std::fill(sizes.begin(), sizes.end(), 0);
++            if (!graph_reserve(n_tokens, s, n_outputs_pp, mctx.get(), true, sizes.data())) {
++                need_ok = false;
++                break;
++            }
++            LLAMA_LOG_DEBUG("%s: --moe-hybrid-lend: a prompt graph of %u sequences lays out in %.1f MiB\n", __func__, s, sizes[i_lend]/1024.0/1024.0);
++            need = std::max(need, sizes[i_lend]);
++        }
++        // a pooled attention index: init_full() describes a cache that holds every pool, and the layout of that graph is not
++        // the largest. It grows with the pools the batch's sequences hold, then drops by one score tensor shortly before
++        // the last pool (Qwen4-35B, 600k cells, 2048 tokens: 1575 MiB at 1k pools, 3280 at 144k, 2100 at 146k, 2107 at
++        // all 150k). So walk the pool counts and keep the largest; a walk of 48 graphs took about half a second.
++        if (auto * mem_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get()); need_ok && mem_idx != nullptr &&
++                mem_idx->get_mem_idx() != nullptr && mem_idx->get_kpool() > 0) {
++            const uint64_t n_pool_max = mem_idx->get_kpool_count_max();
++            const uint32_t n_step     = 48;
++            size_t   need_walk = 0;
++            uint32_t n_at      = 0;
++            mem_idx->kpool_reserve_new = n_tokens/mem_idx->get_kpool() + n_seqs; // a batch completes about one pool per kpool tokens
++            for (uint32_t i = 1; need_ok && i < n_step; ++i) {
++                mem_idx->kpool_reserve_pools = (uint32_t) std::max<uint64_t>(n_pool_max*i/n_step, 1);
++                auto mctx_part = memory->init_full();
++                std::fill(sizes.begin(), sizes.end(), 0);
++                if (!mctx_part || !graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx_part.get(), true, sizes.data())) {
++                    need_ok = false;
++                    break;
++                }
++                if (sizes[i_lend] > need_walk) {
++                    need_walk = sizes[i_lend];
++                    n_at      = mem_idx->kpool_reserve_pools;
++                }
++            }
++            mem_idx->kpool_reserve_pools = 0;
++            mem_idx->kpool_reserve_new   = 0;
++            LLAMA_LOG_INFO("%s: --moe-hybrid-lend: the prompt graph is largest at %u of %llu pools: %.1f MiB (%.1f with every pool)\n", __func__,
++                    n_at, (unsigned long long) n_pool_max, need_walk/1024.0/1024.0, need/1024.0/1024.0);
++            need = std::max(need, need_walk);
++        }
++        if (!need_ok) {
++            need = 0;
+         }
+         size_t small = 0;
+         ggml_backend_sched_set_stable_layout(sched.get(), true);
+@@ -945,12 +989,14 @@ void llama_context::sched_reserve() {
+             }
+         }
+         ggml_backend_sched_set_stable_layout(sched.get(), false);
++        LLAMA_LOG_INFO("%s: --moe-hybrid-lend: the largest prompt graph lays out in %.1f MiB, a generated batch in %.1f MiB\n", __func__,
++                need/1024.0/1024.0, small/1024.0/1024.0);
+         if (need == 0 || small == 0) {
+             LLAMA_LOG_WARN("%s: --moe-hybrid-lend: the graphs could not be measured, the compute buffer keeps memory of its own\n", __func__);
+             moe_hybrid->allocate(0, 0);
+         } else {
+             // a little room: the layout of a batch depends on its outputs and sequences too
+-            moe_hybrid->allocate(small + small/8 + (16u << 20), need + need/64 + (8u << 20));
++            moe_hybrid->allocate(small + small/8 + (16u << 20), need + need/32 + (8u << 20));
+             if (moe_hybrid->arena() != nullptr) {
+                 ggml_backend_sched_set_external_buffer(sched.get(), moe_hybrid->backend(), moe_hybrid->arena());
+             }
+@@ -4688,6 +4734,8 @@ llama_context_params llama_context_default_params() {
+         /*.moe_hybrid_fused_cpu        =*/ false,
+         /*.moe_hybrid_lend             =*/ false,
+         /*.kv_host                     =*/ false,
++        /*.kv_rows_per_token           =*/ 0,
++        /*.kv_index_unshared           =*/ false,
+         /*.moe_hybrid_skip_weight      =*/ 0.04f,
+         /*.moe_hybrid_cache_bias       =*/ 0.0f,
+         /*.moe_hybrid_tail_skip        =*/ 6,
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 7f5cb1f63652e5d306b37c89e300faa7d891bc6a..84021dda73ec7e08a7c55392866f4625d3181aca 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -74,6 +74,8 @@ struct llama_cparams {
+     bool    moe_hybrid_fused_cpu;
+     bool    moe_hybrid_lend;
+     bool    kv_host;
++    bool    kv_index_unshared;
++    uint32_t kv_rows_per_token;
+     float   moe_hybrid_skip_weight;
+     float   moe_hybrid_cache_bias;
+     int32_t moe_hybrid_tail_skip;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d5980f37caf7cd07eeba6ff755e9a2b23580..66061d0aef20a7fec0bb6b39ab3d6e89ba1621bc 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -359,6 +359,12 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+ };
+ 
++uint64_t llama_memory_hybrid_idx::get_kpool_count_max() const {
++    const uint64_t per_stream = mem_idx->get_size() / get_kpool();
++    // without sharing a stream holds each of its cells once, whatever the number of sequences in it
++    return per_stream * (kpool_unshared ? mem_idx->get_n_stream() : mem_idx->get_n_seq_max());
++}
++
+ namespace {
+ 
+ // The last padded pool is always unused.
+@@ -495,11 +501,17 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
+         mem->kpool_layout_update();
+         auto st = kpool_build_sizes();
+         const auto * idx = mem->get_mem_idx();
+-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
++        const uint64_t n_pool_max = mem->get_kpool_count_max();
+         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
+         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
++        if (mem->kpool_reserve_pools > 0) {
++            st.n_pool_real = std::min(st.n_pool_real, mem->kpool_reserve_pools);
++        }
+         st.n_pool_ub   = st.n_pool_real;
+         st.n_new   = st.n_pool_real;
++        if (mem->kpool_reserve_new > 0) {
++            st.n_new = std::min(st.n_new, mem->kpool_reserve_new);
++        }
+         st.n_new_g = std::max(st.n_new, 1u);
+         kpool_st = std::make_unique<kpool_state>(std::move(st));
+         i_kpool  = 0;
+@@ -728,7 +740,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+ 
+     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
+     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
+-    const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
++    const uint32_t n_pool_max = (uint32_t) std::max<uint64_t>(mem->get_kpool_count_max(), st.n_pool_real);
+     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
+     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+ }
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index ebd082ab5685215db13b334aef318e03b921e9d2..8618f3a4713789d8f358be66ce1133759d7d27e6 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -82,6 +82,15 @@ public:
+     // The model's indexer pool size.
+     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+ 
++    // most pools the cache can hold; sequences that share cells (a seq_cp) each count them, hence n_seq_max,
++    // unless the context asked for a reservation without sharing (kv_index_unshared)
++    uint64_t get_kpool_count_max() const;
++    bool kpool_unshared = false;
++    // init_full() describes a cache holding this many pools instead of the most it can hold (0): the graph of a
++    // cache that is not full is a different one, and it was measured larger than the full one
++    uint32_t kpool_reserve_pools = 0;
++    uint32_t kpool_reserve_new   = 0; // and this many of them new in the batch instead of all (0)
++
+     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
+     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 8a5de8ef60def0f86f886a1453698879c339a266..304b12ecc98ba30d9fa255b7925522235d7003ef 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3209,6 +3209,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                     /* filter_attn       */ std::move(filter_attn),
+                     /* filter_recr       */ std::move(filter_recr),
+                     /* filter_idx        */ std::move(filter_idx));
++                static_cast<llama_memory_hybrid_idx *>(res)->kpool_unshared = cparams.kv_index_unshared;
+             } break;
+         case LLM_ARCH_MOSHI:
+             {
+@@ -3519,6 +3520,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* filter_attn       */ std::move(filter_attn),
+                             /* filter_recr       */ std::move(filter_recr),
+                             /* filter_idx        */ std::move(filter_idx));
++                        static_cast<llama_memory_hybrid_idx *>(res)->kpool_unshared = cparams.kv_index_unshared;
+                     } else {
+                         res = new llama_memory_hybrid(
+                             /* model             */ *this,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 1545bf46f02fcdbc5f19d28af77be2213d74e859..e50287553bd423d9856f36d00d40e56cb169bf9d 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -779,6 +779,10 @@ public:
+         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+             return 0;
+         }
++        // --kv-rows-per-token: one list per token up to that batch size (the shared form lays out about 1 GB larger)
++        if (cparams.kv_rows_per_token > 0) {
++            return ubatch.n_tokens <= cparams.kv_rows_per_token ? 1 : 8;
++        }
+         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+     }
+ 
+@@ -830,7 +834,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+     // the top blocks plus the tail
+     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+-
+     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+     ggml_set_input(inp->new_pool_idxs);
+     // one view for all layers: each view of a host input is a separate upload
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 2b73b2beb5c63dee01eb8ab3a31a74b77f6b2158..c666734e7a3da6fbb540ab68570ccaba97ec492c 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1178,6 +1178,7 @@ private:
+ 
+     // --spec-adaptive cost: size of the batch when it holds only generated tokens (sampled + drafts), 0 = it holds prompt tokens too
+     int32_t n_gen_batch = 0;
++    int64_t step_trace_draft_us = 0; // LLAMA_SERVER_STEP_TRACE: time of the last common_speculative_draft
+ 
+     std::unique_ptr<server_prompt_cache> prompt_cache;
+     std::unique_ptr<server_lmcache>      lmcache;
+@@ -3985,9 +3986,11 @@ private:
+ 
+         // generate the actual drafts (if any)
+         if (!drafting.empty()) {
++            const int64_t t_draft_us = ggml_time_us();
+             queue_tasks.yield_to_queue([&]() {
+                 common_speculative_draft(spec.get());
+             });
++            step_trace_draft_us = ggml_time_us() - t_draft_us;
+         }
+ 
+         // make checkpoints if needed
+@@ -4809,6 +4812,12 @@ private:
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
++        // LLAMA_SERVER_STEP_TRACE=1: one line per decoded batch (tokens, sequences, time of the draft, the target and the draft context)
++        static const bool step_trace = []() {
++            const char * env = getenv("LLAMA_SERVER_STEP_TRACE");
++            return env != nullptr && atoi(env) != 0;
++        }();
++        const int64_t t_step_us = ggml_time_us();
+         // only a whole batch of generated tokens is timed for --spec-adaptive cost
+         const bool time_gen = spec && off == 0 && n_gen_batch > 0 && batch.size() == n_gen_batch && (int32_t) batch.view.size() == n_gen_batch;
+         queue_tasks.yield_to_queue([&]() {
+@@ -4888,11 +4897,25 @@ private:
+         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+         //       for now, always re-evaluate for simplicity
+         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
++        const int64_t t_tgt_us = ggml_time_us() - t_step_us;
+         if (spec) {
+             bool ok = true;
+             queue_tasks.yield_to_queue([&]() {
+                 ok = common_speculative_process(spec.get(), batch.view);
+             });
++            if (step_trace) {
++                int n_seq = 0;
++                std::string per_slot;
++                for (auto & slot : slots) {
++                    n_seq += slot.is_processing() ? 1 : 0;
++                    per_slot += slot.state == SLOT_STATE_GENERATING ? std::to_string(1 + slot.spec_draft.size()) : slot.is_processing() ? "p" : "-";
++                    per_slot += " ";
++                }
++                SRV_INF("step: %d tokens (%d generated), %d slots busy, draft %.1f ms, target %.1f ms, draft ctx %.1f ms, per slot %s\n",
++                        (int) batch.view.size(), (int) n_gen_batch, n_seq, step_trace_draft_us / 1000.0, t_tgt_us / 1000.0,
++                        (ggml_time_us() - t_step_us - t_tgt_us) / 1000.0, per_slot.c_str());
++                step_trace_draft_us = 0;
++            }
+ 
+             if (!ok) {
+                 SRV_ERR("%s", "failed to process speculative batch\n");

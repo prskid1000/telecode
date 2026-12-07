@@ -5351,6 +5351,24 @@ def _models(window) -> QWidget:
                                   "it takes no VRAM at any context size (about 5.8 KB of RAM per token on Qwen4-35B). For models that "
                                   "attend to selected cells only (Qwen4).", default=False))
         yield
+        _sl.addWidget(_toggle_row(f"{p}.kv_index_unshared", "Index Memory by Cache Size",
+                                  "--kv-index-unshared (patched build, Qwen4): the attention index reserves graph memory for the "
+                                  "shared cache once, where the default reserves it once per slot (about 1.9 GB of VRAM per slot "
+                                  "at 600k). Requests that ask for several completions of one prompt (n > 1) may then need "
+                                  "more memory when they run.", default=False))
+        yield
+        _sl.addWidget(_number_row(f"{p}.kv_rows_per_token", "Cell Lists per Token up to", 0, 4096, 1, 0, "tok",
+                                  "--kv-rows-per-token (patched build, Qwen4): batches up to this many tokens give every token its "
+                                  "own list of attended cells. The default shares one list per 8 tokens above 8 tokens per slot, "
+                                  "a graph about 1 GB larger that the generated-batch reserve then holds in VRAM. 0 = default.",
+                                  default=0))
+        yield
+        _sl.addWidget(_number_row(f"{p}.cuda_pool_trim_mib", "Trim CUDA Pool above", 0, 4096, 16, 0, "MiB",
+                                  "GGML_CUDA_POOL_TRIM_MIB (patched build): when a temporary buffer of this size or more no longer "
+                                  "fits, free the cached ones first instead of keeping every outgrown size. Attention buffers grow "
+                                  "with long answers at deep context (1.2 GB kept at 3 x 190k). 0 = keep all, as upstream.",
+                                  default=0))
+        yield
         # n_gpu_layers is greyed when fit is on — the auto-fitter aborts if it
         # sees a user-pinned ngl, so argv.build_argv() suppresses --n-gpu-layers
         # in that case. This dependency mirrors that suppression in the UI.

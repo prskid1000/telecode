@@ -52,6 +52,11 @@
       "file": "0007-slot-lending-and-kv-cache-in-host-memory.patch",
       "exact": true,
       "description": "Slot memory lent to prompt batches (--moe-hybrid-lend), K/V cache in RAM (--kv-host), expert hit rate per request"
+    },
+    {
+      "file": "0008-index-memory-and-pool-trim.patch",
+      "exact": true,
+      "description": "Qwen4 index memory by cache size (--kv-index-unshared), cell lists per token (--kv-rows-per-token), lent memory sized over the index fill, CUDA pool trim, step trace and op profile"
     }
   ],
   "tag": "b12973"

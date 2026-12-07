@@ -178,7 +178,14 @@ def _fit_to_server_plan(model_name: str, key: str, mib: int, room: int, cap: int
         return mib
     if not p:
         return mib
-    need = p["total"] + cfg.preflight_overhead_mib() + (_DRAFT_UNPLANNED_MIB if p.get("draft") else 0) + _CALIB_MARGIN_MIB
+    # what a run uses beyond the plan (runtime, draft context, allocator slack): the largest gap any measured setup of
+    # this model showed, so a new context size or slot count starts from what the model really did, not from constants
+    unplanned = cfg.preflight_overhead_mib() + (_DRAFT_UNPLANNED_MIB if p.get("draft") else 0)
+    seen = _plan_gap_mib(model_name)
+    if seen is not None:
+        unplanned = max(unplanned, seen)
+    _PLAN_OTHER[model_name] = int(p["total"]) - mib
+    need = p["total"] + unplanned + _CALIB_MARGIN_MIB
     if need <= room:
         if _lend(model_name) or _kv_host(model_name):
             grown = mib + (room - need)
@@ -222,6 +229,9 @@ _CALIB_MARGIN_MIB = 256
 _DRAFT_UNPLANNED_MIB = 256
 # used VRAM of other programs when plan() last ran, per model: taken out of the recorded peak
 _BASE: dict = {}
+# the server's plan besides the slots, per model, when the slots were sized from the plan: stored with the peak, so the
+# gap between plan and peak is known for the next setup that has no peak of its own
+_PLAN_OTHER: dict = {}
 
 
 def _calib_path() -> Path:
@@ -240,7 +250,7 @@ def _kv_host(model_name: str) -> bool:
 def _calib_key(model_name: str) -> str:
     m = cfg.model_cfg(model_name)
     ub = cfg.as_int(m.get("ubatch_size")) or cfg.as_int(app_config.get_nested("llamacpp.ubatch_size")) or 512
-    return f"{model_name}|ctx={cfg.effective_ctx_size(model_name)}|ub={ub}|np={cfg.as_int(m.get('parallel')) or 1}{_draft_sig(model_name)}{'|lend' if _lend(model_name) else ''}{'|kvhost' if _kv_host(model_name) else ''}"
+    return f"{model_name}|ctx={cfg.effective_ctx_size(model_name)}|ub={ub}|np={cfg.as_int(m.get('parallel')) or 1}{_draft_sig(model_name)}{'|lend' if _lend(model_name) else ''}{'|kvhost' if _kv_host(model_name) else ''}{'|kvidx' if m.get('kv_index_unshared') else ''}"
 
 
 def _draft_sig(model_name: str) -> str:
@@ -272,6 +282,13 @@ def measured_other_mib(model_name: str) -> Optional[int]:
     return int(v["other_mib"]) if isinstance(v, dict) and v.get("other_mib") else None
 
 
+def _plan_gap_mib(model_name: str) -> Optional[int]:
+    """Largest (measured memory besides the slots - planned memory besides the slots) over this model's entries."""
+    gaps = [int(v["other_mib"]) - int(v["plan_other_mib"]) for k, v in _calib_load().items()
+            if k.startswith(model_name + "|") and isinstance(v, dict) and v.get("other_mib") and v.get("plan_other_mib")]
+    return max(gaps) if gaps else None
+
+
 def record_peak(model_name: str, peak_used_mib: int, slots_mib: int) -> None:
     """Called by the supervisor with a new peak of a running server; keeps the largest peak - slots per setup."""
     import json
@@ -286,6 +303,9 @@ def record_peak(model_name: str, peak_used_mib: int, slots_mib: int) -> None:
     if other <= int(old.get("other_mib") or 0):
         return
     data[key] = {"other_mib": other, "peak_mib": peak_used_mib, "slots_mib": slots_mib, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    plan_other = _PLAN_OTHER.get(model_name) or old.get("plan_other_mib")
+    if plan_other:
+        data[key]["plan_other_mib"] = int(plan_other)
     p = _calib_path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
