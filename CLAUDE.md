@@ -352,7 +352,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    build script now counts a run whose only step is "Provisioning UI assets" as up to date, a step that runs on every build since then.
    b12973 was rebased 2026-12-04 from b12891 for Qwen4, upstream #33626: arch `qwen4exp`,
    `--shard` / `--ple`, `--lazy-mode`; only `mmvq.cu` conflicted, where upstream's Pascal DP4A table and our Blackwell table are both kept).
-   The series is nine patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below, `0008` / `0009` under 2026-12-07). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
+   The series is ten patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below, `0008` - `0010` under 2026-12-07). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
    experts; the layer skip spares the per-layer-embedding layers and the last one); `0002` SIGMOID -> SCALE -> DSV4_HC_POST as one kernel
    (Qwen4 GGUFs ship a merged `hc_*_down_inject` weight; upstream b13043 fuses that shape itself, so this part is gone); `0004` CPU MUL_MAT_ID
    kernels: a leaner IQ4_XS row kernel (+16% on one P-core) and generated four-row Q4_0 / Q4_1 / Q5_0 (`arch/x86/quants-x4.inc`, written by
@@ -466,6 +466,14 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    5,000 MiB slots): short prompts 333 tok/s one slot, ~215 total for three; at 193k prefill 1,601 tok/s, decode 38-129.
    `0009` `--prompt-defer-steps N` (`prompt_defer_steps`, tray "Generation Steps between Prompt Chunks", per model, 0 = off): while
    slots generate, another slot's prompt chunk joins the batch only every N+1 steps, for the 1-2 tok/s above; unmeasured.
+   `0010` V cache type `q2_1` (`cache_type_v` / `cache_type_v_draft`, tray choice "q2_1 (patched build, V only)"; type id 44 and layout
+   as upstream PR 33243): 64 values per block, f16 step (max - min)/3 + f16 min + 2-bit codes = 2.5 bits per value against 4.5 for
+   q4_0, so ~44% less V memory (~735 MiB RAM at 600k on Qwen4-35B). CUDA: set_rows (bit-identical to the CPU reference: `__fdiv_rn` /
+   `__frcp_rn`, because ggml-cuda builds with -use_fast_math and its approximate division moved .5 ties), vector kernel V dequant with
+   q4_0 / q8_0 K (heads packed too), per-row f16 conversion for the row lists. CMake adds q4_0-q2_1 / q8_0-q2_1 whenever the matching
+   same-type pair is compiled. V only (no K dot product). argv swaps it for q4_0 on a binary whose help does not list it. Upstream's
+   own `q2_0` is a weight type (scale = max |x|, effectively three levels) and not offered for the cache. Quality unmeasured: compare
+   output against q4_0 V before keeping it. test-backend-ops is built in build-telecode by setting `LLAMA_BUILD_TESTS` in its cache.
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
    SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
    live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree

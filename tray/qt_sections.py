@@ -5000,6 +5000,8 @@ _CACHE_TYPES = [
     ("q8_0", "q8_0"), ("q5_1", "q5_1"), ("q5_0", "q5_0"),
     ("q4_1", "q4_1"), ("q4_0", "q4_0"), ("iq4_nl", "iq4_nl"),
 ]
+# the V cache also takes the patched build's 2-bit type (a stock build gets q4_0 instead, argv._drop_unsupported)
+_CACHE_TYPES_V = _CACHE_TYPES + [("q2_1 (patched build, V only)", "q2_1")]
 
 
 def _line_row(path: str, label: str, placeholder: str = "",
@@ -5432,7 +5434,11 @@ def _models(window) -> QWidget:
         yield
         _sl.addWidget(_enum_row_strs(f"{p}.cache_type_k", "Cache Type (K)", _CACHE_TYPES))
         yield
-        _sl.addWidget(_enum_row_strs(f"{p}.cache_type_v", "Cache Type (V)", _CACHE_TYPES))
+        _sl.addWidget(_enum_row_strs(f"{p}.cache_type_v", "Cache Type (V)", _CACHE_TYPES_V,
+                                     "--cache-type-v. q2_1 (patched build): 2-bit codes between each 64-value block's min and max, "
+                                     "2.5 bits per value against 4.5 for q4_0, so the V half of the cache takes 44% less memory. "
+                                     "Lossy: compare output quality before keeping it. Needs flash attention and a q4_0 or q8_0 K cache "
+                                     "for the fast kernel."))
         yield
         _sl.addWidget(_number_row(f"{p}.cache_reuse",     "Cache Reuse",          0,   8192, 32, 0, "tok",
                                            "--cache-reuse: tokens to retain when reusing an existing slot."))
@@ -5754,7 +5760,7 @@ def _models(window) -> QWidget:
         )
         yield
         _gd.addWidget(
-            _enum_row_strs(f"{p}.cache_type_v_draft", "Draft Cache (V)", [("(default)", "")] + _CACHE_TYPES,
+            _enum_row_strs(f"{p}.cache_type_v_draft", "Draft Cache (V)", [("(default)", "")] + _CACHE_TYPES_V,
                             "--cache-type-v-draft: V-cache dtype for the draft model.")
         )
         yield
