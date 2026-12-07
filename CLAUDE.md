@@ -465,15 +465,26 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    re-reads every prompt in 256-token batches; its K/V is f16 (1,172 MiB RAM at 600k). Full-power numbers (IQ3, 600k / 3 slots,
    5,000 MiB slots): short prompts 333 tok/s one slot, ~215 total for three; at 193k prefill 1,601 tok/s, decode 38-129.
    `0009` `--prompt-defer-steps N` (`prompt_defer_steps`, tray "Generation Steps between Prompt Chunks", per model, 0 = off): while
-   slots generate, another slot's prompt chunk joins the batch only every N+1 steps, for the 1-2 tok/s above; unmeasured.
+   slots generate, another slot's prompt chunk joins the batch only every N+1 steps, for the 1-2 tok/s above. Measured
+   (GPU ~81 W, compare within that session): decode while another slot reads 193k went 20.9 -> 33.3 tok/s with N = 8, that prompt
+   1,685 -> 1,654 tok/s; profile value 8.
    `0010` V cache type `q2_1` (`cache_type_v` / `cache_type_v_draft`, tray choice "q2_1 (patched build, V only)"; type id 44 and layout
    as upstream PR 33243): 64 values per block, f16 step (max - min)/3 + f16 min + 2-bit codes = 2.5 bits per value against 4.5 for
    q4_0, so ~44% less V memory (~735 MiB RAM at 600k on Qwen4-35B). CUDA: set_rows (bit-identical to the CPU reference: `__fdiv_rn` /
    `__frcp_rn`, because ggml-cuda builds with -use_fast_math and its approximate division moved .5 ties), vector kernel V dequant with
    q4_0 / q8_0 K (heads packed too), per-row f16 conversion for the row lists. CMake adds q4_0-q2_1 / q8_0-q2_1 whenever the matching
    same-type pair is compiled. V only (no K dot product). argv swaps it for q4_0 on a binary whose help does not list it. Upstream's
-   own `q2_0` is a weight type (scale = max |x|, effectively three levels) and not offered for the cache. Quality unmeasured: compare
-   output against q4_0 V before keeping it. test-backend-ops is built in build-telecode by setting `LLAMA_BUILD_TESTS` in its cache.
+   own `q2_0` is a weight type (scale = max |x|, effectively three levels) and not offered for the cache. Quality measured with
+   `compare_runs.py` against q4_0 V: fluent text, but token probabilities move far more than run-to-run noise (short prompts: mean
+   top-token probability 0.634 -> 0.432; at 60k it flips leads of 0.08-0.16 where noise flips 0.004-0.05), so it stays an option and
+   q4_0 the default; VRAM is unchanged with `kv_host` (K/V lives in RAM). test-backend-ops is built in build-telecode by setting `LLAMA_BUILD_TESTS` in its cache.
+   **2026-12-07 session results** (installed profile on both Qwen4 profiles: `kv_index_unshared`, `kv_rows_per_token` 258,
+   `cuda_pool_trim_mib` 32, `prompt_defer_steps` 8): 3 x 190k peak 9,565 MiB (was 10,028), 27.4 GB RAM; 800k / 4 slots peak 10,145 MiB,
+   30.2 GB RAM; 5 slots plan 9,260 MiB VRAM but need ~32 GB free RAM. Rebase trap: upstream #33698 calls `moe_cache->upload_experts` in
+   the expert copy loop, which the hybrid reaches without a MoE cache (access violation on the first prompt): guarded in `0001`.
+   Profiled a 193k prefill (`GGML_CUDA_OP_PROFILE`): 79 of 124 s in GPU ops (attention + indexer + top-k ~23 s, expert matmuls ~24 s),
+   so layer-major prompt reading could save ~10% at most: not built. `spec_draft_n_ubatch` 1024 read prompts no faster and took
+   +400 MiB: keep 256.
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
    SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
    live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree
