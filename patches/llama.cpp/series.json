@@ -15,9 +15,7 @@
     "common/spec-suffix.h",
     "tests/test-spec-adaptive.cpp",
     "ggml/src/ggml-cpu/arch/x86/quants-x4.inc",
-    "tests/test-vec-dot-x4.cpp",
-    "ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q4_0-q2_1.cu",
-    "ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-q2_1.cu"
+    "tests/test-vec-dot-x4.cpp"
   ],
   "patches": [
     {
@@ -64,11 +62,6 @@
       "file": "0009-prompt-defer-steps.patch",
       "exact": true,
       "description": "--prompt-defer-steps: while slots generate, prompt chunks join only every (N+1)-th step"
-    },
-    {
-      "file": "0010-q2_1-v-cache.patch",
-      "exact": true,
-      "description": "q2_1 V cache type (2.5 bits per value) with CUDA set_rows, flash attention and per-row conversion"
     }
   ],
   "tag": "b13043"

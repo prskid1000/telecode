@@ -352,7 +352,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    build script now counts a run whose only step is "Provisioning UI assets" as up to date, a step that runs on every build since then.
    b12973 was rebased 2026-12-04 from b12891 for Qwen4, upstream #33626: arch `qwen4exp`,
    `--shard` / `--ple`, `--lazy-mode`; only `mmvq.cu` conflicted, where upstream's Pascal DP4A table and our Blackwell table are both kept).
-   The series is ten patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below, `0008` - `0010` under 2026-12-07). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
+   The series is nine patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below, `0008` - `0009` under 2026-12-07). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
    experts; the layer skip spares the per-layer-embedding layers and the last one); `0002` SIGMOID -> SCALE -> DSV4_HC_POST as one kernel
    (Qwen4 GGUFs ship a merged `hc_*_down_inject` weight; upstream b13043 fuses that shape itself, so this part is gone); `0004` CPU MUL_MAT_ID
    kernels: a leaner IQ4_XS row kernel (+16% on one P-core) and generated four-row Q4_0 / Q4_1 / Q5_0 (`arch/x86/quants-x4.inc`, written by
@@ -468,16 +468,11 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    slots generate, another slot's prompt chunk joins the batch only every N+1 steps, for the 1-2 tok/s above. Measured
    (GPU ~81 W, compare within that session): decode while another slot reads 193k went 20.9 -> 33.3 tok/s with N = 8, that prompt
    1,685 -> 1,654 tok/s; profile value 8.
-   `0010` V cache type `q2_1` (`cache_type_v` / `cache_type_v_draft`, tray choice "q2_1 (patched build, V only)"; type id 44 and layout
-   as upstream PR 33243): 64 values per block, f16 step (max - min)/3 + f16 min + 2-bit codes = 2.5 bits per value against 4.5 for
-   q4_0, so ~44% less V memory (~735 MiB RAM at 600k on Qwen4-35B). CUDA: set_rows (bit-identical to the CPU reference: `__fdiv_rn` /
-   `__frcp_rn`, because ggml-cuda builds with -use_fast_math and its approximate division moved .5 ties), vector kernel V dequant with
-   q4_0 / q8_0 K (heads packed too), per-row f16 conversion for the row lists. CMake adds q4_0-q2_1 / q8_0-q2_1 whenever the matching
-   same-type pair is compiled. V only (no K dot product). argv swaps it for q4_0 on a binary whose help does not list it. Upstream's
-   own `q2_0` is a weight type (scale = max |x|, effectively three levels) and not offered for the cache. Quality measured with
-   `compare_runs.py` against q4_0 V: fluent text, but token probabilities move far more than run-to-run noise (short prompts: mean
-   top-token probability 0.634 -> 0.432; at 60k it flips leads of 0.08-0.16 where noise flips 0.004-0.05), so it stays an option and
-   q4_0 the default; VRAM is unchanged with `kv_host` (K/V lives in RAM). test-backend-ops is built in build-telecode by setting `LLAMA_BUILD_TESTS` in its cache.
+   **Tried and removed 2026-12-07: a 2-bit `q2_1` V cache type** (layout of upstream PR 33243, 2.5 bits per value against
+   4.5 for q4_0). Text stayed fluent but token probabilities moved far beyond run-to-run noise (mean top-token probability
+   0.634 -> 0.432; at 60k leads of 0.08-0.16 flipped where noise flips 0.004-0.05), and with `kv_host` it saves only RAM (~735 MiB
+   at 600k), not VRAM: not worth ~20 touched files and a new ggml type id on every rebase. It lives in git history (3401f3a).
+   CUDA note from it: ggml-cuda builds with -use_fast_math, so an exact quantizer needs `__fdiv_rn` / `__frcp_rn`.
    **2026-12-07 session results** (installed profile on both Qwen4 profiles: `kv_index_unshared`, `kv_rows_per_token` 258,
    `cuda_pool_trim_mib` 32, `prompt_defer_steps` 8): 3 x 190k peak 9,565 MiB (was 10,028), 27.4 GB RAM; 800k / 4 slots peak 10,145 MiB,
    30.2 GB RAM; 5 slots plan 9,260 MiB VRAM but need ~32 GB free RAM. Rebase trap: upstream #33698 calls `moe_cache->upload_experts` in

@@ -862,8 +862,6 @@ def _binary_flags(binary: str) -> Optional[set]:
             out = subprocess.run([exe, "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
             found = set(re.findall(r"(?<![\w-])(--[a-z0-9][a-z0-9-]*)", out))
-            if re.search(r"\bq2_1\b", out):
-                found.add("@q2_1")  # the patched build's 2-bit V cache type is listed among the cache types
             flags = found if len(found) > 50 else None  # a real help text lists hundreds
         except Exception as exc:  # no binary yet, timeout: do not filter
             _LOG.debug("cannot read --help of %s: %s", exe, exc)
@@ -871,14 +869,10 @@ def _binary_flags(binary: str) -> Optional[set]:
     return _HELP_FLAGS[key]
 
 
-_V_CACHE_FLAGS = ("--cache-type-v", "--cache-type-v-draft", "-ctv", "-ctvd")
-
-
 def _drop_unsupported(argv: list[str]) -> list[str]:
     """Remove the add-on flags (and their values) that the binary does not know, so a stock binary still starts."""
     suffix = any(a == "--spec-type" and i + 2 < len(argv) and "ngram-suffix" in argv[i + 2] for i, a in enumerate(argv[1:]))
-    q2_1 = [i for i, a in enumerate(argv) if a in _V_CACHE_FLAGS and i + 1 < len(argv) and argv[i + 1] == "q2_1"]
-    if not suffix and not q2_1 and not any(a.startswith(_PATCHED_PREFIXES) for a in argv[1:]):
+    if not suffix and not any(a.startswith(_PATCHED_PREFIXES) for a in argv[1:]):
         return argv
     have = _binary_flags(argv[0])
     if not have:
@@ -893,12 +887,6 @@ def _drop_unsupported(argv: list[str]) -> list[str]:
             argv[i + 1] = ",".join(types)
         else:
             del argv[i:i + 2]
-    if q2_1 and "@q2_1" not in have:
-        # a stock build refuses the unknown cache type and does not start
-        _LOG.warning("llamacpp: the q2_1 V cache is not known to %s (stock build?), using q4_0", argv[0])
-        argv = list(argv)
-        for i in q2_1:
-            argv[i + 1] = "q4_0"
     out = [argv[0]]
     i = 1
     while i < len(argv):

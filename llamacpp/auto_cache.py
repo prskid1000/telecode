@@ -42,7 +42,7 @@ def headroom_mib(model_name: str) -> int:
 
 
 # bytes per element of the KV cache types relative to f16
-_KV_TYPE = {"f32": 2.0, "f16": 1.0, "bf16": 1.0, "q8_0": 0.53, "q5_1": 0.38, "q5_0": 0.34, "q4_1": 0.31, "q4_0": 0.28, "iq4_nl": 0.28, "q2_1": 0.16}
+_KV_TYPE = {"f32": 2.0, "f16": 1.0, "bf16": 1.0, "q8_0": 0.53, "q5_1": 0.38, "q5_0": 0.34, "q4_1": 0.31, "q4_0": 0.28, "iq4_nl": 0.28}
 
 
 def kv_factor(model_name: str) -> float:
