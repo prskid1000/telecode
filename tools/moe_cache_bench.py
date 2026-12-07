@@ -171,6 +171,9 @@ def main() -> int:
     ap.add_argument("--slots", type=int, default=1,
                     help="send every prompt to this many slots at once (id_slot 0..N-1), each with its own filler (the text "
                          "rotated, so no prefix is shared): the load of N parallel conversations. Adds slot_runs and wall_tok_s")
+    ap.add_argument("--gen-during-prefill", type=float, default=0, metavar="SECONDS",
+                    help="slot 0 generates --n-predict tokens (ignore_eos); SECONDS later slot 1 sends the filler as a long prompt. "
+                         "Reports slot 0's decode speed while slot 1's prompt is read (needs parallel >= 2)")
     ap.add_argument("--chat", action="store_true",
                     help="send the prompts as chat turns (/v1/chat/completions): the model's own template, so thinking and the "
                          "answer are both generated; the output kept is the reasoning plus the content")
@@ -186,6 +189,11 @@ def main() -> int:
     ap.add_argument("--ready-timeout", type=int, default=400, help="seconds to wait for /health")
     args = ap.parse_args()
 
+    # the previous run's server may still be exiting (back-to-back runs): give it a minute
+    for _ in range(30):
+        if not _server_running():
+            break
+        time.sleep(2)
     if _server_running():
         print(json.dumps({"label": args.label, "error": "a llama-server.exe is already running; stop it first"}))
         return 2
@@ -244,6 +252,33 @@ def main() -> int:
             n_tok = len(_post(args.port, "/tokenize", {"content": filler})["tokens"])
             filler = filler[:int(len(filler) * min(1.0, args.pad_tokens / max(1, n_tok)))] + "\n\n"
         outs, tg, pp, probs = [], [], [], []
+        if args.gen_during_prefill:
+            # slot 0 answers a short prompt; once it is generating, slot 1 sends the long filler prompt: how fast does slot 0 keep
+            # generating while slot 1's prompt is read (--prompt-defer-steps), and how fast is that prompt read
+            import concurrent.futures as cf
+            _post(args.port, "/completion", {"prompt": PROMPTS[0], "n_predict": 16, "temperature": 0})
+            rows = []
+            for i in range(max(1, args.prompts)):
+                with cf.ThreadPoolExecutor(2) as ex:
+                    t1 = time.time()
+                    fa = ex.submit(_post, args.port, "/completion",
+                                   {"prompt": PROMPTS[i % len(PROMPTS)], "n_predict": args.n_predict, "temperature": 0, "top_k": 1,
+                                    "seed": 1, "cache_prompt": False, "id_slot": 0, "ignore_eos": True}, 7200)
+                    time.sleep(args.gen_during_prefill)
+                    fb = ex.submit(_post, args.port, "/completion",
+                                   {"prompt": f"Conversation {i + 2}.\n" + filler + PROMPTS[(i + 1) % len(PROMPTS)], "n_predict": 16,
+                                    "temperature": 0, "top_k": 1, "seed": 1, "cache_prompt": False, "id_slot": 1}, 7200)
+                    ra, rb = fa.result(), fb.result()
+                rows.append({"gen_tok_s": round(ra["timings"]["predicted_per_second"], 1), "gen_n": ra["timings"]["predicted_n"],
+                             "gen_s": round(ra["timings"]["predicted_ms"] / 1000, 1),
+                             "prefill_tok_s": round(rb["timings"]["prompt_per_second"], 1), "prefill_n": rb["timings"]["prompt_n"],
+                             "prefill_s": round(rb["timings"]["prompt_ms"] / 1000, 1), "wall_s": round(time.time() - t1, 1)})
+                outs.append(ra["content"])
+            with open(os.path.join(args.out, f"tc_{args.label}.json"), "w", encoding="utf-8") as fh:
+                json.dump(outs, fh)
+            print(json.dumps({"label": args.label, "gen_during_prefill": rows, "peak_vram_mib": peak.peak, "ready_s": ready_s,
+                              "server_ram_mib": ram.process_mib(proc.pid), "ram_free_mib": ram.available_mib()}))
+            return 0
         if args.slots > 1:
             import concurrent.futures as cf
             _post(args.port, "/completion", {"prompt": PROMPTS[0], "n_predict": 16, "temperature": 0})

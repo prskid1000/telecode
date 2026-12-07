@@ -716,7 +716,7 @@ index d08f35c7396f5d21d1aa81cf0ce5342c19adae14..ac6219cafb13d010d15608e81197e5c9
  
  struct ggml_hash_set ggml_hash_set_new(size_t size) {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index dc139754936b4bbefe8b87e164ac21254343d826..b4a680fd060485b9ecbdd7330e9a613e0580bfed 100644
+index 7fc5096ac52929f6e1919b5e427be2a3a79a92fd..667d3646215d57030d2af99dc77f237714bbc25e 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -379,7 +379,9 @@ llama_context::llama_context(

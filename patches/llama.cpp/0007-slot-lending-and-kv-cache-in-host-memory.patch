@@ -1604,7 +1604,7 @@ index 6e5362b98ec4bc440f57d93d710cc2ea36052d53..82647065b030f886d51c956feaa3f419
      LLAMA_API struct llama_perf_sampler_data llama_perf_sampler      (const struct llama_sampler * chain);
      LLAMA_API void                           llama_perf_sampler_print(const struct llama_sampler * chain);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index b4a680fd060485b9ecbdd7330e9a613e0580bfed..51318de4dafea6d0936c9fa22c1964034fb8d616 100644
+index 667d3646215d57030d2af99dc77f237714bbc25e..ad2d19a1b76767ac282b586d201afaa07a609d50 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -363,9 +363,13 @@ llama_context::llama_context(
@@ -1736,7 +1736,7 @@ index b4a680fd060485b9ecbdd7330e9a613e0580bfed..51318de4dafea6d0936c9fa22c196403
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
-@@ -4618,9 +4693,13 @@ llama_context_params llama_context_default_params() {
+@@ -4619,9 +4694,13 @@ llama_context_params llama_context_default_params() {
          /*.moe_hybrid_state            =*/ nullptr,
          /*.moe_hybrid_prompt_max       =*/ 0,
          /*.moe_hybrid_fill             =*/ 0,
@@ -1750,7 +1750,7 @@ index b4a680fd060485b9ecbdd7330e9a613e0580bfed..51318de4dafea6d0936c9fa22c196403
          /*.moe_hybrid_skip_weight      =*/ 0.04f,
          /*.moe_hybrid_cache_bias       =*/ 0.0f,
          /*.moe_hybrid_tail_skip        =*/ 6,
-@@ -5020,6 +5099,59 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
+@@ -5021,6 +5100,59 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
      return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
  }
  

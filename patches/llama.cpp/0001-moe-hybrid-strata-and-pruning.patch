@@ -999,7 +999,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..956aef053affa1e8c5d5fba54d7f7205
      set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
      target_compile_definitions(llama PRIVATE LLAMA_BUILD)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e4436c400bd179ad5cad13c13e83e49d698c..6bd3f6d951ab761d826c508059bc44f8ad3b10e7 100644
+index 4485e4436c400bd179ad5cad13c13e83e49d698c..a4498d6d4598413b12d742c31139a559708af83a 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -10,6 +10,7 @@
@@ -1194,7 +1194,7 @@ index 4485e4436c400bd179ad5cad13c13e83e49d698c..6bd3f6d951ab761d826c508059bc44f8
          st.ids = ids;
      }
  
-@@ -3250,10 +3358,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3250,15 +3358,17 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
              last++;
          }
  
@@ -1209,7 +1209,14 @@ index 4485e4436c400bd179ad5cad13c13e83e49d698c..6bd3f6d951ab761d826c508059bc44f8
              if (n == 0) {
                  e++;
                  continue;
-@@ -4199,6 +4308,14 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+             }
+-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
++            // the MoE hybrid comes here without a MoE cache: upload directly then
++            if (next < e && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size))) {
+                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+             }
+             e   += n;
+@@ -4199,6 +4309,14 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
              ret[buft].context += size;
          }
      }
@@ -1224,7 +1231,7 @@ index 4485e4436c400bd179ad5cad13c13e83e49d698c..6bd3f6d951ab761d826c508059bc44f8
      if (model.no_alloc()) {
          for (size_t i = 0; i < backends.size(); ++i) {
              ggml_backend_t             backend = backends[i].get();
-@@ -4486,6 +4603,22 @@ llama_context_params llama_context_default_params() {
+@@ -4486,6 +4604,22 @@ llama_context_params llama_context_default_params() {
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,

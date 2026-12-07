@@ -762,7 +762,7 @@ index b1d560c5264e076bb8f2eb5ca21b66b3ecb604a8..5830b8eda704c73caa438fd3fa6dbe24
              case 2:
              case 3:
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 6bd3f6d951ab761d826c508059bc44f8ad3b10e7..dc139754936b4bbefe8b87e164ac21254343d826 100644
+index a4498d6d4598413b12d742c31139a559708af83a..7fc5096ac52929f6e1919b5e427be2a3a79a92fd 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1930,7 +1930,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll

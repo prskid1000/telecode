@@ -221,7 +221,7 @@ index 82647065b030f886d51c956feaa3f41949dc2ab2..72fdf7625121d12ae53389687feb0d94
          float   moe_hybrid_cache_bias;  // routing bias towards resident experts (+F on their router logit, choice only), 0 = off [EXPERIMENTAL]
          int32_t moe_hybrid_tail_skip;   // skip CPU execution of non-resident experts whose rank >= tail_skip [EXPERIMENTAL]
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 51318de4dafea6d0936c9fa22c1964034fb8d616..2205bfebc6343713a29a776f047f32dc20226841 100644
+index ad2d19a1b76767ac282b586d201afaa07a609d50..ffe7f8e00c873d253395b6e337954170511cab08 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -7,6 +7,7 @@
@@ -309,7 +309,7 @@ index 51318de4dafea6d0936c9fa22c1964034fb8d616..2205bfebc6343713a29a776f047f32dc
              if (moe_hybrid->arena() != nullptr) {
                  ggml_backend_sched_set_external_buffer(sched.get(), moe_hybrid->backend(), moe_hybrid->arena());
              }
-@@ -4700,6 +4746,8 @@ llama_context_params llama_context_default_params() {
+@@ -4701,6 +4747,8 @@ llama_context_params llama_context_default_params() {
          /*.moe_hybrid_fused_cpu        =*/ false,
          /*.moe_hybrid_lend             =*/ false,
          /*.kv_host                     =*/ false,
