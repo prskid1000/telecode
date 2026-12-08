@@ -272,4 +272,6 @@ and off. Measured (5 slots, 1M): arena 2,629 -> 964 MiB, lent layers 13 -> 2, de
 -1.65 to -1.85 GB. Speed is not free: 3 alternating pairs (6 x 8k rounds) gave prompt 417 -> 403 tok/s and decode 31.8 -> 30.4 tok/s
 (server timings), CPU and GPU power unchanged; with dedup off on both sides (low-power mode) prompt was 7-12% slower too, so the
 cost comes from lending 2 layers instead of 13, not from the compaction (the chunked kernels do not run at 8k: the cache view is
-below one chunk). Accepted for the RAM; `GGML_CUDA_FA_CHUNK_ROWS=0` in the server's environment brings back the old layout.
+below one chunk). At depth the chunked kernels cost more: 5 x 170k prompts prefilled at 636 vs 725 tok/s (-12%, one pair; 32 small
+attention launches per op leave the GPU underused). **So the path is off by default** (`GGML_CUDA_FA_CHUNK_ROWS` unset = 0, the old
+whole conversion and arena); set it to 147456 in the server's environment to trade that prefill for ~1.65 GB of RAM.

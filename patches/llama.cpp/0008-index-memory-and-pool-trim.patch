@@ -131,10 +131,10 @@ index e98a1770cdf61bbbeaacb1a40752d39f784eec7c..a31f663faec13b2d9f513f05d6ac8fd4
          }
      }
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index c421e236c740c1cc64198e93289acbdef81d7bd3..6461e43bb682da87c7ae0521c31d91e74cb5603c 100644
+index c421e236c740c1cc64198e93289acbdef81d7bd3..af75ece8e705acada394bfa1fdd900388fcc5641 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -883,9 +883,69 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -883,9 +883,70 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      return tile_kernel;
  }
  
@@ -148,7 +148,8 @@ index c421e236c740c1cc64198e93289acbdef81d7bd3..6461e43bb682da87c7ae0521c31d91e7
 +// cells (QSA prompt batches) is otherwise converted to f16 whole, a scratch the size of the whole cache. Instead the slices run in
 +// chunks of G: the distinct rows of a chunk are converted, packed, and the chunk's lists point into them. The rows converted add up
 +// to about the cells of one whole conversion; the scratch is one chunk. Returns G, 0 = not used. GGML_CUDA_FA_CHUNK_ROWS caps the
-+// entries of a chunk (default 147456).
++// entries of a chunk; off by default (0): at 5 x 170k prompts the small chunk launches made prefill ~12% slower, so the whole
++// conversion stays unless memory is short (147456 = 8 Qwen4 QSA slices).
 +static int64_t fattn_chunk_groups(const int device, const ggml_tensor * dst) {
 +    const ggml_tensor * Q    = dst->src[0];
 +    const ggml_tensor * K    = dst->src[1];
@@ -173,7 +174,7 @@ index c421e236c740c1cc64198e93289acbdef81d7bd3..6461e43bb682da87c7ae0521c31d91e7
 +    if (kernel != BEST_FATTN_KERNEL_MMA_F16 && kernel != BEST_FATTN_KERNEL_TILE) {
 +        return 0;
 +    }
-+    static const int64_t cap = [] { const char * e = getenv("GGML_CUDA_FA_CHUNK_ROWS"); return e ? atoll(e) : 147456LL; }();
++    static const int64_t cap = [] { const char * e = getenv("GGML_CUDA_FA_CHUNK_ROWS"); return e ? atoll(e) : 0LL; }();
 +    if (cap <= 0) {
 +        return 0;
 +    }
@@ -204,7 +205,7 @@ index c421e236c740c1cc64198e93289acbdef81d7bd3..6461e43bb682da87c7ae0521c31d91e7
      const ggml_tensor * Q = dst->src[0];
      const ggml_tensor * K = dst->src[1];
      const ggml_tensor * V = dst->src[2];
-@@ -1068,8 +1128,191 @@ static bool ggml_cuda_flash_attn_ext_mapped(ggml_backend_cuda_context & ctx, ggm
+@@ -1068,8 +1129,191 @@ static bool ggml_cuda_flash_attn_ext_mapped(ggml_backend_cuda_context & ctx, ggm
      return true;
  }
  
