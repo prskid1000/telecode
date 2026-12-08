@@ -238,3 +238,21 @@ range of its sequence's pools. Measured (one slot, 1M, 29k prompt): arena 4,290 
 22 -> 17 -> 14; prompt 1,924 -> 1,931 tok/s; first-token top-8 logprobs within the run-to-run spread. What remains is mostly the
 staging copies of the expert weights uploaded for a prompt batch (330 MiB per layer) and ~550 MiB of working tensors. Chunking the
 re-pooling gather (488 MiB when all pools are new) did not lower the peak and was dropped.
+
+**2026-12-08 experts once in memory, `--moe-hybrid-dedup` (`0008`).** Host memory held every expert of every layer although the
+slots already hold a copy of the resident ones (5,952 MiB of slots: ~110 of 256 experts per layer). With the flag, each layer whose
+slots are never lent (26 of 40 with the smaller arena) keeps only its experts outside the slots: at allocation they move to the
+first rows of each host tensor in expert order, one spare row follows, and the pages after it go back to the OS
+(`ggml_backend_cuda_host_buffer_release`: the registered host buffers are now a VirtualAlloc region, so pages inside it can be
+decommitted and the rest re-registered; the tensor keeps its shape). A swap is an exchange on the device's stream: the evicted
+expert is copied from its slot into a free row, then the new one from its row into the slot, whose row becomes free, so host memory
+stays constant. With a copy stream (the prefetch's) a swap is done in two steps so the copy out never waits in front of a graph: the
+evicted expert's slot is copied into a free row on the copy stream while the current graph runs (its slot still serves it), and at the
+next batch the new expert goes in and the tables change; 4 spare rows per layer, one always kept for the immediate exchange. `route()`
+hands the CPU branch rows instead of ids; the prompt copies (`sched_copy_experts`, which never falls back to a plain copy of a
+compacted tensor) and the prefetch read through the row table; the CPU waits for an immediate exchange's copy only when it needs that
+expert's row. Lent layers keep full copies (a lent layer reads all its experts from host memory). Needs pinned host experts (no mmap).
+Measured (5 slots, 1M, 6 x 8k rounds, rebalance every 4 tokens, 3 alternating pairs, CPU / GPU sampled every second): server RAM
+32.3 -> 28.6 GB; prompt 433 -> 435 tok/s, decode 41.3 -> 45.9, wall 59.9 -> 61.3 (single runs vary ~10%); llama-server CPU 20.7 ->
+19.7% of 24 threads, GPU 79.9 -> 79.3 W average, utilization 52 -> 51%; first-token logprobs within the run-to-run spread. A first
+version that copied the evicted expert out on the device's stream in front of the next graph was 3-5% slower. On in the profile.

@@ -7,7 +7,7 @@ Base: upstream b13043
 Requires: 0008-index-memory-and-pool-trim.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index d006a989e35d52add23399054b34c83872c01f01..362564ec1af90159473144bf9c4317b1b5f26479 100644
+index 8febfed81156a8a8674371cf195032151527b551..d6413769452750b3a86ee694caee9295dac75f51 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -2644,6 +2644,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -28,7 +28,7 @@ index d006a989e35d52add23399054b34c83872c01f01..362564ec1af90159473144bf9c4317b1
          {"-mm", "--mmproj"}, "FILE",
          "path to a multimodal projector file. see tools/mtmd/README.md\n"
 diff --git a/common/common.h b/common/common.h
-index 80f8d84fecbb764daee787dbb174b9eee3ccfabf..2ece19f990d6bf5b1ce0e2d869e7ad2649eb3ce8 100644
+index 43c977921ea32441807863c267a5a320a63dcd3d..2e81b54ca549b10f69d6a927a7e7fc2b0dbc2a9c 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -624,6 +624,7 @@ struct common_params {

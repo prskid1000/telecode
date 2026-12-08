@@ -9,10 +9,26 @@ Base: upstream b13043
 Requires: 0007-slot-lending-and-kv-cache-in-host-memory.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index f939dd04c2fa94d6baf13d5ee89ffcc2cf60ac48..d006a989e35d52add23399054b34c83872c01f01 100644
+index f939dd04c2fa94d6baf13d5ee89ffcc2cf60ac48..8febfed81156a8a8674371cf195032151527b551 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -3052,6 +3052,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3042,6 +3042,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_hybrid_lend = true;
+         }
+     ).set_env("LLAMA_ARG_MOE_HYBRID_LEND"));
++    add_opt(common_arg(
++        {"--moe-hybrid-dedup"},
++        "MoE hybrid mode: host memory keeps only the experts that are not in a device slot, for the layers whose slots are never lent "
++        "(--moe-hybrid-lend): a swap moves the evicted expert from its slot into the row the new one leaves, so host memory shrinks by "
++        "the size of those slots. Needs pinned host experts (no mmap)",
++        [](common_params & params) {
++            params.moe_hybrid_dedup = true;
++        }
++    ).set_env("LLAMA_ARG_MOE_HYBRID_DEDUP"));
+     add_opt(common_arg(
+         {"--kv-host"},
+         "keep the attention K/V cache in pinned host memory that the GPU reads and writes directly, instead of device memory: the cache "
+@@ -3052,6 +3061,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.kv_host = true;
          }
      ).set_env("LLAMA_ARG_KV_HOST"));
@@ -40,12 +56,14 @@ index f939dd04c2fa94d6baf13d5ee89ffcc2cf60ac48..d006a989e35d52add23399054b34c838
          {"--no-swa-full"},
          "truncate SWA layers to bounded sliding window size (saves GBs of VRAM on long contexts)",
 diff --git a/common/common.cpp b/common/common.cpp
-index d7acd13073bdc7d5e020703481fd9f1eaec35944..077f820eea375d3ed1286e6a0d4789c041be359a 100644
+index d7acd13073bdc7d5e020703481fd9f1eaec35944..6e3b10b26b4fe46a7430d310d8b08204cc53c21b 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -1795,6 +1795,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1794,7 +1794,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.moe_hybrid_prefetch    = params.moe_hybrid_prefetch;
      cparams.moe_hybrid_fused_cpu   = params.moe_hybrid_fused_cpu;
      cparams.moe_hybrid_lend        = params.moe_hybrid_lend;
++    cparams.moe_hybrid_dedup       = params.moe_hybrid_dedup;
      cparams.kv_host                = params.kv_host;
 +    cparams.kv_index_unshared      = params.kv_index_unshared;
 +    cparams.kv_rows_per_token      = params.kv_rows_per_token;
@@ -53,12 +71,14 @@ index d7acd13073bdc7d5e020703481fd9f1eaec35944..077f820eea375d3ed1286e6a0d4789c0
      cparams.moe_hybrid_cache_bias  = params.moe_hybrid_cache_bias;
      cparams.moe_hybrid_tail_skip   = params.moe_hybrid_tail_skip;
 diff --git a/common/common.h b/common/common.h
-index 8a6c828ec76d55e0659e9d6cb238a828fbbdd91b..80f8d84fecbb764daee787dbb174b9eee3ccfabf 100644
+index 8a6c828ec76d55e0659e9d6cb238a828fbbdd91b..43c977921ea32441807863c267a5a320a63dcd3d 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -663,6 +663,8 @@ struct common_params {
+@@ -662,7 +662,10 @@ struct common_params {
+     int32_t moe_hybrid_prefetch    = 0;     // prompt batches of at least N tokens copy the next expert tensor while the current one computes
      bool    moe_hybrid_fused_cpu   = false; // the CPU branch of a layer as one fused op
      bool    moe_hybrid_lend        = false; // prompt compute buffer out of the slots of the last layers
++    bool    moe_hybrid_dedup       = false; // host memory keeps only the experts outside the slots (layers never lent)
      bool    kv_host                = false; // attention K/V cache in mapped host memory
 +    uint32_t kv_rows_per_token     = 0;     // batches up to this many tokens: one cell list per token (0 = upstream rule)
 +    bool    kv_index_unshared      = false; // pooled attention index reserved for sequences that share no cells
@@ -111,10 +131,26 @@ index e98a1770cdf61bbbeaacb1a40752d39f784eec7c..a31f663faec13b2d9f513f05d6ac8fd4
          }
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..aca81d2b34db3e9c739c4ae04d909b63d3f7b0a2 100644
+index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..6c905e3dec00bf8b3a68bef784c779a942d99f66 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -636,6 +636,41 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -78,6 +78,15 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h> // VirtualAlloc / VirtualFree for the registered host buffers
++#endif
+ #include <charconv>
+ #include <cinttypes>
+ #include <condition_variable>
+@@ -636,6 +645,41 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
              b.size = 0;
              return ptr;
          }
@@ -156,7 +192,7 @@ index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..aca81d2b34db3e9c739c4ae04d909b63
          void * ptr;
          size_t look_ahead_size = (size_t) (1.05 * size);
          look_ahead_size = 256 * ((look_ahead_size + 255)/256);
-@@ -657,6 +692,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -657,6 +701,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          CUDA_CHECK(err);
          *actual_size = look_ahead_size;
          pool_size += look_ahead_size;
@@ -166,7 +202,126 @@ index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..aca81d2b34db3e9c739c4ae04d909b63
  #ifdef DEBUG_CUDA_MALLOC
          GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                             (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
-@@ -3591,6 +3629,39 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+@@ -1793,8 +1840,9 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+ // (about 2 GiB/s on a laptop, seconds per model load); allocating the memory, touching its pages from several
+ // threads and registering it is several times faster and gives the same page-locked memory.
+ // GGML_CUDA_HOST_REGISTER_ALLOC=0 restores cudaMallocHost.
+-static std::mutex               ggml_cuda_host_registered_mutex;
+-static std::unordered_set<void *> ggml_cuda_host_registered;
++// base -> the ranges registered now: the whole allocation, or what ggml_backend_cuda_host_buffer_release left of it
++static std::mutex ggml_cuda_host_registered_mutex;
++static std::unordered_map<void *, std::vector<std::pair<char *, size_t>>> ggml_cuda_host_registered;
+ 
+ static void * ggml_cuda_host_malloc_registered(size_t size) {
+ #if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+@@ -1807,7 +1855,8 @@ static void * ggml_cuda_host_malloc_registered(size_t size) {
+         return nullptr;
+     }
+     const size_t alloc_size = (size + page - 1) & ~(page - 1);
+-    char * ptr = (char *) _aligned_malloc(alloc_size, page);
++    // its own region (not the heap): ggml_backend_cuda_host_buffer_release can decommit pages inside it
++    char * ptr = (char *) VirtualAlloc(nullptr, alloc_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+     if (ptr == nullptr) {
+         return nullptr;
+     }
+@@ -1830,11 +1879,11 @@ static void * ggml_cuda_host_malloc_registered(size_t size) {
+     if (err != cudaSuccess) {
+         (void)cudaGetLastError();
+         GGML_LOG_DEBUG("%s: failed to register %.2f MiB of host memory: %s\n", __func__, size / 1024.0 / 1024.0, cudaGetErrorString(err));
+-        _aligned_free(ptr);
++        VirtualFree(ptr, 0, MEM_RELEASE);
+         return nullptr;
+     }
+     std::lock_guard<std::mutex> lock(ggml_cuda_host_registered_mutex);
+-    ggml_cuda_host_registered.insert(ptr);
++    ggml_cuda_host_registered[ptr] = { { ptr, alloc_size } };
+     return ptr;
+ #else
+     GGML_UNUSED(size);
+@@ -1848,9 +1897,11 @@ static void ggml_cuda_host_free(void * ptr) {
+         std::lock_guard<std::mutex> lock(ggml_cuda_host_registered_mutex);
+         auto it = ggml_cuda_host_registered.find(ptr);
+         if (it != ggml_cuda_host_registered.end()) {
++            for (const auto & [p, n] : it->second) {
++                CUDA_CHECK(cudaHostUnregister(p));
++            }
+             ggml_cuda_host_registered.erase(it);
+-            CUDA_CHECK(cudaHostUnregister(ptr));
+-            _aligned_free(ptr);
++            VirtualFree(ptr, 0, MEM_RELEASE);
+             return;
+         }
+     }
+@@ -1884,6 +1935,68 @@ static void * ggml_cuda_host_malloc(size_t size) {
+     return ptr;
+ }
+ 
++// give the pages of n ranges [offs[i], offs[i] + lens[i]) of a pinned host buffer back to the OS (each range shrunk to whole pages);
++// the rest of the buffer stays pinned. For buffers of ggml_cuda_host_malloc_registered only (else 0 is returned and nothing
++// changes); no copy may be in flight from or to the buffer. Returns the bytes given back
++static size_t ggml_backend_cuda_host_buffer_release(ggml_backend_buffer_t buffer, const size_t * offs, const size_t * lens, int n) {
++#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    const size_t page = 4096;
++    std::lock_guard<std::mutex> lock(ggml_cuda_host_registered_mutex);
++    auto it = buffer != nullptr ? ggml_cuda_host_registered.find(buffer->context) : ggml_cuda_host_registered.end();
++    if (it == ggml_cuda_host_registered.end() || n <= 0) {
++        return 0;
++    }
++    char * base = (char *) buffer->context;
++    std::vector<std::pair<char *, char *>> cut;
++    for (int i = 0; i < n; ++i) {
++        char * b = base + ((offs[i] + page - 1) & ~(page - 1));
++        char * e = base + ((offs[i] + lens[i]) & ~(page - 1));
++        if (b < e) {
++            cut.emplace_back(b, e);
++        }
++    }
++    if (cut.empty()) {
++        return 0;
++    }
++    std::sort(cut.begin(), cut.end());
++    // the registered ranges minus the cuts
++    std::vector<std::pair<char *, size_t>> keep;
++    for (const auto & [p, len] : it->second) {
++        char * cur = p;
++        char * end = p + len;
++        for (const auto & [b, e] : cut) {
++            if (e <= cur || b >= end) {
++                continue;
++            }
++            if (b > cur) {
++                keep.emplace_back(cur, (size_t) (b - cur));
++            }
++            cur = std::max(cur, e);
++        }
++        if (cur < end) {
++            keep.emplace_back(cur, (size_t) (end - cur));
++        }
++    }
++    for (const auto & [p, len] : it->second) {
++        CUDA_CHECK(cudaHostUnregister(p));
++    }
++    size_t freed = 0;
++    for (const auto & [b, e] : cut) {
++        if (VirtualFree(b, (size_t) (e - b), MEM_DECOMMIT)) {
++            freed += (size_t) (e - b);
++        }
++    }
++    for (const auto & [p, len] : keep) {
++        CUDA_CHECK(cudaHostRegister(p, len, cudaHostRegisterPortable));
++    }
++    it->second = std::move(keep);
++    return freed;
++#else
++    GGML_UNUSED(buffer); GGML_UNUSED(offs); GGML_UNUSED(lens); GGML_UNUSED(n);
++    return 0;
++#endif
++}
++
+ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+     void * ptr = ggml_cuda_host_malloc(size);
+ 
+@@ -3591,6 +3704,39 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
  }
  #endif // USE_CUDA_GRAPH
  
@@ -206,7 +361,7 @@ index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..aca81d2b34db3e9c739c4ae04d909b63
  static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const ggml_cuda_graph_key & graph_key) {
      bool graph_evaluated_or_captured = false;
  
-@@ -3776,16 +3847,45 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -3776,16 +3922,45 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  GGML_UNUSED(integrated);
  #endif  // NDEBUG
  
@@ -252,6 +407,16 @@ index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..aca81d2b34db3e9c739c4ae04d909b63
          }
  
  #ifdef USE_CUDA_GRAPH
+@@ -5205,6 +5380,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
+         return (void *)ggml_backend_cuda_register_host_buffer;
+     }
++    if (strcmp(name, "ggml_backend_cuda_host_buffer_release") == 0) {
++        return (void *)ggml_backend_cuda_host_buffer_release;
++    }
+     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
+         return (void *)ggml_backend_cuda_unregister_host_buffer;
+     }
 diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
 index b5a5b14911d1f4a410843f8ff1d05359895fe4e5..3695ea825ea181ebf860cc4baf8628ad6cc9cc9f 100644
 --- a/ggml/src/ggml-cuda/lightning-indexer.cu
@@ -363,12 +528,14 @@ index 675baebd8c748b6e9210803b0706bc99e660fbd7..e3f1bbda59d1f7e237c429eaece6299a
      GGML_ASSERT(      k->ne[1] == 1);
      GGML_ASSERT(   mask->ne[1] == q->ne[2]);
 diff --git a/include/llama.h b/include/llama.h
-index acad21d5d6323e8cbb05c420e8cdbaf4c6814458..81e3b2d34e0425e3b1f14d3810388144cce41375 100644
+index acad21d5d6323e8cbb05c420e8cdbaf4c6814458..526c941c72f9420a7423889abd320e017b4b9711 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -423,6 +423,8 @@ extern "C" {
+@@ -422,7 +422,10 @@ extern "C" {
+         int32_t moe_hybrid_prefetch;    // prompt batches of at least this many tokens copy the next expert tensor while the current layer computes, 0 = off [EXPERIMENTAL]
          bool    moe_hybrid_fused_cpu;   // the CPU branch of a layer as one fused op (gate, up, glu, down, weights, sum) [EXPERIMENTAL]
          bool    moe_hybrid_lend;        // the compute buffer of prompt batches overlaps the slots of the last layers: no VRAM of its own [EXPERIMENTAL]
++        bool    moe_hybrid_dedup;       // host memory keeps only the experts that are not in a slot (layers whose slots are never lent) [EXPERIMENTAL]
          bool    kv_host;                // the attention K/V cache in pinned host memory the device reads directly: no VRAM, whatever the context [EXPERIMENTAL]
 +        uint32_t kv_rows_per_token;     // pooled attention index: batches up to this many tokens give every token its own cell list (0 = up to 8 per sequence, at most 64) [EXPERIMENTAL]
 +        bool    kv_index_unshared;      // reserve the pooled attention index for sequences that share no cells: its graph memory stops growing with n_seq_max [EXPERIMENTAL]
@@ -376,7 +543,7 @@ index acad21d5d6323e8cbb05c420e8cdbaf4c6814458..81e3b2d34e0425e3b1f14d3810388144
          float   moe_hybrid_cache_bias;  // routing bias towards resident experts (+F on their router logit, choice only), 0 = off [EXPERIMENTAL]
          int32_t moe_hybrid_tail_skip;   // skip CPU execution of non-resident experts whose rank >= tail_skip [EXPERIMENTAL]
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index fabf94d84fc3b397e754b8acaebf0f20ebdc1870..6918d49006aa0391f0b5585259fba056b4c13d24 100644
+index fabf94d84fc3b397e754b8acaebf0f20ebdc1870..8e8cea4682fc4a74e11d4d327ade1b10e9c971e7 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -7,6 +7,7 @@
@@ -387,16 +554,26 @@ index fabf94d84fc3b397e754b8acaebf0f20ebdc1870..6918d49006aa0391f0b5585259fba056
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -370,6 +371,8 @@ llama_context::llama_context(
+@@ -369,7 +370,10 @@ llama_context::llama_context(
+     cparams.moe_hybrid_prefetch    = params.moe_hybrid_prefetch;
      cparams.moe_hybrid_fused_cpu   = params.moe_hybrid_fused_cpu;
      cparams.moe_hybrid_lend        = params.moe_hybrid_lend;
++    cparams.moe_hybrid_dedup       = params.moe_hybrid_dedup;
      cparams.kv_host                = params.kv_host;
 +    cparams.kv_index_unshared      = params.kv_index_unshared;
 +    cparams.kv_rows_per_token      = params.kv_rows_per_token;
      cparams.moe_hybrid_skip_weight = params.moe_hybrid_skip_weight;
      cparams.moe_hybrid_cache_bias  = params.moe_hybrid_cache_bias;
      cparams.moe_hybrid_tail_skip   = params.moe_hybrid_tail_skip;
-@@ -931,8 +934,49 @@ void llama_context::sched_reserve() {
+@@ -669,6 +673,7 @@ llama_context::llama_context(
+                 hp.prefetch    = cparams.moe_hybrid_prefetch;
+                 hp.fused_cpu   = cparams.moe_hybrid_fused_cpu;
+                 hp.lend        = cparams.moe_hybrid_lend;
++                hp.dedup       = cparams.moe_hybrid_dedup;
+                 try {
+                     moe_hybrid = std::make_unique<llama_moe_hybrid>(model, backend_ptrs[i], backend_buft[i], hp);
+                 } catch (const std::exception & e) {
+@@ -931,8 +936,49 @@ void llama_context::sched_reserve() {
      if (moe_hybrid && moe_hybrid->lend_pending() && i_lend < backend_ptrs.size()) {
          std::vector<size_t> sizes(backend_ptrs.size(), 0);
          size_t need = 0;
@@ -448,7 +625,7 @@ index fabf94d84fc3b397e754b8acaebf0f20ebdc1870..6918d49006aa0391f0b5585259fba056
          }
          size_t small = 0;
          ggml_backend_sched_set_stable_layout(sched.get(), true);
-@@ -945,12 +989,14 @@ void llama_context::sched_reserve() {
+@@ -945,12 +991,14 @@ void llama_context::sched_reserve() {
              }
          }
          ggml_backend_sched_set_stable_layout(sched.get(), false);
@@ -464,9 +641,57 @@ index fabf94d84fc3b397e754b8acaebf0f20ebdc1870..6918d49006aa0391f0b5585259fba056
              if (moe_hybrid->arena() != nullptr) {
                  ggml_backend_sched_set_external_buffer(sched.get(), moe_hybrid->backend(), moe_hybrid->arena());
              }
-@@ -4701,6 +4747,8 @@ llama_context_params llama_context_default_params() {
+@@ -3374,19 +3422,30 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+ 
+     auto & st = lctx->copy_experts;
+ 
++    // --moe-hybrid-dedup: a compacted host tensor is not laid out by expert, the plain copy of it would be wrong (and read pages that
++    // are gone): where the plain copy would run, the hybrid puts every expert in place
++    const bool hy_compact = lctx->moe_hybrid && lctx->moe_hybrid->compacted(src);
++    auto plain = [&]() {
++        if (hy_compact) {
++            lctx->moe_hybrid->upload_experts(backend, src, dst, 0, src->ne[2] - 1);
++            return true;
++        }
++        return false;
++    };
++
+     // the ids must be computed before the split starts, so only the first node of the split is considered
+     if (ggml_graph_n_nodes(graph) == 0) {
+-        return false;
++        return plain();
+     }
+     const ggml_tensor * node = ggml_graph_node(graph, 0);
+     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+-        return false;
++        return plain();
+     }
+ 
+     // Later loop passes can select different experts from the same device copy.
+     // TODO: copy only the experts needed by each pass (see #32807 and #32809).
+     if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+-        return false;
++        return plain();
+     }
+ 
+     const ggml_tensor * ids = node->src[2];
+@@ -3440,6 +3499,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         while (last + 1 < n_expert && st.used[last + 1]) {
+             last++;
+         }
++        if (hy_compact) {
++            lctx->moe_hybrid->upload_experts(backend, src, dst, first, last);
++            first = last + 1;
++            continue;
++        }
+ 
+         // the experts in the MoE cache (or resident in the MoE hybrid mode) are copied from device memory, the others are uploaded
+         int64_t next = first;
+@@ -4700,7 +4764,10 @@ llama_context_params llama_context_default_params() {
+         /*.moe_hybrid_prefetch         =*/ 0,
          /*.moe_hybrid_fused_cpu        =*/ false,
          /*.moe_hybrid_lend             =*/ false,
++        /*.moe_hybrid_dedup            =*/ false,
          /*.kv_host                     =*/ false,
 +        /*.kv_rows_per_token           =*/ 0,
 +        /*.kv_index_unshared           =*/ false,
@@ -474,12 +699,14 @@ index fabf94d84fc3b397e754b8acaebf0f20ebdc1870..6918d49006aa0391f0b5585259fba056
          /*.moe_hybrid_cache_bias       =*/ 0.0f,
          /*.moe_hybrid_tail_skip        =*/ 6,
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 7f5cb1f63652e5d306b37c89e300faa7d891bc6a..84021dda73ec7e08a7c55392866f4625d3181aca 100644
+index 7f5cb1f63652e5d306b37c89e300faa7d891bc6a..7e883899d5897de479069935e49edbea71abbbb4 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -74,6 +74,8 @@ struct llama_cparams {
+@@ -73,7 +73,10 @@ struct llama_cparams {
+     int32_t moe_hybrid_prefetch;
      bool    moe_hybrid_fused_cpu;
      bool    moe_hybrid_lend;
++    bool    moe_hybrid_dedup;
      bool    kv_host;
 +    bool    kv_index_unshared;
 +    uint32_t kv_rows_per_token;
@@ -625,6 +852,417 @@ index f3ce08a95a1cd24de130583e605c5ee54b50b068..cfc115a118a5544cf300a8a040268805
                      } else {
                          res = new llama_memory_hybrid(
                              /* model             */ *this,
+diff --git a/src/llama-moe-hybrid.cpp b/src/llama-moe-hybrid.cpp
+index 89e74600cfaef76744759f729757ee684e9af5df..05e60fc1b93c1330f6f991736b3149c034b3331c 100644
+--- a/src/llama-moe-hybrid.cpp
++++ b/src/llama-moe-hybrid.cpp
+@@ -60,6 +60,11 @@ struct llama_moe_hybrid::impl {
+         bool   lendable   = false;           // the banks lie in the arena
+         bool   lent       = false;           // a graph took them: no expert is resident until refill
+         size_t lend_begin = 0;               // offset of the first bank in the arena
++        // --moe-hybrid-dedup: the host tensors hold only the experts outside the slots, see dedup()
++        bool compact = false;
++        std::vector<int32_t> row_of;         // expert -> its row in the host tensors, -1 while it is in a slot
++        std::vector<int32_t> free_rows;      // rows that hold no expert
++        std::vector<int32_t> pending_rows;   // rows the queued swaps are still copying evicted experts into
+     };
+ 
+     // --moe-hybrid-cache-bias: e^F for the experts in a slot, 1 for the others
+@@ -160,6 +165,86 @@ struct llama_moe_hybrid::impl {
+     size_t n_rebalance = 0;
+     size_t n_fill = 0;
+     ggml_backend_event_t swap_event = nullptr;
++    bool host_pending = false; // --moe-hybrid-dedup: swaps queued copies of evicted experts into host rows (pending_rows)
++
++    // --moe-hybrid-dedup with a copy stream (the prefetch's): a swap of a compacted layer is done in two steps so the copy of the
++    // evicted expert out of its slot never waits in front of a graph. First its slot is copied into a free row on the copy stream
++    // while the current graph runs (the slot still holds it, the tables do not change); at the next batch the new expert goes in
++    // from its row on the device's stream and the tables change, as a swap without dedup does
++    struct deferred_move {
++        int32_t il, x, s, y, ry;
++    };
++    std::vector<deferred_move> deferred;
++    ggml_backend_event_t ev_out = nullptr; // copy stream: the evicted experts are in their rows
++
++    bool defer_ok() {
++        if (pf.copy_be == nullptr) {
++            return false;
++        }
++        if (ev_out == nullptr) {
++            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++            ev_out = dev ? ggml_backend_event_new(dev) : nullptr;
++        }
++        return ev_out != nullptr;
++    }
++
++    // the second step of the deferred swaps
++    void apply_deferred() {
++        if (deferred.empty()) {
++            return;
++        }
++        ggml_backend_event_synchronize(ev_out); // done long ago in the usual case: a whole graph ran since
++        if (swap_event != nullptr) {
++            if (!ggml_backend_event_query(swap_event)) {
++                ggml_backend_event_synchronize(swap_event);
++            }
++        } else {
++            ggml_backend_synchronize(backend);
++        }
++        rows_done();
++        version++;
++        std::vector<char> dirty(layers.size(), 0);
++        for (const deferred_move & m : deferred) {
++            layer & l = layers[m.il];
++            GGML_ASSERT(l.exp_in_slot[m.s] == m.y && l.slot_of[m.x] < 0);
++            const int32_t rx = l.row_of[m.x];
++            GGML_ASSERT(rx >= 0);
++            l.slot_of[m.y] = -1;
++            l.slot_of[m.x] = m.s;
++            l.exp_in_slot[m.s] = m.x;
++            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                const ggml_tensor * w = l.experts[ip];
++                ggml_backend_tensor_set_async(backend, l.banks[ip], (const uint8_t *) w->data + (size_t) rx*w->nb[2], (size_t) m.s*w->nb[2], w->nb[2]);
++            }
++            l.row_of[m.y] = m.ry;
++            l.row_of[m.x] = -1;
++            l.free_rows.push_back(rx);
++            dirty[m.il] = 1;
++        }
++        for (layer & l : layers) {
++            if (dirty[l.il]) {
++                ggml_backend_tensor_set_async(backend, l.slot_tab, l.slot_of.data(), 0, l.slot_of.size()*sizeof(int32_t));
++                if (l.bias_tab != nullptr) {
++                    update_bias(l);
++                    ggml_backend_tensor_set_async(backend, l.bias_tab, l.bias_of.data(), 0, l.bias_of.size()*sizeof(float));
++                }
++            }
++        }
++        deferred.clear(); // counted in n_swaps by apply()
++        copies_queued();
++        state_dirty = true;
++    }
++
++    // the copies of the last swaps are done: no row is pending any more
++    void rows_done() {
++        if (!host_pending) {
++            return;
++        }
++        host_pending = false;
++        for (layer & l : layers) {
++            l.pending_rows.clear();
++        }
++    }
+ 
+     impl(const llama_model & model, ggml_backend_t backend, ggml_backend_buffer_type_t buft, const llama_moe_hybrid_params & p) :
+             params(p), backend(backend), buft(buft) {
+@@ -456,6 +541,9 @@ struct llama_moe_hybrid::impl {
+                     ggml_backend_tensor_set(l.bias_tab, l.bias_of.data(), 0, l.bias_of.size()*sizeof(float));
+                 }
+             }
++            if (params.dedup) {
++                dedup();
++            }
+         }
+ 
+         LLAMA_LOG_INFO("%s: %d of %d experts per layer in %s for %zu layers, %.2f MiB, batches up to %d tokens (tail_skip %d, skip_weight %.3f)\n", __func__,
+@@ -480,6 +568,100 @@ struct llama_moe_hybrid::impl {
+         }
+     }
+ 
++    // --moe-hybrid-dedup: host memory keeps only the experts that are not in a slot, for the layers whose slots are never lent (a
++    // lent layer reads all its experts from host memory meanwhile). In each host tensor the experts outside the slots move to the
++    // first rows in expert order, one spare row follows, and the pages after it go back to the OS (the tensor keeps its shape: only
++    // the hybrid reads it, by row). A swap then is an exchange on the device's stream: the evicted expert is copied from its slot
++    // into a free row, then the new one from its row into the slot, and its row becomes free; host memory stays the same size.
++    // The CPU branch reads rows (route() maps expert -> row), the prompt copies and the prefetch read them through row_of
++    void dedup() {
++        typedef size_t (*release_fn)(ggml_backend_buffer_t, const size_t *, const size_t *, int);
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        auto release = reg ? (release_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_buffer_release") : nullptr;
++        if (release == nullptr) {
++            LLAMA_LOG_WARN("llama_moe_hybrid: dedup is off: %s cannot give back part of a pinned host buffer\n", dev ? ggml_backend_dev_name(dev) : "the device");
++            return;
++        }
++        ggml_backend_synchronize(backend);
++        // spare rows: a deferred swap holds one until the next batch, and the immediate exchange always needs one
++        const int32_t n_spare = 4;
++        const int32_t n_rows  = n_expert - n_slots + n_spare;
++        std::unordered_map<ggml_backend_buffer_t, std::pair<std::vector<size_t>, std::vector<size_t>>> cut;
++        int n_layers = 0;
++        for (layer & l : layers) {
++            if (!l.tracked || l.lendable) {
++                continue;
++            }
++            bool ok = true;
++            for (const ggml_tensor * w : l.experts) {
++                ok = ok && w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer) && w->view_src == nullptr;
++            }
++            if (!ok) {
++                continue;
++            }
++            l.row_of.assign(n_expert, -1);
++            int32_t r = 0;
++            for (int32_t e = 0; e < n_expert; ++e) {
++                if (l.slot_of[e] < 0) {
++                    l.row_of[e] = r++;
++                }
++            }
++            GGML_ASSERT(r == n_rows - n_spare);
++            for (const ggml_tensor * w : l.experts) {
++                const size_t es = w->nb[2];
++                uint8_t * d = (uint8_t *) w->data;
++                for (int32_t e = 0; e < n_expert; ++e) {
++                    // rows ascend with the experts and row <= e: a row is written only after its own expert moved out of it
++                    if (l.row_of[e] >= 0 && l.row_of[e] != e) {
++                        memcpy(d + (size_t) l.row_of[e]*es, d + (size_t) e*es, es);
++                    }
++                }
++                auto & c = cut[w->buffer];
++                c.first.push_back((size_t) (d - (uint8_t *) ggml_backend_buffer_get_base(w->buffer)) + (size_t) n_rows*es);
++                c.second.push_back((size_t) (n_expert - n_rows)*es);
++            }
++            l.free_rows.clear();
++            for (int32_t i = n_rows - n_spare; i < n_rows; ++i) {
++                l.free_rows.push_back(i);
++            }
++            l.compact = true;
++            n_layers++;
++        }
++        size_t freed = 0;
++        for (auto & [b, c] : cut) {
++            freed += release(b, c.first.data(), c.second.data(), (int) c.first.size());
++        }
++        LLAMA_LOG_INFO("llama_moe_hybrid: dedup: %d layers keep only their %d experts outside the slots in host memory, %.2f MiB given back\n",
++                n_layers, n_rows - n_spare, freed/1024.0/1024.0);
++    }
++
++    // a compacted layer: experts first..last of w into dst laid out by expert, resident ones from the slots, the others from their rows;
++    // then 512 bytes of the next expert's place (CUDA MMQ reads past the last expert: real weights there, no NaNs)
++    void upload_compact(ggml_backend_t be, const ggml_tensor * w, ggml_tensor * dst, int64_t first, int64_t last) {
++        const layer & l = layers[layer_of.at(w)];
++        GGML_ASSERT(l.compact && be == backend);
++        const size_t es = w->nb[2];
++        for (int64_t e = first; e <= last; ) {
++            const int64_t n = copy_experts_impl(be, w, dst, e, last);
++            if (n > 0) {
++                e += n;
++                continue;
++            }
++            const int32_t r = l.row_of[e];
++            GGML_ASSERT(r >= 0);
++            int64_t m = 1;
++            while (e + m <= last && l.row_of[e + m] == r + (int32_t) m) {
++                m++;
++            }
++            ggml_backend_tensor_set_async(be, dst, (const uint8_t *) w->data + (size_t) r*es, (size_t) e*es, (size_t) m*es);
++            e += m;
++        }
++        if (last + 1 < n_expert && ggml_nbytes(dst) > (size_t) (last + 1)*es) {
++            ggml_backend_tensor_set_async(be, dst, w->data, (size_t) (last + 1)*es, std::min<size_t>(es, 512));
++        }
++    }
++
+     // the copies queued on the device read host memory (the mirrors): the next change waits for them, see apply()
+     void copies_queued() {
+         if (swap_event == nullptr) {
+@@ -592,6 +774,9 @@ struct llama_moe_hybrid::impl {
+         if (pf.ev_free != nullptr) {
+             ggml_backend_event_free(pf.ev_free);
+         }
++        if (ev_out != nullptr) {
++            ggml_backend_event_free(ev_out);
++        }
+         pf.buf.reset();
+         if (pf.copy_be != nullptr) {
+             ggml_backend_free(pf.copy_be);
+@@ -836,6 +1021,10 @@ struct llama_moe_hybrid::impl {
+ 
+     // put expert x into slot s of layer il, for each move: copies queued on the device's stream, the slot tables of the layers updated
+     void apply(const std::vector<move> & cand) {
++        // swaps chosen from tables that a deferred swap has not changed yet would collide with it
++        apply_deferred();
++        const bool defer = defer_ok();
++        bool deferred_any = false;
+         if (!cand.empty()) {
+             if (swap_event == nullptr) {
+                 ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+@@ -850,13 +1039,34 @@ struct llama_moe_hybrid::impl {
+             } else {
+                 ggml_backend_synchronize(backend);
+             }
++            rows_done();
+         }
+         if (!cand.empty()) {
+             version++;
+         }
+         std::vector<char> dirty(layers.size(), 0);
++        // rows the immediate exchanges of this call free: the device's stream may write them again after it read them, the copy
++        // stream may not (they join free_rows after the loop)
++        std::vector<std::vector<int32_t>> freed(layers.size());
+         for (const move & c : cand) {
+             layer & l = layers[c.il];
++            // defer while a row stays for an immediate exchange
++            if (defer && l.compact && !l.lent && l.exp_in_slot[c.s] >= 0 && l.free_rows.size() >= 2) {
++                // first step: the evicted expert from its slot into a free row on the copy stream, after the swaps queued so far
++                if (!deferred_any && swap_event != nullptr) {
++                    ggml_backend_event_wait(pf.copy_be, swap_event);
++                }
++                deferred_any = true;
++                const int32_t y  = l.exp_in_slot[c.s];
++                const int32_t ry = l.free_rows.back();
++                l.free_rows.pop_back();
++                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                    const ggml_tensor * w = l.experts[ip];
++                    ggml_backend_tensor_get_async(pf.copy_be, l.banks[ip], (uint8_t *) w->data + (size_t) ry*w->nb[2], (size_t) c.s*w->nb[2], w->nb[2]);
++                }
++                deferred.push_back({ c.il, c.x, c.s, y, ry });
++                continue;
++            }
+             const int32_t y = l.exp_in_slot[c.s];
+             l.slot_of[y] = -1;
+             l.slot_of[c.x] = c.s;
+@@ -864,6 +1074,33 @@ struct llama_moe_hybrid::impl {
+             if (l.lent) {
+                 continue; // its memory is a graph's now: the refill copies the experts of the slots as they are then
+             }
++            if (l.compact) {
++                // the exchange, both on the device's stream in this order: y from slot s into a free row, then x from its row into slot s
++                const int32_t rx = l.row_of[c.x];
++                auto & fr = l.free_rows.empty() ? freed[c.il] : l.free_rows;
++                GGML_ASSERT(rx >= 0 && !fr.empty());
++                const int32_t ry = fr.back();
++                fr.pop_back();
++                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                    const ggml_tensor * w = l.experts[ip];
++                    uint8_t * d = (uint8_t *) w->data;
++                    if (y >= 0) {
++                        ggml_backend_tensor_get_async(backend, l.banks[ip], d + (size_t) ry*w->nb[2], (size_t) c.s*w->nb[2], w->nb[2]);
++                    }
++                    ggml_backend_tensor_set_async(backend, l.banks[ip], d + (size_t) rx*w->nb[2], (size_t) c.s*w->nb[2], w->nb[2]);
++                }
++                if (y >= 0) {
++                    l.row_of[y] = ry;
++                    l.pending_rows.push_back(ry);
++                } else {
++                    freed[c.il].push_back(ry);
++                }
++                l.row_of[c.x] = -1;
++                freed[c.il].push_back(rx);
++                host_pending = true;
++                dirty[c.il] = 1;
++                continue;
++            }
+             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                 const ggml_tensor * w = l.experts[ip];
+                 // queued on the device's stream, one wait at the end (async when the host experts are pinned)
+@@ -883,6 +1120,12 @@ struct llama_moe_hybrid::impl {
+                 }
+             }
+         }
++        if (deferred_any) {
++            ggml_backend_event_record(ev_out, pf.copy_be);
++        }
++        for (layer & l : layers) {
++            l.free_rows.insert(l.free_rows.end(), freed[l.il].begin(), freed[l.il].end());
++        }
+         if (!cand.empty()) {
+             // Strata Breakthrough #4: Async promotion with lag-1 event instead of blocking host thread
+             if (swap_event != nullptr) {
+@@ -936,7 +1179,26 @@ struct llama_moe_hybrid::impl {
+         if (l.lent) {
+             ggml_backend_tensor_set_async(pf.copy_be, pf.staging, w->data, 0, (size_t) n_expert*es);
+         }
+-        for (int32_t e = l.lent ? n_expert : 0; e < n_expert; ) {
++        if (l.compact) {
++            if (host_pending && swap_event != nullptr) {
++                ggml_backend_event_wait(pf.copy_be, swap_event); // rows the swaps are still filling
++            }
++            // runs of experts in consecutive rows
++            for (int32_t e = 0; e < n_expert; ) {
++                const int32_t r = l.row_of[e];
++                if (r < 0) {
++                    e++;
++                    continue;
++                }
++                int32_t n = 1;
++                while (e + n < n_expert && l.row_of[e + n] == r + n) {
++                    n++;
++                }
++                ggml_backend_tensor_set_async(pf.copy_be, pf.staging, (const uint8_t *) w->data + (size_t) r*es, (size_t) e*es, (size_t) n*es);
++                e += n;
++            }
++        }
++        for (int32_t e = l.lent || l.compact ? n_expert : 0; e < n_expert; ) {
+             if (l.slot_of[e] >= 0) {
+                 e++;
+                 continue;
+@@ -1175,7 +1437,13 @@ struct llama_moe_hybrid::impl {
+                 continue;
+             }
+             st.cpu += gen;
+-            out[i] = e;
++            if (l->compact && !l->pending_rows.empty() &&
++                    std::find(l->pending_rows.begin(), l->pending_rows.end(), l->row_of[e]) != l->pending_rows.end()) {
++                // an expert evicted by the last swaps, its copy into this row may still be on the way
++                o.copies_wait();
++                o.rows_done();
++            }
++            out[i] = l->compact ? l->row_of[e] : e;
+         }
+     }
+ 
+@@ -1200,6 +1468,7 @@ struct llama_moe_hybrid::impl {
+     }
+ 
+     void before_compute_inner(int64_t n_tokens) {
++        apply_deferred();
+         count_pending();
+         pf.active = params.prefetch > 0 && n_tokens >= params.prefetch && n_tokens > params.prompt_max;
+         if (n_tokens > params.max_tokens) {
+@@ -1356,6 +1625,15 @@ bool llama_moe_hybrid::prefetch_copy(ggml_backend_t backend, const ggml_tensor *
+     return pimpl->prefetch_copy(backend, w, dst, ids);
+ }
+ 
++bool llama_moe_hybrid::compacted(const ggml_tensor * w) const {
++    const auto it = pimpl->layer_of.find(w);
++    return it != pimpl->layer_of.end() && pimpl->layers[it->second].compact;
++}
++
++void llama_moe_hybrid::upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t first, int64_t last) const {
++    pimpl->upload_compact(backend, w, dst, first, last);
++}
++
+ int64_t llama_moe_hybrid::impl::copy_experts_impl(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+     impl & p = *this;
+     if (backend != p.backend || p.no_alloc) {
+diff --git a/src/llama-moe-hybrid.h b/src/llama-moe-hybrid.h
+index 2a28f9582a36b679e8e0733a976c2f24478a98b8..c7b36589f7d1a1150c486a5f3f5107fe16ea2f82 100644
+--- a/src/llama-moe-hybrid.h
++++ b/src/llama-moe-hybrid.h
+@@ -38,6 +38,7 @@ struct llama_moe_hybrid_params {
+     int32_t prefetch    = 0;     // prompt batches of at least this many tokens copy the next expert tensor while the current one computes, 0 = off
+     bool    fused_cpu   = false; // the CPU branch as one fused op per layer
+     bool    lend        = false; // the slots are allocated by allocate(): the caller's prompt compute buffer overlaps the last layers' slots
++    bool    dedup       = false; // host memory keeps only the experts not in a slot (layers never lent), see impl::dedup
+ };
+ 
+ class llama_moe_hybrid {
+@@ -119,6 +120,14 @@ public:
+     // false: not prefetched, the caller copies as before
+     bool prefetch_copy(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const ggml_tensor * ids) const;
+ 
++    // --moe-hybrid-dedup: host expert tensor w keeps only the experts outside the slots, in rows of its own order; nothing but the
++    // hybrid may read it by expert id
++    bool compacted(const ggml_tensor * w) const;
++
++    // experts first..last of a compacted host tensor into dst laid out by expert (a prompt graph's copy): resident ones from their
++    // slots, the others from their rows, on the device's stream
++    void upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t first, int64_t last) const;
++
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+ 
+ private:
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
 index e968ea82e044524300b1fbef4452f25859d8c3ea..ecbb427958e3fe972625f98746b9da1cfecaa9af 100644
 --- a/src/models/qwen4exp.cpp

@@ -5555,6 +5555,14 @@ def _models(window) -> QWidget:
             [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_dependent(
+            _toggle_row(f"{p}.moe_hybrid_dedup", "Experts Once in Memory",
+                        "--moe-hybrid-dedup: RAM keeps only the experts that are not in a GPU slot (for the layers whose slots "
+                        "are not lent to prompts): a swap moves the evicted expert into the RAM row the new one leaves. Saves "
+                        "about the slot memory of those layers in RAM (3.6 GB at 5,952 MiB of slots), same speed. Needs the "
+                        "experts in pinned memory (mmap off).", default=False),
+            [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_prompt_seed", "Prompt Weight", 0, 4096, 16, 0, "tok",
                         help_text="--moe-hybrid-prompt-seed N: after a prompt, its routing counts weigh as N tokens at most. "
                                   "A long prompt otherwise decides the slots for the next few hundred generated tokens. "
