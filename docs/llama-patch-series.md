@@ -226,3 +226,15 @@ generated ones fit in 64 (the 4-token chunks around checkpoints, short follow-up
 prompt 401/401 -> 416/424 tok/s, decode within noise (60/63 vs 58/53), hits 0.89 both, same peak; no regression.
 Also measured that day: experts in pageable memory (`--no-host`) read prompts 40% slower (403 -> 245 tok/s): no-go for an
 unpinned expert dedup; a q8_0 MTP draft cache took 1,350 MiB more VRAM and decoded 14% slower: f16 stays.
+
+**2026-12-08 smaller prompt arena: chunked indexer, range mask (`0008`).** The memory a 2048-token prompt batch computes in decides
+how many layers' expert slots are lent to it (`--moe-hybrid-lend`), and a lent layer needs its experts in RAM too. Two tensors
+dominated it at 1M cells (250k pools): the indexer score `[n_pool, n_tokens]` f32 (1,954 MiB) and the pool mask input
+`[n_pool, n_tokens]` f16 (977 MiB, built on the CPU and copied into the arena). The indexer now scores and picks in chunks of 256
+tokens (`LLAMA_INDEXER_CHUNK`, 0 = off), each chunk's score freed before the next; the row lists are joined by group, so every token
+picks as before. `ggml_lightning_indexer` also takes the mask as I32 `[2, n_tokens]`, one range of keys per token (CPU and the three
+CUDA kernels; the dense f16 form still works), and Qwen4 passes its pool mask that way: a token's visible pools were always one
+range of its sequence's pools. Measured (one slot, 1M, 29k prompt): arena 4,290 -> 3,523 (chunks) -> 2,770 MiB (range), lent layers
+22 -> 17 -> 14; prompt 1,924 -> 1,931 tok/s; first-token top-8 logprobs within the run-to-run spread. What remains is mostly the
+staging copies of the expert weights uploaded for a prompt batch (330 MiB per layer) and ~550 MiB of working tensors. Chunking the
+re-pooling gather (488 MiB when all pools are new) did not lower the peak and was dropped.
