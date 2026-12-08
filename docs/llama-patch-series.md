@@ -1,0 +1,197 @@
+# llama.cpp patch series: what each patch does and what was measured
+
+Moved out of CLAUDE.md on 2026-12-08 (it pushed CLAUDE.md past the 150k-character limit). CLAUDE.md keeps a summary;
+this file is the full record, newest material first within each dated entry. Append new results here.
+
+**Base: upstream b13043** (`llamacpp.custom_build.tag`; rebased 2026-12-07 from b12973: upstream took over the skip of expert id -1
+in MUL_MAT_ID / ADD_ID (#33618) and the SIGMOID -> SCALE -> DSV4_HC_POST fusion (#33707), so those parts left `0001` / `0002`; the
+build script now counts a run whose only step is "Provisioning UI assets" as up to date, a step that runs on every build since then.
+**Cleanup 2026-12-08** (audit: nothing of ours is merged upstream as such): our own CUDA layer for expert id -1 (`mm_ids_fix_neg`,
+`ggml_set_skip_neg`, the fusion guards) left `0001`, upstream #33618 skips -1 in every MUL_MAT_ID path itself; the hybrid's "hit
+poke" in the scheduler runs only with early CPU inputs; the resident K/V pool left `0007`; five LMCache flags that set nothing
+(blend / compress / async save) left `0003`.
+b12973 was rebased 2026-12-04 from b12891 for Qwen4, upstream #33626: arch `qwen4exp`,
+`--shard` / `--ple`, `--lazy-mode`; only `mmvq.cu` conflicted, where upstream's Pascal DP4A table and our Blackwell table are both kept).
+The series is nine patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below, `0008` - `0009` under 2026-12-07). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
+experts; the layer skip spares the per-layer-embedding layers and the last one); `0002` SIGMOID -> SCALE -> DSV4_HC_POST as one kernel
+(Qwen4 GGUFs ship a merged `hc_*_down_inject` weight; upstream b13043 fuses that shape itself, so this part is gone); `0004` CPU MUL_MAT_ID
+kernels: a leaner IQ4_XS row kernel (+16% on one P-core) and generated four-row Q4_0 / Q4_1 / Q5_0 (`arch/x86/quants-x4.inc`, written by
+`tools/gen_vec_dot_x4.py`: run it again after a rebase), all bit-identical (`tests/test-vec-dot-x4.cpp`, `--bench [threads]`),
+`GGML_CPU_VEC_DOT_X4=0` = off; **the four-row Q4_K / Q5_K kernels were removed, measured 13-29% slower than single-row** (the single-row
+kernels are bound by instructions per weight, so more rows per call only adds register pressure: time a kernel pinned to a P-core and
+with 8 threads before keeping it); `0006` upstream draft #33007 (Qwen4 sparse attention reads the selected K/V cells through row lists;
+on only with a unified KV cache or a single slot, so keep `kv_unified` on a multi-slot Qwen4 profile; leaves when upstream merges it).
+The five area patches:
+`0001` MoE hybrid + head subset (+ `--moe-hybrid-fill-spec`), `0002` CUDA graph per batch size + MMVQ sm_120 rows + vec-FA GQA head packing +
+`GGML_CUDA_DISABLE_VMM` + opt-in async decode, `0003` LMCache + tool checkpoints + defer_loading, `0004` fast load + CPU kernels, `0005`
+speculative decoding: `--spec-adaptive none|accept|cost` (accept = MTP length +1/-1 by acceptance; cost = length with the most expected
+tokens per second from per-position acceptance and measured verify-batch times, which makes it expert-aware on a CPU-offloaded MoE) and the
+`ngram-suffix` drafter (SuffixDecoding: request + history of earlier outputs, `--spec-suffix-*`), unit test `tests/test-spec-adaptive.cpp`.
+**2026-12-04 (speculative decoding next to the hybrid):** `0002` CUDA graphs are keyed by the shape of the first and last node (the old key
+collided across batch sizes on MoE expert outputs) and `ggml_backend_sched_set_stable_layout` gives every rebuilt batch of <= 64 tokens a
+layout of its own (sizes in 256 KiB steps), so the verify batches of varying draft lengths stop re-capturing (13% captured / 27-39% run
+directly -> 1.4-1.9% / 3-4%). `0005` the `cost` mode caps model drafters only (it had cut n-gram drafts to 3). The draft context inherits
+the main ubatch: set `spec_draft_n_ubatch` small (256) or MTP costs a 2,100 MiB compute buffer at ubatch 2048. Qwen4-35B profile: MTP
+depth 2 + ngram-mod (code +45%, prose/deep +10%, edit equal, prefill -13% against n-gram only); depth 1 / 3, p_min 0.5 / 0.75, a q8_0
+draft KV and both adaptive modes were worse. Decode is CPU-bound on the missed experts: other processes on the P-cores halve it.
+**2026-12-05 (`0007` slot lending + K/V cache in RAM; both off by default, both bit-exact: same greedy hash as without them at
+`moe_hybrid_swap_every=1000000`):** `--moe-hybrid-lend` (`moe_hybrid_lend`, tray "Lend Slots to Prompts"): the scheduler's CUDA compute
+buffer is a view into the hybrid's slot buffer (`ggml_backend_buffer_new_view` + `ggml_backend_sched_set_external_buffer`), laid out
+`[tables + fixed banks][small scratch][lendable banks of the last layers]`; a prompt batch takes the banks its layout reaches
+(`lend_mark`) and they are refilled after (`lend_refill`); the draft / MTP context computes in the same memory
+(`llama_moe_hybrid_share_arena`), so neither context owns a compute buffer. `--kv-host` (`kv_host`, tray "KV Cache in RAM"): K/V
+tensors live in pinned host memory mapped into the device (a CUDA buffer type reached with
+`ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_mapped_host_buffer_type")`; the Qwen4 indexer cache stays in VRAM). A kernel
+reads mapped memory at 25-40 GB/s in 16-byte words and ~3 GB/s byte by byte, so flash attention stages what it reads in device memory
+first (the listed rows packed when the list is at most half the cache, else one copy of the prefix into a grow-only buffer capped at
+320 MiB per tensor, else in place) and SET_ROWS builds rows in device scratch and scatters them with wide stores; the q4_0 -> f16
+conversion converts only the listed rows (it converted the whole cache on every MTP verify batch). `print_timing` logs
+`moe hybrid = X of the selected experts on the GPU` (`llama_moe_hybrid_stats`). Measured (weak charger, one session, 200k context,
+MTP depth 2): 3,520 MiB slots without either = 61-75% hits, 87 tok/s average, peak 11,127 MiB; both on with 6,800-7,300 MiB slots =
+87-92% hits, 114-120 tok/s, same peak. 500k context loads and runs (5,500 MiB slots, 96 tok/s, 25.8 GB server RAM). Cost: with
+~100k tokens in the cache decode is ~20% slower than K/V in VRAM at equal slots (the per-token row gather crosses PCIe; a resident-row
+cache would remove it, not done). MTP depth 3 / 4 and a q4_0 draft cache were worse again at the larger slots. The gate's calibration
+key carries `|lend` / `|kvhost`, and with either on an unmeasured setup may grow the slots up to the configured size from the server's
+dry-run plan. **MSVC trap:** the linker folds identical functions (ICF), so a buffer type must not be identified by a `get_name`
+pointer; `ggml_backend_buft_is_cuda_mapped` compares `alloc_buffer`. Tray: a row's help text now spans the row under the
+label | control line instead of wrapping inside the 280 px label column (`qt_sections._row`).
+**Same day, second pass (ideas from Basalt, a Strata fork):** `--moe-hybrid-prompt-seed N` (`moe_hybrid_prompt_seed`, tray "Prompt
+Weight"): after the rebalance of a prompt each layer's routing counts are scaled down to what N tokens select. A 135k-token prompt
+left counts so large that generated tokens could not re-rank the slots for ~150 tokens: 3 prompts after a full 135k prefill went
+133 / 34 / 37 tok/s (hits 91 / 74 / 82%) -> 114 / 95 / 123 (92 / 90 / 92%) with N = 64. Exact (placement only). With the larger slots
+the rebalance wants to run more often: `moe_hybrid_swap_every` 4 / `swap_max` 48 gave 94 / 93 / 95 / 93% hits where 8 / 32 gave
+93 / 92 / 85 / 74% (2 / 64 and 4 / 96 were worse, fill-on-miss 8 much worse). Profile now: 6,800 MiB slots, lend, kv_host, seed 64,
+swap 4 / 48, MTP depth 2; installed profile after a 135k prefill: 155 / 125 / 87 tok/s, prefill 1,200 tok/s, peak 10,873 MiB.
+**Resident K/V pool, tried and removed 2026-12-08** (was `ggml-cuda/kv-pool.cu`, `GGML_CUDA_KV_POOL=1`; in git history before the
+cleanup commit): device row slots for K/V in RAM, exact but not faster (GPU-bound decode at 135k 217-229 tok/s with it, 220-223
+without, ~250 MiB). Two things it uncovered stay fixed: SET_ROWS on a mapped tensor with 8-byte-aligned rows (the Qwen4 indexer
+keys, 144 B) takes the wide-store path, and upstream's ROPE + VIEW + SET_ROWS fusion writes an f16 cache directly.
+**Benchmarks here are not deterministic run to run** (the slots are refilled and rebalanced on a timing that varies, and CPU-computed
+experts round differently from GPU ones), so two output hashes differing proves nothing: compare hit rates, and time the GPU side
+with `--set moe_hybrid_gpu_only=true`. `moe_cache_bench.py --cache-prompt` keeps the cached prefix between prompts (one long prefill,
+then decode at that context). Looked at and not taken from Basalt: int8 K/V (lossy, larger than our q4_0), elastic K/V in VRAM (moot
+with K/V in RAM), next-layer router warm-up and the cumulative draft rule (our foresight and `--spec-adaptive` equivalents measured
+slower here).
+**Same day, third pass (own ideas, judged by hit rate on a real 123k-token prompt: README + docs + source as the filler, chat turns):**
+kept: `--moe-hybrid-prompt-all` (`moe_hybrid_prompt_all`, tray "Refill All Slots After a Prompt"): the rebalance after a prompt may
+change every slot, where it changed only the colder half of each layer's slots and 2,048 experts at most (the rest followed at
+`swap_max` per `swap_every` tokens); hits 87.8 / 86.7 / 88.1 / 87.0% -> 88.4 / 88.5 / 90.3 / 88.0%, exact. `LLAMA_MOE_HYBRID_LEND_TRACE=1`
+logs every loan and refill of slot memory. **Tried and removed (no gain, so not in the series):** slots per layer shared out by
+long-run routing (67..133 slots instead of 101 each: same hits), a half-life on the prompt's routing counts (2048 .. 32768 tokens:
+noise, and nothing on top of prompt-all), routing counts kept per phase of the output (`<think>` / answer / tool call markers:
+87.3% against 87.4%). Not built, by arithmetic: K/V writes of a prompt batch are ~50 MB against 1.7 s (0.3%), so one copy per
+batch cannot be the 10% prefill cost of K/V in RAM; the QSA index is 1,584 B per cell (302 MiB at 200k, 755 MiB at 500k) and only
+its raw-key half could leave VRAM without a PCIe read per token, 151 MiB at 200k where more slots measured no gain. The same
+configuration gives the same output hash run to run; two configurations differ because CPU and GPU experts round differently, so
+texts drift apart and only the first replies compare. **Bench:** `moe_cache_bench.py --pad-file F [--pad-chars N]` (real text as
+the long prompt: the one repeated sentence of `--pad` routes to the same experts all along and hides prompt effects), `--chat`
+(chat turns, thinking + answer), and Remember Slots there needs an explicit `moe_hybrid_state` path (the bench's settings live in
+a temp folder). **500k:** profile `qwen4-35b-a3b-500k` (same GGUF, `ctx_size` 500000, `moe_hybrid_mib` 5500: peak 10,025 MiB,
+25.8 GB RAM, 89-90% hits on short prompts). Raising `ctx_size` alone on the 200k profile does not load: the gate has no peak for
+the new context, grows the slots to the 6,800 MiB ceiling from the dry-run plan, and the server exits. **Power:** on a weak charger
+the GPU sat at ~44 W and decode fell from ~300 to 40-60 tok/s inside one run at unchanged hit rates: compare hit rates, not speeds,
+unless `nvidia-smi` shows 130+ W.
+**2026-12-06 (three conversations, smaller file):** three Claude Code conversations in the 3 slots overflowed the unified 200k
+cache (`Context size has been exceeded` -> 502 -> the client retried from zero), so the profile is `ctx_size` 600000 shared by
+3 slots (200k each when all are full), 5,000 MiB slots, `kv_unified` on, ubatch 2048, batch 4096. Micro-batch 4096 does not fit
+there (plan 15.5 GB, 3072 = 12.6 GB); batch 8192 costs no VRAM and read no faster than 4096. The model file is now
+`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (experts 11.7 GiB against 16.8): same session, short prompts, 93-96% hits against 80-90%, peak
+10,109 against 10,487 MiB, 23.5 against 28.0 GB RAM, load 14.6 against 28.8 s. Its part 1 ships without the lookup table
+(`per_layer_token_embd`, the one tensor of part 2), so `D:\.models\35B-IQ3` holds hard links: its part 1 and the IQ4 file's part
+2 under the matching name. Measured full (3 slots x 193k tokens of real text, weak charger, GPU at 46 W): no error, peak
+10,671 MiB, 29.3 GB RAM, cold prefill 840-945 tok/s per slot one after another (11 minutes for all three), decode 7-25 tok/s
+per slot and 24 tok/s combined; one slot alone at 193k: prefill 1,095 tok/s, decode 24-31 tok/s on text the n-gram drafter
+does not know (87 when it does) at 88-92% hits. So at that depth and power the GPU side is the limit, not the experts, and
+three slots share one throughput. `moe_cache_bench.py --slots N --pad-tokens T` is that test (N conversations at once, each
+with its own filler). **Tray quit crash:** the Qt thread returned after its loop, the interpreter dropped the application and
+its widgets in any order (access violation in Qt6Gui.dll, in the middle of the shutdown); the thread now parks and `main`
+leaves with `os._exit(0)` after a clean shutdown while the tray thread is alive (log line `Telecode stopped.`).
+**2026-12-07 (`0008`, memory with several slots; every option off by default):** the pooled index reserved its graph once per
+sequence although the unified cache is shared (`--kv-index-unshared`, `kv_index_unshared`, tray "Index Memory by Cache Size": plan at
+600k 10,395 -> 9,436 MiB for 3 slots, 12,248 -> ~9,500 for 4). The worst prompt graph is not the full index: it grows with the pools
+the batch's sequences hold and drops 1.2 GB just before full (1,575 MiB at 1k pools, 3,280 at 144k, 2,107 at all 150k), so the
+lent memory is now sized by walking 48 fill levels at start (~0.5 s; without it a second round at 3 x 190k failed with "layout does
+not fit the external buffer"). Generation batches above 8 tokens per slot share a cell list per 8 tokens, a layout ~1 GB larger
+than per-token lists (27 tokens: 1,190 vs 201 MiB): `--kv-rows-per-token 258` (`kv_rows_per_token`) cut the generated-batch
+reserve 1,466 -> 558 MiB; why the shared form lays out larger is not known. Long answers at depth grew the CUDA temporary pool
+200 -> 1,199 MiB (each outgrown attention buffer stays cached): `cuda_pool_trim_mib` -> `GGML_CUDA_POOL_TRIM_MIB`. Together at
+3 x 190k, 400-token answers: peak 11,447 -> 10,028 MiB. Speed of per-token lists and of the trim (each trim re-captures CUDA
+graphs) is unmeasured (GPU at 60-80 W that day). Diagnostics in 0008: `LLAMA_SERVER_STEP_TRACE=1` (per decode step: tokens, slots,
+draft / target / draft-context ms), `GGML_CUDA_OP_PROFILE=1|2` with `GGML_CUDA_DISABLE_GRAPHS=1` (time per op, 2 = per shape),
+`GGML_CUDA_POOL_TRACE=1`. Seen and open: a slot generating while another reads a 190k prompt runs at 1-2 tok/s; the MTP context
+re-reads every prompt in 256-token batches; its K/V is f16 (1,172 MiB RAM at 600k). Full-power numbers (IQ3, 600k / 3 slots,
+5,000 MiB slots): short prompts 333 tok/s one slot, ~215 total for three; at 193k prefill 1,601 tok/s, decode 38-129.
+`0009` `--prompt-defer-steps N` (`prompt_defer_steps`, tray "Generation Steps between Prompt Chunks", per model, 0 = off): while
+slots generate, another slot's prompt chunk joins the batch only every N+1 steps, for the 1-2 tok/s above. Measured
+(GPU ~81 W, compare within that session): decode while another slot reads 193k went 20.9 -> 33.3 tok/s with N = 8, that prompt
+1,685 -> 1,654 tok/s; profile value 8.
+**Tried and removed 2026-12-07: a 2-bit `q2_1` V cache type** (layout of upstream PR 33243, 2.5 bits per value against
+4.5 for q4_0). Text stayed fluent but token probabilities moved far beyond run-to-run noise (mean top-token probability
+0.634 -> 0.432; at 60k leads of 0.08-0.16 flipped where noise flips 0.004-0.05), and with `kv_host` it saves only RAM (~735 MiB
+at 600k), not VRAM: not worth ~20 touched files and a new ggml type id on every rebase. It lives in git history (3401f3a).
+CUDA note from it: ggml-cuda builds with -use_fast_math, so an exact quantizer needs `__fdiv_rn` / `__frcp_rn`.
+**2026-12-07 session results** (installed profile on both Qwen4 profiles: `kv_index_unshared`, `kv_rows_per_token` 258,
+`cuda_pool_trim_mib` 32, `prompt_defer_steps` 8): 3 x 190k peak 9,565 MiB (was 10,028), 27.4 GB RAM; 800k / 4 slots peak 10,145 MiB,
+30.2 GB RAM; 5 slots plan 9,260 MiB VRAM but need ~32 GB free RAM. Rebase trap: upstream #33698 calls `moe_cache->upload_experts` in
+the expert copy loop, which the hybrid reaches without a MoE cache (access violation on the first prompt): guarded in `0001`.
+Profiled a 193k prefill (`GGML_CUDA_OP_PROFILE`): 79 of 124 s in GPU ops (attention + indexer + top-k ~23 s, expert matmuls ~24 s),
+so layer-major prompt reading could save ~10% at most: not built. `spec_draft_n_ubatch` 1024 read prompts no faster and took
++400 MiB: keep 256. Second pass the same day (GPU heat-limited to 72-88 W at 85 C, so within-session only): slots 6,200 vs
+5,000 MiB = short prompts +5% (86-88 vs 81-84 tok/s), 3 x 190k peak 10,493 MiB at 5,800 and 10,865 at 6,200 with equal speed;
+the 600k profile's slot ceiling is now 5,800 (6,200 leaves ~300 MiB under the WDDM budget). 3 x 60k, two rounds each:
+per-token lists off and pool trim off were within the spread of repeats (49-55 tok/s for all three) while lists off took
+~900 MiB more: both stay on.
+**2026-12-08 `--image-min-tokens 1024`** (the server warns that Qwen-VL grounding needs it): `tools/ocr_bench.py --thinking
+--levels hard,very_hard,extreme,page`, 32 images: exact 13 / 32 both ways, mean character error 0.032 -> 0.064, 10 -> 25 s per image;
+full pages improved (CER 0.009 -> 0.001), small hard images got worse (blown up to 1,024 tokens). Left unset; the warning is about
+bounding-box grounding, which nothing here uses.
+At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
+SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu`. **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree
+objects with `--full-index` (rebase in a scratch worktree, `git apply --3way`, `--reject` where the preimage blobs are missing).
+History before b12891 (rebased 2026-11-26 from b12723, which was rebased 2026-11-25 from b11923; every patch regenerated from per-patch commits
+with `--full-index`, so the next rebase can 3-way merge). What landed upstream in between and left our patches: deferred tools +
+`tool_reference` (#31256, most of 0001), the MoE MMQ tile list sized rows/J + n_expert (`mmq.cu`, our former `GGML_CUDA_MMQ_TILE_MAP`),
+batched async reads for state saves (`ggml_backend_tensor_get_n`, our former save coalescing). Upstream's scheduler input prefetch
+(#30966/#32100) runs except when our early CPU inputs (hybrid) are on, which copy those inputs themselves.
+Current series: `0001-common-add-defer_loading-to-tool-definitions.patch` (ggml-org/llama.cpp#28179): upstream (#31256) passes
+`defer_loading` and `tool_reference` through to the template; 0001 keeps the part upstream lacks: caps probes for templates that handle
+either (GLM-5.x) and, for the others (Qwen), the server-side fallback (deferred tools filtered from the rendered prompt, references
+expanded to JSON text) - without it the proxy's caps probe answers "unsupported" on Qwen. All-deferred is allowed only on templates that
+handle the flag.
+
+**Add-on series 0002-0004** (the Strata port, docs/strata-port.md; every flag is off by default and a stock build behaves as before):
+`0002` ggml (mul_mat_id skips expert ids < 0 on CPU and CUDA, scheduler CPU overlap, `event_query`, batched copies), `0003` the
+`--moe-cache-*` modes (CPU compute on a cache miss, promotion, prewarm, foresight, tail skip, PCIe share, rounds, prompt-batch CPU share),
+`--moe-expert-reduce-*` (fewer experts per token, lossy), the adaptive speculative draft length and `--spec-draft-head-subset[-ids]`,
+`0004` two open upstream PRs (#29509 draft KV out of checkpoints, #30449 4 GiB pinned host buffers) taken as they are proposed there.
+**`0007` fast model load** (exact patch, Windows + CUDA, on by default): `llama_fast_read` (new public `include/llama-fast-read.h`) reads the weights
+with parallel FILE_FLAG_NO_BUFFERING workers (nothing left in the file cache, so unload frees all RAM), used by `load_all_data` (host + CUDA device
+buffers) and the mtmd projector; mlock no longer VirtualLocks CUDA_Host memory (already pinned: that was ~10 s per 19 GB); large CUDA host buffers
+are VirtualAlloc + parallel page touch + cudaHostRegister. 35B 34 s -> ~11 s, 27B ~5.5 s (D: Micron 2450, ~2.6 GiB/s = the drive). One warning-level
+line per file (`read X GiB ... MiB/s, N readers x M MiB`) is what telecode parses. Env: LLAMA_FAST_READ=0 / _THREADS / _CHUNK_MB, set per model from
+`llamacpp.models.<m>.{fast_load, load_readers, load_chunk_mb}` (0 = llama-server tunes readers while loading, 32 MiB). `llamacpp/load_bench.py`
+(tray model page -> Model Load -> Benchmark & tune, or `python -m llamacpp.load_bench MODEL --apply`) loads the model for real per candidate
+(2/4/8 readers x 16/32/64 MiB, top 2 again) and stores the best: a file-only stand-in mispredicted the loader, so only real loads are used.
+Results + the last real load per model: `data/load-bench.json`. The patch is generated as an exact diff against the 0001-0006 tree (it shares
+`ggml-cuda.cu` / `src/CMakeLists.txt` with 0002, which regen keeps clean because exact patches are reversed first).
+**2026-11-24 additions** (ideas from inferzero / FreeToken; every one off by default, no extra VRAM; [docs/moe-hybrid.md](docs/moe-hybrid.md) section 8):
+in 0002 `--moe-hybrid-fill` (missed experts enter the slots at once, score-admitted), `--moe-hybrid-prompt-max` (short prompts run hybrid,
+exact), `--moe-hybrid-prefetch` (second CUDA stream copies the next expert tensor; staging taken from the slot memory), `--moe-hybrid-fused-cpu`
+(`src/llama-moe-hybrid-cpu.h`, tested by `tests/test-moe-hybrid-fused.cpp`), `--moe-hybrid-state` (tray "Remember Slots" ->
+`data/moe-hybrid/<model>.state`), hit-rate log lines and `LLAMA_MOE_HYBRID_DUMP` for
+`tools/moe_route_sim.py`; **`0009`** `--ctx-checkpoint-tool-call` (setting `llamacpp.ctx_checkpoint_tool_call`, tray card "Agent Turn
+Checkpoints"): a checkpoint while generating, before `</think>` and the first tool call, so agent turns on Qwen3.x stop re-processing the reply.
+**`0010`-`0013` (2026-11-25, ideas from PolyStrata, every one checked exact or off by default):** `0010` MMVQ table for consumer
+Blackwell (sm_120): upstream b12723 narrowed the GB10 table to DGX Spark, which made IQ2_S / IQ3_S decode 15-17% slower here (27B -13%);
+generic table + two rows per block for those two types (K quants keep upstream's faster generic warps). `0011` vec flash attention packs
+the query heads of a K/V head into one block for single-token decode with a q4_0 / q8_0 cache (each row dequantized once instead of per
+head): 2.0-2.3x on the 27B attention at 32k-96k, `GGML_CUDA_FATTN_VEC_PACK=0` = off, 48 new test-backend-ops cases. `0012`
+`--moe-hybrid-cache-bias F` (setting `moe_hybrid_cache_bias`, tray "Prefer GPU Experts", lossy, 0 = off): generated tokens prefer the
+experts in the GPU slots (+F on their router logit for the choice only). `0013` AVX2 four-row Q4_K / Q5_K dot products in CPU
+MUL_MAT_ID (bit-identical; the hybrid's CPU experts are plain host tensors, which repack does not cover). Not done: PolyStrata's
+layer-major prompt reading (a decode-loop rewrite); a larger ubatch is the cheap stand-in to measure.
+**`0008` VMM switch** (exact, off unless `GGML_CUDA_DISABLE_VMM=1`, which `llamacpp/config.extra_env` sets on Windows): WDDM gives a
+process a video-memory budget below the card's free memory (DXGI QueryVideoMemoryInfo: 11,176 of 11,944 MiB here); the VMM pool's
+`cuMemSetAccess` returns NOT_READY ("device not ready", the server aborts) once the process is over it, `cudaMalloc` does not. The 27B at
+100k context loads at 11,333 MiB and needs ~300 MiB of pool on its first prompt batch, so every real prompt killed it. Same speed measured
+on both pools. `nvidia-smi` free memory is not the limit on Windows: the DXGI budget is.
