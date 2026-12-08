@@ -1290,7 +1290,7 @@ index 8482278a7d87206bdf300dcd277520785df495a5..f3ce08a95a1cd24de130583e605c5ee5
      // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
      if (arch == LLM_ARCH_LFM2 && !hparams.causal_attn && hparams.n_layer_decision > 0) {
 diff --git a/src/llama-moe-hybrid.cpp b/src/llama-moe-hybrid.cpp
-index 2da9aa7bb70fadf01dc08803a6b98fa20da19171..61cdee75e1c5cce2e45aa79f9a9ce75244ea04d1 100644
+index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c6433ac2ffb 100644
 --- a/src/llama-moe-hybrid.cpp
 +++ b/src/llama-moe-hybrid.cpp
 @@ -56,6 +56,10 @@ struct llama_moe_hybrid::impl {
@@ -1665,7 +1665,7 @@ index 2da9aa7bb70fadf01dc08803a6b98fa20da19171..61cdee75e1c5cce2e45aa79f9a9ce752
              if (l.slot_of[e] >= 0) {
                  e++;
                  continue;
-@@ -888,7 +1150,7 @@ struct llama_moe_hybrid::impl {
+@@ -886,7 +1148,7 @@ struct llama_moe_hybrid::impl {
                  l->last_use[e] = o.tick;
                  st.sel += gen;
              }
@@ -1674,7 +1674,7 @@ index 2da9aa7bb70fadf01dc08803a6b98fa20da19171..61cdee75e1c5cce2e45aa79f9a9ce752
                  st.hit += gen && valid;
                  out[i] = -1;
                  continue;
-@@ -926,7 +1188,19 @@ struct llama_moe_hybrid::impl {
+@@ -924,7 +1186,19 @@ struct llama_moe_hybrid::impl {
          return (const int32_t *) ids->data;
      }
  
@@ -1695,7 +1695,7 @@ index 2da9aa7bb70fadf01dc08803a6b98fa20da19171..61cdee75e1c5cce2e45aa79f9a9ce752
          count_pending();
          pf.active = params.prefetch > 0 && n_tokens >= params.prefetch && n_tokens > params.prompt_max;
          if (n_tokens > params.max_tokens) {
-@@ -947,7 +1221,8 @@ struct llama_moe_hybrid::impl {
+@@ -945,7 +1219,8 @@ struct llama_moe_hybrid::impl {
              prompt_pending = false;
              since = 0;
              missed.clear();
@@ -1705,7 +1705,7 @@ index 2da9aa7bb70fadf01dc08803a6b98fa20da19171..61cdee75e1c5cce2e45aa79f9a9ce752
              maybe_save_state();
              return;
          }
-@@ -1032,8 +1307,42 @@ void llama_moe_hybrid::count(const ggml_tensor * w, const int32_t * ids, size_t
+@@ -1030,8 +1305,42 @@ void llama_moe_hybrid::count(const ggml_tensor * w, const int32_t * ids, size_t
      }
  }
  
@@ -1750,7 +1750,7 @@ index 2da9aa7bb70fadf01dc08803a6b98fa20da19171..61cdee75e1c5cce2e45aa79f9a9ce752
  }
  
  int64_t llama_moe_hybrid::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) const {
-@@ -1054,7 +1363,7 @@ int64_t llama_moe_hybrid::impl::copy_experts_impl(ggml_backend_t backend, const
+@@ -1052,7 +1361,7 @@ int64_t llama_moe_hybrid::impl::copy_experts_impl(ggml_backend_t backend, const
          return 0;
      }
      const impl::layer & l = p.layers[it->second];
@@ -1807,10 +1807,10 @@ index ef118d0eb8bc01d066f71b50affbbb57048f2f5d..7e912495045ef260fc2020b15462a63e
      // prompt batches (the scheduler copies host expert tensor w to the device as dst): copy the experts from e on (up to last) that
      // are resident, from device memory, so only the others cross PCIe. Returns the number copied, 0 if expert e is not resident
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index ab122b95f56e342e9cf33ca1c2368915f4ac4fa0..43354747ae3af98b446b13bf8d907f5851c76e67 100644
+index cbbb80fdcbc16bef6536bf3189d2722a79ba1733..5c9c4ffd72787b8b45f14a58dfc7989eb4fe8382 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -848,6 +848,24 @@ struct server_slot {
+@@ -853,6 +853,24 @@ struct server_slot {
                      "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
          }
  
@@ -1835,7 +1835,7 @@ index ab122b95f56e342e9cf33ca1c2368915f4ac4fa0..43354747ae3af98b446b13bf8d907f58
          common_speculative_print_stats(spec);
      }
  
-@@ -1411,6 +1429,11 @@ private:
+@@ -1416,6 +1434,11 @@ private:
  
                  params_base.speculative.draft.ctx_tgt = ctx_tgt;
                  params_base.speculative.draft.ctx_dft = ctx_dft;

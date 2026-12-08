@@ -205,3 +205,14 @@ bit-identical (test-vec-dot-x4: 144 cases, 0 different). MUL_MAT_ID call (8 expe
 without it). A `vpgatherdd` variant was slower than upstream (1,221 us on one core), as upstream's comment found on Zen 4. Not
 measured in a model run yet. Nothing else in the series covers this file's other expert types (IQ2_S / IQ2_XS / IQ2_XXS / IQ3_XXS /
 IQ1_M); IQ2_S (13 gate/up layers) would be the next candidate.
+
+**2026-12-08 LMCache with a draft context, LMCache with an mmproj, exact skip settings (`0003`, `0001`).** `0003`: an LMCache entry
+and each of its checkpoints now also carry the draft context's sequence state and the speculative decoder's state
+(`common_speculative_get_state`: MTP's pending hidden row), so a server with MTP / draft-* / a draft model saves and restores
+conversations; disk format `LMC3` (header: tokens, state, draft, spec sizes; per checkpoint target, draft and spec blobs), `LMC2` still
+loads, an entry restores only into a server of the same kind (with or without a draft). The gate also used `has_mtmd`, which is true for
+every slot once `--mmproj` is loaded, so LMCache was off on every vision model; it now checks the prompt for media chunks
+(`server_tokens::has_media()`), and a restored slot keeps `has_mtmd`. `argv` no longer leaves `--lmcache` out with a draft context.
+`0001`: the hybrid forced `skip_weight >= 0.06` and `tail_skip <= 3` on every generation batch of more than one token row (MTP verify,
+several slots: a Strata "parallel throttle" carry-over), so `--moe-hybrid-skip-weight 0` was lossy on exactly those batches; the
+configured values now hold for all generation batches (prompt batches never skip); speed not measured yet. `server_tokens::get_tokens()` asserted `!has_mtmd`; it now asserts that the list holds no media chunk, which is what it needs. Measured (one slot, 64k context, A 14.9k tokens, B 15.1k evicts it, then A + a follow-up): restored with its MTP state, 140 tokens read instead of ~15k (2.2 s instead of ~10 s), draft acceptance 0.79 on the restored turn; an entry is 171 MiB + 37 MiB draft at 15k tokens (~2.5 KiB per token for the draft), 361 MB on disk with its checkpoints; after a restart the disk entry restored (4 tokens read).

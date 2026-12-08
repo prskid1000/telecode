@@ -432,10 +432,10 @@ index e968ea82e044524300b1fbef4452f25859d8c3ea..b746d2351fbe8c3d8f66eb71c444c4df
      }
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 43354747ae3af98b446b13bf8d907f5851c76e67..f6ba46297b0970882bca3505e9cf000481476c92 100644
+index 5c9c4ffd72787b8b45f14a58dfc7989eb4fe8382..16690b9b5b566ed11ac75851c10304c2722e542c 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1178,6 +1178,7 @@ private:
+@@ -1183,6 +1183,7 @@ private:
  
      // --spec-adaptive cost: size of the batch when it holds only generated tokens (sampled + drafts), 0 = it holds prompt tokens too
      int32_t n_gen_batch = 0;
@@ -443,7 +443,7 @@ index 43354747ae3af98b446b13bf8d907f5851c76e67..f6ba46297b0970882bca3505e9cf0004
  
      std::unique_ptr<server_prompt_cache> prompt_cache;
      std::unique_ptr<server_lmcache>      lmcache;
-@@ -3982,9 +3983,11 @@ private:
+@@ -3987,9 +3988,11 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -455,7 +455,7 @@ index 43354747ae3af98b446b13bf8d907f5851c76e67..f6ba46297b0970882bca3505e9cf0004
          }
  
          // make checkpoints if needed
-@@ -4806,6 +4809,12 @@ private:
+@@ -4814,6 +4817,12 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -468,7 +468,7 @@ index 43354747ae3af98b446b13bf8d907f5851c76e67..f6ba46297b0970882bca3505e9cf0004
          // only a whole batch of generated tokens is timed for --spec-adaptive cost
          const bool time_gen = spec && off == 0 && n_gen_batch > 0 && batch.size() == n_gen_batch && (int32_t) batch.view.size() == n_gen_batch;
          queue_tasks.yield_to_queue([&]() {
-@@ -4885,11 +4894,25 @@ private:
+@@ -4893,11 +4902,25 @@ private:
          // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
          //       for now, always re-evaluate for simplicity
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384

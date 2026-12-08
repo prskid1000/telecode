@@ -652,14 +652,6 @@ def _emit_flag(argv: list[str], cfg_dict: dict, key: str, flag: object, kind: st
 _GLOBAL_ONLY_KEYS: frozenset = frozenset(k for k, _, _ in _GLOBAL_FLAG_SPECS) - frozenset(k for k, _, _ in _MODEL_FLAG_SPECS)
 
 
-def _has_draft_ctx(gcfg: dict, mcfg: dict) -> bool:
-    """A second (draft) llama context: a draft model, --spec-default or a draft-* spec type (MTP included).
-    The n-gram drafters have none."""
-    if mcfg.get("draft_model") or (gcfg.get("spec_default") and not _spec_types(gcfg)):
-        return True
-    return any(t.startswith("draft-") for t in _spec_types(gcfg))
-
-
 def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     """Produce the full llama-server argv for a given registered model.
 
@@ -740,10 +732,8 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         suppressed_global.add("spec_default")
     if not (spec_active or gcfg.get("spec_default")):
         suppressed_global.add("spec_draft_n_ubatch")
-    # LMCache saves and restores only without a draft context (server-context.cpp: slot.ctx_dft == nullptr), so with
-    # draft-mtp / draft-* / a draft model it is inert: leave it out (no RAM reserved for it, no "held twice" warning)
-    if gcfg.get("lmcache") and _has_draft_ctx(gcfg, mcfg):
-        gcfg = {**gcfg, "lmcache": False}
+    # LMCache works with a draft context too since the 2026-12-08 build (the entry carries the draft state); an older build
+    # skips it there (server-context.cpp: slot.ctx_dft == nullptr), which is harmless
     if not gcfg.get("lmcache"):
         suppressed_global.update({"lmcache", "lmcache_chunk_size", "lmcache_ram_mb", "lmcache_checkpoints", "lmcache_disk",
                                   "lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec"})

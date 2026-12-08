@@ -606,10 +606,12 @@ def build_sampling_matrix() -> SamplingMatrix:
 CACHE_ROWS: list[_Row] = [
     _Row("cache_ram", "Prompt Cache RAM", "int",
          "--cache-ram (MiB): llama.cpp's host-RAM prompt cache. Keeps a conversation when another request takes the "
-         "slot, so it is not processed again. 0 = off, -1 = no limit. The only conversation cache of a model with an "
-         "MTP head or a draft model (LMCache cannot save there).", -1, 524288, 1024, 0),
+         "slot, so it is not processed again. 0 = off, -1 = no limit. LMCache keeps the same conversations (with a "
+         "draft context too, since the 2026-12-08 build): use one of the two.", -1, 524288, 1024, 0),
     _Row("cache_idle_slots", "Cache Idle Slots", "bool",
-         "--cache-idle-slots: save an idle slot into the prompt cache when a new task takes it. Needs Prompt Cache RAM > 0."),
+         "--cache-idle-slots: after EVERY new task, save every idle slot into the prompt cache and, with a unified KV cache, "
+         "clear it from the KV cache. With several slots sharing one large cache, leave it off: a long conversation is a "
+         "GB-sized entry, so idle conversations are lost when the prompt cache is smaller than all of them together."),
     _Row("ctx_checkpoints", "Ctx Checkpoints", "int",
          "--ctx-checkpoints: context checkpoints per slot. A model whose state cannot be cut back (Qwen3.5-3.8 DeltaNet, "
          "SWA) resumes a changed prompt only from a checkpoint; plain attention models need none.", 0, 256, 1, 0),

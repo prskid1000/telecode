@@ -709,8 +709,22 @@ index f43490ee25c81d1106d3268898b644d1960f3a23..40ff832a493d1acf297cfa0541bf0617
  `parallel_tool_calls` : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).
  
  For multimodal input (typed content, `messages[i].content[j]`):
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index f75796024883420581c526d6915e27d1e5e8a3d7..743b3897397b33e8215da320e8e511d87ba43b5e 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -251,6 +251,9 @@ public:
+     // for compatibility with speculative decoding, ctx shift
+     const llama_tokens & get_tokens() const;
+ 
++    // true when the tokens hold media chunks (has_mtmd only says the server can take media)
++    bool has_media() const { return !map_idx_to_media.empty(); }
++
+     llama_tokens get_text_tokens() const;
+ 
+     std::vector<char> serialize() const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..62d910826acc89f69d031804831bf1b8142c50df 100644
+index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..a305b33b9d0321c445e4b9c0fe8d93879159f717 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,7 @@
@@ -748,19 +762,24 @@ index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..62d910826acc89f69d031804831bf1b8
      bool spec_is_replay = false;
      std::mt19937 spec_synth_rng;
  
-@@ -689,6 +696,11 @@ struct server_slot {
+@@ -689,6 +696,16 @@ struct server_slot {
  
              SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
  
-+            // LMCache: keep the finished conversation (its state holds exactly these tokens), text-only, without a draft model
-+            if (lmcache && task->params.cache_prompt && !task->is_child() && !task->is_stateless() && ctx_dft == nullptr && !prompt.tokens.has_mtmd) {
-+                lmcache->save(ctx_tgt, id, prompt.tokens.get_tokens(), prompt.checkpoints);
++            // LMCache: keep the finished conversation (its state holds exactly these tokens), text-only; with a draft context (MTP, a
++            // draft model) the draft's state and the speculative decoder's state go with it
++            if (lmcache && task->params.cache_prompt && !task->is_child() && !task->is_stateless() && !prompt.tokens.has_media()) {
++                std::vector<uint8_t> spec_state;
++                if (ctx_dft != nullptr && spec != nullptr) {
++                    common_speculative_get_state(spec, id, spec_state);
++                }
++                lmcache->save(ctx_tgt, ctx_dft, id, prompt.tokens.get_tokens(), prompt.checkpoints, spec_state);
 +            }
 +
              t_last_used = ggml_time_us();
  
              state = SLOT_STATE_IDLE;
-@@ -1147,6 +1159,7 @@ private:
+@@ -1147,6 +1164,7 @@ private:
      int n_empty_consecutive = 0;
  
      std::unique_ptr<server_prompt_cache> prompt_cache;
@@ -768,7 +787,7 @@ index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..62d910826acc89f69d031804831bf1b8
  
      server_metrics metrics;
  
-@@ -1647,6 +1660,18 @@ private:
+@@ -1647,6 +1665,18 @@ private:
          }
          SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
  
@@ -787,7 +806,7 @@ index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..62d910826acc89f69d031804831bf1b8
          if (params_base.n_ctx_checkpoints > 0) {
              SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                      params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
-@@ -2708,6 +2733,30 @@ private:
+@@ -2708,6 +2738,30 @@ private:
          return true;
      }
  
@@ -818,7 +837,7 @@ index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..62d910826acc89f69d031804831bf1b8
      // n_tokens_cur: the number of tokens added to the batch for the current slot
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
-@@ -3960,6 +4009,38 @@ private:
+@@ -3960,6 +4014,38 @@ private:
              }
          });
  
@@ -857,16 +876,19 @@ index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..62d910826acc89f69d031804831bf1b8
          // update the batch with the sampled/drafted tokens
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
-@@ -4102,6 +4183,39 @@ private:
+@@ -4102,6 +4188,42 @@ private:
                                  // reuse any previously computed tokens that are common with the new prompt
                                  n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
  
 +                                // LMCache: a conversation saved by any slot (or a previous run) from which this prompt can resume further than
 +                                // from the slot's own state replaces it; only where nothing below cuts n_past back on its own
-+                                if (lmcache && slot.ctx_dft == nullptr && !input_tokens.has_mtmd && slot.task->n_tokens_shared == 0 &&
++                                if (lmcache && !input_tokens.has_media() && slot.task->n_tokens_shared == 0 &&
 +                                    n_decision_first < 0 && slot.alora_invocation_start <= 0) {
 +                                    server_lmcache::restored r;
-+                                    if (lmcache->restore(ctx_tgt, slot.id, input_tokens.get_tokens(), (size_t) n_past, r)) {
++                                    if (lmcache->restore(ctx_tgt, slot.ctx_dft, slot.id, input_tokens.get_tokens(), (size_t) n_past, r)) {
++                                        if (!r.spec_state.empty() && slot.spec != nullptr) {
++                                            common_speculative_set_state(slot.spec, slot.id, r.spec_state);
++                                        }
 +                                        // the slot now holds the entry exactly as if it had processed it: its tokens, its state and its
 +                                        // checkpoints; the slot's own checkpoints stay valid inside the tokens both share with the prompt
 +                                        std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
@@ -883,7 +905,7 @@ index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..62d910826acc89f69d031804831bf1b8
 +                                            }
 +                                        }
 +                                        ckpts.sort([](const auto & x, const auto & y) { return x->pos_max < y->pos_max; });
-+                                        slot.prompt.tokens      = server_tokens(r.tokens, false);
++                                        slot.prompt.tokens      = server_tokens(r.tokens, input_tokens.has_mtmd);
 +                                        slot.prompt.checkpoints = std::move(ckpts);
 +                                        // the shared tokens; the code below goes back to a checkpoint if the state must be cut back
 +                                        n_past = (int) r.n_common;
@@ -899,10 +921,10 @@ index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..62d910826acc89f69d031804831bf1b8
                                      n_past = std::min(n_past, slot.task->n_tokens_shared);
 diff --git a/tools/server/server-lmcache.cpp b/tools/server/server-lmcache.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b2d8aede5
+index 0000000000000000000000000000000000000000..ea47315a42315343b704ebdfd54c192e3df6b690
 --- /dev/null
 +++ b/tools/server/server-lmcache.cpp
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,613 @@
 +#include "server-lmcache.h"
 +
 +#include "log.h"
@@ -918,9 +940,13 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +
 +namespace {
 +
-+// file: magic, n_tokens (u64), state size (u64), n_checkpoints (u32), tokens, state,
-+//       then per checkpoint: n_tokens (i64), pos_min (i32), pos_max (i32), size (u64), data
-+constexpr char     LMCACHE_MAGIC[4] = { 'L', 'M', 'C', '2' };
++// file v3: magic "LMC3", n_tokens (u64), state size (u64), draft state size (u64), spec state size (u64), n_checkpoints (u32), tokens,
++//          state, draft state, spec state, then per checkpoint: n_tokens (i64), pos_min (i32), pos_max (i32), size (u64), data,
++//          draft size (u64), draft data, spec size (u64), spec data
++// file v2: magic "LMC2", n_tokens, state size, n_checkpoints, tokens, state, then per checkpoint n_tokens, pos_min, pos_max, size, data
++//          (no draft context: read, never written)
++constexpr char     LMCACHE_MAGIC[4]    = { 'L', 'M', 'C', '3' };
++constexpr char     LMCACHE_MAGIC_V2[4] = { 'L', 'M', 'C', '2' };
 +constexpr uint64_t FNV_OFFSET = 1469598103934665603ULL;
 +constexpr uint64_t FNV_PRIME  = 1099511628211ULL;
 +
@@ -946,10 +972,74 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +    return (bool) in;
 +}
 +
++struct file_header {
++    int      version    = 0;
++    uint64_t n_tokens   = 0;
++    uint64_t state_size = 0;
++    uint64_t dft_size   = 0;
++    uint64_t spec_size  = 0;
++    uint32_t n_ckpt     = 0;
++};
++
++bool read_header(std::ifstream & in, file_header & h) {
++    char magic[4];
++    in.read(magic, 4);
++    if (!in) {
++        return false;
++    }
++    if (memcmp(magic, LMCACHE_MAGIC, 4) == 0) {
++        h.version = 3;
++    } else if (memcmp(magic, LMCACHE_MAGIC_V2, 4) == 0) {
++        h.version = 2;
++    } else {
++        return false;
++    }
++    if (!get(in, h.n_tokens) || !get(in, h.state_size)) {
++        return false;
++    }
++    if (h.version >= 3 && (!get(in, h.dft_size) || !get(in, h.spec_size))) {
++        return false;
++    }
++    return get(in, h.n_ckpt);
++}
++
++// one checkpoint of a file; data == false only skips over it
++bool read_checkpoint(std::ifstream & in, int version, bool data, common_prompt_checkpoint & c) {
++    int64_t n = 0;
++    int32_t pmin = 0, pmax = 0;
++    uint64_t size = 0;
++    if (!get(in, n) || !get(in, pmin) || !get(in, pmax) || !get(in, size)) {
++        return false;
++    }
++    c.n_tokens = n;
++    c.pos_min  = pmin;
++    c.pos_max  = pmax;
++    c.id_task  = -1;
++    auto block = [&](auto & dst, uint64_t sz) {
++        if (data) {
++            dst.resize(sz);
++            in.read((char *) dst.data(), (std::streamsize) sz);
++        } else {
++            in.seekg((std::streamoff) sz, std::ios::cur);
++        }
++        return (bool) in;
++    };
++    if (!block(c.data_tgt, size)) {
++        return false;
++    }
++    if (version >= 3) {
++        uint64_t sz_dft = 0, sz_spec = 0;
++        if (!get(in, sz_dft) || !block(c.data_dft, sz_dft) || !get(in, sz_spec) || !block(c.data_spec, sz_spec)) {
++            return false;
++        }
++    }
++    return true;
++}
++
 +} // namespace
 +
 +size_t server_lmcache::payload::bytes() const {
-+    size_t res = state.size();
++    size_t res = state.size() + state_dft.size() + spec.size();
 +    for (const auto & c : checkpoints) {
 +        res += c.size();
 +    }
@@ -1013,7 +1103,8 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +    return (fs::path(params.disk_dir) / name).string();
 +}
 +
-+void server_lmcache::save(llama_context * ctx, llama_seq_id seq, const llama_tokens & tokens, const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints) {
++void server_lmcache::save(llama_context * ctx, llama_context * ctx_dft, llama_seq_id seq, const llama_tokens & tokens,
++                          const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints, const std::vector<uint8_t> & spec_state) {
 +    const size_t n_chunks = tokens.size() / (size_t) params.chunk_size;
 +    if (n_chunks == 0) {
 +        return;
@@ -1041,6 +1132,18 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +    if (llama_state_seq_get_data_ext(ctx, data->state.data(), size, seq, LLAMA_STATE_SEQ_FLAGS_NONE) != size) {
 +        return;
 +    }
++    if (ctx_dft != nullptr) {
++        // the draft context holds the same tokens: an entry without its state would draft from a stale context after a restore
++        const size_t size_dft = llama_state_seq_get_size_ext(ctx_dft, seq, LLAMA_STATE_SEQ_FLAGS_NONE);
++        if (size_dft == 0) {
++            return;
++        }
++        data->state_dft.resize(size_dft);
++        if (llama_state_seq_get_data_ext(ctx_dft, data->state_dft.data(), size_dft, seq, LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft) {
++            return;
++        }
++        data->spec = spec_state;
++    }
 +
 +    // the checkpoints that belong to these tokens: the earliest ones (a compacted conversation keeps the start of the prompt) and the
 +    // latest ones (an edited or regenerated last message)
@@ -1050,7 +1153,8 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +            continue;
 +        }
 +        const common_prompt_checkpoint & c = *cp;
-+        if (!c.empty() && c.data_dft.empty() && c.pos_max >= 0 && (size_t) c.pos_max < tokens.size()) {
++        // with a draft context a checkpoint must carry its draft state, without one it cannot
++        if (!c.empty() && c.data_dft.empty() == (ctx_dft == nullptr) && c.pos_max >= 0 && (size_t) c.pos_max < tokens.size()) {
 +            valid.push_back(&c);
 +        }
 +    }
@@ -1061,7 +1165,9 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +        if (i < n_first || i >= valid.size() - (n_keep - n_first)) {
 +            common_prompt_checkpoint c = *valid[i];
 +            c.id_task = -1; // restored later: a checkpoint that does not load falls back to processing the prompt
-+            c.data_spec.clear();
++            if (ctx_dft == nullptr) {
++                c.data_spec.clear();
++            }
 +            data->checkpoints.push_back(std::move(c));
 +        }
 +    }
@@ -1076,6 +1182,7 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +    e.data    = data;
 +    e.bytes   = data->bytes();
 +    e.pending = writer.joinable();
++    e.has_dft = ctx_dft != nullptr;
 +
 +    std::lock_guard<std::mutex> lock(mutex);
 +    last_activity = std::chrono::steady_clock::now();
@@ -1086,10 +1193,11 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +    ram_bytes += entries.front().bytes;
 +    drop_earlier_turns(entries.begin());
 +    evict_ram();
-+    LOG_INF("%s: LMCache: saved %zu tokens, %.1f MiB (%zu checkpoints)\n", __func__, tokens.size(), size/1024.0/1024.0, data->checkpoints.size());
++    LOG_INF("%s: LMCache: saved %zu tokens, %.1f MiB, draft %.1f MiB (%zu checkpoints)\n", __func__, tokens.size(), size/1024.0/1024.0,
++            data->state_dft.size()/1024.0/1024.0, data->checkpoints.size());
 +}
 +
-+bool server_lmcache::restore(llama_context * ctx, llama_seq_id seq, const llama_tokens & prompt, size_t n_have, restored & out) {
++bool server_lmcache::restore(llama_context * ctx, llama_context * ctx_dft, llama_seq_id seq, const llama_tokens & prompt, size_t n_have, restored & out) {
 +    if (prompt.empty()) {
 +        return false;
 +    }
@@ -1113,7 +1221,7 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +            auto range = index.equal_range(keys[c - 1]);
 +            for (auto it = range.first; it != range.second; ++it) {
 +                const entry & e = *it->second;
-+                if (std::find(seen.begin(), seen.end(), &e) != seen.end()) {
++                if (e.has_dft != (ctx_dft != nullptr) || std::find(seen.begin(), seen.end(), &e) != seen.end()) {
 +                    continue;
 +                }
 +                seen.push_back(&e);
@@ -1147,13 +1255,26 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +        data = &from_disk;
 +    }
 +
-+    llama_memory_seq_rm(llama_get_memory(ctx), seq, -1, -1);
-+    if (llama_state_seq_set_data_ext(ctx, data->state.data(), data->state.size(), seq, LLAMA_STATE_SEQ_FLAGS_NONE) != data->state.size()) {
++    auto clear = [&]() {
 +        llama_memory_seq_rm(llama_get_memory(ctx), seq, -1, -1);
++        if (ctx_dft != nullptr) {
++            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq, -1, -1);
++        }
++    };
++    clear();
++    bool ok = llama_state_seq_set_data_ext(ctx, data->state.data(), data->state.size(), seq, LLAMA_STATE_SEQ_FLAGS_NONE) == data->state.size();
++    if (ok && ctx_dft != nullptr) {
++        // both contexts or neither: a main state with a stale draft state would draft from the wrong context
++        ok = !data->state_dft.empty() &&
++             llama_state_seq_set_data_ext(ctx_dft, data->state_dft.data(), data->state_dft.size(), seq, LLAMA_STATE_SEQ_FLAGS_NONE) == data->state_dft.size();
++    }
++    if (!ok) {
++        clear();
 +        out.cleared = true;
 +        LOG_WRN("%s: LMCache: could not restore an entry of %zu tokens\n", __func__, best.tokens.size());
 +        return false;
 +    }
++    out.spec_state  = data->spec;
 +    out.tokens      = best.tokens;
 +    out.n_common    = best_common;
 +    out.n_resume    = best_resume;
@@ -1260,17 +1381,14 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +            continue;
 +        }
 +        std::ifstream in(f.path(), std::ios::binary);
-+        char magic[4];
-+        uint64_t n_tokens = 0, state_size = 0;
-+        uint32_t n_ckpt = 0;
-+        in.read(magic, 4);
-+        if (!in || memcmp(magic, LMCACHE_MAGIC, 4) != 0 || !get(in, n_tokens) || !get(in, state_size) || !get(in, n_ckpt) ||
-+            n_tokens == 0 || n_tokens > (1u << 26)) {
++        file_header h;
++        if (!read_header(in, h) || h.n_tokens == 0 || h.n_tokens > (1u << 26)) {
 +            continue;
 +        }
 +        entry e;
-+        e.tokens.resize(n_tokens);
-+        in.read((char *) e.tokens.data(), n_tokens*sizeof(llama_token));
++        e.has_dft = h.dft_size > 0;
++        e.tokens.resize(h.n_tokens);
++        in.read((char *) e.tokens.data(), h.n_tokens*sizeof(llama_token));
 +        if (!in) {
 +            continue;
 +        }
@@ -1278,17 +1396,14 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +        if (e.keys.empty()) {
 +            continue; // written with a larger chunk size
 +        }
-+        // the checkpoint positions, after the state
-+        in.seekg((std::streamoff) state_size, std::ios::cur);
-+        for (uint32_t i = 0; i < n_ckpt && in; ++i) {
-+            int64_t n = 0;
-+            int32_t pmin = 0, pmax = 0;
-+            uint64_t size = 0;
-+            if (!get(in, n) || !get(in, pmin) || !get(in, pmax) || !get(in, size)) {
++        // the checkpoint positions, after the states
++        in.seekg((std::streamoff) (h.state_size + h.dft_size + h.spec_size), std::ios::cur);
++        for (uint32_t i = 0; i < h.n_ckpt && in; ++i) {
++            common_prompt_checkpoint c;
++            if (!read_checkpoint(in, h.version, false, c)) {
 +                break;
 +            }
-+            e.ckpt_pos.push_back(pmax);
-+            in.seekg((std::streamoff) size, std::ios::cur);
++            e.ckpt_pos.push_back(c.pos_max);
 +        }
 +        e.hash    = hash_tokens(e.tokens.data(), e.tokens.size());
 +        e.bytes   = (size_t) f.file_size(ec);
@@ -1309,15 +1424,23 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +        out.write(LMCACHE_MAGIC, 4);
 +        put(out, (uint64_t) e.tokens.size());
 +        put(out, (uint64_t) e.data->state.size());
++        put(out, (uint64_t) e.data->state_dft.size());
++        put(out, (uint64_t) e.data->spec.size());
 +        put(out, (uint32_t) e.data->checkpoints.size());
 +        out.write((const char *) e.tokens.data(), e.tokens.size()*sizeof(llama_token));
 +        out.write((const char *) e.data->state.data(), e.data->state.size());
++        out.write((const char *) e.data->state_dft.data(), e.data->state_dft.size());
++        out.write((const char *) e.data->spec.data(), e.data->spec.size());
 +        for (const auto & c : e.data->checkpoints) {
 +            put(out, (int64_t) c.n_tokens);
 +            put(out, (int32_t) c.pos_min);
 +            put(out, (int32_t) c.pos_max);
 +            put(out, (uint64_t) c.data_tgt.size());
 +            out.write((const char *) c.data_tgt.data(), c.data_tgt.size());
++            put(out, (uint64_t) c.data_dft.size());
++            out.write((const char *) c.data_dft.data(), c.data_dft.size());
++            put(out, (uint64_t) c.data_spec.size());
++            out.write((const char *) c.data_spec.data(), c.data_spec.size());
 +        }
 +        ok = (bool) out;
 +    }
@@ -1334,41 +1457,32 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +
 +bool server_lmcache::read_file(const entry & e, payload & out) const {
 +    std::ifstream in(path_of(e.hash), std::ios::binary);
-+    char magic[4];
-+    uint64_t n_tokens = 0, state_size = 0;
-+    uint32_t n_ckpt = 0;
-+    in.read(magic, 4);
-+    if (!in || memcmp(magic, LMCACHE_MAGIC, 4) != 0 || !get(in, n_tokens) || !get(in, state_size) || !get(in, n_ckpt) ||
-+        n_tokens != e.tokens.size()) {
++    file_header h;
++    if (!read_header(in, h) || h.n_tokens != e.tokens.size() || (h.dft_size > 0) != e.has_dft) {
 +        return false;
 +    }
-+    llama_tokens tokens(n_tokens);
-+    in.read((char *) tokens.data(), n_tokens*sizeof(llama_token));
++    llama_tokens tokens(h.n_tokens);
++    in.read((char *) tokens.data(), h.n_tokens*sizeof(llama_token));
 +    if (!in || tokens != e.tokens) {
 +        return false;
 +    }
-+    out.state.resize(state_size);
-+    in.read((char *) out.state.data(), state_size);
++    out.state.resize(h.state_size);
++    in.read((char *) out.state.data(), h.state_size);
++    out.state_dft.resize(h.dft_size);
++    in.read((char *) out.state_dft.data(), h.dft_size);
++    out.spec.resize(h.spec_size);
++    in.read((char *) out.spec.data(), h.spec_size);
++    if (!in) {
++        return false;
++    }
 +    out.checkpoints.clear();
-+    for (uint32_t i = 0; i < n_ckpt && in; ++i) {
++    for (uint32_t i = 0; i < h.n_ckpt && in; ++i) {
 +        common_prompt_checkpoint c;
-+        int64_t n = 0;
-+        int32_t pmin = 0, pmax = 0;
-+        uint64_t size = 0;
-+        if (!get(in, n) || !get(in, pmin) || !get(in, pmax) || !get(in, size)) {
-+            break;
-+        }
-+        c.n_tokens = n;
-+        c.pos_min  = pmin;
-+        c.pos_max  = pmax;
-+        c.id_task  = -1;
-+        c.data_tgt.resize(size);
-+        in.read((char *) c.data_tgt.data(), size);
-+        if (in) {
++        if (read_checkpoint(in, h.version, true, c)) {
 +            out.checkpoints.push_back(std::move(c));
 +        }
 +    }
-+    return out.state.size() == state_size && !out.state.empty();
++    return out.state.size() == h.state_size && !out.state.empty();
 +}
 +
 +void server_lmcache::writer_loop() {
@@ -1426,10 +1540,10 @@ index 0000000000000000000000000000000000000000..0a82aa36290ab9064570c661ab1b356b
 +}
 diff --git a/tools/server/server-lmcache.h b/tools/server/server-lmcache.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..37129fd5553ccd9bbbb3f6f7b9f8db4b5e12ced0
+index 0000000000000000000000000000000000000000..ae8cc8e915cc1bb1dbfacaf7b51c49b131ec0272
 --- /dev/null
 +++ b/tools/server/server-lmcache.h
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,110 @@
 +#pragma once
 +
 +#include "common.h"
@@ -1450,7 +1564,10 @@ index 0000000000000000000000000000000000000000..37129fd5553ccd9bbbb3f6f7b9f8db4b
 +// prompt processing for a new prompt. Works across slots and, with the disk tier, across restarts.
 +//
 +// - An entry is the whole sequence state of a slot after a request (KV cache and recurrent state), the exact tokens it holds, and up to
-+//   max_checkpoints of the slot's context checkpoints (the earliest and the latest).
++//   max_checkpoints of the slot's context checkpoints (the earliest and the latest). With a draft context (MTP, a draft model) the entry
++//   and each of its checkpoints also hold the draft context's sequence state and the speculative decoder's per-sequence state (MTP's
++//   pending hidden row), so a restored slot drafts exactly as if it had processed the entry itself. An entry is only restored into a
++//   server of the same kind (with or without a draft context).
 +// - Restoring an entry puts the slot exactly where it would be had it processed the entry itself: its state, its tokens and its
 +//   checkpoints. The server's own prompt-reuse logic then continues as usual: it keeps the tokens the entry shares with the new prompt
 +//   and, for a model with recurrent layers, goes back to a checkpoint at or before the first difference. So an entry is used both when
@@ -1468,8 +1585,11 @@ index 0000000000000000000000000000000000000000..37129fd5553ccd9bbbb3f6f7b9f8db4b
 +    ~server_lmcache();
 +
 +    // store the state of sequence seq of ctx, which holds exactly these tokens, with the slot's checkpoints
++    // ctx_dft: the draft context (its sequence seq is stored too), nullptr without one
 +    // checkpoints: the slot's (shared with the slot, see common_prompt_checkpoint); the entry keeps copies of the ones it needs
-+    void save(llama_context * ctx, llama_seq_id seq, const llama_tokens & tokens, const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints);
++    // spec_state: the speculative decoder's state of the sequence (common_speculative_get_state), may be empty
++    void save(llama_context * ctx, llama_context * ctx_dft, llama_seq_id seq, const llama_tokens & tokens,
++              const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints, const std::vector<uint8_t> & spec_state);
 +
 +    struct restored {
 +        llama_tokens tokens;                             // the tokens the slot now holds (the whole entry)
@@ -1477,15 +1597,19 @@ index 0000000000000000000000000000000000000000..37129fd5553ccd9bbbb3f6f7b9f8db4b
 +        size_t       n_resume = 0;                       // where the server will resume (n_common, or a checkpoint before it)
 +        std::list<common_prompt_checkpoint> checkpoints; // the entry's checkpoints
 +        bool         cleared = false;                    // restore failed after the sequence was emptied: the caller must forget the slot's prompt
++        std::vector<uint8_t> spec_state;                 // to give back to the speculative decoder (common_speculative_set_state), may be empty
 +    };
 +
-+    // restore into sequence seq of ctx the entry from which the prompt can resume furthest, if that is beyond n_have (what the slot can
-+    // already reuse); returns false if none (the sequence is then untouched, unless out.cleared)
-+    bool restore(llama_context * ctx, llama_seq_id seq, const llama_tokens & prompt, size_t n_have, restored & out);
++    // restore into sequence seq of ctx (and of ctx_dft, nullptr without a draft context) the entry from which the prompt can resume
++    // furthest, if that is beyond n_have (what the slot can already reuse); returns false if none (the sequence is then untouched, unless
++    // out.cleared)
++    bool restore(llama_context * ctx, llama_context * ctx_dft, llama_seq_id seq, const llama_tokens & prompt, size_t n_have, restored & out);
 +
 +private:
 +    struct payload {
 +        std::vector<uint8_t> state;
++        std::vector<uint8_t> state_dft; // the draft context's sequence state, empty without one
++        std::vector<uint8_t> spec;      // the speculative decoder's sequence state, may be empty
 +        std::list<common_prompt_checkpoint> checkpoints;
 +
 +        size_t bytes() const;
@@ -1500,6 +1624,7 @@ index 0000000000000000000000000000000000000000..37129fd5553ccd9bbbb3f6f7b9f8db4b
 +        size_t bytes = 0;              // RAM it takes when in RAM
 +        bool on_disk = false;          // a file holds it
 +        bool pending = false;          // to be written at the next quiet period
++        bool has_dft = false;          // saved by a server with a draft context: restored only into one
 +    };
 +    using entry_it = std::list<entry>::iterator;
 +

@@ -416,11 +416,12 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
 the slot instead of destroying it. With both off, a single short request evicts a long conversation and
 forces a full re-prefill — measured 2026-09-03: a 2,206-token session-title call took the one slot
 (`parallel: 1`) from a 67,883-token conversation, costing 50 s to rebuild. Costs host RAM, not VRAM.
-**One conversation cache per model.** LMCache (patch 0003) and the prompt cache hold the same conversations, but
-LMCache saves and restores only without a draft context (`server-context.cpp`: `slot.ctx_dft == nullptr`), so on a
-model with MTP / draft-* / a draft model it does nothing and `argv` leaves `--lmcache` out (`_has_draft_ctx`). Set
-per model: 27B (MTP) = prompt cache, `lmcache: false`; 35B (n-gram only) = LMCache, `cache_ram: 0`,
-`cache_idle_slots: false` (2026-12-02).
+**One conversation cache per model.** LMCache (patch 0003) and the prompt cache hold the same conversations. Since
+2026-12-08 LMCache also works with a draft context (MTP / draft-* / a draft model): an entry and its checkpoints carry the
+draft context's state and the speculative state (MTP's pending row), disk format `LMC3` (`LMC2` files still load for servers
+without a draft). **`cache_idle_slots` saves EVERY idle slot after ANY new task and, with `kv_unified`, clears it from the
+KV cache**: with several slots sharing one large cache keep it off (5 x 193k lost four conversations to a 2 GB prompt cache,
+each re-read for 3.5 min, 2026-12-08).
 
 **Settings layout (no duplicates):**
 - `llamacpp.*` — server-wide CLI flags (threads, batch, load_mode, kv_*, spec_type, cache_ram, endpoints,

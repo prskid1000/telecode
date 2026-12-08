@@ -40,10 +40,10 @@ index 80f8d84fecbb764daee787dbb174b9eee3ccfabf..2ece19f990d6bf5b1ce0e2d869e7ad26
      bool show_timings      = true;  // show timing information on CLI
      bool ctx_shift         = false; // context shift on infinite text generation
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index f6ba46297b0970882bca3505e9cf000481476c92..fa2ed6e1575970391f2cfbcdc9dfc32f84af4926 100644
+index 16690b9b5b566ed11ac75851c10304c2722e542c..0f53b372e98272c26237f84eb0a861d098acdd34 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1178,6 +1178,7 @@ private:
+@@ -1183,6 +1183,7 @@ private:
  
      // --spec-adaptive cost: size of the batch when it holds only generated tokens (sampled + drafts), 0 = it holds prompt tokens too
      int32_t n_gen_batch = 0;
@@ -51,7 +51,7 @@ index f6ba46297b0970882bca3505e9cf000481476c92..fa2ed6e1575970391f2cfbcdc9dfc32f
      int64_t step_trace_draft_us = 0; // LLAMA_SERVER_STEP_TRACE: time of the last common_speculative_draft
  
      std::unique_ptr<server_prompt_cache> prompt_cache;
-@@ -3700,6 +3701,12 @@ private:
+@@ -3705,6 +3706,12 @@ private:
              llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
          }
  
@@ -64,7 +64,7 @@ index f6ba46297b0970882bca3505e9cf000481476c92..fa2ed6e1575970391f2cfbcdc9dfc32f
          int32_t off_next = 0;
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
-@@ -4084,7 +4091,10 @@ private:
+@@ -4089,7 +4096,10 @@ private:
          auto & alora_disabled_id = batch.alora_disabled_id;
  
          // next, batch any pending prompts without exceeding n_batch

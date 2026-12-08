@@ -1808,10 +1808,10 @@ index 0000000000000000000000000000000000000000..e892f935e535850b010721adb299d44b
 +} // namespace llama_moe_hybrid_cpu
 diff --git a/src/llama-moe-hybrid.cpp b/src/llama-moe-hybrid.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..2da9aa7bb70fadf01dc08803a6b98fa20da19171
+index 0000000000000000000000000000000000000000..766e135420a77dd57fef4e97acc9774df50ce54f
 --- /dev/null
 +++ b/src/llama-moe-hybrid.cpp
-@@ -0,0 +1,1106 @@
+@@ -0,0 +1,1104 @@
 +#include "llama-moe-hybrid.h"
 +
 +#include "llama-impl.h"
@@ -2683,12 +2683,10 @@ index 0000000000000000000000000000000000000000..2da9aa7bb70fadf01dc08803a6b98fa2
 +                fwrite(zero.data(), sizeof(float), zero.size(), o.dump);
 +            }
 +        }
-+        // DeepEP CPU-GPU Overlap & Parallel Throttle Prevention:
-+        // When processing multi-slot batches (n > n_expert_used), adaptively skip tail experts
-+        // on CPU so OpenMP threads don't bottleneck the GPU.
-+        const bool is_parallel = (n > n_expert_used);
-+        const float eff_skip_weight = !gen ? 0.0f : is_parallel ? std::max(skip_weight, 0.06f) : skip_weight;
-+        const int32_t eff_tail_skip = !gen ? 0 : (is_parallel && tail_skip > 0) ? std::min(tail_skip, 3) : tail_skip;
++        // the configured skip settings hold for every generation batch, one token or many (MTP verify, several slots): a forced
++        // floor here made 0 (exact) lossy on exactly those batches
++        const float eff_skip_weight = skip_weight;
++        const int32_t eff_tail_skip = tail_skip;
 +        int32_t * out = (int32_t *) dst->data;
 +        stats & st = o.st_win;
 +        if (gen) {

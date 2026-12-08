@@ -1251,10 +1251,10 @@ index 0000000000000000000000000000000000000000..800e675cad0f93cd00b06de1966cde8c
 +    return 0;
 +}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 62d910826acc89f69d031804831bf1b8142c50df..ab122b95f56e342e9cf33ca1c2368915f4ac4fa0 100644
+index a305b33b9d0321c445e4b9c0fe8d93879159f717..cbbb80fdcbc16bef6536bf3189d2722a79ba1733 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1158,6 +1158,9 @@ private:
+@@ -1163,6 +1163,9 @@ private:
  
      int n_empty_consecutive = 0;
  
@@ -1264,7 +1264,7 @@ index 62d910826acc89f69d031804831bf1b8142c50df..ab122b95f56e342e9cf33ca1c2368915
      std::unique_ptr<server_prompt_cache> prompt_cache;
      std::unique_ptr<server_lmcache>      lmcache;
  
-@@ -4045,6 +4048,7 @@ private:
+@@ -4050,6 +4053,7 @@ private:
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
          });
@@ -1272,7 +1272,7 @@ index 62d910826acc89f69d031804831bf1b8142c50df..ab122b95f56e342e9cf33ca1c2368915
  
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
-@@ -4779,7 +4783,10 @@ private:
+@@ -4787,7 +4791,10 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -1283,7 +1283,7 @@ index 62d910826acc89f69d031804831bf1b8142c50df..ab122b95f56e342e9cf33ca1c2368915
              ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
              if (ret == 0 && has_output) {
                  // DeepInfer-style Asynchronous Scheduling Pipeline (ZOS):
-@@ -4792,6 +4799,9 @@ private:
+@@ -4800,6 +4807,9 @@ private:
                  }();
                  if (!defer_sync) {
                      llama_synchronize(ctx_tgt);
