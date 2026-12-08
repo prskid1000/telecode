@@ -484,6 +484,10 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    the 600k profile's slot ceiling is now 5,800 (6,200 leaves ~300 MiB under the WDDM budget). 3 x 60k, two rounds each:
    per-token lists off and pool trim off were within the spread of repeats (49-55 tok/s for all three) while lists off took
    ~900 MiB more: both stay on.
+   **2026-12-08 `--image-min-tokens 1024`** (the server warns that Qwen-VL grounding needs it): `tools/ocr_bench.py --thinking
+   --levels hard,very_hard,extreme,page`, 32 images: exact 13 / 32 both ways, mean character error 0.032 -> 0.064, 10 -> 25 s per image;
+   full pages improved (CER 0.009 -> 0.001), small hard images got worse (blown up to 1,024 tokens). Left unset; the warning is about
+   bounding-box grounding, which nothing here uses.
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
    SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
    live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree
