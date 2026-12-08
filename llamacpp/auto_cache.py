@@ -99,8 +99,10 @@ def plan(model_name: str, scale: float = 1.0) -> Optional[dict]:
     wddm = vram.wddm_budget_mib()
     if wddm:
         free = min(free, max(0, wddm - overhead))
-        # the peak itself may reach the budget (the margin is taken off the room later): above it Windows may page the
-        # server's memory (2026-11-24: 0.55 tok/s at 154 MiB over), though a run 230 MiB over kept its speed on 2026-12-04
+        # the peak itself may reach the budget (the margin is taken off the room later). The budget is a hint, not a CUDA
+        # limit: a no-model probe (2026-12-08, cudaMalloc and VMM) kept 11,543 MiB in VRAM at full speed against a budget
+        # of 11,176. The 2026-11-24 paging (0.55 tok/s, peak 11,330) is unexplained, so this stays as a safety net; a
+        # model's vram_budget_mib below budget + margin is the binding limit anyway
         room = min(room, wddm + _CALIB_MARGIN_MIB)
 
     headroom = headroom_mib(model_name)
