@@ -974,6 +974,8 @@ async def _prepare_internal_body(
     _strip_skills = bool(_pget("strip_skills", proxy_config.strip_skills()))
     _strip_mcp = bool(_pget("strip_mcp_instructions",
                             proxy_config.strip_mcp_instructions()))
+    # the proxy's own tool search replaces the client's deferred list and its "ToolSearch is no longer available" note
+    _strip_client_ts = bool(_pget("tool_search", proxy_config.tool_search()))
     _msgs = internal.get("messages", [])
     _first = 1 if (_msgs and _msgs[0].get("role") == "system") else 0
     for _i in range(_first, len(_msgs)):
@@ -983,11 +985,13 @@ async def _prepare_internal_body(
         _c = _m.get("content")
         if isinstance(_c, str):
             _msgs[_i] = {**_m, "content": strip_turn_context(
-                _c, agents=_strip_agents, skills=_strip_skills, mcp=_strip_mcp)}
+                _c, agents=_strip_agents, skills=_strip_skills, mcp=_strip_mcp,
+                client_tool_search=_strip_client_ts)}
         elif isinstance(_c, list):
             _msgs[_i] = {**_m, "content": [
                 {**b, "text": strip_turn_context(
-                    b.get("text", ""), agents=_strip_agents, skills=_strip_skills, mcp=_strip_mcp)}
+                    b.get("text", ""), agents=_strip_agents, skills=_strip_skills, mcp=_strip_mcp,
+                    client_tool_search=_strip_client_ts)}
                 if isinstance(b, dict) and b.get("type") == "text" else b
                 for b in _c
             ]}

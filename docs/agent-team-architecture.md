@@ -393,7 +393,7 @@ tasks, shared Team · Tasks · Design navbar.
   row (migration 4). 409 while a task runs there. UI: "Continue on…" on Task sessions and finished run steps.
 - Also: Codex `--add-dir` is passed (exec-only, before `resume`/`fork`; verified on 0.157) — P4's `engine_extras` add_dirs reach it.
   The runner calls `services.memory.engine_extras(agent_id, engine, workspace)` for agent runs (lazy import; failures → none).
-- **Follow-up (2026-09-25)**: Codex / agy permission modes are mapped (table in CLAUDE.md "Task engines" → Permission modes;
+- **Follow-up (2026-09-25)**: Codex / agy permission modes are mapped (table in docs/dev/task-engines.md → Permission modes;
   `ask` falls back to acceptEdits + a warning — neither CLI can wait for a person headless). Codex honours
   `OTEL_RESOURCE_ATTRIBUTES` (verified with a real run: logs + traces carried every `telecode.*` id); its traces are now behind
   `telemetry.cli_traces` (~2,000 internal spans per tiny run). Codex token/cost log events still unseen (the run's ChatGPT

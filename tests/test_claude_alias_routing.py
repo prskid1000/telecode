@@ -47,3 +47,18 @@ def test_setting_off(monkeypatch):
 def test_nothing_loaded_falls_back(monkeypatch):
     _patch(monkeypatch, loaded="")
     assert asyncio.run(server._claude_alias_to_loaded("claude-sonnet-5")) == ""
+
+
+def test_strip_turn_context_drops_client_tool_search_notes():
+    from proxy.tool_registry import strip_turn_context
+    text = ("# Environment\n - Platform: win32\n\n"
+            "The following deferred tools are now available via ToolSearch. Their schemas are NOT loaded:\nCronCreate\nLSP\n\n"
+            "The following skills are available for use with the Skill tool:\n- init: Initialize\n\n"
+            "Today's date is 2026-12-08.\n\n"
+            "ToolSearch is no longer available. Tools listed earlier as deferred are declared in full: call them directly.\n")
+    out = strip_turn_context(text, agents=True, client_tool_search=True)
+    assert "deferred tools are now available" not in out and "CronCreate" not in out
+    assert "no longer available" not in out
+    assert "# Environment" in out and "skills are available" in out and "Today's date is 2026-12-08." in out
+    # off: untouched
+    assert "CronCreate" in strip_turn_context(text, agents=True)

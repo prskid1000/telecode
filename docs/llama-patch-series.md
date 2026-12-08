@@ -1,6 +1,6 @@
 # llama.cpp patch series: what each patch does and what was measured
 
-Moved out of CLAUDE.md on 2026-12-08 (it pushed CLAUDE.md past the 150k-character limit). CLAUDE.md keeps a summary;
+Moved out of CLAUDE.md on 2026-12-08 (it pushed CLAUDE.md past the 150k-character limit; the other long sections followed to docs/dev/ the same day). CLAUDE.md keeps a summary;
 this file is the full record, newest material first within each dated entry. Append new results here.
 
 **Base: upstream b13043** (`llamacpp.custom_build.tag`; rebased 2026-12-07 from b12973: upstream took over the skip of expert id -1

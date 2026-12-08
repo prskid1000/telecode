@@ -298,6 +298,8 @@ _TURN_BOUNDARY_RE = re.compile(
     r"|^The following deferred tools are now available"
     r"|^Unloaded tools \(call ToolSearch"
     r"|^While bypass permissions mode is active:"
+    r"|^ToolSearch is no longer available"
+    r"|^Today's date is "
     r"|</system-reminder>",
     re.M,
 )
@@ -319,9 +321,21 @@ def _cut_to_boundary(text: str, start_re: "re.Pattern[str]") -> str:
     return out
 
 
+# Claude Code turns its own tool search off for a model it does not know (any local one) and says so in the per-turn block:
+# its deferred-tool list plus "ToolSearch is no longer available ... call them directly". With the proxy's tool search on, both
+# are wrong for the model (the proxy declares only the core tools and offers its own ToolSearch with its own list), so they go.
+_CLIENT_DEFERRED_RE = re.compile(r"^The following deferred tools are now available", re.M)
+_CLIENT_NO_TOOLSEARCH_RE = re.compile(r"^ToolSearch is no longer available\.[^\n]*(?:\n|$)", re.M)
+
+
 def strip_turn_context(text: str, *, agents: bool = True, skills: bool = False,
-                       mcp: bool = False) -> str:
-    """Remove the toggled-on listings (agent-type roster on by default)."""
+                       mcp: bool = False, client_tool_search: bool = False) -> str:
+    """Remove the toggled-on listings (agent-type roster on by default).
+    client_tool_search: also remove the client's own deferred-tool list and its "ToolSearch is no longer
+    available" note (the proxy's tool search replaces both)."""
+    if client_tool_search:
+        text = _cut_to_boundary(text, _CLIENT_DEFERRED_RE)
+        text = _CLIENT_NO_TOOLSEARCH_RE.sub("", text)
     if agents:
         text = _cut_to_boundary(text, _AGENT_TYPES_RE)
     if skills:
