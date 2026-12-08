@@ -352,7 +352,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    Qwen4 profile setting. In short:
    - **Base upstream b13043** (`llamacpp.custom_build.tag`), nine patches (`patches/llama.cpp/series.json`): `0001` MoE hybrid
      (expert slots on the GPU, misses on the CPU) + qwen4exp hooks, `0002` CUDA graph keys / Blackwell MMVQ / GQA head packing /
-     `GGML_CUDA_DISABLE_VMM`, `0003` LMCache + tool checkpoints + defer_loading, `0004` fast load + CPU MUL_MAT_ID kernels
+     `GGML_CUDA_DISABLE_VMM`, `0003` LMCache + tool checkpoints + defer_loading, `0004` fast load + CPU MUL_MAT_ID kernels (IQ4_XS and IQ3_S rows, four-row Q4_0 / Q4_1 / Q5_0)
      (`arch/x86/quants-x4.inc` from `tools/gen_vec_dot_x4.py`: run it again after a rebase; bit-identity test
      `tests/test-vec-dot-x4.cpp`, `--bench [threads]`, `GGML_CPU_VEC_DOT_X4=0` = off), `0005` adaptive draft length + suffix
      drafter, `0006` upstream draft #33007 (QSA row lists; keep `kv_unified` on a multi-slot Qwen4 profile), `0007` slot lending +

@@ -195,3 +195,13 @@ process a video-memory budget below the card's free memory (DXGI QueryVideoMemor
 `cuMemSetAccess` returns NOT_READY ("device not ready", the server aborts) once the process is over it, `cudaMalloc` does not. The 27B at
 100k context loads at 11,333 MiB and needs ~300 MiB of pool on its first prompt batch, so every real prompt killed it. Same speed measured
 on both pools. `nvidia-smi` free memory is not the limit on Windows: the DXGI budget is.
+
+**2026-12-08 IQ3_S CPU row kernel (`0004`).** The GSQ-RCO IQ3_XXS file keeps most expert layers in IQ3_S (down 30 of 41, gate/up 18),
+which ran on upstream's single-row AVX2 kernel: 16 grid lookups per 64 weights through a vector stored to memory and read back, then
+8-way `pinsrd` chains. The new row kernel builds the 9-bit indices in scalar registers from qs / qh, joins grid entries in 64-bit pairs
+(4 inserts per 8 entries) and builds the 8 scales once per block; lanes and the float step are the single-row kernel's, so results are
+bit-identical (test-vec-dot-x4: 144 cases, 0 different). MUL_MAT_ID call (8 experts of 2048 -> 512): one P-core 1,132-1,140 -> 757-762 us;
+8 threads on the P-cores (c03c03), six rounds alternating: 102.5-104.3 -> 96.2-105.2 us (medians ~103.5 -> ~100; one 137 us outlier
+without it). A `vpgatherdd` variant was slower than upstream (1,221 us on one core), as upstream's comment found on Zen 4. Not
+measured in a model run yet. Nothing else in the series covers this file's other expert types (IQ2_S / IQ2_XS / IQ2_XXS / IQ3_XXS /
+IQ1_M); IQ2_S (13 gate/up layers) would be the next candidate.

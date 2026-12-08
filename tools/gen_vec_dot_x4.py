@@ -5,7 +5,7 @@ activation once per block for four rows, so its bytes stay in registers / L1 and
 
 The generated function is the upstream single-row AVX2 code, copied: per block of the main loop the body runs for row 0, 1, 2, 3, each with its
 own accumulators. Every row therefore does exactly the operations of the single-row kernel in the same order: results are bit-identical
-(tests/test-vec-dot-x4.cpp proves it per type). The hand-written IQ4_XS kernel in quants.c takes precedence in the dispatch table.
+(tests/test-vec-dot-x4.cpp proves it per type). The hand-written IQ4_XS / IQ3_S kernels in quants.c take precedence in the dispatch table.
 
 usage: python tools/gen_vec_dot_x4.py [CHECKOUT]     (default build/llama.cpp) - run again after every rebase: the source it copies changes.
 """
@@ -23,8 +23,8 @@ from pathlib import Path
 KERNELS = [
     ("q4_0_q8_0", "GGML_TYPE_Q4_0"), ("q4_1_q8_1", "GGML_TYPE_Q4_1"), ("q5_0_q8_0", "GGML_TYPE_Q5_0"),
 ]
-# hand-written in quants.c (IQ4_XS: a leaner per-row algorithm, four calls)
-HAND = [("iq4_xs_q8_K", "GGML_TYPE_IQ4_XS")]
+# hand-written in quants.c (IQ4_XS, IQ3_S: leaner per-row algorithms, four calls each)
+HAND = [("iq4_xs_q8_K", "GGML_TYPE_IQ4_XS"), ("iq3_s_q8_K", "GGML_TYPE_IQ3_S")]
 
 LOOP_VARS = {"i", "ib", "ibl"}
 DECL = re.compile(r"^\s+(?:static\s+)?(?:const\s+)?(?:unsigned\s+)?\w+(?:\s+GGML_RESTRICT)?[\s\*]+(\w+)\s*(\[[^\]]*\])?\s*(=|;)")
