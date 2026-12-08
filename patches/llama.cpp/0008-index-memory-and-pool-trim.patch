@@ -130,6 +130,272 @@ index e98a1770cdf61bbbeaacb1a40752d39f784eec7c..a31f663faec13b2d9f513f05d6ac8fd4
              }
          }
      }
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index c421e236c740c1cc64198e93289acbdef81d7bd3..6461e43bb682da87c7ae0521c31d91e74cb5603c 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -883,9 +883,69 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     return tile_kernel;
+ }
+ 
++// rows of whole 16 byte words, one after the other: [ne0, n_kv, n_head] with the heads of a cell next to each other
++static bool fattn_rows_layout(const ggml_tensor * t) {
++    return t->ne[3] == 1 && t->nb[1] == (size_t) t->ne[2]*t->nb[2] && t->nb[1] % 16 == 0 && ((uintptr_t) t->data) % 16 == 0 &&
++           t->nb[2]*ggml_blck_size(t->type) == (size_t) t->ne[0]*ggml_type_size(t->type);
++}
++
++// Chunked conversion: a quantized K / V read through a row list per slice (kv_rows [n_per, n_slices]) whose entries outnumber the
++// cells (QSA prompt batches) is otherwise converted to f16 whole, a scratch the size of the whole cache. Instead the slices run in
++// chunks of G: the distinct rows of a chunk are converted, packed, and the chunk's lists point into them. The rows converted add up
++// to about the cells of one whole conversion; the scratch is one chunk. Returns G, 0 = not used. GGML_CUDA_FA_CHUNK_ROWS caps the
++// entries of a chunk (default 147456).
++static int64_t fattn_chunk_groups(const int device, const ggml_tensor * dst) {
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * V    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    const ggml_tensor * rows = dst->src[5];
++    if (rows == nullptr || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || dst->src[6] != nullptr || dst->src[7] != nullptr) {
++        return 0;
++    }
++    auto quant = [](const ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; };
++    if (!quant(K->type) || !quant(V->type) || !fattn_rows_layout(K) || !fattn_rows_layout(V) || K->ne[1] != V->ne[1]) {
++        return 0;
++    }
++    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
++    const int64_t n_per = rows->ne[0];
++    const int64_t n_grp = rows->ne[1];
++    if (V_is_K_view || n_per <= 0 || Q->ne[3] != n_grp || dst->ne[3] != n_grp || !ggml_is_contiguous(dst) ||
++        (mask != nullptr && mask->ne[3] != 1 && mask->ne[3] != n_grp)) {
++        return 0;
++    }
++    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
++    if (kernel != BEST_FATTN_KERNEL_MMA_F16 && kernel != BEST_FATTN_KERNEL_TILE) {
++        return 0;
++    }
++    static const int64_t cap = [] { const char * e = getenv("GGML_CUDA_FA_CHUNK_ROWS"); return e ? atoll(e) : 147456LL; }();
++    if (cap <= 0) {
++        return 0;
++    }
++    const int64_t G = std::max<int64_t>(1, cap/n_per);
++    if (G >= n_grp || GGML_PAD(G*n_per, FATTN_KQ_STRIDE) >= K->ne[1]) {
++        return 0;
++    }
++    return G;
++}
++
++// f16 rows the chunked conversion reserves per operand (a multiple of FATTN_KQ_STRIDE)
++static int64_t fattn_chunk_rows(const ggml_tensor * dst, const int64_t G) {
++    return GGML_PAD(G*dst->src[5]->ne[0], FATTN_KQ_STRIDE);
++}
++
+ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
+     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+ 
++    if (const int64_t G = fattn_chunk_groups(device, dst)) {
++        // dst, then the f16 K and V of one chunk. Should a later graph of fewer cells than one chunk convert whole, that fits too.
++        const ggml_tensor * K = dst->src[1];
++        const ggml_tensor * V = dst->src[2];
++        const int64_t n = fattn_chunk_rows(dst, G);
++        return GGML_PAD(ggml_nbytes(dst), 128) + GGML_PAD(n*K->ne[0]*K->ne[2]*sizeof(half), 128) +
++               n*V->ne[0]*V->ne[2]*sizeof(half) + 256;
++    }
++
+     const ggml_tensor * Q = dst->src[0];
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+@@ -1068,8 +1128,191 @@ static bool ggml_cuda_flash_attn_ext_mapped(ggml_backend_cuda_context & ctx, ggm
+     return true;
+ }
+ 
++// the first entry of rows to claim row r makes it the next packed row: list[slot] = r, pos[r] = slot (pos is -1 for unclaimed rows)
++static __global__ void fattn_rows_claim(const int32_t * __restrict__ rows, const int64_t n, int32_t * __restrict__ pos,
++        int32_t * __restrict__ list, int32_t * __restrict__ count) {
++    const int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    const int32_t r = rows[i];
++    if (r >= 0 && atomicCAS(&pos[r], -1, -2) == -1) {
++        const int32_t slot = atomicAdd(count, 1);
++        list[slot] = r;
++        pos[r]     = slot;
++    }
++}
++
++// the chunk's list in packed rows (negative entries stay)
++static __global__ void fattn_rows_remap(const int32_t * __restrict__ rows, const int64_t n, const int32_t * __restrict__ pos,
++        int32_t * __restrict__ dst) {
++    const int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x;
++    if (i < n) {
++        const int32_t r = rows[i];
++        dst[i] = r < 0 ? r : pos[r];
++    }
++}
++
++// pos back to -1 for the claimed rows, the count to 0
++static __global__ void fattn_rows_reset(const int32_t * __restrict__ list, const int64_t n, int32_t * __restrict__ pos,
++        int32_t * __restrict__ count) {
++    const int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x;
++    if (i < n && i < *count) {
++        pos[list[i]] = -1;
++    }
++}
++
++static __global__ void fattn_count_zero(int32_t * count) {
++    *count = 0;
++}
++
++// packed row e (of ne_row values) = row list[e] of src in f16; the same rounding as the whole conversion ((q - 8)*d and q*d are exact
++// in f32, rounded to f16 once)
++template <ggml_type type>
++static __global__ void fattn_gather_f16(const char * __restrict__ src, const size_t nb_row, half * __restrict__ dst,
++        const int32_t * __restrict__ list, const int32_t * __restrict__ count, const int ne_row) {
++    const int64_t e = blockIdx.x;
++    if (e >= *count) {
++        return;
++    }
++    const char * s = src + (int64_t) list[e]*nb_row;
++    half       * d = dst + e*ne_row;
++    for (int i = threadIdx.x; i < ne_row; i += blockDim.x) {
++        if constexpr (type == GGML_TYPE_Q4_0) {
++            const block_q4_0 * b = ((const block_q4_0 *) s) + i/QK4_0;
++            const int j = i % QK4_0;
++            const int q = j < QK4_0/2 ? (b->qs[j] & 0xF) : (b->qs[j - QK4_0/2] >> 4);
++            d[i] = __float2half((float) (q - 8)*__half2float(b->d));
++        } else {
++            static_assert(type == GGML_TYPE_Q8_0, "q4_0 or q8_0");
++            const block_q8_0 * b = ((const block_q8_0 *) s) + i/QK8_0;
++            d[i] = __float2half((float) b->qs[i % QK8_0]*__half2float(b->d));
++        }
++    }
++}
++
++static void fattn_gather_f16_cuda(const ggml_tensor * t, const char * src, half * dst, const int32_t * list, const int32_t * count,
++        const int64_t n, cudaStream_t stream) {
++    const int ne_row = (int) (t->ne[0]*t->ne[2]);
++    const int nth    = std::min(ne_row, 256);
++    if (t->type == GGML_TYPE_Q4_0) {
++        fattn_gather_f16<GGML_TYPE_Q4_0><<<(unsigned int) n, nth, 0, stream>>>(src, t->nb[1], dst, list, count, ne_row);
++    } else {
++        fattn_gather_f16<GGML_TYPE_Q8_0><<<(unsigned int) n, nth, 0, stream>>>(src, t->nb[1], dst, list, count, ne_row);
++    }
++}
++
++static bool ggml_cuda_flash_attn_ext_chunked(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const int64_t G = fattn_chunk_groups(ctx.device, dst);
++    if (G == 0) {
++        return false;
++    }
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * V    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    const ggml_tensor * rows = dst->src[5];
++    cudaStream_t stream = ctx.stream();
++
++    const int64_t n_kv  = K->ne[1];
++    const int64_t n_per = rows->ne[0];
++    const int64_t n_grp = rows->ne[1];
++    const int64_t n_cap = fattn_chunk_rows(dst, G);
++
++    // a K / V in mapped host memory is read once into device memory, as the mapped path does
++    const char * k_src = (const char *) K->data;
++    const char * v_src = (const char *) V->data;
++    const size_t whole_max = (size_t) 320 << 20;
++    if (ggml_cuda_tensor_is_mapped(K) && ggml_cuda_tensor_is_mapped(V) && n_kv*K->nb[1] <= whole_max && n_kv*V->nb[1] <= whole_max) {
++        char * k_st = fattn_stage_get(ctx.device, 0, n_kv*K->nb[1] + 256, stream);
++        char * v_st = fattn_stage_get(ctx.device, 1, n_kv*V->nb[1] + 256, stream);
++        if (k_st != nullptr && v_st != nullptr) {
++            CUDA_CHECK(cudaMemcpyAsync(k_st, K->data, n_kv*K->nb[1], cudaMemcpyHostToDevice, stream));
++            CUDA_CHECK(cudaMemcpyAsync(v_st, V->data, n_kv*V->nb[1], cudaMemcpyHostToDevice, stream));
++            k_src = k_st;
++            v_src = v_st;
++        }
++    }
++
++    // the f16 chunk sits after dst, where get_alloc_size reserved it
++    const uintptr_t k_at = GGML_PAD((uintptr_t) dst->data + ggml_nbytes(dst), 128);
++    const uintptr_t v_at = GGML_PAD(k_at + n_cap*K->ne[0]*K->ne[2]*sizeof(half), 128);
++    half * k_f16 = (half *) k_at;
++    half * v_f16 = (half *) v_at;
++
++    ggml_cuda_pool_alloc<int32_t> pos(ctx.pool(), n_kv);
++    ggml_cuda_pool_alloc<int32_t> list(ctx.pool(), n_cap);
++    ggml_cuda_pool_alloc<int32_t> r2(ctx.pool(), G*n_per);
++    ggml_cuda_pool_alloc<int32_t> count(ctx.pool(), 1);
++    CUDA_CHECK(cudaMemsetAsync(pos.get(), 0xFF, n_kv*sizeof(int32_t), stream));
++    fattn_count_zero<<<1, 1, 0, stream>>>(count.get());
++
++    ggml_backend_buffer_t buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
++    for (int64_t g0 = 0; g0 < n_grp; g0 += G) {
++        const int64_t g = std::min(G, n_grp - g0);
++        const int64_t n = g*n_per;
++        const int32_t * rows_g = (const int32_t *) ((const char *) rows->data + g0*rows->nb[1]);
++        const unsigned int nb = (unsigned int) ((n + 255)/256);
++
++        fattn_rows_claim<<<nb, 256, 0, stream>>>(rows_g, n, pos.get(), list.get(), count.get());
++        fattn_rows_remap<<<nb, 256, 0, stream>>>(rows_g, n, pos.get(), r2.get());
++        fattn_gather_f16_cuda(K, k_src, k_f16, list.get(), count.get(), n, stream);
++        fattn_gather_f16_cuda(V, v_src, v_f16, list.get(), count.get(), n, stream);
++
++        ggml_tensor K2 = *K;
++        ggml_tensor V2 = *V;
++        for (ggml_tensor * t : {&K2, &V2}) {
++            t->type  = GGML_TYPE_F16;
++            t->ne[1] = n_cap;
++            t->nb[0] = sizeof(half);
++            t->nb[2] = t->ne[0]*sizeof(half);
++            t->nb[1] = t->ne[2]*t->nb[2];
++            t->nb[3] = t->ne[1]*t->nb[1];
++            t->view_src = nullptr; t->view_offs = 0; t->buffer = buf;
++        }
++        K2.data = k_f16;
++        V2.data = v_f16;
++
++        ggml_tensor R2 = *rows;
++        R2.ne[1] = g;
++        R2.nb[2] = R2.nb[3] = g*R2.nb[1];
++        R2.data = r2.get(); R2.view_src = nullptr; R2.view_offs = 0; R2.buffer = buf;
++
++        ggml_tensor Q2 = *Q;
++        Q2.ne[3] = g;
++        Q2.data = (char *) Q->data + g0*Q->nb[3];
++
++        ggml_tensor M2;
++        if (mask != nullptr) {
++            M2 = *mask;
++            if (mask->ne[3] > 1) {
++                M2.ne[3] = g;
++                M2.data = (char *) mask->data + g0*mask->nb[3];
++            }
++        }
++
++        ggml_tensor D2 = *dst;
++        D2.ne[3] = g;
++        D2.data = (char *) dst->data + g0*dst->nb[3];
++        D2.view_src = nullptr; D2.view_offs = 0; D2.buffer = buf;
++        D2.src[0] = &Q2;
++        D2.src[1] = &K2;
++        D2.src[2] = &V2;
++        D2.src[3] = mask != nullptr ? &M2 : nullptr;
++        D2.src[5] = &R2;
++        ggml_cuda_flash_attn_ext(ctx, &D2);
++
++        fattn_rows_reset<<<nb, 256, 0, stream>>>(list.get(), n, pos.get(), count.get());
++        fattn_count_zero<<<1, 1, 0, stream>>>(count.get());
++    }
++    return true;
++}
++
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++    if (ggml_cuda_flash_attn_ext_chunked(ctx, dst)) {
++        return;
++    }
+     if (ggml_cuda_flash_attn_ext_mapped(ctx, dst)) {
+         return;
+     }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..6c905e3dec00bf8b3a68bef784c779a942d99f66 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
@@ -1353,6 +1619,25 @@ index e968ea82e044524300b1fbef4452f25859d8c3ea..ecbb427958e3fe972625f98746b9da1c
      ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
      cb(score, "indexer_score", il);
  
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d14fb6fb24ffa335079ab7f4d916f747efcc9180..0e040fdd535a01419c61734399fe1792aa529fd4 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15583,6 +15583,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 256, 2, GGML_TYPE_BF16));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_BF16));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(96, 2, 1, 1000, 512, 256, 2, GGML_TYPE_BF16));
++    // quantized cache, more entries than cells: the CUDA backend converts the slices in chunks (GGML_CUDA_FA_CHUNK_ROWS=2048 makes
++    // chunks of 2 slices here)
++    for (ggml_type type_KV : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
++        for (int64_t nb : {8, 64}) {
++            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 1024, nb, 15, type_KV));
++            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 8192, 1024, nb, 16, type_KV, true));
++        }
++    }
+     for (int64_t nb : {1, 3, 8, 64, 512}) {
+         for (int64_t n_slices : {1, 4}) {
+             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, n_slices));
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index a06de7520c4b6c9901fff7f192f7b331805a1951..b3a300770bc672435bdb18fda23f31c68bcd098a 100644
 --- a/tools/server/server-context.cpp

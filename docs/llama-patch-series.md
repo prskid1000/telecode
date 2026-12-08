@@ -256,3 +256,20 @@ Measured (5 slots, 1M, 6 x 8k rounds, rebalance every 4 tokens, 3 alternating pa
 32.3 -> 28.6 GB; prompt 433 -> 435 tok/s, decode 41.3 -> 45.9, wall 59.9 -> 61.3 (single runs vary ~10%); llama-server CPU 20.7 ->
 19.7% of 24 threads, GPU 79.9 -> 79.3 W average, utilization 52 -> 51%; first-token logprobs within the run-to-run spread. A first
 version that copied the evicted expert out on the device's stream in front of the next graph was 3-5% slower. On in the profile.
+
+**2026-12-08 chunked f16 conversion for QSA attention (`0008`, CUDA).** After the indexer fixes the prompt arena was still 2.6 GB,
+almost all of it one reservation: FLASH_ATTN_EXT with kv_rows over a q4_0 cache converts K and V to f16 for the MMA / tile kernels,
+and with 257 slices x 18,432 entries (more entries than the 1M cells) that conversion is the whole cache, 1,953 MiB of scratch. The
+CUDA backend now runs such an op in chunks of slices (`GGML_CUDA_FA_CHUNK_ROWS` entries per chunk, default 147,456 = 8 slices; 0 =
+off, the old whole conversion): per chunk the distinct rows are claimed on the GPU (atomics, no host sync), converted packed into a
+chunk-sized f16 buffer after dst (from the staged copy when K/V are mapped host memory), and the chunk's lists are remapped to the
+packed rows; the rows converted add up to about one whole conversion. `get_alloc_size` uses the same predicate (q4_0 / q8_0 K and V,
+row layout, slice counts of q / dst / mask equal to the lists', more than one chunk, a chunk smaller than the cache), so a smaller
+cache at run time falls back to the whole conversion, which then fits the chunk's reservation. Only Qwen4's QSA prompt graphs (and
+multi-slot kv_rows attention over a cache past one chunk) take this path. test-backend-ops gained q4_0 / q8_0 kv_rows cases with
+more entries than cells (run with `GGML_CUDA_FA_CHUNK_ROWS=2048` to make chunks of 2 slices); they match the CPU with the path on
+and off. Measured (5 slots, 1M): arena 2,629 -> 964 MiB, lent layers 13 -> 2, dedup gives back 3,626 -> 5,274 MiB, server RAM
+-1.65 to -1.85 GB. Speed is not free: 3 alternating pairs (6 x 8k rounds) gave prompt 417 -> 403 tok/s and decode 31.8 -> 30.4 tok/s
+(server timings), CPU and GPU power unchanged; with dedup off on both sides (low-power mode) prompt was 7-12% slower too, so the
+cost comes from lending 2 layers instead of 13, not from the compaction (the chunked kernels do not run at 8k: the cache view is
+below one chunk). Accepted for the RAM; `GGML_CUDA_FA_CHUNK_ROWS=0` in the server's environment brings back the old layout.
