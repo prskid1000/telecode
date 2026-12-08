@@ -7,10 +7,10 @@ Base: upstream b13043
 Requires: 0008-index-memory-and-pool-trim.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index c3ade9be0412bc38d45ed8c8bf9c4d4350d178ed..cab35eaf2d9169b2b2b5d7373adfae05086f37ab 100644
+index d006a989e35d52add23399054b34c83872c01f01..362564ec1af90159473144bf9c4317b1b5f26479 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -2670,6 +2670,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2644,6 +2644,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cont_batching = value;
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));

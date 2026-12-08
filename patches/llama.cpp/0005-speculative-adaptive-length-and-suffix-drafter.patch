@@ -19,10 +19,10 @@ index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..69352f8cb0b426ac9b891885ae2fcb7d
      subproc.h
      trie.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 502eb94d11e8fc7dad0f5060f408d088e80a92af..9ebec00285da944f90d208e2edfe714b6bb7d3e6 100644
+index a4f5dd3e09d0a0e24a414b4a8c60ac2ddc2842a9..90ece9ea4c131bded4c57e7ce5242f1f9db0c5da 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -4694,6 +4694,88 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4668,6 +4668,88 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
  

@@ -624,10 +624,10 @@ index 2459b768d76e22f66d734a36fc0ee4a8ebda1a3e..77e1ceccaf912b3e2b4b770a04c8faa2
  void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index d57df6019e87771a609beee08f932f30097a5fbb..137c629f0fe495ce175acfd20d14810c66660bf7 100644
+index 22b555cf5f8cbba446777aa06c3b9968f95b7f89..8b02db2174c830163555b69b9eeea660ac4c461f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -94,7 +94,12 @@
+@@ -93,7 +93,12 @@
  #include <cstdio>
  #include <cstdlib>
  #include <string>
@@ -640,7 +640,7 @@ index d57df6019e87771a609beee08f932f30097a5fbb..137c629f0fe495ce175acfd20d14810c
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  #include "ggml-backend-dl.h"
-@@ -1785,8 +1790,77 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+@@ -1784,8 +1789,77 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
      return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  }
  
@@ -719,7 +719,7 @@ index d57df6019e87771a609beee08f932f30097a5fbb..137c629f0fe495ce175acfd20d14810c
  }
  
  static void * ggml_cuda_host_malloc(size_t size) {
-@@ -1794,7 +1868,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
+@@ -1793,7 +1867,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
          return nullptr;
      }
  

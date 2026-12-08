@@ -317,7 +317,7 @@ index 4f63999009b9f56034515d89f75ef0c4f3207f0c..2a6f93b858232f308ccd60034643a2a1
      GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
  
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index a223d69f591e40d6035af6195da6c52d56082da6..6c3449516bf730b73d638667d0c89a7fb0e39d6c 100644
+index a223d69f591e40d6035af6195da6c52d56082da6..73cd2c9061fc975c049fd39e408c2e3cf44fca20 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -499,6 +499,7 @@ extern "C" {
@@ -328,17 +328,6 @@ index a223d69f591e40d6035af6195da6c52d56082da6..6c3449516bf730b73d638667d0c89a7f
      };
  
      enum ggml_tri_type {
-@@ -1339,6 +1340,10 @@ extern "C" {
-             struct ggml_tensor * a,
-             enum ggml_op_hint    hint);
- 
-+    // ids < 0 of a mul_mat_id are skipped, their rows of the result are zero
-+    GGML_API void ggml_mul_mat_id_set_skip_neg(struct ggml_tensor * a);
-+    GGML_API bool ggml_mul_mat_id_skip_neg(const struct ggml_tensor * a);
-+
-     // indirect matrix multiplication
-     // an id of -1 skips the slot and zeroes the matching row of the result
-     GGML_API struct ggml_tensor * ggml_mul_mat_id(
 diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
 index 482d6b33cf376f3788c7d5129ff1c625df9e96ca..8a222871078fdf8ae61e2231accd30ad06c3e944 100644
 --- a/ggml/src/ggml-backend-impl.h
@@ -353,7 +342,7 @@ index 482d6b33cf376f3788c7d5129ff1c625df9e96ca..8a222871078fdf8ae61e2231accd30ad
  
      struct ggml_backend_device {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 88def150521abb73e60d585a6485b8925d01409d..6f42eca6d5a4d1116e69b10a91aaaeb4db589f70 100644
+index 88def150521abb73e60d585a6485b8925d01409d..bca6a545356bd1877c3550d388404bce25c26005 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -961,6 +961,14 @@ void ggml_backend_event_record(ggml_backend_event_t event, ggml_backend_t backen
@@ -585,7 +574,7 @@ index 88def150521abb73e60d585a6485b8925d01409d..6f42eca6d5a4d1116e69b10a91aaaeb4
              enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
              if (ec != GGML_STATUS_SUCCESS) {
                  return ec;
-@@ -2363,6 +2517,34 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2363,6 +2517,35 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              }
          }
  
@@ -593,7 +582,8 @@ index 88def150521abb73e60d585a6485b8925d01409d..6f42eca6d5a4d1116e69b10a91aaaeb4
 +        // When a GPU split is followed by a CPU split, force WDDM to submit the GPU command buffer
 +        // immediately via an event record + query. Without this, WDDM defers the GPU commands in host memory
 +        // while the CPU thread executes, killing parallelism between GPU hits and CPU misses.
-+        if (split_id + 1 < sched->n_splits && split_backend_id >= 0 && split_backend_id < GGML_SCHED_MAX_BACKENDS) {
++        // Only with early CPU inputs (the MoE hybrid): without them the scheduler runs as upstream.
++        if (sched->early_cpu_inputs && split_id + 1 < sched->n_splits && split_backend_id >= 0 && split_backend_id < GGML_SCHED_MAX_BACKENDS) {
 +            struct ggml_backend_sched_split * next = &splits[split_id + 1];
 +            if (next->backend_id >= 0 && next->backend_id < sched->n_backends) {
 +                ggml_backend_t next_backend = sched->backends[next->backend_id];
@@ -620,7 +610,7 @@ index 88def150521abb73e60d585a6485b8925d01409d..6f42eca6d5a4d1116e69b10a91aaaeb4
          // record the event of this split
          if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
-@@ -2460,6 +2642,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2460,6 +2643,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
              ggml_backend_event_free(sched->events[b][c]);
          }
          ggml_backend_event_free(sched->prefetch_events[b]);
@@ -633,7 +623,7 @@ index 88def150521abb73e60d585a6485b8925d01409d..6f42eca6d5a4d1116e69b10a91aaaeb4
      }
      ggml_gallocr_free(sched->galloc);
      ggml_free(sched->ctx);
-@@ -2591,6 +2779,11 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
+@@ -2591,6 +2780,11 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
      sched->callback_copy_user_data = user_data;
  }
  
@@ -645,110 +635,11 @@ index 88def150521abb73e60d585a6485b8925d01409d..6f42eca6d5a4d1116e69b10a91aaaeb4
  void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {
      GGML_ASSERT(sched);
      sched->callback_realloc = callback;
-diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 920c00c3677f62490c31f47e36efa20701f61406..d525533399892db8d24569a78decbe1f503f10ee 100644
---- a/ggml/src/ggml-cuda/fusion.cu
-+++ b/ggml/src/ggml-cuda/fusion.cu
-@@ -50,6 +50,11 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
-         return false;
-     }
- 
-+    // the fused kernels read the ids of the node, which may be < 0
-+    if (is_mul_mat_id && (ggml_mul_mat_id_skip_neg(ffn_up) || ggml_mul_mat_id_skip_neg(ffn_gate))) {
-+        return false;
-+    }
-+
-     if (ggml_get_src_scale(ffn_up, 0) || ggml_get_src_scale(ffn_gate, 0)) {
-         if (!ggml_cuda_mm_weight_scale_fusable(ffn_up) || !ggml_cuda_mm_weight_scale_fusable(ffn_gate)) {
-             return false;
-@@ -112,6 +117,9 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
- }
- 
- static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, const ggml_tensor * gate = nullptr) {
-+    if (ggml_mul_mat_id_skip_neg(tensor)) {
-+        return false; // the fused kernels read every id
-+    }
-     ggml_tensor *       src0 = tensor->src[0];
-     ggml_tensor *       src1 = tensor->src[1];
-     const ggml_tensor * dst  = tensor;
-@@ -149,6 +157,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
- }
- 
- bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
-+    if (ggml_mul_mat_id_skip_neg(tensor)) {
-+        return false; // the fused kernels read every id
-+    }
-     ggml_tensor *       src0 = tensor->src[0];
-     ggml_tensor *       src1 = tensor->src[1];
-     const ggml_tensor * dst  = tensor;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1ca893e72435d155a5ef3868c9c358bb547e6543..57a210de24c39cf4a4b0ed1b15f871ee2b79624f 100644
+index 1ca893e72435d155a5ef3868c9c358bb547e6543..946bada3392f32d76b01b540d14bd0a91e776cfa 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -34,6 +34,7 @@
- #include "ggml-cuda/im2col.cuh"
- #include "ggml-cuda/internal-ops.cuh"
- #include "ggml-cuda/mmf.cuh"
-+#include "ggml-cuda/mmid.cuh"
- #include "ggml-cuda/mmq.cuh"
- #include "ggml-cuda/mmq-few.cuh"
- #include "ggml-cuda/mmvf.cuh"
-@@ -2337,10 +2338,9 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
- }
- 
- // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
--static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+static bool ggml_cuda_mul_mat_id_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * ids) {
-     const ggml_tensor * src0 = dst->src[0];
-     const ggml_tensor * src1 = dst->src[1];
--    const ggml_tensor * ids  = dst->src[2];
- 
-     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
-     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
-@@ -2603,6 +2603,42 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
-     CUDA_CHECK(cudaGetLastError());
- }
- 
-+// returns true if a scaled matmul applied its weight scale in-kernel (see ggml_cuda_mul_mat_id_impl)
-+static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    const ggml_tensor * ids = dst->src[2];
-+    if (!ggml_mul_mat_id_skip_neg(dst)) {
-+        return ggml_cuda_mul_mat_id_impl(ctx, dst, ids);
-+    }
-+
-+    // up to the MMVQ batch limit on a quantized matrix: the vector kernels read the ids themselves and leave a skipped expert (id < 0)
-+    // out before reading its weights (mul_mat_vec_q for one token, mul_mat_vec_q_moe for more)
-+    if (dst->src[1]->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_quantized(dst->src[0]->type) &&
-+            dst->ne[2] <= MMVQ_MAX_BATCH_SIZE &&
-+            dst->ne[2] <= get_mmvq_mmid_max_batch(dst->src[0]->type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
-+        ggml_cuda_mul_mat_vec_q(ctx, dst->src[0], dst->src[1], ids, dst);
-+        return false;
-+    }
-+
-+    // the kernels read every id, so the skipped ones point to experts the token does not use, and their rows are zeroed after
-+    ggml_cuda_pool_alloc<int32_t> ids_fix(ctx.pool(), ggml_nelements(ids));
-+    ggml_cuda_fix_neg_ids(ids, ids_fix.get(), (int) dst->src[0]->ne[2], ctx.stream());
-+    CUDA_CHECK(cudaGetLastError());
-+
-+    ggml_tensor ids_fixed = *ids;
-+    ids_fixed.data  = ids_fix.get();
-+    ids_fixed.nb[0] = sizeof(int32_t);
-+    ids_fixed.nb[1] = ids->ne[0]*ids_fixed.nb[0];
-+    ids_fixed.nb[2] = ids->ne[1]*ids_fixed.nb[1];
-+    ids_fixed.nb[3] = ids_fixed.nb[2];
-+
-+    // the weight scale is applied as its own pass then (it multiplies the zeroed rows by their scale, which leaves them zero)
-+    const bool scale_folded = ggml_cuda_mul_mat_id_impl(ctx, dst, &ids_fixed);
-+
-+    ggml_cuda_zero_neg_rows(ids, dst, ctx.stream());
-+    CUDA_CHECK(cudaGetLastError());
-+    return scale_folded;
-+}
-+
- static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
-     switch (dst->op) {
-         case GGML_OP_ARGMAX:
-@@ -4770,6 +4806,20 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
+@@ -4770,6 +4770,20 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
      CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
  }
  
@@ -769,7 +660,7 @@ index 1ca893e72435d155a5ef3868c9c358bb547e6543..57a210de24c39cf4a4b0ed1b15f871ee
  static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .get_name                = */ ggml_backend_cuda_device_get_name,
      /* .get_description         = */ ggml_backend_cuda_device_get_description,
-@@ -4786,6 +4836,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -4786,6 +4800,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -777,89 +668,6 @@ index 1ca893e72435d155a5ef3868c9c358bb547e6543..57a210de24c39cf4a4b0ed1b15f871ee
  };
  
  // backend reg
-diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
-index 5e3a4a22c9a666beeaa2fc97bb09f8695c897393..653d3eb73eaa0452fa7490de9aefd7d3d73cc024 100644
---- a/ggml/src/ggml-cuda/mmid.cu
-+++ b/ggml/src/ggml-cuda/mmid.cu
-@@ -339,3 +339,62 @@ void ggml_cuda_launch_mm_ids_helper(
-             break;
-     }
- }
-+
-+static __global__ void mm_ids_fix_neg(
-+        const int32_t * __restrict__ ids, int32_t * __restrict__ out, const int n_expert_used, const int n_tokens, const int n_experts,
-+        const int64_t si0, const int64_t si1) {
-+    const int it = blockIdx.x*blockDim.x + threadIdx.x;
-+    if (it >= n_tokens) {
-+        return;
-+    }
-+    int32_t * row = out + (int64_t) it*n_expert_used;
-+    for (int k = 0; k < n_expert_used; ++k) {
-+        row[k] = ids[it*si1 + k*si0];
-+    }
-+    int next = 0;
-+    for (int k = 0; k < n_expert_used; ++k) {
-+        if (row[k] >= 0) {
-+            continue;
-+        }
-+        bool used = true;
-+        while (used && next < n_experts) {
-+            used = false;
-+            for (int j = 0; j < n_expert_used; ++j) {
-+                used |= row[j] == next;
-+            }
-+            next += used;
-+        }
-+        row[k] = next < n_experts ? next : 0;
-+    }
-+}
-+
-+static __global__ void mm_ids_zero_neg(
-+        const int32_t * __restrict__ ids, float * __restrict__ dst, const int n_expert_used, const int64_t ne0,
-+        const int64_t si0, const int64_t si1, const int64_t nb1, const int64_t nb2) {
-+    const int it = blockIdx.x / n_expert_used;
-+    const int k  = blockIdx.x % n_expert_used;
-+    if (ids[it*si1 + k*si0] >= 0) {
-+        return;
-+    }
-+    float * row = (float *) ((char *) dst + k*nb1 + it*nb2);
-+    for (int64_t i = threadIdx.x; i < ne0; i += blockDim.x) {
-+        row[i] = 0.0f;
-+    }
-+}
-+
-+void ggml_cuda_fix_neg_ids(const ggml_tensor * ids, int32_t * out, int n_experts, cudaStream_t stream) {
-+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
-+    const int n_expert_used = ids->ne[0];
-+    const int n_tokens      = ids->ne[1];
-+    const int block = 128;
-+    mm_ids_fix_neg<<<(n_tokens + block - 1)/block, block, 0, stream>>>(
-+        (const int32_t *) ids->data, out, n_expert_used, n_tokens, n_experts, ids->nb[0]/sizeof(int32_t), ids->nb[1]/sizeof(int32_t));
-+}
-+
-+void ggml_cuda_zero_neg_rows(const ggml_tensor * ids, ggml_tensor * dst, cudaStream_t stream) {
-+    const int n_expert_used = ids->ne[0];
-+    const int n_tokens      = ids->ne[1];
-+    mm_ids_zero_neg<<<n_expert_used*n_tokens, 128, 0, stream>>>(
-+        (const int32_t *) ids->data, (float *) dst->data, n_expert_used, dst->ne[0],
-+        ids->nb[0]/sizeof(int32_t), ids->nb[1]/sizeof(int32_t), dst->nb[1], dst->nb[2]);
-+}
-diff --git a/ggml/src/ggml-cuda/mmid.cuh b/ggml/src/ggml-cuda/mmid.cuh
-index 6e79bcc325fa1157c71c655eaa6d809ad0d7ddb4..8374c4b6aebd004351b2df2b000f957b23652ad2 100644
---- a/ggml/src/ggml-cuda/mmid.cuh
-+++ b/ggml/src/ggml-cuda/mmid.cuh
-@@ -8,6 +8,11 @@ struct ggml_cuda_mm_id_tile_spec {
-     int32_t padding;
- };
- static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile_spec size");
-+// copies ids to out, [n_expert_used, n_tokens] contiguous, giving each id < 0 an expert that its token does not use
-+void ggml_cuda_fix_neg_ids(const ggml_tensor * ids, int32_t * out, int n_experts, cudaStream_t stream);
-+
-+// zeroes the rows of dst that belong to ids < 0
-+void ggml_cuda_zero_neg_rows(const ggml_tensor * ids, ggml_tensor * dst, cudaStream_t stream);
- 
- void ggml_cuda_launch_mm_ids_helper(
-         const int32_t * __restrict__ ids,
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
 index 99e78e140ce9198d180237f35c001cab9313aa04..24038b7913d62329f04ce1fa4aac6db3947a758a 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu
@@ -922,29 +730,6 @@ index 99e78e140ce9198d180237f35c001cab9313aa04..24038b7913d62329f04ce1fa4aac6db3
  
      if (bias) {
          launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
-diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index dff1f319769700997698532da2073a637ea5638b..d08f35c7396f5d21d1aa81cf0ce5342c19adae14 100644
---- a/ggml/src/ggml.c
-+++ b/ggml/src/ggml.c
-@@ -3448,6 +3448,18 @@ struct ggml_tensor * ggml_mul_mat_ext(
-     return result;
- }
- 
-+// the last op param, the others are used for the precision of the sources
-+#define GGML_MUL_MAT_ID_SKIP_NEG_PARAM (GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1)
-+
-+void ggml_mul_mat_id_set_skip_neg(struct ggml_tensor * a) {
-+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT_ID);
-+    ggml_set_op_params_i32(a, GGML_MUL_MAT_ID_SKIP_NEG_PARAM, 1);
-+}
-+
-+bool ggml_mul_mat_id_skip_neg(const struct ggml_tensor * a) {
-+    return a->op == GGML_OP_MUL_MAT_ID && ggml_get_op_params_i32(a, GGML_MUL_MAT_ID_SKIP_NEG_PARAM) != 0;
-+}
-+
- void ggml_mul_mat_set_hint(
-         struct ggml_tensor * a,
-         enum ggml_op_hint    hint) {
 diff --git a/include/llama.h b/include/llama.h
 index 9cc17a82b529098c8849f3f023f22818bf3d64eb..6e5362b98ec4bc440f57d93d710cc2ea36052d53 100644
 --- a/include/llama.h
@@ -999,7 +784,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..956aef053affa1e8c5d5fba54d7f7205
      set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
      target_compile_definitions(llama PRIVATE LLAMA_BUILD)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e4436c400bd179ad5cad13c13e83e49d698c..a4498d6d4598413b12d742c31139a559708af83a 100644
+index 4485e4436c400bd179ad5cad13c13e83e49d698c..95b25a19dd107eece504e7fdb1bed70612934692 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -10,6 +10,7 @@
@@ -1080,7 +865,7 @@ index 4485e4436c400bd179ad5cad13c13e83e49d698c..a4498d6d4598413b12d742c31139a559
 +                if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
 +                    continue;
 +                }
-+                // the skipped experts (ids -1) are honoured by every backend's MUL_MAT_ID (upstream), CUDA through skip_neg (ggml-cuda.cu)
++                // the skipped experts (ids -1) are honoured by every backend's MUL_MAT_ID (upstream)
 +                llama_moe_hybrid_params hp;
 +                hp.size        = cparams.moe_hybrid_size;
 +                hp.max_tokens  = cparams.moe_hybrid_max_tokens;
@@ -1312,7 +1097,7 @@ index d1e7e128445200d85d23c92af5d876f3d2dd11d7..339b5aabe21c5450b980fce121b65cea
      bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
      bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaaaf2e1195 100644
+index e14fd2a8678b0a071796af0b7c7cef699a52daf9..8911788fa4c4fe631770ab2aa2d8a658933efdd7 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -3,6 +3,7 @@
@@ -1478,7 +1263,7 @@ index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaa
      // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
      ggml_tensor * cur_mm = build_hadamard_input(w, cur);
      ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
-@@ -1989,9 +2109,17 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -1989,9 +2109,14 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
      // the experts in the MoE cache are selected by their slots
      ggml_tensor * res = slots == nullptr ?
          ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
@@ -1488,16 +1273,13 @@ index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaa
              x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
 +    // the hybrid slots hold the expert rows only: per-expert scales would be read by slot index (no such model has been seen)
 +    GGML_ASSERT(!(slots != nullptr && moe_hybrid_dev && (w_s || x_s)) && "--moe-hybrid does not support scaled expert weights");
-+    if (moe_skip_neg || moe_ids_may_skip) {
-+        ggml_mul_mat_id_set_skip_neg(res);
-+    }
 +    if (moe_pin_cpu) {
 +        ggml_backend_sched_set_tensor_backend(sched, res, backend_cpu);
 +    }
  
      if (w->type == GGML_TYPE_NVFP4) {
          ggml_prec_set_acc(res, GGML_PREC_BF16);
-@@ -2010,11 +2138,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -2010,11 +2135,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
          const float rank  = (float) lw->b->ne[0];
          const float scale = alpha ? lora.second * alpha / rank : lora.second;
  
@@ -1508,14 +1290,10 @@ index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaa
 -                );
 +        ggml_tensor * ab_a = ggml_mul_mat_id(ctx0, lw->a, cur, ids);
 +        ggml_tensor * ab_cur = ggml_mul_mat_id(ctx0, lw->b, ab_a, ids);
-+        if (moe_ids_may_skip) {
-+            ggml_mul_mat_id_set_skip_neg(ab_a);
-+            ggml_mul_mat_id_set_skip_neg(ab_cur);
-+        }
  
          ab_cur = ggml_scale(ctx0, ab_cur, scale);
          res = ggml_add(ctx0, res, ab_cur);
-@@ -2516,6 +2645,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2516,6 +2638,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          cb(selection_probs, "ffn_moe_probs_masked", il);
      }
  
@@ -1533,12 +1311,12 @@ index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaa
      // select experts
      ggml_tensor * selected_experts = selected_experts_in;
      if (selected_experts == nullptr) {
-@@ -2595,6 +2735,61 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2595,6 +2728,61 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
          moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
  
 +    // GGML_CUDA_MOE_THRESHOLD: the fused routing kernel may drop low-weight experts (id -1) when the ids are marked. Marked only where
-+    // every consumer accepts -1: mul_mat_id (skip_neg), add_id; not the per-expert scales (get_rows) nor the MoE cache slot lookup
++    // every consumer accepts -1: mul_mat_id, add_id; not the per-expert scales (get_rows) nor the MoE cache slot lookup
 +    static const bool moe_threshold_env = []() {
 +        const char * env = getenv("GGML_CUDA_MOE_THRESHOLD");
 +        return env && atof(env) > 0.0;
@@ -1595,7 +1373,7 @@ index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaa
      cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
  
      if (weight_before_ffn) {
-@@ -2755,12 +2950,87 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2755,12 +2943,85 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          return experts;
      };
  
@@ -1619,7 +1397,6 @@ index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaa
 +    ggml_tensor * hy_dev  = nullptr;
 +    ggml_tensor * experts = nullptr;
 +    if (hy_slots != nullptr) {
-+        moe_skip_neg   = true;
 +        moe_hybrid_dev = true;
 +        hy_dev = build_experts(cur, selected_experts, hy_slots, false);
 +        moe_hybrid_dev = false;
@@ -1634,7 +1411,6 @@ index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaa
 +            experts = build_experts(cur, hy_route, nullptr, false);
 +            moe_pin_cpu = false;
 +        }
-+        moe_skip_neg = false;
 +    } else {
 +        experts = cache.slots == nullptr ?
 +            build_experts(cur, selected_experts, nullptr, true) :
@@ -1689,7 +1465,7 @@ index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaa
  
      if (down_exps_b) {
          experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
-@@ -2791,6 +3061,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2791,6 +3052,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
  
      ggml_build_forward_expand(gf, experts);
  
@@ -1707,7 +1483,7 @@ index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaa
      ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
  
      assert(n_expert_used > 0);
-@@ -2820,6 +3101,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2820,6 +3092,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          moe_out = ggml_cont(ctx0, moe_out);
      }
  
@@ -1721,7 +1497,7 @@ index e14fd2a8678b0a071796af0b7c7cef699a52daf9..a6512b1ae7c16b7c220991e6e2549aaa
  
      return moe_out;
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 4406399cc995cf98146051fe8beb9118bdf8b646..42d9c741562e8c2c502c6d5a3304f5321b9fe37f 100644
+index 4406399cc995cf98146051fe8beb9118bdf8b646..024bfd0fd93038fea1ea02875486c650d19fe825 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -25,6 +25,9 @@ struct llama_hadamard;
@@ -1778,7 +1554,7 @@ index 4406399cc995cf98146051fe8beb9118bdf8b646..42d9c741562e8c2c502c6d5a3304f532
  struct llm_graph_context {
      const llama_model & model;
  
-@@ -1168,6 +1194,19 @@ struct llm_graph_context {
+@@ -1168,6 +1194,18 @@ struct llm_graph_context {
      const llama_memory_context_i * mctx;
      const llama_cross            * cross;
      const llama_moe_cache        * moe_cache;
@@ -1788,7 +1564,6 @@ index 4406399cc995cf98146051fe8beb9118bdf8b646..42d9c741562e8c2c502c6d5a3304f532
 +    // MoE hybrid form (see build_moe_ffn), set while its two expert branches are built:
 +    // the device branch reads the slots of the experts (moe_hybrid_dev), both branches skip ids < 0, the CPU branch stays on the CPU
 +    mutable bool moe_hybrid_dev = false;
-+    mutable bool moe_skip_neg   = false;
 +    mutable bool moe_pin_cpu    = false;
 +    // the routing ids of the MoE layer being built may hold -1 (GGML_CUDA_MOE_THRESHOLD)
 +    mutable bool moe_ids_may_skip = false;

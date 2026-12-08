@@ -4,10 +4,10 @@ Base: upstream b13043
 Requires: 0006-qsa-attend-through-kv-row-lists.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 9ebec00285da944f90d208e2edfe714b6bb7d3e6..907972b25dc42c978921b9ec59378cccd51e3d3c 100644
+index 90ece9ea4c131bded4c57e7ce5242f1f9db0c5da..f939dd04c2fa94d6baf13d5ee89ffcc2cf60ac48 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -3005,6 +3005,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2979,6 +2979,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_hybrid_fill = value;
          }
      ).set_env("LLAMA_ARG_MOE_HYBRID_FILL"));
@@ -35,7 +35,7 @@ index 9ebec00285da944f90d208e2edfe714b6bb7d3e6..907972b25dc42c978921b9ec59378ccc
      add_opt(common_arg(
          {"--moe-hybrid-fill-spec"}, "D",
          string_format("MoE hybrid mode with speculative decoding: in a verify batch (the sampled token + the draft), a miss of batch token t "
-@@ -3038,6 +3059,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3012,6 +3033,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_hybrid_fused_cpu = true;
          }
      ).set_env("LLAMA_ARG_MOE_HYBRID_FUSED_CPU"));
@@ -270,7 +270,7 @@ index 8a222871078fdf8ae61e2231accd30ad06c3e944..991deb83ecca05fc5da1ab05db53cc67
  
      GGML_API ggml_backend_buffer_t ggml_backend_buffer_init(
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 7c54a16462fd08fe54fe2e4747f75ac9f5bf1d03..c7d08c288929d6d7a1bf304800e8fe426e59deb0 100644
+index b1a35d1b61a21283938ce1755d00e320c2de1e4f..02cfcb3e290d689077d7d010d9c12949723e1915 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -244,12 +244,25 @@ ggml_backend_buffer_t ggml_backend_buffer_init(
@@ -339,7 +339,7 @@ index 7c54a16462fd08fe54fe2e4747f75ac9f5bf1d03..c7d08c288929d6d7a1bf304800e8fe42
          buffer->iface.reset(buffer);
      }
  }
-@@ -2716,7 +2736,10 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
+@@ -2717,7 +2737,10 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
  
      ggml_backend_sched_split_graph(sched, measure_graph);
  
@@ -350,7 +350,7 @@ index 7c54a16462fd08fe54fe2e4747f75ac9f5bf1d03..c7d08c288929d6d7a1bf304800e8fe42
  }
  
  bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
-@@ -2801,6 +2824,21 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
+@@ -2802,6 +2825,21 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
      sched->callback_copy_user_data = user_data;
  }
  
@@ -439,18 +439,10 @@ index 4d8bb792ddbd1d31dc3ffc69484cdd935849dda5..aa40b1054c756834292464dc258f2003
  }
  
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index f19ed620357af4fbc2be4e3ecb2ba8d9c8d143f2..6a755c073980caba6bcb5eb99674ce754105e99b 100644
+index f19ed620357af4fbc2be4e3ecb2ba8d9c8d143f2..c421e236c740c1cc64198e93289acbdef81d7bd3 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -4,6 +4,7 @@
- #include "fattn-tile.cuh"
- #include "fattn-vec.cuh"
- #include "fattn.cuh"
-+#include "kv-pool.cuh"
- 
- #if !defined(GGML_USE_MUSA)
- 
-@@ -919,8 +920,172 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -919,8 +919,160 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
      return f16_extra.end - (uintptr_t) dst->data;
  }
  
@@ -563,19 +555,7 @@ index f19ed620357af4fbc2be4e3ecb2ba8d9c8d143f2..6a755c073980caba6bcb5eb99674ce75
 +    const size_t whole_max = (size_t) 320 << 20;
 +    char * k_data = nullptr;
 +    char * v_data = nullptr;
-+    ggml_cuda_kv_resolved res;
-+    if (n_ent > 0 && n_ent % 256 == 0 && ggml_cuda_kv_pool_resolve(ctx, K, V, rows, res)) {
-+        // the listed rows are resident (or were just fetched): the kernels read the pool through the list of slots
-+        k_data = res.k;
-+        v_data = res.v;
-+        K2.ne[1] = res.n_slots;
-+        V2.ne[1] = res.n_slots;
-+        R2 = *rows;
-+        R2.data = res.slots;
-+        R2.view_src = nullptr;
-+        R2.buffer = K2.buffer;
-+        dst2.src[5] = &R2;
-+    } else if (n_ent > 0 && n_ent*2 <= n_kv && n_ent % 256 == 0) {
++    if (n_ent > 0 && n_ent*2 <= n_kv && n_ent % 256 == 0) {
 +        k_buf.alloc(n_ent*K->nb[1] + 256);
 +        v_buf.alloc(n_ent*V->nb[1] + 256);
 +        r_buf.alloc(n_ent);
@@ -623,52 +603,11 @@ index f19ed620357af4fbc2be4e3ecb2ba8d9c8d143f2..6a755c073980caba6bcb5eb99674ce75
      switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
-diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 4f5b7c523435c7144b5804e6cc5fc66b8d3310f9..09155f8517f8cfab2834d6287202fe225213400b 100644
---- a/ggml/src/ggml-cuda/fusion.cu
-+++ b/ggml/src/ggml-cuda/fusion.cu
-@@ -5,6 +5,7 @@
- #include "fp8.cuh"
- #include "gated_delta_net.cuh"
- #include "inkling2.cuh"
-+#include "kv-pool.cuh"
- #include "mmq.cuh"
- #include "mmq-few.cuh"
- #include "mmvf.cuh"
-@@ -2185,7 +2186,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
-     }
- 
-     //RoPE + view + set-rows
--    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
-+    // not into a cache kept in host memory with resident rows (kv-pool.cuh): SET_ROWS keeps those current
-+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {}) &&
-+            !(ggml_cuda_kv_pool_enabled() && ggml_cuda_tensor_is_mapped(cgraph->nodes[i + 2]))) {
-         ggml_tensor * rope     = cgraph->nodes[i];
-         ggml_tensor * set_rows = cgraph->nodes[i + 2];
- 
-@@ -2495,7 +2498,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
-         return fused_node_count - 1;
-     }
- 
--    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
-+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {}) &&
-+            !(ggml_cuda_kv_pool_enabled() && ggml_cuda_tensor_is_mapped(cgraph->nodes[i + 4]))) {
-         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
-         return 4;
-     }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd8791be44499 100644
+index 26ec34f57835e746cbb1ec30c1de9fd135ebf84c..1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -27,6 +27,7 @@
- #include "ggml-cuda/cumsum.cuh"
- #include "ggml-cuda/diag.cuh"
- #include "ggml-cuda/fattn.cuh"
-+#include "ggml-cuda/kv-pool.cuh"
- #include "ggml-cuda/fp8.cuh"
- #include "ggml-cuda/fusion.cuh"
- #include "ggml-cuda/fwht.cuh"
-@@ -1925,6 +1926,164 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+@@ -1924,6 +1924,160 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
      return &ggml_backend_cuda_buffer_type_host;
  }
  
@@ -690,7 +629,6 @@ index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd879
 +static void ggml_backend_cuda_mapped_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 +    ggml_backend_cuda_mapped_buffer_context * ctx = (ggml_backend_cuda_mapped_buffer_context *) buffer->context;
 +    ggml_backend_cuda_mapped_buffer_wait(buffer);
-+    ggml_cuda_kv_pool_release(ctx->device, ctx->ptr, buffer->size);
 +    CUDA_CHECK(cudaFreeHost(ctx->ptr));
 +    delete ctx;
 +}
@@ -701,13 +639,11 @@ index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd879
 +
 +static void ggml_backend_cuda_mapped_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
 +    ggml_backend_cuda_mapped_buffer_wait(buffer);
-+    ggml_cuda_kv_pool_flush_host(((ggml_backend_cuda_mapped_buffer_context *) buffer->context)->device, "memset");
 +    memset((char *) tensor->data + offset, value, size);
 +}
 +
 +static void ggml_backend_cuda_mapped_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
 +    ggml_backend_cuda_mapped_buffer_wait(buffer);
-+    ggml_cuda_kv_pool_flush_host(((ggml_backend_cuda_mapped_buffer_context *) buffer->context)->device, tensor->name);
 +    memcpy((char *) tensor->data + offset, data, size);
 +}
 +
@@ -718,7 +654,6 @@ index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd879
 +
 +static void ggml_backend_cuda_mapped_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
 +    ggml_backend_cuda_mapped_buffer_wait(buffer);
-+    ggml_cuda_kv_pool_flush_host(((ggml_backend_cuda_mapped_buffer_context *) buffer->context)->device);
 +    memset(ggml_backend_cuda_mapped_buffer_get_base(buffer), value, buffer->size);
 +}
 +
@@ -833,33 +768,20 @@ index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd879
  //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
  //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  //}
-@@ -2727,6 +2886,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
- }
- 
- static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
-+    // an op that writes a K/V cache kept in host memory: SET_ROWS keeps the resident rows current, anything else drops them
-+    if (dst->op != GGML_OP_SET_ROWS && dst->op != GGML_OP_NONE && dst->op != GGML_OP_RESHAPE && dst->op != GGML_OP_VIEW &&
-+            dst->op != GGML_OP_PERMUTE && dst->op != GGML_OP_TRANSPOSE && ggml_cuda_tensor_is_mapped(dst)) {
-+        ggml_cuda_kv_pool_touch(ctx, ggml_op_name(dst->op));
-+    }
-     switch (dst->op) {
-         case GGML_OP_ARGMAX:
-             ggml_cuda_argmax(ctx, dst);
-@@ -3127,6 +3291,13 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -3091,6 +3245,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
 +    if (ggml_backend_buft_is_cuda_mapped(buf->buft)) {
 +        // mapped host memory: after the kernels queued so far, on the host
 +        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
-+        ggml_cuda_kv_pool_touch(*cuda_ctx, tensor->name);
 +        memcpy((char *) tensor->data + offset, data, size);
 +        return;
 +    }
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
-@@ -3136,6 +3307,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -3100,6 +3260,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -872,14 +794,13 @@ index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd879
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
-@@ -3146,6 +3323,15 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -3110,6 +3276,14 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
 +    if (ggml_backend_buft_is_cuda_mapped(buf->buft)) {
 +        // mapped host memory: after the kernels queued so far, on the host
 +        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
-+        ggml_cuda_kv_pool_touch(*cuda_ctx, tensor->name);
 +        for (size_t i = 0; i < n_copies; ++i) {
 +            memcpy((char *) tensor->data + offset + i*stride_tensor, (const char *) data + i*stride_data, size);
 +        }
@@ -888,7 +809,7 @@ index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd879
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -3157,6 +3343,14 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -3121,6 +3295,14 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -903,7 +824,7 @@ index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd879
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -4860,7 +5054,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4824,7 +5006,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
      const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
@@ -913,7 +834,7 @@ index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd879
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -5041,6 +5236,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -5005,6 +5188,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_comm_init") == 0) {
          return (void *)ggml_backend_cuda_comm_init;
      }
@@ -923,545 +844,11 @@ index 2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c..05dfcd821fa7310242a5175dacecd879
      if (strcmp(name, "ggml_backend_comm_free") == 0) {
          return (void *)ggml_backend_cuda_comm_free;
      }
-diff --git a/ggml/src/ggml-cuda/kv-pool.cu b/ggml/src/ggml-cuda/kv-pool.cu
-new file mode 100644
-index 0000000000000000000000000000000000000000..9dc794766d6f13fafed4e955a532e6d22da9c093
---- /dev/null
-+++ b/ggml/src/ggml-cuda/kv-pool.cu
-@@ -0,0 +1,422 @@
-+#include "kv-pool.cuh"
-+
-+#include <cstdlib>
-+#include <cstring>
-+#include <mutex>
-+#include <vector>
-+
-+// per pool, in device memory
-+struct kv_pool_state {
-+    uint32_t step;    // one per resolve
-+    uint32_t cursor;  // where the search for a slot to refill goes on
-+    uint32_t misses;  // rows fetched
-+    uint32_t entries; // list entries seen (first thread of the last kernel adds them)
-+    uint32_t bad;     // GGML_CUDA_KV_POOL_CHECK
-+    uint32_t bad_k, bad_v, bad_cell, bad_last; int32_t bad_r, bad_e, bad_n;
-+};
-+
-+// a slot used within this many resolves is passed over while others are left
-+#define KV_POOL_RECENT 3
-+#define KV_POOL_TRIES  12
-+// a list may have this many entries less than the pool has slots: its rows (at most one slot each) then leave slots to refill
-+#define KV_POOL_SPARE  1024
-+
-+// pass 1, one thread per entry: stamp the slots of the resident rows; of the threads that miss a row, one claims it
-+static __global__ void kv_pool_probe(const int32_t * __restrict__ rows, int32_t * __restrict__ out, int32_t * map, uint32_t * stamp,
-+        const int32_t * __restrict__ slot_cell, const uint32_t * __restrict__ slot_gen, const kv_pool_state * __restrict__ st,
-+        const ggml_cuda_kv_table * __restrict__ tab, const int64_t n_ent, const int32_t n_slots, const int64_t cap) {
-+    const int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x;
-+    if (i >= n_ent) {
-+        return;
-+    }
-+    const int64_t r = rows[i];
-+    if (r < 0 || r >= cap) {
-+        out[i] = n_slots - 1; // the row of zeros
-+        return;
-+    }
-+    const uint32_t step = st->step + 1;
-+    const int32_t v = map[r];
-+    if (v >= 0 && v < n_slots - 1 && slot_cell[v] == r && slot_gen[v] == tab->epoch) {
-+        stamp[v] = step;
-+        out[i] = v;
-+        return;
-+    }
-+    if (v > -2) {
-+        atomicCAS(&map[r], v, -2 - (int32_t) i);
-+    }
-+    out[i] = -1;
-+}
-+
-+// pass 2, one block per entry: the entry that claimed a row takes a slot not used in this resolve and copies the row in
-+static __global__ void kv_pool_fetch(const int32_t * __restrict__ rows, const int32_t * __restrict__ out, int32_t * map, uint32_t * stamp,
-+        int32_t * slot_cell, uint32_t * slot_gen, int32_t * __restrict__ claim, kv_pool_state * st,
-+        const ggml_cuda_kv_table * __restrict__ tab, const char * __restrict__ k_host, const char * __restrict__ v_host,
-+        char * __restrict__ k_pool, char * __restrict__ v_pool, const int k_words, const int v_words, const int32_t n_slots, const int64_t cap) {
-+    const int32_t e = blockIdx.x;
-+    if (out[e] != -1) {
-+        return;
-+    }
-+    const int64_t r = rows[e];
-+    __shared__ int32_t slot;
-+    if (threadIdx.x == 0) {
-+        slot = -1;
-+        if (map[r] == -2 - e) {
-+            const uint32_t step  = st->step + 1;
-+            const uint32_t epoch = tab->epoch;
-+            int32_t c = 0;
-+            for (int tries = 0; ; ++tries) {
-+                c = (int32_t) (atomicAdd(&st->cursor, 1u) % (uint32_t) (n_slots - 1));
-+                const uint32_t old = stamp[c];
-+                if (old == step) {
-+                    continue;
-+                }
-+                if (tries < KV_POOL_TRIES && step - old <= KV_POOL_RECENT && slot_gen[c] == epoch && slot_cell[c] >= 0) {
-+                    continue;
-+                }
-+                if (atomicCAS(&stamp[c], old, step) == old) {
-+                    break;
-+                }
-+            }
-+            const int32_t oc = slot_cell[c];
-+            if (oc >= 0 && oc < cap) {
-+                atomicCAS(&map[oc], c, -1);
-+            }
-+            slot_cell[c] = (int32_t) r;
-+            slot_gen[c]  = epoch;
-+            claim[e]     = c;
-+            atomicAdd(&st->misses, 1u);
-+            slot = c;
-+        }
-+    }
-+    __syncthreads();
-+    if (slot < 0) {
-+        return;
-+    }
-+    const uint4 * ks = (const uint4 *) (k_host + r*k_words*16);
-+    uint4 * kd = (uint4 *) (k_pool + (int64_t) slot*k_words*16);
-+    for (int w = threadIdx.x; w < k_words; w += blockDim.x) {
-+        kd[w] = ks[w];
-+    }
-+    const uint4 * vs = (const uint4 *) (v_host + r*v_words*16);
-+    uint4 * vd = (uint4 *) (v_pool + (int64_t) slot*v_words*16);
-+    for (int w = threadIdx.x; w < v_words; w += blockDim.x) {
-+        vd[w] = vs[w];
-+    }
-+}
-+
-+// pass 3, one thread per entry: the entries that missed take the slot of the entry that claimed their row
-+static __global__ void kv_pool_settle(const int32_t * __restrict__ rows, int32_t * __restrict__ out, int32_t * map,
-+        const int32_t * __restrict__ claim, kv_pool_state * st, const int64_t n_ent) {
-+    const int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x;
-+    if (i == 0) {
-+        st->step    += 1;
-+        st->entries += (uint32_t) n_ent;
-+    }
-+    if (i >= n_ent || out[i] != -1) {
-+        return;
-+    }
-+    const int64_t r = rows[i];
-+    const int32_t v = map[r];
-+    if (v <= -2) {
-+        const int32_t w = -2 - v;
-+        const int32_t s = claim[w];
-+        out[i] = s;
-+        if (w == i) {
-+            map[r] = s;
-+        }
-+    } else {
-+        out[i] = v; // the claiming entry stored the slot already
-+    }
-+}
-+
-+// GGML_CUDA_KV_POOL_CHECK: count the entries whose slot does not hold the bytes of the host row
-+static __global__ void kv_pool_check(const int32_t * __restrict__ rows, const int32_t * __restrict__ out, kv_pool_state * st,
-+        const char * __restrict__ k_host, const char * __restrict__ v_host, const char * __restrict__ k_pool, const char * __restrict__ v_pool,
-+        const int k_bytes, const int v_bytes, const int64_t n_ent, const int32_t n_slots, const int64_t cap) {
-+    const int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x;
-+    if (i >= n_ent) {
-+        return;
-+    }
-+    const int64_t r = rows[i];
-+    const int32_t s = out[i];
-+    bool bad = s < 0 || s >= n_slots;
-+    if (!bad && r >= 0 && r < cap) {
-+        bool bk = false, bv = false;
-+        int nd = 0, first = -1;
-+        for (int b = 0; b < k_bytes; ++b) {
-+            if (k_host[r*k_bytes + b] != k_pool[(int64_t) s*k_bytes + b]) { bk = true; nd++; if (first < 0) { first = b; } }
-+        }
-+        if (bk) { st->bad_cell = (uint32_t) nd; st->bad_last = (uint32_t) first; }
-+        for (int b = 0; b < v_bytes && !bv; ++b) {
-+            bv = v_host[r*v_bytes + b] != v_pool[(int64_t) s*v_bytes + b];
-+        }
-+        bad = bk || bv;
-+        if (bk) { atomicAdd(&st->bad_k, 1u); }
-+        if (bv) { atomicAdd(&st->bad_v, 1u); }
-+        if (bad) { st->bad_r = (int32_t) r; st->bad_e = (int32_t) i; st->bad_n = (int32_t) n_ent; }
-+    }
-+    if (bad) {
-+        atomicAdd(&st->bad, 1u);
-+    }
-+}
-+
-+static __global__ void kv_pool_new_epoch(ggml_cuda_kv_table * tab) {
-+    tab->epoch += 1;
-+}
-+
-+struct kv_pool {
-+    const void * k_base = nullptr;
-+    const void * v_base = nullptr;
-+    size_t  k_row = 0;
-+    size_t  v_row = 0;
-+    int64_t cap = 0;
-+    int32_t n_slots = 0;
-+    int32_t  * map = nullptr;
-+    uint32_t * stamp = nullptr;
-+    int32_t  * slot_cell = nullptr;
-+    uint32_t * slot_gen = nullptr;
-+    int32_t  * claim = nullptr;
-+    int32_t  * out = nullptr;
-+    kv_pool_state * st = nullptr;
-+    char * k_data = nullptr;
-+    char * v_data = nullptr;
-+    uint64_t resolves = 0;
-+
-+    void free_all() {
-+        void * ptrs[] = { map, stamp, slot_cell, slot_gen, claim, out, st, k_data, v_data };
-+        for (void * p : ptrs) {
-+            if (p != nullptr) {
-+                (void) cudaFree(p);
-+            }
-+        }
-+        (void) cudaGetLastError();
-+    }
-+};
-+
-+struct kv_pool_device {
-+    ggml_cuda_kv_table * tab = nullptr;
-+    ggml_cuda_kv_table   host = {};
-+    std::vector<kv_pool> pools;
-+    std::vector<std::pair<const void *, const void *>> refused; // pairs no pool could be made for
-+};
-+
-+static std::mutex kv_pool_mutex;
-+static kv_pool_device kv_pool_devices[GGML_CUDA_MAX_DEVICES];
-+
-+static int64_t kv_pool_env(const char * name, const int64_t def) {
-+    const char * s = getenv(name);
-+    return s != nullptr && s[0] != 0 ? atoll(s) : def;
-+}
-+
-+static ggml_cuda_kv_table * kv_pool_table(kv_pool_device & d, const bool create) {
-+    if (d.tab == nullptr && create) {
-+        void * p = nullptr;
-+        if (cudaMalloc(&p, sizeof(ggml_cuda_kv_table)) != cudaSuccess) {
-+            (void) cudaGetLastError();
-+            return nullptr;
-+        }
-+        d.host = {};
-+        d.host.epoch = 1;
-+        CUDA_CHECK(cudaMemcpy(p, &d.host, sizeof(d.host), cudaMemcpyHostToDevice));
-+        d.tab = (ggml_cuda_kv_table *) p;
-+    }
-+    return d.tab;
-+}
-+
-+bool ggml_cuda_kv_pool_enabled() {
-+    static const bool enabled = kv_pool_env("GGML_CUDA_KV_POOL", 0) != 0;
-+    return enabled;
-+}
-+
-+ggml_cuda_kv_table * ggml_cuda_kv_table_get(const int device, const bool create) {
-+    if (!ggml_cuda_kv_pool_enabled()) {
-+        return nullptr;
-+    }
-+    std::lock_guard<std::mutex> lock(kv_pool_mutex);
-+    return kv_pool_table(kv_pool_devices[device], create);
-+}
-+
-+// the parts of the table, written again from the pools (the epoch on the device is left alone)
-+static void kv_pool_write_parts(kv_pool_device & d) {
-+    uint32_t n = 0;
-+    for (const kv_pool & p : d.pools) {
-+        const void * base[2] = { p.k_base, p.v_base };
-+        const size_t row[2]  = { p.k_row, p.v_row };
-+        char * data[2]       = { p.k_data, p.v_data };
-+        for (int j = 0; j < 2; ++j) {
-+            ggml_cuda_kv_part & q = d.host.parts[n++];
-+            q.begin     = (uint64_t) (uintptr_t) base[j];
-+            q.end       = q.begin + (uint64_t) p.cap*row[j];
-+            q.row_bytes = (uint32_t) row[j];
-+            q.n_slots   = p.n_slots - 1;
-+            q.map       = p.map;
-+            q.slot_cell = p.slot_cell;
-+            q.slot_gen  = p.slot_gen;
-+            q.data      = data[j];
-+        }
-+    }
-+    // the parts first, then their number: a kernel that runs meanwhile sees whole entries
-+    if (n > 0) {
-+        CUDA_CHECK(cudaMemcpy((char *) d.tab + offsetof(ggml_cuda_kv_table, parts), d.host.parts, n*sizeof(ggml_cuda_kv_part), cudaMemcpyHostToDevice));
-+    }
-+    d.host.n_parts = n;
-+    CUDA_CHECK(cudaMemcpy((char *) d.tab + offsetof(ggml_cuda_kv_table, n_parts), &d.host.n_parts, sizeof(uint32_t), cudaMemcpyHostToDevice));
-+}
-+
-+template <typename T>
-+static bool kv_pool_alloc(T *& ptr, const size_t n, const int fill) {
-+    void * p = nullptr;
-+    if (cudaMalloc(&p, n*sizeof(T)) != cudaSuccess) {
-+        (void) cudaGetLastError();
-+        return false;
-+    }
-+    CUDA_CHECK(cudaMemset(p, fill, n*sizeof(T)));
-+    ptr = (T *) p;
-+    return true;
-+}
-+
-+static kv_pool * kv_pool_find(kv_pool_device & d, const ggml_tensor * K, const ggml_tensor * V, const int64_t n_ent) {
-+    for (kv_pool & p : d.pools) {
-+        if (p.k_base == K->data && p.v_base == V->data && p.k_row == K->nb[1] && p.v_row == V->nb[1]) {
-+            return &p;
-+        }
-+    }
-+    for (const auto & r : d.refused) {
-+        if (r.first == K->data && r.second == V->data) {
-+            return nullptr;
-+        }
-+    }
-+    static const int64_t rows_max = kv_pool_env("GGML_CUDA_KV_POOL_ROWS", 32768);
-+    if (rows_max < 1024 || kv_pool_table(d, true) == nullptr || (d.pools.size() + 1)*2 > GGML_CUDA_KV_POOL_MAX_PARTS) {
-+        return nullptr;
-+    }
-+    // rows the tensors hold from their data on
-+    auto rows_of = [](const ggml_tensor * t) {
-+        const ggml_tensor * root = t->view_src ? t->view_src : t;
-+        const size_t total = ggml_nbytes(root);
-+        const size_t offs  = (const char *) t->data - (const char *) root->data;
-+        return offs <= total ? (int64_t) ((total - offs)/t->nb[1]) : (int64_t) 0;
-+    };
-+    kv_pool p;
-+    p.k_base = K->data;
-+    p.v_base = V->data;
-+    p.k_row  = K->nb[1];
-+    p.v_row  = V->nb[1];
-+    p.cap    = std::min(rows_of(K), rows_of(V));
-+    // as many bytes as rows_max rows of a q4_0 cache with 512 values per cell and operand take, whatever the type
-+    const int64_t bytes_max = rows_max*576;
-+    p.n_slots = (int32_t) (std::min<int64_t>(rows_max, bytes_max/(int64_t) (p.k_row + p.v_row))/256*256);
-+    bool ok = p.cap >= K->ne[1] && p.cap < INT32_MAX && p.n_slots >= 2048 && n_ent <= p.n_slots - KV_POOL_SPARE;
-+    ok = ok && kv_pool_alloc(p.map, p.cap, 0xFF);
-+    ok = ok && kv_pool_alloc(p.stamp, p.n_slots, 0);
-+    ok = ok && kv_pool_alloc(p.slot_cell, p.n_slots, 0xFF);
-+    ok = ok && kv_pool_alloc(p.slot_gen, p.n_slots, 0);
-+    ok = ok && kv_pool_alloc(p.claim, p.n_slots, 0);
-+    ok = ok && kv_pool_alloc(p.out, p.n_slots, 0);
-+    ok = ok && kv_pool_alloc(p.st, 1, 0);
-+    ok = ok && kv_pool_alloc(p.k_data, p.n_slots*p.k_row, 0);
-+    ok = ok && kv_pool_alloc(p.v_data, p.n_slots*p.v_row, 0);
-+    if (!ok) {
-+        p.free_all();
-+        d.refused.emplace_back(K->data, V->data);
-+        return nullptr;
-+    }
-+    d.pools.push_back(p);
-+    kv_pool_write_parts(d);
-+    GGML_LOG_WARN("%s: K/V rows resident in device memory: %d slots of %zu + %zu bytes (%.1f MiB) for a cache of %lld cells\n", __func__,
-+            p.n_slots, p.k_row, p.v_row, p.n_slots*(p.k_row + p.v_row)/1048576.0, (long long) p.cap);
-+    return &d.pools.back();
-+}
-+
-+bool ggml_cuda_kv_pool_resolve(ggml_backend_cuda_context & ctx, const ggml_tensor * K, const ggml_tensor * V, const ggml_tensor * rows,
-+        ggml_cuda_kv_resolved & out) {
-+    const bool enabled = ggml_cuda_kv_pool_enabled();
-+    static const bool stats   = kv_pool_env("GGML_CUDA_KV_POOL_STATS", 0) != 0;
-+    if (!enabled || rows == nullptr || rows->type != GGML_TYPE_I32 || K->nb[1] % 16 != 0 || V->nb[1] % 16 != 0) {
-+        return false;
-+    }
-+    const int64_t n_ent = ggml_nelements(rows);
-+    std::lock_guard<std::mutex> lock(kv_pool_mutex);
-+    kv_pool_device & d = kv_pool_devices[ctx.device];
-+    kv_pool * p = kv_pool_find(d, K, V, n_ent);
-+    if (p == nullptr || n_ent <= 0 || n_ent > p->n_slots - KV_POOL_SPARE || K->ne[1] > p->cap) {
-+        return false;
-+    }
-+    cudaStream_t stream = ctx.stream();
-+    const int kw = (int) (p->k_row/16);
-+    const int vw = (int) (p->v_row/16);
-+    const unsigned int blocks = (unsigned int) ((n_ent + 255)/256);
-+    const int32_t * r = (const int32_t *) rows->data;
-+
-+    if (stats && (++p->resolves & (p->resolves - 1)) == 0) {
-+        kv_pool_state s = {};
-+        if (cudaMemcpy(&s, p->st, sizeof(s), cudaMemcpyDeviceToHost) == cudaSuccess) {
-+            GGML_LOG_WARN("%s: pool %p: %u resolves, %u entries, %u rows fetched, %u bad\n", __func__, p->k_base, s.step, s.entries, s.misses, s.bad);
-+            if (s.bad) { GGML_LOG_WARN("   bad k %u v %u, last: row %d entry %d of %d, n_kv %lld\n", s.bad_k, s.bad_v, s.bad_r, s.bad_e, s.bad_n, (long long) K->ne[1]); GGML_LOG_WARN("   k bytes differing %u first at %u; K %s type %d ne %lld %lld %lld nb %zu %zu %zu\n", s.bad_cell, s.bad_last, K->name, (int) K->type, (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], K->nb[0], K->nb[1], K->nb[2]); }
-+        } else {
-+            (void) cudaGetLastError();
-+        }
-+    }
-+
-+    kv_pool_probe<<<blocks, 256, 0, stream>>>(r, p->out, p->map, p->stamp, p->slot_cell, p->slot_gen, p->st, d.tab, n_ent, p->n_slots, p->cap);
-+    kv_pool_fetch<<<(unsigned int) n_ent, 64, 0, stream>>>(r, p->out, p->map, p->stamp, p->slot_cell, p->slot_gen, p->claim, p->st, d.tab,
-+            (const char *) K->data, (const char *) V->data, p->k_data, p->v_data, kw, vw, p->n_slots, p->cap);
-+    kv_pool_settle<<<blocks, 256, 0, stream>>>(r, p->out, p->map, p->claim, p->st, n_ent);
-+
-+    static const bool check = kv_pool_env("GGML_CUDA_KV_POOL_CHECK", 0) != 0;
-+    if (check) {
-+        kv_pool_check<<<blocks, 256, 0, stream>>>(r, p->out, p->st, (const char *) K->data, (const char *) V->data, p->k_data, p->v_data,
-+                (int) p->k_row, (int) p->v_row, n_ent, p->n_slots, p->cap);
-+    }
-+
-+    out.k       = p->k_data;
-+    out.v       = p->v_data;
-+    out.slots   = p->out;
-+    out.n_slots = p->n_slots;
-+    return true;
-+}
-+
-+void ggml_cuda_kv_pool_touch(ggml_backend_cuda_context & ctx, const char * why) {
-+    ggml_cuda_kv_table * tab = ggml_cuda_kv_table_get(ctx.device, true);
-+    if (tab != nullptr) {
-+        kv_pool_new_epoch<<<1, 1, 0, ctx.stream()>>>(tab);
-+    }
-+}
-+
-+void ggml_cuda_kv_pool_flush_host(const int device, const char * why) {
-+    ggml_cuda_kv_table * tab = ggml_cuda_kv_table_get(device, false);
-+    if (tab != nullptr) {
-+        kv_pool_new_epoch<<<1, 1>>>(tab);
-+        CUDA_CHECK(cudaDeviceSynchronize());
-+    }
-+}
-+
-+void ggml_cuda_kv_pool_release(const int device, const void * begin, const size_t size) {
-+    std::lock_guard<std::mutex> lock(kv_pool_mutex);
-+    kv_pool_device & d = kv_pool_devices[device];
-+    if (d.tab == nullptr) {
-+        return;
-+    }
-+    const char * b = (const char *) begin;
-+    auto inside = [&](const void * p) { return (const char *) p >= b && (const char *) p < b + size; };
-+    bool changed = false;
-+    for (size_t i = 0; i < d.pools.size(); ) {
-+        if (inside(d.pools[i].k_base) || inside(d.pools[i].v_base)) {
-+            d.pools[i].free_all();
-+            d.pools.erase(d.pools.begin() + i);
-+            changed = true;
-+        } else {
-+            ++i;
-+        }
-+    }
-+    for (size_t i = 0; i < d.refused.size(); ) {
-+        if (inside(d.refused[i].first) || inside(d.refused[i].second)) {
-+            d.refused.erase(d.refused.begin() + i);
-+        } else {
-+            ++i;
-+        }
-+    }
-+    if (changed) {
-+        kv_pool_write_parts(d);
-+    }
-+}
-diff --git a/ggml/src/ggml-cuda/kv-pool.cuh b/ggml/src/ggml-cuda/kv-pool.cuh
-new file mode 100644
-index 0000000000000000000000000000000000000000..56378ebde86b505906165b0d72967c39d0f8da58
---- /dev/null
-+++ b/ggml/src/ggml-cuda/kv-pool.cuh
-@@ -0,0 +1,93 @@
-+#pragma once
-+
-+#include "common.cuh"
-+
-+// Resident rows of a K/V cache kept in host memory mapped into the device (--kv-host).
-+//
-+// An attention op that reads the cache through a row list (sparse attention) reads nearly the same rows token after token. Each such
-+// (K, V) pair gets a pool of row slots in device memory: the rows of the list are looked up in a cell -> slot map, the missing ones
-+// are copied in from the host memory (16 bytes at a time) over slots that were not used lately, and the attention kernels read the
-+// pool with the list of slots. All of it runs in kernels on device state, so it replays inside a CUDA graph.
-+//
-+// The host memory stays the cache: a writer stores there and, when the row is resident, in the pool too (ggml_cuda_kv_resident).
-+// Anything else that writes the mapped memory calls ggml_cuda_kv_pool_touch / _flush_host, which drops every resident row.
-+
-+#define GGML_CUDA_KV_POOL_MAX_PARTS 64
-+
-+// one operand (K or V) of a pool, as the writers see it
-+struct ggml_cuda_kv_part {
-+    uint64_t begin;     // host address of row 0
-+    uint64_t end;       // past the last row the map covers
-+    uint32_t row_bytes;
-+    int32_t  n_slots;
-+    const int32_t  * map;       // [rows] slot of a cell; valid when slot_cell[slot] is the cell and slot_gen[slot] the table's epoch
-+    const int32_t  * slot_cell; // [n_slots]
-+    const uint32_t * slot_gen;  // [n_slots]
-+    char * data;                // [n_slots] rows
-+};
-+
-+// in device memory, one per device
-+struct ggml_cuda_kv_table {
-+    uint32_t epoch;   // rows fetched in an older epoch are not resident
-+    uint32_t n_parts;
-+    ggml_cuda_kv_part parts[GGML_CUDA_KV_POOL_MAX_PARTS];
-+};
-+
-+// in a kernel that stores a word of word_bytes at host address addr: where the resident copy of that word is, or nullptr when the
-+// row it belongs to is not resident. Whatever the writer calls a row: the word is placed by its address. A word that does not sit
-+// whole inside a row of the pool cannot be copied: then every resident row is dropped
-+static __device__ __forceinline__ char * ggml_cuda_kv_resident(ggml_cuda_kv_table * t, const uint64_t addr, const uint32_t word_bytes) {
-+    const uint32_t n = t->n_parts;
-+    for (uint32_t i = 0; i < n; ++i) {
-+        const ggml_cuda_kv_part & p = t->parts[i];
-+        if (addr + word_bytes > p.begin && addr < p.end) {
-+            if (addr < p.begin) {
-+                atomicAdd(&t->epoch, 1u);
-+                return nullptr;
-+            }
-+            const uint64_t off  = addr - p.begin;
-+            const int64_t  cell = (int64_t) (off/p.row_bytes);
-+            const uint32_t in   = (uint32_t) (off % p.row_bytes);
-+            const int32_t  s    = p.map[cell];
-+            if (s >= 0 && s < p.n_slots && p.slot_cell[s] == cell && p.slot_gen[s] == t->epoch) {
-+                if (in + word_bytes > p.row_bytes) {
-+                    atomicAdd(&t->epoch, 1u);
-+                    return nullptr;
-+                }
-+                return p.data + (size_t) s*p.row_bytes + in;
-+            }
-+            return nullptr;
-+        }
-+    }
-+    return nullptr;
-+}
-+
-+// the data of t is host memory mapped into the device (ggml-cuda.cu)
-+bool ggml_cuda_tensor_is_mapped(const ggml_tensor * t);
-+
-+struct ggml_cuda_kv_resolved {
-+    char    * k = nullptr; // [n_slots] rows of K
-+    char    * v = nullptr; // [n_slots] rows of V
-+    int32_t * slots = nullptr; // per entry of the row list: its slot
-+    int64_t   n_slots = 0;
-+};
-+
-+// GGML_CUDA_KV_POOL=1: the pools are used (default: off, the attention ops copy the listed rows from the host memory at every use;
-+// measured on a 135k token cache the two were equally fast, and the pools take about 250 MiB)
-+bool ggml_cuda_kv_pool_enabled();
-+
-+// the table of the device (created when create is set), nullptr when there is none or the pools are off
-+ggml_cuda_kv_table * ggml_cuda_kv_table_get(int device, bool create);
-+
-+// queue the kernels that make the rows of the list resident. false: no pool for this op (the caller reads the host memory)
-+bool ggml_cuda_kv_pool_resolve(ggml_backend_cuda_context & ctx, const ggml_tensor * K, const ggml_tensor * V, const ggml_tensor * rows,
-+        ggml_cuda_kv_resolved & out);
-+
-+// a kernel wrote mapped memory without updating the pools: no row is resident any more (queued on the stream of ctx)
-+void ggml_cuda_kv_pool_touch(ggml_backend_cuda_context & ctx, const char * why = "");
-+
-+// the host wrote mapped memory (the device has been waited for)
-+void ggml_cuda_kv_pool_flush_host(int device, const char * why = "");
-+
-+// mapped memory [begin, begin + size) is going away (the device has been waited for)
-+void ggml_cuda_kv_pool_release(int device, const void * begin, size_t size);
 diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
-index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..eb1b85ee08d027da5f6ff466ad8415e4d80f6a98 100644
+index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..d00dee3dbbd34394b5053e03ada18263fe92f0f5 100644
 --- a/ggml/src/ggml-cuda/set-rows.cu
 +++ b/ggml/src/ggml-cuda/set-rows.cu
-@@ -1,5 +1,6 @@
- #include "set-rows.cuh"
- #include "cpy-utils.cuh"
-+#include "kv-pool.cuh"
- 
- typedef void (*set_rows_kernel_t)(const char * src, char * dst);
- 
-@@ -392,10 +393,106 @@ void set_rows_cuda<half, int64_t>(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -392,10 +392,81 @@ void set_rows_cuda<half, int64_t>(ggml_backend_cuda_context & ctx, const ggml_te
      }
  }
  
@@ -1478,29 +865,14 @@ index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..eb1b85ee08d027da5f6ff466ad8415e4
 +// row idx[e] of dst is row e of src, written a word (word_t: 16 or 8 bytes) at a time: one grid block per row
 +template <typename idx_t, typename word_t>
 +static __global__ void k_set_rows_scatter(const char * __restrict__ src, char * dst, const idx_t * __restrict__ idx,
-+        const int row_words, ggml_cuda_kv_table * tab) {
++        const int row_words) {
 +    const int64_t e = blockIdx.x;
 +    const int64_t r = idx[e];
 +    const int64_t row_bytes = (int64_t) row_words*sizeof(word_t);
 +    const word_t * s = (const word_t *) (src + e*row_bytes);
 +    word_t * d = (word_t *) (dst + r*row_bytes);
-+    GGML_UNUSED(tab);
 +    for (int w = threadIdx.x; w < row_words; w += blockDim.x) {
 +        d[w] = s[w];
-+    }
-+}
-+
-+// after the scatter: the rows an attention op keeps a copy of in device memory (kv-pool.cuh) are copied there from dst, as stored.
-+// From dst and not from src: an index list may name a row twice, and the copy must be the row that was kept
-+template <typename idx_t, typename word_t>
-+static __global__ void k_set_rows_resident(const char * dst, const idx_t * __restrict__ idx, const int row_words, ggml_cuda_kv_table * tab) {
-+    const int64_t r = idx[blockIdx.x];
-+    const word_t * d = (const word_t *) (dst + r*(int64_t) row_words*sizeof(word_t));
-+    for (int w = threadIdx.x; w < row_words; w += blockDim.x) {
-+        word_t * p = (word_t *) ggml_cuda_kv_resident(tab, (uint64_t) (uintptr_t) (d + w), (uint32_t) sizeof(word_t));
-+        if (p != nullptr) {
-+            *p = d[w];
-+        }
 +    }
 +}
 +
@@ -1533,23 +905,14 @@ index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..eb1b85ee08d027da5f6ff466ad8415e4
 +    dst2.src[1] = &idx2;
 +    ggml_cuda_op_set_rows(ctx, &dst2);
 +
-+    ggml_cuda_kv_table * tab = ggml_cuda_kv_table_get(ctx.device, true);
 +    if (dst->nb[1] % 16 == 0 && ((uintptr_t) dst->data) % 16 == 0) {
 +        const int words = (int) (dst->nb[1]/16);
 +        k_set_rows_scatter<idx_t, uint4><<<(unsigned int) n_rows, std::min(words, 256), 0, stream>>>(rows.get(), (char *) dst->data,
-+                (const idx_t *) src1->data, words, tab);
-+        if (tab != nullptr) {
-+            k_set_rows_resident<idx_t, uint4><<<(unsigned int) n_rows, std::min(words, 256), 0, stream>>>((const char *) dst->data,
-+                    (const idx_t *) src1->data, words, tab);
-+        }
++                (const idx_t *) src1->data, words);
 +    } else {
 +        const int words = (int) (dst->nb[1]/8);
 +        k_set_rows_scatter<idx_t, unsigned long long><<<(unsigned int) n_rows, std::min(words, 256), 0, stream>>>(rows.get(),
-+                (char *) dst->data, (const idx_t *) src1->data, words, tab);
-+        if (tab != nullptr) {
-+            k_set_rows_resident<idx_t, unsigned long long><<<(unsigned int) n_rows, std::min(words, 256), 0, stream>>>(
-+                    (const char *) dst->data, (const idx_t *) src1->data, words, tab);
-+        }
++                (char *) dst->data, (const idx_t *) src1->data, words);
 +    }
 +    return true;
 +}
@@ -1562,7 +925,6 @@ index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..eb1b85ee08d027da5f6ff466ad8415e4
 +        if (src1->type == GGML_TYPE_I64 ? set_rows_cuda_mapped<int64_t>(ctx, dst) : set_rows_cuda_mapped<int32_t>(ctx, dst)) {
 +            return;
 +        }
-+        ggml_cuda_kv_pool_touch(ctx, "set_rows fallback"); // the kernels below write the mapped memory only
 +    }
 +
      GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
@@ -1604,7 +966,7 @@ index 6e5362b98ec4bc440f57d93d710cc2ea36052d53..82647065b030f886d51c956feaa3f419
      LLAMA_API struct llama_perf_sampler_data llama_perf_sampler      (const struct llama_sampler * chain);
      LLAMA_API void                           llama_perf_sampler_print(const struct llama_sampler * chain);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 667d3646215d57030d2af99dc77f237714bbc25e..ad2d19a1b76767ac282b586d201afaa07a609d50 100644
+index df1b04be043f10ecbfee4cc1f45505da027c62ce..6d2c7a82f1db4a7028c17b8be9de7fd95d4035a5 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -363,9 +363,13 @@ llama_context::llama_context(

@@ -21,7 +21,7 @@ index 998cdfe322320776a317c6d741a9d2273c31577f..04fe40b5fbced032c727eadb326e13b7
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 6c3449516bf730b73d638667d0c89a7fb0e39d6c..156aa3b79e299ddba3a79b87a1a92118b60dd176 100644
+index 73cd2c9061fc975c049fd39e408c2e3cf44fca20..cb66c36f5233e98cb2c3ce072db4de9fc4f7823c 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -415,6 +415,7 @@ extern "C" {
@@ -32,7 +32,7 @@ index 6c3449516bf730b73d638667d0c89a7fb0e39d6c..156aa3b79e299ddba3a79b87a1a92118
  
          GGML_OP_UNARY,
  
-@@ -2602,6 +2603,34 @@ extern "C" {
+@@ -2598,6 +2599,34 @@ extern "C" {
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
  
@@ -306,10 +306,10 @@ index 22017df7063dff5d85cb0466286e8f2af70b299b..5840ec5252e27a44f4a7b1bcb40eb21f
  void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 137c629f0fe495ce175acfd20d14810c66660bf7..2939b8f8fa9c7fb0bab91f22d09bfa2e4520962c 100644
+index 8b02db2174c830163555b69b9eeea660ac4c461f..26ec34f57835e746cbb1ec30c1de9fd135ebf84c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -3090,6 +3090,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -3054,6 +3054,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                  return false;
              }
              break;
@@ -319,7 +319,7 @@ index 137c629f0fe495ce175acfd20d14810c66660bf7..2939b8f8fa9c7fb0bab91f22d09bfa2e
          default:
              return false;
      }
-@@ -4846,6 +4849,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4810,6 +4813,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  #else
              return true;
  #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -610,7 +610,7 @@ index 930d6667bbe1b76d9954495a169b29cddfa1bcee..2c14016902fdf443950adf87e5e06538
 +
 +void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index d08f35c7396f5d21d1aa81cf0ce5342c19adae14..ac6219cafb13d010d15608e81197e5c945d4eee2 100644
+index dff1f319769700997698532da2073a637ea5638b..675baebd8c748b6e9210803b0706bc99e660fbd7 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1099,6 +1099,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -647,7 +647,7 @@ index d08f35c7396f5d21d1aa81cf0ce5342c19adae14..ac6219cafb13d010d15608e81197e5c9
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -6888,6 +6890,67 @@ struct ggml_tensor * ggml_top_k_mask(
+@@ -6876,6 +6878,67 @@ struct ggml_tensor * ggml_top_k_mask(
      return result;
  }
  
@@ -716,7 +716,7 @@ index d08f35c7396f5d21d1aa81cf0ce5342c19adae14..ac6219cafb13d010d15608e81197e5c9
  
  struct ggml_hash_set ggml_hash_set_new(size_t size) {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 7fc5096ac52929f6e1919b5e427be2a3a79a92fd..667d3646215d57030d2af99dc77f237714bbc25e 100644
+index d09a641369a2238a83e2137b4a1c205097781a1b..df1b04be043f10ecbfee4cc1f45505da027c62ce 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -379,7 +379,9 @@ llama_context::llama_context(
@@ -744,7 +744,7 @@ index 339b5aabe21c5450b980fce121b65cea380915e2..4fe6bbf777100cfe14a8e3dde7286afc
      bool no_perf;
      bool op_offload;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index a6512b1ae7c16b7c220991e6e2549aaaaf2e1195..190682da9287a81478f837a7af0612562d0c5539 100644
+index 8911788fa4c4fe631770ab2aa2d8a658933efdd7..13abbf47f3355f5f7dc046910dc51ac907236aef 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -80,7 +80,7 @@ static bool can_reuse_attn_mask(

@@ -9,10 +9,10 @@ Base: upstream b13043
 Requires: 0007-slot-lending-and-kv-cache-in-host-memory.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 907972b25dc42c978921b9ec59378cccd51e3d3c..c3ade9be0412bc38d45ed8c8bf9c4d4350d178ed 100644
+index f939dd04c2fa94d6baf13d5ee89ffcc2cf60ac48..d006a989e35d52add23399054b34c83872c01f01 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -3078,6 +3078,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3052,6 +3052,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.kv_host = true;
          }
      ).set_env("LLAMA_ARG_KV_HOST"));
@@ -66,10 +66,10 @@ index 8a6c828ec76d55e0659e9d6cb238a828fbbdd91b..80f8d84fecbb764daee787dbb174b9ee
      float   moe_hybrid_cache_bias  = 0.0f;  // routing bias towards the resident experts (+F on their router logit), 0 = off (lossy)
      int32_t moe_hybrid_tail_skip   = 6;     // skip CPU execution of non-resident experts whose rank >= tail_skip
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 05dfcd821fa7310242a5175dacecd8791be44499..d68d7c04c958634cba264696f48a90882675dd2f 100644
+index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..aca81d2b34db3e9c739c4ae04d909b63d3f7b0a2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -638,6 +638,41 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -636,6 +636,41 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
              b.size = 0;
              return ptr;
          }
@@ -111,7 +111,7 @@ index 05dfcd821fa7310242a5175dacecd8791be44499..d68d7c04c958634cba264696f48a9088
          void * ptr;
          size_t look_ahead_size = (size_t) (1.05 * size);
          look_ahead_size = 256 * ((look_ahead_size + 255)/256);
-@@ -659,6 +694,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -657,6 +692,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          CUDA_CHECK(err);
          *actual_size = look_ahead_size;
          pool_size += look_ahead_size;
@@ -121,7 +121,7 @@ index 05dfcd821fa7310242a5175dacecd8791be44499..d68d7c04c958634cba264696f48a9088
  #ifdef DEBUG_CUDA_MALLOC
          GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                             (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
-@@ -3639,6 +3677,39 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+@@ -3591,6 +3629,39 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
  }
  #endif // USE_CUDA_GRAPH
  
@@ -161,7 +161,7 @@ index 05dfcd821fa7310242a5175dacecd8791be44499..d68d7c04c958634cba264696f48a9088
  static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const ggml_cuda_graph_key & graph_key) {
      bool graph_evaluated_or_captured = false;
  
-@@ -3824,16 +3895,45 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -3776,16 +3847,45 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  GGML_UNUSED(integrated);
  #endif  // NDEBUG
  
@@ -221,7 +221,7 @@ index 82647065b030f886d51c956feaa3f41949dc2ab2..72fdf7625121d12ae53389687feb0d94
          float   moe_hybrid_cache_bias;  // routing bias towards resident experts (+F on their router logit, choice only), 0 = off [EXPERIMENTAL]
          int32_t moe_hybrid_tail_skip;   // skip CPU execution of non-resident experts whose rank >= tail_skip [EXPERIMENTAL]
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index ad2d19a1b76767ac282b586d201afaa07a609d50..ffe7f8e00c873d253395b6e337954170511cab08 100644
+index 6d2c7a82f1db4a7028c17b8be9de7fd95d4035a5..44793748dd8917be0042a55ed5afa70577461671 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -7,6 +7,7 @@
@@ -417,7 +417,7 @@ index f3ce08a95a1cd24de130583e605c5ee54b50b068..cfc115a118a5544cf300a8a040268805
                          res = new llama_memory_hybrid(
                              /* model             */ *this,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index e968ea82e044524300b1fbef4452f25859d8c3ea..c7880e9034a1873287b3c2176ec3ea186f33148b 100644
+index e968ea82e044524300b1fbef4452f25859d8c3ea..b746d2351fbe8c3d8f66eb71c444c4df5f23e73a 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -783,6 +783,10 @@ public:
@@ -431,14 +431,6 @@ index e968ea82e044524300b1fbef4452f25859d8c3ea..c7880e9034a1873287b3c2176ec3ea18
          return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
      }
  
-@@ -834,7 +838,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
-     // the top blocks plus the tail
-     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
--
-     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
-     ggml_set_input(inp->new_pool_idxs);
-     // one view for all layers: each view of a host input is a separate upload
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index 43354747ae3af98b446b13bf8d907f5851c76e67..f6ba46297b0970882bca3505e9cf000481476c92 100644
 --- a/tools/server/server-context.cpp

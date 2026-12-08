@@ -350,6 +350,10 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    **Base: upstream b13043** (`llamacpp.custom_build.tag`; rebased 2026-12-07 from b12973: upstream took over the skip of expert id -1
    in MUL_MAT_ID / ADD_ID (#33618) and the SIGMOID -> SCALE -> DSV4_HC_POST fusion (#33707), so those parts left `0001` / `0002`; the
    build script now counts a run whose only step is "Provisioning UI assets" as up to date, a step that runs on every build since then.
+   **Cleanup 2026-12-08** (audit: nothing of ours is merged upstream as such): our own CUDA layer for expert id -1 (`mm_ids_fix_neg`,
+   `ggml_set_skip_neg`, the fusion guards) left `0001`, upstream #33618 skips -1 in every MUL_MAT_ID path itself; the hybrid's "hit
+   poke" in the scheduler runs only with early CPU inputs; the resident K/V pool left `0007`; five LMCache flags that set nothing
+   (blend / compress / async save) left `0003`.
    b12973 was rebased 2026-12-04 from b12891 for Qwen4, upstream #33626: arch `qwen4exp`,
    `--shard` / `--ple`, `--lazy-mode`; only `mmvq.cu` conflicted, where upstream's Pascal DP4A table and our Blackwell table are both kept).
    The series is nine patches (`patches/llama.cpp/series.json`; `0007` is described under 2026-12-05 below, `0008` - `0009` under 2026-12-07). Added at b12973: `0001` qwen4exp hooks (shared expert overlaps the CPU
@@ -402,13 +406,10 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    the rebalance wants to run more often: `moe_hybrid_swap_every` 4 / `swap_max` 48 gave 94 / 93 / 95 / 93% hits where 8 / 32 gave
    93 / 92 / 85 / 74% (2 / 64 and 4 / 96 were worse, fill-on-miss 8 much worse). Profile now: 6,800 MiB slots, lend, kv_host, seed 64,
    swap 4 / 48, MTP depth 2; installed profile after a 135k prefill: 155 / 125 / 87 tok/s, prefill 1,200 tok/s, peak 10,873 MiB.
-   **Resident K/V pool** (`ggml-cuda/kv-pool.cu`, opt-in `GGML_CUDA_KV_POOL=1`, `_ROWS` 32768, `_STATS`, `_CHECK`): per (K, V) pair a
-   pool of row slots in device memory, cell -> slot map, three kernels per attention op (probe / fetch / settle, all device state so a
-   CUDA graph replays them), SET_ROWS copies a stored row into its slot, any other writer of mapped memory bumps an epoch. Checked
-   exact with `_CHECK` (0 mismatched rows; 2.5% of the rows fetched per step at 135k) but **not faster**: GPU-bound decode at 135k was
-   217-229 tok/s with it and 220-223 without, and it costs ~250 MiB, so it is off. Two things it uncovered stay fixed: SET_ROWS on a
-   mapped tensor with 8-byte-aligned rows (the Qwen4 indexer keys, 144 B) now takes the wide-store path, and upstream's
-   ROPE + VIEW + SET_ROWS fusion writes an f16 cache directly (it is skipped for mapped tensors only while the pool is on).
+   **Resident K/V pool, tried and removed 2026-12-08** (was `ggml-cuda/kv-pool.cu`, `GGML_CUDA_KV_POOL=1`; in git history before the
+   cleanup commit): device row slots for K/V in RAM, exact but not faster (GPU-bound decode at 135k 217-229 tok/s with it, 220-223
+   without, ~250 MiB). Two things it uncovered stay fixed: SET_ROWS on a mapped tensor with 8-byte-aligned rows (the Qwen4 indexer
+   keys, 144 B) takes the wide-store path, and upstream's ROPE + VIEW + SET_ROWS fusion writes an f16 cache directly.
    **Benchmarks here are not deterministic run to run** (the slots are refilled and rebalanced on a timing that varies, and CPU-computed
    experts round differently from GPU ones), so two output hashes differing proves nothing: compare hit rates, and time the GPU side
    with `--set moe_hybrid_gpu_only=true`. `moe_cache_bench.py --cache-prompt` keeps the cached prefix between prompts (one long prefill,
@@ -489,8 +490,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    full pages improved (CER 0.009 -> 0.001), small hard images got worse (blown up to 1,024 tokens). Left unset; the warning is about
    bounding-box grounding, which nothing here uses.
    At b12891 upstream took over the Inkling 2 elementwise fusions (`ggml-cuda/fusion.cu`: l2_clip / situ / loop_ctrl / short_conv), so our
-   SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu` (the skip-negative-id guards
-   live there now). **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree
+   SITU / clip / control / conv fusions (`fused-elementwise.cu`) were dropped; fusion checks moved to `fusion.cu`. **Rule: whatever upstream merges leaves the series at the next rebase.** Patches are regenerated per patch from tree
    objects with `--full-index` (rebase in a scratch worktree, `git apply --3way`, `--reject` where the preimage blobs are missing).
    History before b12891 (rebased 2026-11-26 from b12723, which was rebased 2026-11-25 from b11923; every patch regenerated from per-patch commits
    with `--full-index`, so the next rebase can 3-way merge). What landed upstream in between and left our patches: deferred tools +
