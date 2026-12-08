@@ -364,7 +364,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
      hit rate (runs are not deterministic, CPU and GPU experts round differently, so output hashes prove nothing).
    - **Qwen4-35B profile** (`qwen4-35b-a3b`, file `D:\.models\qwen4-35B\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*`, n-gram table
      `shard` = ISTA's `Qwen4-35B-A3B-ngram-Q8_0.gguf` in place of part 2's IQ4_NL one): 1M context shared
-     by 5 slots (5 x 200k), `kv_unified`, ubatch 2048, slots auto with a 6,600 MiB ceiling (the gate picks 5,952 on an empty
+     by 5 slots (5 x 200k), `kv_unified`, ubatch 2048, slots auto with a 6,600 MiB ceiling and `vram_budget_mib` 11,600 (the gate picks 6,144 on an empty
      GPU), `cache_ram` 2048 + `ctx_checkpoints` 8 (RAM: 68 MiB per DeltaNet checkpoint), lend + kv_host, prompt seed 64, swap 4 / 48,
      prompt-all, MTP depth 2 + ngram-mod, `kv_index_unshared`, `kv_rows_per_token` 258, `cuda_pool_trim_mib` 32,
      `prompt_defer_steps` 8. Speeds only compare inside one session and at full GPU power.
