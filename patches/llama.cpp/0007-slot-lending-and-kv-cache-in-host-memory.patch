@@ -931,7 +931,7 @@ index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..d00dee3dbbd34394b5053e03ada18263
      GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
  
 diff --git a/include/llama.h b/include/llama.h
-index 6e5362b98ec4bc440f57d93d710cc2ea36052d53..82647065b030f886d51c956feaa3f41949dc2ab2 100644
+index 6e5362b98ec4bc440f57d93d710cc2ea36052d53..acad21d5d6323e8cbb05c420e8cdbaf4c6814458 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -416,9 +416,13 @@ extern "C" {
@@ -948,7 +948,7 @@ index 6e5362b98ec4bc440f57d93d710cc2ea36052d53..82647065b030f886d51c956feaa3f419
          float   moe_hybrid_skip_weight; // skip CPU execution of non-resident experts whose router weight < skip_weight [EXPERIMENTAL]
          float   moe_hybrid_cache_bias;  // routing bias towards resident experts (+F on their router logit, choice only), 0 = off [EXPERIMENTAL]
          int32_t moe_hybrid_tail_skip;   // skip CPU execution of non-resident experts whose rank >= tail_skip [EXPERIMENTAL]
-@@ -1747,6 +1751,16 @@ extern "C" {
+@@ -1747,6 +1751,21 @@ extern "C" {
      LLAMA_API void                           llama_perf_context_print(const struct llama_context * ctx);
      LLAMA_API void                           llama_perf_context_reset(      struct llama_context * ctx);
  
@@ -962,11 +962,16 @@ index 6e5362b98ec4bc440f57d93d710cc2ea36052d53..82647065b030f886d51c956feaa3f419
 +    LLAMA_API bool llama_moe_hybrid_stats(const struct llama_context * ctx, uint64_t * selected, uint64_t * resident,
 +                                          uint64_t * cpu, uint64_t * skipped, uint64_t * tokens);
 +
++    // gen = true: the next decodes of ctx hold only generated tokens (sampled tokens and drafts to verify), so the MoE hybrid mode
++    // never takes them for a prompt whatever their size (the drafts of several slots can pass --moe-hybrid-max-tokens, and a prompt
++    // triggers a rebalance of every slot). Set it back to false after those decodes
++    LLAMA_API void llama_moe_hybrid_set_generation(struct llama_context * ctx, bool gen);
++
      // NOTE: the following work only with samplers constructed via llama_sampler_chain_init
      LLAMA_API struct llama_perf_sampler_data llama_perf_sampler      (const struct llama_sampler * chain);
      LLAMA_API void                           llama_perf_sampler_print(const struct llama_sampler * chain);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index df1b04be043f10ecbfee4cc1f45505da027c62ce..6d2c7a82f1db4a7028c17b8be9de7fd95d4035a5 100644
+index df1b04be043f10ecbfee4cc1f45505da027c62ce..fabf94d84fc3b397e754b8acaebf0f20ebdc1870 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -363,9 +363,13 @@ llama_context::llama_context(
@@ -1112,7 +1117,7 @@ index df1b04be043f10ecbfee4cc1f45505da027c62ce..6d2c7a82f1db4a7028c17b8be9de7fd9
          /*.moe_hybrid_skip_weight      =*/ 0.04f,
          /*.moe_hybrid_cache_bias       =*/ 0.0f,
          /*.moe_hybrid_tail_skip        =*/ 6,
-@@ -5021,6 +5100,59 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
+@@ -5021,6 +5100,71 @@ uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
      return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
  }
  
@@ -1131,6 +1136,18 @@ index df1b04be043f10ecbfee4cc1f45505da027c62ce..6d2c7a82f1db4a7028c17b8be9de7fd9
 +void llama_moe_hybrid_share_arena(struct llama_context * ctx, struct llama_context * ctx_owner) {
 +    if (ctx != nullptr && ctx_owner != nullptr && ctx != ctx_owner) {
 +        ctx->share_arena(*ctx_owner);
++    }
++}
++
++void llama_moe_hybrid_set_generation(struct llama_context * ctx, bool gen) {
++    if (ctx != nullptr) {
++        ctx->moe_hybrid_set_generation(gen);
++    }
++}
++
++void llama_context::moe_hybrid_set_generation(bool gen) {
++    if (moe_hybrid) {
++        moe_hybrid->set_generation(gen);
 +    }
 +}
 +
@@ -1173,10 +1190,10 @@ index df1b04be043f10ecbfee4cc1f45505da027c62ce..6d2c7a82f1db4a7028c17b8be9de7fd9
          struct llama_context * ctx,
          uint32_t n_tokens,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index d61f491dc4d608d0a979c1378394e19b4a90d6a6..38668a4d5fbd32b0d37a5043714843f6d685d5c2 100644
+index d61f491dc4d608d0a979c1378394e19b4a90d6a6..f2b9b1aae7f315941aa3988db886290e48fc582c 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -351,6 +351,20 @@ private:
+@@ -351,6 +351,22 @@ private:
      llama_memory_ptr memory;
      llama_moe_cache_ptr moe_cache;
      llama_moe_hybrid_ptr moe_hybrid;
@@ -1186,6 +1203,8 @@ index d61f491dc4d608d0a979c1378394e19b4a90d6a6..38668a4d5fbd32b0d37a5043714843f6
 +    bool moe_hybrid_totals(uint64_t v[5]) const;
 +    // llama_moe_hybrid_share_arena
 +    void share_arena(llama_context & owner);
++    // llama_moe_hybrid_set_generation
++    void moe_hybrid_set_generation(bool gen);
 +
 +private:
 +    llama_moe_hybrid * arena_owner = nullptr; // another context's hybrid mode whose lent memory this one computes in
@@ -1290,7 +1309,7 @@ index 8482278a7d87206bdf300dcd277520785df495a5..f3ce08a95a1cd24de130583e605c5ee5
      // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
      if (arch == LLM_ARCH_LFM2 && !hparams.causal_attn && hparams.n_layer_decision > 0) {
 diff --git a/src/llama-moe-hybrid.cpp b/src/llama-moe-hybrid.cpp
-index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c6433ac2ffb 100644
+index 766e135420a77dd57fef4e97acc9774df50ce54f..89e74600cfaef76744759f729757ee684e9af5df 100644
 --- a/src/llama-moe-hybrid.cpp
 +++ b/src/llama-moe-hybrid.cpp
 @@ -56,6 +56,10 @@ struct llama_moe_hybrid::impl {
@@ -1312,7 +1331,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
      int32_t n_slots  = 0;
      bool no_alloc = false;
  
-@@ -135,6 +140,18 @@ struct llama_moe_hybrid::impl {
+@@ -135,8 +140,21 @@ struct llama_moe_hybrid::impl {
      ggml_backend_buffer_ptr buf;
      size_t buf_size = 0;
  
@@ -1330,8 +1349,11 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
 +
      // rebalance state
      bool prompt_pending = false;
++    bool generation = false; // set_generation: the batches hold only generated tokens, none of them is a prompt
      int64_t since = 0;
-@@ -150,6 +167,7 @@ struct llama_moe_hybrid::impl {
+     size_t n_swaps = 0;
+     size_t n_rebalance = 0;
+@@ -150,6 +168,7 @@ struct llama_moe_hybrid::impl {
          params.swap_max   = std::max(params.swap_max, 0);
          no_alloc = model.no_alloc();
          n_expert = (int32_t) model.hparams.n_expert;
@@ -1339,7 +1361,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
          if (n_expert <= 0 || model.hparams.n_expert_used_max() <= 0) {
              throw std::runtime_error("MoE hybrid mode requires a MoE model");
          }
-@@ -260,9 +278,123 @@ struct llama_moe_hybrid::impl {
+@@ -260,9 +279,123 @@ struct llama_moe_hybrid::impl {
              l.score.assign(n_expert, 0.0);
              l.last_use.assign(n_expert, -1);
          }
@@ -1464,7 +1486,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
              // only measured, see llama_context::memory_breakdown
              const size_t align = ggml_backend_buft_get_alignment(buft);
              for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
-@@ -330,6 +462,9 @@ struct llama_moe_hybrid::impl {
+@@ -330,6 +463,9 @@ struct llama_moe_hybrid::impl {
          if (params.prompt_max > params.max_tokens) {
              LLAMA_LOG_INFO("%s: batches of %d..%d tokens also run in the hybrid form, exact\n", __func__, params.max_tokens + 1, params.prompt_max);
          }
@@ -1474,7 +1496,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
          if (params.fill > 0) {
              LLAMA_LOG_INFO("%s: up to %d missed experts per generated token move into the slots\n", __func__, params.fill);
              if (params.fill_spec > 0.0f) {
-@@ -342,9 +477,101 @@ struct llama_moe_hybrid::impl {
+@@ -342,9 +478,101 @@ struct llama_moe_hybrid::impl {
          if (params.prefetch > 0) {
              init_prefetch();
          }
@@ -1579,7 +1601,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
          }
      }
  
-@@ -377,6 +604,10 @@ struct llama_moe_hybrid::impl {
+@@ -377,6 +605,10 @@ struct llama_moe_hybrid::impl {
          if (n_rebalance > 0) {
              LLAMA_LOG_INFO("llama_moe_hybrid: %zu rebalances moved %zu experts\n", n_rebalance, n_swaps);
          }
@@ -1590,7 +1612,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
          report(st_all, "in total");
      }
  
-@@ -491,8 +722,33 @@ struct llama_moe_hybrid::impl {
+@@ -491,8 +723,33 @@ struct llama_moe_hybrid::impl {
          }
      }
  
@@ -1625,7 +1647,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
          if (no_alloc) {
              return;
          }
-@@ -527,7 +783,7 @@ struct llama_moe_hybrid::impl {
+@@ -527,7 +784,7 @@ struct llama_moe_hybrid::impl {
              // DeepInfer EPLB Hot-Expert Pinning:
              // Lock top 50% hottest resident experts into VRAM so competing concurrent streams
              // cannot evict each other's primary working set.
@@ -1634,7 +1656,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
              if (victims.size() > max_victims) {
                  victims.resize(max_victims);
              }
-@@ -604,6 +860,9 @@ struct llama_moe_hybrid::impl {
+@@ -604,6 +861,9 @@ struct llama_moe_hybrid::impl {
              l.slot_of[y] = -1;
              l.slot_of[c.x] = c.s;
              l.exp_in_slot[c.s] = c.x;
@@ -1644,7 +1666,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
              for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                  const ggml_tensor * w = l.experts[ip];
                  // queued on the device's stream, one wait at the end (async when the host experts are pinned)
-@@ -615,7 +874,7 @@ struct llama_moe_hybrid::impl {
+@@ -615,7 +875,7 @@ struct llama_moe_hybrid::impl {
              if (!l.tracked) {
                  continue;
              }
@@ -1653,7 +1675,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
                  ggml_backend_tensor_set_async(backend, l.slot_tab, l.slot_of.data(), 0, l.slot_of.size()*sizeof(int32_t));
                  if (l.bias_tab != nullptr) {
                      update_bias(l);
-@@ -673,7 +932,10 @@ struct llama_moe_hybrid::impl {
+@@ -673,7 +933,10 @@ struct llama_moe_hybrid::impl {
          // the compute stream must have read the staging buffer (an event never recorded does not hold anything up)
          ggml_backend_event_wait(pf.copy_be, pf.ev_free);
          const size_t es = w->nb[2];
@@ -1665,7 +1687,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
              if (l.slot_of[e] >= 0) {
                  e++;
                  continue;
-@@ -886,7 +1148,7 @@ struct llama_moe_hybrid::impl {
+@@ -886,7 +1149,7 @@ struct llama_moe_hybrid::impl {
                  l->last_use[e] = o.tick;
                  st.sel += gen;
              }
@@ -1674,7 +1696,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
                  st.hit += gen && valid;
                  out[i] = -1;
                  continue;
-@@ -924,7 +1186,19 @@ struct llama_moe_hybrid::impl {
+@@ -924,12 +1187,24 @@ struct llama_moe_hybrid::impl {
          return (const int32_t *) ids->data;
      }
  
@@ -1695,7 +1717,13 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
          count_pending();
          pf.active = params.prefetch > 0 && n_tokens >= params.prefetch && n_tokens > params.prompt_max;
          if (n_tokens > params.max_tokens) {
-@@ -945,7 +1219,8 @@ struct llama_moe_hybrid::impl {
+             // a prompt: its counts move many experts once generation starts (a batch just above max_tokens does not trigger that)
+-            prompt_pending = prompt_pending || n_tokens >= params.prompt_min;
++            prompt_pending = prompt_pending || (n_tokens >= params.prompt_min && !generation);
+             missed.clear();
+             return;
+         }
+@@ -945,7 +1220,8 @@ struct llama_moe_hybrid::impl {
              prompt_pending = false;
              since = 0;
              missed.clear();
@@ -1705,7 +1733,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
              maybe_save_state();
              return;
          }
-@@ -1030,8 +1305,42 @@ void llama_moe_hybrid::count(const ggml_tensor * w, const int32_t * ids, size_t
+@@ -1030,8 +1306,46 @@ void llama_moe_hybrid::count(const ggml_tensor * w, const int32_t * ids, size_t
      }
  }
  
@@ -1713,6 +1741,10 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
 -    pimpl->before_compute(n_tokens);
 +void llama_moe_hybrid::before_compute(int64_t n_tokens, size_t layout_size) {
 +    pimpl->before_compute(n_tokens, layout_size);
++}
++
++void llama_moe_hybrid::set_generation(bool gen) {
++    pimpl->generation = gen;
 +}
 +
 +bool llama_moe_hybrid::lend_pending() const {
@@ -1750,7 +1782,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
  }
  
  int64_t llama_moe_hybrid::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) const {
-@@ -1052,7 +1361,7 @@ int64_t llama_moe_hybrid::impl::copy_experts_impl(ggml_backend_t backend, const
+@@ -1052,7 +1366,7 @@ int64_t llama_moe_hybrid::impl::copy_experts_impl(ggml_backend_t backend, const
          return 0;
      }
      const impl::layer & l = p.layers[it->second];
@@ -1760,7 +1792,7 @@ index 766e135420a77dd57fef4e97acc9774df50ce54f..4f6c8dd93f59c4de7e3e6518f09d9c64
      }
      // consecutive experts in consecutive slots are one copy
 diff --git a/src/llama-moe-hybrid.h b/src/llama-moe-hybrid.h
-index ef118d0eb8bc01d066f71b50affbbb57048f2f5d..7e912495045ef260fc2020b15462a63e00da5d62 100644
+index ef118d0eb8bc01d066f71b50affbbb57048f2f5d..2a28f9582a36b679e8e0733a976c2f24478a98b8 100644
 --- a/src/llama-moe-hybrid.h
 +++ b/src/llama-moe-hybrid.h
 @@ -31,10 +31,13 @@ struct llama_moe_hybrid_params {
@@ -1777,7 +1809,7 @@ index ef118d0eb8bc01d066f71b50affbbb57048f2f5d..7e912495045ef260fc2020b15462a63e
  };
  
  class llama_moe_hybrid {
-@@ -82,8 +85,26 @@ public:
+@@ -82,8 +85,29 @@ public:
      // prompt batches: count the experts host expert tensor w's layer selected (n ids), read by the scheduler's copy callback
      void count(const ggml_tensor * w, const int32_t * ids, size_t n) const;
  
@@ -1786,6 +1818,9 @@ index ef118d0eb8bc01d066f71b50affbbb57048f2f5d..7e912495045ef260fc2020b15462a63e
 +    // call before every graph compute of the context: runs the pending rebalance.
 +    // layout_size (--moe-hybrid-lend): bytes of the arena the graph about to run can write, see lend()
 +    void before_compute(int64_t n_tokens, size_t layout_size = 0);
++
++    // the batches computed from now on hold only generated tokens (llama_moe_hybrid_set_generation): never a prompt
++    void set_generation(bool gen);
 +
 +    // --moe-hybrid-lend. The slots of the last layers share their memory with the caller's compute buffer (the arena): the first
 +    // small_size bytes of the arena are free (a generated batch fits in them), the slots of the lendable layers follow. A graph whose
@@ -1807,7 +1842,7 @@ index ef118d0eb8bc01d066f71b50affbbb57048f2f5d..7e912495045ef260fc2020b15462a63e
      // prompt batches (the scheduler copies host expert tensor w to the device as dst): copy the experts from e on (up to last) that
      // are resident, from device memory, so only the others cross PCIe. Returns the number copied, 0 if expert e is not resident
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index cbbb80fdcbc16bef6536bf3189d2722a79ba1733..5c9c4ffd72787b8b45f14a58dfc7989eb4fe8382 100644
+index cbbb80fdcbc16bef6536bf3189d2722a79ba1733..a06de7520c4b6c9901fff7f192f7b331805a1951 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -853,6 +853,24 @@ struct server_slot {
@@ -1847,3 +1882,21 @@ index cbbb80fdcbc16bef6536bf3189d2722a79ba1733..5c9c4ffd72787b8b45f14a58dfc7989e
              }
  
              load_progress_callback(1.0f, &load_progress_spec);
+@@ -4793,9 +4816,17 @@ private:
+         int ret = 0;
+         // only a whole batch of generated tokens is timed for --spec-adaptive cost
+         const bool time_gen = spec && off == 0 && n_gen_batch > 0 && batch.size() == n_gen_batch && (int32_t) batch.view.size() == n_gen_batch;
++        // a batch of generated tokens only (the drafts of several slots can be large) is never a prompt for the MoE hybrid mode
++        const bool gen_only = n_gen_batch > 0 && batch.size() == n_gen_batch;
+         queue_tasks.yield_to_queue([&]() {
+             const int64_t t_start_us = ggml_time_us();
++            if (gen_only) {
++                llama_moe_hybrid_set_generation(ctx_tgt, true);
++            }
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
++            if (gen_only) {
++                llama_moe_hybrid_set_generation(ctx_tgt, false);
++            }
+             if (ret == 0 && has_output) {
+                 // DeepInfer-style Asynchronous Scheduling Pipeline (ZOS):
+                 // Defer blocking GPU synchronization to common_sampler_sample / llama_get_logits_ith

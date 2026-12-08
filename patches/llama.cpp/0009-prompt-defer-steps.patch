@@ -40,7 +40,7 @@ index 80f8d84fecbb764daee787dbb174b9eee3ccfabf..2ece19f990d6bf5b1ce0e2d869e7ad26
      bool show_timings      = true;  // show timing information on CLI
      bool ctx_shift         = false; // context shift on infinite text generation
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 16690b9b5b566ed11ac75851c10304c2722e542c..0f53b372e98272c26237f84eb0a861d098acdd34 100644
+index b3a300770bc672435bdb18fda23f31c68bcd098a..0a9d85a5392a5dc74da3416e5b87ce96eb80120d 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1183,6 +1183,7 @@ private:
@@ -64,14 +64,25 @@ index 16690b9b5b566ed11ac75851c10304c2722e542c..0f53b372e98272c26237f84eb0a861d0
          int32_t off_next = 0;
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
-@@ -4089,7 +4096,10 @@ private:
+@@ -4089,7 +4096,21 @@ private:
          auto & alora_disabled_id = batch.alora_disabled_id;
  
          // next, batch any pending prompts without exceeding n_batch
 -        if (params_base.cont_batching || batch.size() == 0) {
-+        // --prompt-defer-steps: while slots generate, a prompt chunk joins only every (N+1)-th step
-+        const bool prompt_deferred = n_gen_batch > 0 && params_base.prompt_defer_steps > 0 &&
-+                                     n_steps_since_prompt < params_base.prompt_defer_steps;
++        // --prompt-defer-steps: while slots generate, a prompt chunk joins only every (N+1)-th step; prompt tails that fit with the
++        // generated tokens in one small batch (<= 64 tokens: the last chunks before and after a checkpoint, a short follow-up) are not
++        // deferred, they add little to the step and deferring them holds those slots' first token for N more steps each
++        bool prompt_deferred = n_gen_batch > 0 && params_base.prompt_defer_steps > 0 &&
++                               n_steps_since_prompt < params_base.prompt_defer_steps;
++        if (prompt_deferred) {
++            int64_t n_prompt_left = 0;
++            for (const auto & s : slots) {
++                if ((s.state == SLOT_STATE_STARTED || s.state == SLOT_STATE_PROCESSING_PROMPT) && s.task) {
++                    n_prompt_left += std::max<int64_t>(0, (int64_t) s.task->n_tokens() - (int64_t) s.prompt.n_tokens());
++                }
++            }
++            prompt_deferred = n_prompt_left == 0 || (int64_t) n_gen_batch + n_prompt_left > 64;
++        }
 +        if (!prompt_deferred && (params_base.cont_batching || batch.size() == 0)) {
              bool add_ok = true; // false means the batch is full, skip remaining slots
  

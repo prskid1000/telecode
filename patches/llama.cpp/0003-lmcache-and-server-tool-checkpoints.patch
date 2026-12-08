@@ -709,6 +709,19 @@ index f43490ee25c81d1106d3268898b644d1960f3a23..40ff832a493d1acf297cfa0541bf0617
  `parallel_tool_calls` : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).
  
  For multimodal input (typed content, `messages[i].content[j]`):
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index f033ce8d6ef8d6c98b0f76c357634c5dfc8d73cf..82bb91f8596b4d0d7510683749f37c56306e0314 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -716,7 +716,7 @@ void server_tokens::insert(const llama_tokens & inp_tokens) {
+ }
+ 
+ const llama_tokens & server_tokens::get_tokens() const {
+-    GGML_ASSERT(!has_mtmd);
++    GGML_ASSERT(!has_mtmd || map_idx_to_media.empty()); // without media chunks every entry is a real token
+     return tokens;
+ }
+ 
 diff --git a/tools/server/server-common.h b/tools/server/server-common.h
 index f75796024883420581c526d6915e27d1e5e8a3d7..743b3897397b33e8215da320e8e511d87ba43b5e 100644
 --- a/tools/server/server-common.h

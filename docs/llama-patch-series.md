@@ -216,3 +216,13 @@ every slot once `--mmproj` is loaded, so LMCache was off on every vision model; 
 `0001`: the hybrid forced `skip_weight >= 0.06` and `tail_skip <= 3` on every generation batch of more than one token row (MTP verify,
 several slots: a Strata "parallel throttle" carry-over), so `--moe-hybrid-skip-weight 0` was lossy on exactly those batches; the
 configured values now hold for all generation batches (prompt batches never skip); speed not measured yet. `server_tokens::get_tokens()` asserted `!has_mtmd`; it now asserts that the list holds no media chunk, which is what it needs. Measured (one slot, 64k context, A 14.9k tokens, B 15.1k evicts it, then A + a follow-up): restored with its MTP state, 140 tokens read instead of ~15k (2.2 s instead of ~10 s), draft acceptance 0.79 on the restored turn; an entry is 171 MiB + 37 MiB draft at 15k tokens (~2.5 KiB per token for the draft), 361 MB on disk with its checkpoints; after a restart the disk entry restored (4 tokens read).
+
+**2026-12-08 generation hint, short prompt tails (`0007`, `0009`).** `llama_moe_hybrid_set_generation(ctx, bool)`: the server marks a
+decode that holds only generated tokens (sampled + drafts), and the hybrid never takes such a batch for a prompt; before, two slots'
+n-gram drafts (49 tokens each) made a step of 65-104 tokens that triggered a rebalance of every slot (10 of 612 generation steps in a
+5-slot run, ~450 ms each against 46 ms). With MTP the output count cannot tell the two apart (MTP asks for outputs at every prompt
+position), so the hint comes from the server. `--prompt-defer-steps` no longer defers a prompt whose remaining tokens plus the
+generated ones fit in 64 (the 4-token chunks around checkpoints, short follow-ups). Measured old/new alternating, 5 x 8k, 8 rounds:
+prompt 401/401 -> 416/424 tok/s, decode within noise (60/63 vs 58/53), hits 0.89 both, same peak; no regression.
+Also measured that day: experts in pageable memory (`--no-host`) read prompts 40% slower (403 -> 245 tok/s): no-go for an
+unpinned expert dedup; a q8_0 MTP draft cache took 1,350 MiB more VRAM and decoded 14% slower: f16 stays.
