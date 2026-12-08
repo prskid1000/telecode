@@ -362,10 +362,13 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
      commits with `--full-index` (rebase in a scratch worktree, `git apply --3way`) and `tools/patch_series.py verify` must pass.
      A kernel or option stays only if measured: time CPU kernels pinned to a P-core and with 8 threads; judge MoE options by
      hit rate (runs are not deterministic, CPU and GPU experts round differently, so output hashes prove nothing).
-   - **Qwen4-35B profile** (`qwen4-35b-a3b`, file `D:\.models\qwen4-35B\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*`): 600k context shared
-     by 3 slots, `kv_unified`, ubatch 2048, slots auto with a 5,800 MiB ceiling, lend + kv_host, prompt seed 64, swap 4 / 48,
+   - **Qwen4-35B profile** (`qwen4-35b-a3b`, file `D:\.models\qwen4-35B\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*`, n-gram table
+     `shard` = ISTA's `Qwen4-35B-A3B-ngram-Q8_0.gguf` in place of part 2's IQ4_NL one): 600k context shared
+     by 3 slots, `kv_unified`, ubatch 2048, slots auto with a 6,600 MiB ceiling, lend + kv_host, prompt seed 64, swap 4 / 48,
      prompt-all, MTP depth 2 + ngram-mod, `kv_index_unshared`, `kv_rows_per_token` 258, `cuda_pool_trim_mib` 32,
      `prompt_defer_steps` 8. Speeds only compare inside one session and at full GPU power.
+     **The WDDM budget (11,176 MiB) is not a CUDA limit:** a no-model probe kept 11,543 MiB in VRAM at full speed; the safe
+     whole-GPU limit is 11,650 MiB (kill at 11,700). 3 x 192k at 6,200 slots peaked 11,208 with the emulator's 439 MiB.
    **Tools: see `tools/README.md` before writing a script, these exist:** `vram_plan.py` (llama-server's own memory plan, no weights loaded: use it before
    ANY test that loads a model), `vram_guard.py`, `moe_cache_bench.py` (one configuration, greedy output hash, peak VRAM, kill above `--vram-limit`),
    `bench_matrix.py` (a JSON list of configurations, hashes compared with an earlier run = regression check), `compare_runs.py` (texts / token probabilities

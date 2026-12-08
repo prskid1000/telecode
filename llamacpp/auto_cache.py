@@ -147,8 +147,12 @@ def plan(model_name: str, scale: float = 1.0) -> Optional[dict]:
     measured = measured_other_mib(model_name)
     if measured:
         # what this setup really used besides the slots, measured on an earlier run: runtime and draft context included,
-        # so it is held against the whole room, not against the room minus the runtime
-        mib = min(mib, int(max(0, room - measured - _CALIB_MARGIN_MIB) * max(0.05, min(1.0, scale))))
+        # so it is held against the whole room, not against the room minus the runtime. It replaces the GGUF estimate
+        # rather than capping it: that estimate knows nothing of lending / K/V in RAM and came out at half the real fit
+        # (2026-12-08: 3,008 MiB against 6,136 measured to fit)
+        mib = int(max(0, room - measured - _CALIB_MARGIN_MIB) * max(0.05, min(1.0, scale)))
+        if cap > 0:
+            mib = min(mib, cap)
     else:
         mib = _fit_to_server_plan(model_name, key, mib, room, cap)
     mib = (mib // 64) * 64
