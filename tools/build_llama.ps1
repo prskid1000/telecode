@@ -36,6 +36,22 @@ if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found: install Visual St
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vs) { throw "no Visual Studio with the C++ tools found" }
 $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+# The MSVC toolset the build folder was configured with, not the newest one: a Visual Studio update installs a newer MSVC the
+# configured CUDA may not support (2026-12-09: CUDA 13.3's cudafe++ crashed on every .cu with MSVC 14.52). Keep that toolset
+# installed side by side (Visual Studio Installer -> Individual components -> "MSVC Build Tools v14.xx for x64/x86").
+$vcvarsArgs = ""
+$cache = Join-Path (Join-Path $src $BuildDir) "CMakeCache.txt"
+if (Test-Path $cache) {
+    $m = Select-String -Path $cache -Pattern '^CMAKE_CXX_COMPILER:FILEPATH=.*/MSVC/([0-9.]+)/' | Select-Object -First 1
+    if ($m) {
+        $ver = $m.Matches[0].Groups[1].Value
+        if (Test-Path (Join-Path $vs "VC\Tools\MSVC\$ver")) {
+            $vcvarsArgs = " -vcvars_ver=$ver"
+        } else {
+            Write-Host "warning: the build folder was configured with MSVC $ver, which is no longer installed; using the newest toolset"
+        }
+    }
+}
 $cmake = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 if (-not (Test-Path $cmake)) { $cmake = "cmake" }
 
@@ -48,7 +64,7 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 
 $targets = $Target -join " "
 for ($i = 1; $i -le $Repeat; $i++) {
-    $cmd = "call `"$vcvars`" >nul 2>&1 && set `"TMP=$tmp`" && set `"TEMP=$tmp`" && cd /d `"$src`" && `"$cmake`" --build `"$BuildDir`" --target $targets -j $Jobs > `"$Log`" 2>&1"
+    $cmd = "call `"$vcvars`"$vcvarsArgs >nul 2>&1 && set `"TMP=$tmp`" && set `"TEMP=$tmp`" && cd /d `"$src`" && `"$cmake`" --build `"$BuildDir`" --target $targets -j $Jobs > `"$Log`" 2>&1"
     cmd /c $cmd
     $code = $LASTEXITCODE
     $tail = Get-Content $Log -Tail 3 -ErrorAction SilentlyContinue
