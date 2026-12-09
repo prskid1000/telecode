@@ -19,10 +19,10 @@ index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..69352f8cb0b426ac9b891885ae2fcb7d
      subproc.h
      trie.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index a4f5dd3e09d0a0e24a414b4a8c60ac2ddc2842a9..90ece9ea4c131bded4c57e7ce5242f1f9db0c5da 100644
+index ab347c781d9f0201305c2e0930f5bc6326249d82..a2777a16eb433532d8aa3ddc4f4f02173d03ddb1 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -4668,6 +4668,88 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4667,6 +4667,88 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
  
@@ -112,10 +112,10 @@ index a4f5dd3e09d0a0e24a414b4a8c60ac2ddc2842a9..90ece9ea4c131bded4c57e7ce5242f1f
          {"--spec-ngram-simple-size-n"}, "N",
          string_format("ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_simple.size_n),
 diff --git a/common/common.h b/common/common.h
-index 7aeae4d53e93e46fd199f9596b3d33f8915b1922..8ac886407ed47c1ef1c19afb91e063b12330bf90 100644
+index 1db82569f3f1ce848bb454b6512dba39f3e52220..c96e9e67146898def3e7cb4a6929710dfa5d9ee8 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -187,6 +187,7 @@ enum common_speculative_type {
+@@ -192,6 +192,7 @@ enum common_speculative_type {
      COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
      COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
      COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
@@ -123,7 +123,7 @@ index 7aeae4d53e93e46fd199f9596b3d33f8915b1922..8ac886407ed47c1ef1c19afb91e063b1
      COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
  };
  
-@@ -389,6 +390,15 @@ struct common_params_speculative_ngram_map {
+@@ -394,6 +395,15 @@ struct common_params_speculative_ngram_map {
      uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
  };
  
@@ -139,7 +139,7 @@ index 7aeae4d53e93e46fd199f9596b3d33f8915b1922..8ac886407ed47c1ef1c19afb91e063b1
  struct common_params_speculative_ngram_cache {
      std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
      std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
-@@ -422,6 +432,10 @@ struct common_params_speculative {
+@@ -427,6 +437,10 @@ struct common_params_speculative {
  
      common_params_speculative_ngram_cache ngram_cache;
  
@@ -1251,7 +1251,7 @@ index 0000000000000000000000000000000000000000..800e675cad0f93cd00b06de1966cde8c
 +    return 0;
 +}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a305b33b9d0321c445e4b9c0fe8d93879159f717..cbbb80fdcbc16bef6536bf3189d2722a79ba1733 100644
+index f1dfd937ce39aa511d509f3ea71aed852a233695..7c34f587b4241726cfe7681c5ac31a63edeba315 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1163,6 +1163,9 @@ private:
@@ -1264,7 +1264,7 @@ index a305b33b9d0321c445e4b9c0fe8d93879159f717..cbbb80fdcbc16bef6536bf3189d2722a
      std::unique_ptr<server_prompt_cache> prompt_cache;
      std::unique_ptr<server_lmcache>      lmcache;
  
-@@ -4050,6 +4053,7 @@ private:
+@@ -4061,6 +4064,7 @@ private:
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
          });
@@ -1272,7 +1272,7 @@ index a305b33b9d0321c445e4b9c0fe8d93879159f717..cbbb80fdcbc16bef6536bf3189d2722a
  
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
-@@ -4787,7 +4791,10 @@ private:
+@@ -4798,7 +4802,10 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -1283,7 +1283,7 @@ index a305b33b9d0321c445e4b9c0fe8d93879159f717..cbbb80fdcbc16bef6536bf3189d2722a
              ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
              if (ret == 0 && has_output) {
                  // DeepInfer-style Asynchronous Scheduling Pipeline (ZOS):
-@@ -4800,6 +4807,9 @@ private:
+@@ -4811,6 +4818,9 @@ private:
                  }();
                  if (!defer_sync) {
                      llama_synchronize(ctx_tgt);

@@ -4,7 +4,7 @@ Base: upstream b13043
 Requires: 0002-cuda-graph-keys-blackwell-mmvq-and-gqa-packing.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index e8fb9860786fba88de463c28f22fc6339fefed14..a4f5dd3e09d0a0e24a414b4a8c60ac2ddc2842a9 100644
+index 278852e3483fa41e9178b32ba64fd04646cb881b..ab347c781d9f0201305c2e0930f5bc6326249d82 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1703,6 +1703,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -280,10 +280,10 @@ index e4e4aaf546316960143680d29cb8c2cb17540e1f..d9806d97414be9109bdf91ea640010a9
  // The parameters schema of a function tool. A tool without parameters, or with an empty {}, takes zero arguments.
  common_json common_chat_tool_parameters(const common_json & function);
 diff --git a/common/common.h b/common/common.h
-index 692a7b6739b74b50296cb177612e100b06f31565..7aeae4d53e93e46fd199f9596b3d33f8915b1922 100644
+index 329d3696c5e46ac4b7066dba536af030fcedceda..1db82569f3f1ce848bb454b6512dba39f3e52220 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -394,6 +394,18 @@ struct common_params_speculative_ngram_cache {
+@@ -399,6 +399,18 @@ struct common_params_speculative_ngram_cache {
      std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
  };
  
@@ -302,7 +302,7 @@ index 692a7b6739b74b50296cb177612e100b06f31565..7aeae4d53e93e46fd199f9596b3d33f8
  struct common_params_speculative {
      std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
  
-@@ -683,7 +695,9 @@ struct common_params {
+@@ -688,7 +700,9 @@ struct common_params {
      int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
      int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
      int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
@@ -452,7 +452,7 @@ index f231309e6d1b1572d03040e4e8cc6c42bd6e20a6..9438aa1d62a0f0be5ebde97a03dabd1a
      std::map<std::string, bool> to_map() const;
  
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
-index b4f252b4eaf61fb9740af58319b2921ca904188a..fed08ca4be79a7b398b63aa3c671c8a09afc1601 100644
+index ced03a00b55aaabf9a7862db1f38d0622fc88b26..ee6fdab12e6fbebece698c9d7c4d000a964e10f7 100644
 --- a/tests/test-chat.cpp
 +++ b/tests/test-chat.cpp
 @@ -1976,6 +1976,203 @@ static void test_tools_oaicompat_json_conversion() {
@@ -659,7 +659,7 @@ index b4f252b4eaf61fb9740af58319b2921ca904188a..fed08ca4be79a7b398b63aa3c671c8a0
  static void test_convert_responses_to_chatcmpl() {
      LOG_DBG("%s\n", __func__);
  
-@@ -10115,6 +10312,7 @@ int main(int argc, char ** argv) {
+@@ -10148,6 +10345,7 @@ int main(int argc, char ** argv) {
          test_msgs_oaicompat_json_conversion();
          test_msg_token_delimiters_split();
          test_tools_oaicompat_json_conversion();
@@ -681,7 +681,7 @@ index 9f9393f983846cc02d5c59fcf14f8de6358efb5c..224a2d1e8f7f79371a497b2cff73b81e
      server-stream.h
      server-tools.cpp
 diff --git a/tools/server/README.md b/tools/server/README.md
-index f43490ee25c81d1106d3268898b644d1960f3a23..40ff832a493d1acf297cfa0541bf061761e6ff49 100644
+index fc295641db95dba004a9b3a8db3c9be918770ddb..fabcf7028e19c7427b2eafb5e8295337bd2cbd10 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -1476,6 +1476,24 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
@@ -737,7 +737,7 @@ index f75796024883420581c526d6915e27d1e5e8a3d7..743b3897397b33e8215da320e8e511d8
  
      std::vector<char> serialize() const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..a305b33b9d0321c445e4b9c0fe8d93879159f717 100644
+index 35d305bf73072b3320dfc0f6b8e19af9f78599b1..f1dfd937ce39aa511d509f3ea71aed852a233695 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,7 @@
@@ -850,7 +850,7 @@ index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..a305b33b9d0321c445e4b9c0fe8d9387
      // n_tokens_cur: the number of tokens added to the batch for the current slot
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
-@@ -3960,6 +4014,38 @@ private:
+@@ -3971,6 +4025,38 @@ private:
              }
          });
  
@@ -889,7 +889,7 @@ index 054cf565e5bc90dbbd0a1d2de7c9b9ea77961079..a305b33b9d0321c445e4b9c0fe8d9387
          // update the batch with the sampled/drafted tokens
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
-@@ -4102,6 +4188,42 @@ private:
+@@ -4113,6 +4199,42 @@ private:
                                  // reuse any previously computed tokens that are common with the new prompt
                                  n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
  

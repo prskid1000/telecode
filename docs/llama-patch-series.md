@@ -3,7 +3,16 @@
 Moved out of CLAUDE.md on 2026-12-08 (it pushed CLAUDE.md past the 150k-character limit; the other long sections followed to docs/dev/ the same day). CLAUDE.md keeps a summary;
 this file is the full record, newest material first within each dated entry. Append new results here.
 
-**Base: upstream b13043** (`llamacpp.custom_build.tag`; rebased 2026-12-07 from b12973: upstream took over the skip of expert id -1
+**Base: upstream b13119** (`llamacpp.custom_build.tag`; rebased 2026-12-09 from b13043, 76 upstream commits: GDN conv state /
+prologue fusion, MMQ stream-k tile order, sparse FA decode for a q8_0 cache. Two textual conflicts, both kept on both sides:
+`fusion.cu` (upstream's GDN fusions next to our `scale_view_silu` in `0002`) and `test-backend-ops.cpp` (upstream's F8_E4M3 kv_rows
+cases next to our chunked-conversion cases in `0008`); `quants-x4.inc` regenerates identical.)
+Measured on b13043 the same day, not kept: (1) router lookahead (layer L+1's router on layer L's input, predicted experts moved into
+slots ahead): 37.2 vs 37.6 and 62.1 vs 62.5 t/s generation (off / 4), no gain; (2) no host wait before the expert copy callback of a
+prompt batch: the wait only moved to the next host sync, prompt steps 795 -> 770 ms, within noise. A prompt batch at 30k depth is
+device bound (~770 ms of device work per 2048 tokens; ~6.7 GB of expert uploads per batch overlap it on PCIe 5 x16). A larger slot
+pool does not fit: 5952 MiB peaks at 11,001 MiB at 5 x 150k (vs 9,923 at 5 x 8k), 6900 MiB passed the 11,650 limit.
+Earlier base b13043 (rebased 2026-12-07 from b12973: upstream took over the skip of expert id -1
 in MUL_MAT_ID / ADD_ID (#33618) and the SIGMOID -> SCALE -> DSV4_HC_POST fusion (#33707), so those parts left `0001` / `0002`; the
 build script now counts a run whose only step is "Provisioning UI assets" as up to date, a step that runs on every build since then.
 **Cleanup 2026-12-08** (audit: nothing of ours is merged upstream as such): our own CUDA layer for expert id -1 (`mm_ids_fix_neg`,

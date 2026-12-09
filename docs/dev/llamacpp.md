@@ -31,7 +31,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    **The series and its measurement history live in [docs/llama-patch-series.md](llama-patch-series.md)**: what each
    patch does, every rebase, every option tried (kept or removed, with numbers). Read it before touching a patch or a
    Qwen4 profile setting. In short:
-   - **Base upstream b13043** (`llamacpp.custom_build.tag`), nine patches (`patches/llama.cpp/series.json`): `0001` MoE hybrid
+   - **Base upstream b13119** (`llamacpp.custom_build.tag`), nine patches (`patches/llama.cpp/series.json`): `0001` MoE hybrid
      (expert slots on the GPU, misses on the CPU) + qwen4exp hooks, `0002` CUDA graph keys / Blackwell MMVQ / GQA head packing /
      `GGML_CUDA_DISABLE_VMM`, `0003` LMCache + tool checkpoints + defer_loading, `0004` fast load + CPU MUL_MAT_ID kernels (IQ4_XS and IQ3_S rows, four-row Q4_0 / Q4_1 / Q5_0)
      (`arch/x86/quants-x4.inc` from `tools/gen_vec_dot_x4.py`: run it again after a rebase; bit-identity test

@@ -21,7 +21,7 @@ index 998cdfe322320776a317c6d741a9d2273c31577f..04fe40b5fbced032c727eadb326e13b7
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 73cd2c9061fc975c049fd39e408c2e3cf44fca20..cb66c36f5233e98cb2c3ce072db4de9fc4f7823c 100644
+index 00fa78c5c8b3af582f7fe06c9d05e552e49661aa..634d073e2f24e5ba44afbae3852dfd01d6fb173b 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -415,6 +415,7 @@ extern "C" {
@@ -32,7 +32,7 @@ index 73cd2c9061fc975c049fd39e408c2e3cf44fca20..cb66c36f5233e98cb2c3ce072db4de9f
  
          GGML_OP_UNARY,
  
-@@ -2598,6 +2599,34 @@ extern "C" {
+@@ -2599,6 +2600,34 @@ extern "C" {
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
  
@@ -91,7 +91,7 @@ index 815488f88a7d0c514b453d8f99b899dd944e6be0..38c471d38ded2879f6a89387583aa44c
              } break;
              case GGML_OP_UNARY: {
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 1336ddd5bdaff41d42a1d5768638c0719377556f..d57ef4ce9ae45aa64bfb1e67505baed197161368 100644
+index b15240c7a0d1ebf4ebacfa68a911eb6d9688ee90..a1f02684479dd1b04314b7639d5ec106c3f5a3c8 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -2276,6 +2276,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
@@ -306,7 +306,7 @@ index 22017df7063dff5d85cb0466286e8f2af70b299b..5840ec5252e27a44f4a7b1bcb40eb21f
  void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8b02db2174c830163555b69b9eeea660ac4c461f..26ec34f57835e746cbb1ec30c1de9fd135ebf84c 100644
+index c6bc9f91e23f0d37429dd3a3d3df1eef12434ada..8a05d8a751747b39e70d3198f885b43af059561b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -3054,6 +3054,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
@@ -319,7 +319,7 @@ index 8b02db2174c830163555b69b9eeea660ac4c461f..26ec34f57835e746cbb1ec30c1de9fd1
          default:
              return false;
      }
-@@ -4810,6 +4813,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4813,6 +4816,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  #else
              return true;
  #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -744,7 +744,7 @@ index 339b5aabe21c5450b980fce121b65cea380915e2..4fe6bbf777100cfe14a8e3dde7286afc
      bool no_perf;
      bool op_offload;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 8911788fa4c4fe631770ab2aa2d8a658933efdd7..13abbf47f3355f5f7dc046910dc51ac907236aef 100644
+index 5ebc97fa0dec0f61580e3e788881e880a7cbb481..623f1ba86e525d4d6c66eeb965ce9d58c9143919 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -80,7 +80,7 @@ static bool can_reuse_attn_mask(
@@ -801,7 +801,7 @@ index ebb1f2113fca9a55446379313558f570990b31b7..2f354f4d26c56d89507a2feada47f3c7
  
          ggml_tensor * build_layer_attn_linear(
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 654c066a6e1bc650c00335d0f9d404d1b0777a8d..e968ea82e044524300b1fbef4452f25859d8c3ea 100644
+index 367d96656af79beda21902a9277ecbade8dd1627..3e85661d5a38892e63f301a107b287c962ced84f 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -761,10 +761,31 @@ public:
@@ -943,8 +943,8 @@ index 654c066a6e1bc650c00335d0f9d404d1b0777a8d..e968ea82e044524300b1fbef4452f258
 +    ggml_tensor * sel_rows = nullptr;
 +    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : nullptr;
  
-     // Qwen3Next uses a single Q projection that outputs query + gate
-     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
+     // Each query head packs the query and gate together.
+     auto [Qcur_full, Kcur, Vcur] = build_qkv(model.layers[il], cur,
 @@ -1081,7 +1147,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
@@ -955,10 +955,10 @@ index 654c066a6e1bc650c00335d0f9d404d1b0777a8d..e968ea82e044524300b1fbef4452f258
          cur = build_attn(inp,
                      nullptr, nullptr,
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index b837b09ee80751c98935ff7660c66ecad499257d..d14fb6fb24ffa335079ab7f4d916f747efcc9180 100644
+index 0c7f9757f1eedba62fd663a63f0c3297f9c85b70..9a9cacb9c5518e61d8bbb8037f387fe935e69336 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11617,6 +11617,54 @@ struct test_top_k_mask : public test_case {
+@@ -11973,6 +11973,54 @@ struct test_top_k_mask : public test_case {
      }
  };
  
@@ -1013,7 +1013,7 @@ index b837b09ee80751c98935ff7660c66ecad499257d..d14fb6fb24ffa335079ab7f4d916f747
  // Deserializable generic test case
  struct input_tensor {
      ggml_type type;
-@@ -12539,6 +12587,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12903,6 +12951,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
      }
  
@@ -1046,7 +1046,7 @@ index b837b09ee80751c98935ff7660c66ecad499257d..d14fb6fb24ffa335079ab7f4d916f747
      // glu ops
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
          for (int v : {0, 1}) {
-@@ -15528,6 +15602,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15947,6 +16021,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
          }
      }

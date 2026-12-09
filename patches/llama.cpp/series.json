@@ -64,5 +64,5 @@
       "description": "--prompt-defer-steps: while slots generate, prompt chunks join only every (N+1)-th step"
     }
   ],
-  "tag": "b13043"
+  "tag": "b13119"
 }

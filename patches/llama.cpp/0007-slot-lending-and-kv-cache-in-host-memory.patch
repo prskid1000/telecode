@@ -4,7 +4,7 @@ Base: upstream b13043
 Requires: 0006-qsa-attend-through-kv-row-lists.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 90ece9ea4c131bded4c57e7ce5242f1f9db0c5da..f939dd04c2fa94d6baf13d5ee89ffcc2cf60ac48 100644
+index a2777a16eb433532d8aa3ddc4f4f02173d03ddb1..3f690c4f4ff1f6ac869cc1007996836b7b498c32 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -2979,6 +2979,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -62,7 +62,7 @@ index 90ece9ea4c131bded4c57e7ce5242f1f9db0c5da..f939dd04c2fa94d6baf13d5ee89ffcc2
          {"--no-swa-full"},
          "truncate SWA layers to bounded sliding window size (saves GBs of VRAM on long contexts)",
 diff --git a/common/common.cpp b/common/common.cpp
-index 7b8b8777b163b476119e2c29e28aea4afcc25653..d7acd13073bdc7d5e020703481fd9f1eaec35944 100644
+index 71fcadc4ae3950790ec38bb7c35e46c182377772..4cfeae3322d34c992e5d386ff77d139069d7e281 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1788,9 +1788,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
@@ -80,10 +80,10 @@ index 7b8b8777b163b476119e2c29e28aea4afcc25653..d7acd13073bdc7d5e020703481fd9f1e
      cparams.moe_hybrid_cache_bias  = params.moe_hybrid_cache_bias;
      cparams.moe_hybrid_tail_skip   = params.moe_hybrid_tail_skip;
 diff --git a/common/common.h b/common/common.h
-index 8ac886407ed47c1ef1c19afb91e063b12330bf90..8a6c828ec76d55e0659e9d6cb238a828fbbdd91b 100644
+index c96e9e67146898def3e7cb4a6929710dfa5d9ee8..84eb3affa82ee09632bf88b547dc90c96e0e8cc0 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -656,9 +656,13 @@ struct common_params {
+@@ -661,9 +661,13 @@ struct common_params {
      std::string moe_hybrid_state;           // file that keeps the slot contents across restarts, empty = none
      int32_t moe_hybrid_prompt_max  = 0;     // batches above max_tokens and up to this size also run in the hybrid form (exact), 0 = off
      int32_t moe_hybrid_fill        = 0;     // experts per generated token moved into the slots right after they were missed
@@ -144,7 +144,7 @@ index 0aaf9e0b1a4517c2040160c31aed3d7c481a3457..9c064d2d3e60136da3e1c8ca74dce535
      // Set a callback to be called when the compute buffers of a graph are being reallocated
      GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
-index 7bc7dca00befae3e4f7ecd75b6ba5ab37cc320ad..67cb57663cfe61569db6018b46bacac7374a805c 100644
+index 846f0cbb89eb1268000858475ebaf3577f060523..967e7772ac575645ccc472b1815ecddfc7822f45 100644
 --- a/ggml/src/ggml-alloc.c
 +++ b/ggml/src/ggml-alloc.c
 @@ -395,13 +395,14 @@ static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chu
@@ -189,7 +189,7 @@ index 7bc7dca00befae3e4f7ecd75b6ba5ab37cc320ad..67cb57663cfe61569db6018b46bacac7
      free(galloc->buf_tallocs);
      free(galloc->node_allocs);
      free(galloc->leaf_allocs);
-@@ -934,6 +940,24 @@ static bool ggml_gallocr_reserve_n_impl(
+@@ -932,6 +938,24 @@ static bool ggml_gallocr_reserve_n_impl(
                  realloc = true;
              }
          }
@@ -214,7 +214,7 @@ index 7bc7dca00befae3e4f7ecd75b6ba5ab37cc320ad..67cb57663cfe61569db6018b46bacac7
          if (realloc) {
  #ifndef NDEBUG
              {
-@@ -1109,12 +1133,42 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
+@@ -1107,12 +1131,42 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
      return true;
  }
  
@@ -270,7 +270,7 @@ index 8a222871078fdf8ae61e2231accd30ad06c3e944..991deb83ecca05fc5da1ab05db53cc67
  
      GGML_API ggml_backend_buffer_t ggml_backend_buffer_init(
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index b1a35d1b61a21283938ce1755d00e320c2de1e4f..02cfcb3e290d689077d7d010d9c12949723e1915 100644
+index c2cc429b5fe7be7753f266ac6a9ef9230dbab545..be096028545b1aaf828a8812f350463c13c5cba5 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -244,12 +244,25 @@ ggml_backend_buffer_t ggml_backend_buffer_init(
@@ -339,7 +339,7 @@ index b1a35d1b61a21283938ce1755d00e320c2de1e4f..02cfcb3e290d689077d7d010d9c12949
          buffer->iface.reset(buffer);
      }
  }
-@@ -2717,7 +2737,10 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
+@@ -2733,7 +2753,10 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
  
      ggml_backend_sched_split_graph(sched, measure_graph);
  
@@ -350,7 +350,7 @@ index b1a35d1b61a21283938ce1755d00e320c2de1e4f..02cfcb3e290d689077d7d010d9c12949
  }
  
  bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
-@@ -2802,6 +2825,21 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
+@@ -2818,6 +2841,21 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
      sched->callback_copy_user_data = user_data;
  }
  
@@ -439,10 +439,10 @@ index 4d8bb792ddbd1d31dc3ffc69484cdd935849dda5..aa40b1054c756834292464dc258f2003
  }
  
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index f19ed620357af4fbc2be4e3ecb2ba8d9c8d143f2..c421e236c740c1cc64198e93289acbdef81d7bd3 100644
+index 9515082e7e97202b10fe6aea9573fe7815b7f6bd..347833e1a196572d214e7ba360b6cf5d2e31d909 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -919,8 +919,160 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -922,8 +922,160 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
      return f16_extra.end - (uintptr_t) dst->data;
  }
  
@@ -604,7 +604,7 @@ index f19ed620357af4fbc2be4e3ecb2ba8d9c8d143f2..c421e236c740c1cc64198e93289acbde
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 26ec34f57835e746cbb1ec30c1de9fd135ebf84c..1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf 100644
+index 8a05d8a751747b39e70d3198f885b43af059561b..11df6d810a9d54e7f1ff248669d4867175c9345f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1924,6 +1924,160 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
@@ -824,7 +824,7 @@ index 26ec34f57835e746cbb1ec30c1de9fd135ebf84c..1cfa6c443bd579d5574bd87f4269d4f6
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -4824,7 +5006,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4827,7 +5009,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
      const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
@@ -834,7 +834,7 @@ index 26ec34f57835e746cbb1ec30c1de9fd135ebf84c..1cfa6c443bd579d5574bd87f4269d4f6
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -5005,6 +5188,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -5008,6 +5191,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_comm_init") == 0) {
          return (void *)ggml_backend_cuda_comm_init;
      }
@@ -931,7 +931,7 @@ index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..d00dee3dbbd34394b5053e03ada18263
      GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
  
 diff --git a/include/llama.h b/include/llama.h
-index 6e5362b98ec4bc440f57d93d710cc2ea36052d53..acad21d5d6323e8cbb05c420e8cdbaf4c6814458 100644
+index 341f16ca79d3494ed74082cbb9d58ec2e21e0b93..b8555b21b5137fadf78041626965eff00f3e6026 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -416,9 +416,13 @@ extern "C" {
@@ -948,7 +948,7 @@ index 6e5362b98ec4bc440f57d93d710cc2ea36052d53..acad21d5d6323e8cbb05c420e8cdbaf4
          float   moe_hybrid_skip_weight; // skip CPU execution of non-resident experts whose router weight < skip_weight [EXPERIMENTAL]
          float   moe_hybrid_cache_bias;  // routing bias towards resident experts (+F on their router logit, choice only), 0 = off [EXPERIMENTAL]
          int32_t moe_hybrid_tail_skip;   // skip CPU execution of non-resident experts whose rank >= tail_skip [EXPERIMENTAL]
-@@ -1747,6 +1751,21 @@ extern "C" {
+@@ -1748,6 +1752,21 @@ extern "C" {
      LLAMA_API void                           llama_perf_context_print(const struct llama_context * ctx);
      LLAMA_API void                           llama_perf_context_reset(      struct llama_context * ctx);
  
@@ -1297,10 +1297,10 @@ index acff46e19c5931eeb47120b44ea2cefb01b12282..78c2669813ae03c7d28ff73f900baa7c
          bool empty() const {
              assert(ssrc.size() == sdst.size());
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 8482278a7d87206bdf300dcd277520785df495a5..f3ce08a95a1cd24de130583e605c5ee54b50b068 100644
+index 851933503569bc991ad5973e47bc5cc352eb55a5..584fe97f5c72f97e1c96a03f4d7c401d28098a10 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3142,6 +3142,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3067,6 +3067,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
  
  llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
      llama_memory_i * res;
@@ -1842,7 +1842,7 @@ index ef118d0eb8bc01d066f71b50affbbb57048f2f5d..2a28f9582a36b679e8e0733a976c2f24
      // prompt batches (the scheduler copies host expert tensor w to the device as dst): copy the experts from e on (up to last) that
      // are resident, from device memory, so only the others cross PCIe. Returns the number copied, 0 if expert e is not resident
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index cbbb80fdcbc16bef6536bf3189d2722a79ba1733..a06de7520c4b6c9901fff7f192f7b331805a1951 100644
+index 7c34f587b4241726cfe7681c5ac31a63edeba315..1477d4b9a0028851c39103d88afd8cb690075be8 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -853,6 +853,24 @@ struct server_slot {
@@ -1882,7 +1882,7 @@ index cbbb80fdcbc16bef6536bf3189d2722a79ba1733..a06de7520c4b6c9901fff7f192f7b331
              }
  
              load_progress_callback(1.0f, &load_progress_spec);
-@@ -4793,9 +4816,17 @@ private:
+@@ -4804,9 +4827,17 @@ private:
          int ret = 0;
          // only a whole batch of generated tokens is timed for --spec-adaptive cost
          const bool time_gen = spec && off == 0 && n_gen_batch > 0 && batch.size() == n_gen_batch && (int32_t) batch.view.size() == n_gen_batch;

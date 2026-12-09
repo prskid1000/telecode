@@ -651,7 +651,7 @@ index 72a75191f21e4dbc6c9ccdf1f4b471193621930e..288d838890c1d16a7c7c7b93470e323d
 +// four-row kernels for every type with an AVX2 single-row kernel, and their dispatch table
 +#include "quants-x4.inc"
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 56943f0cd86694c6aeb831b799bd2dee51622b6b..1336ddd5bdaff41d42a1d5768638c0719377556f 100644
+index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..b15240c7a0d1ebf4ebacfa68a911eb6d9688ee90 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1595,6 +1595,10 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
@@ -704,7 +704,7 @@ index 2459b768d76e22f66d734a36fc0ee4a8ebda1a3e..e62269662b9b8a56e0b401fb4cb4e263
  void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 22b555cf5f8cbba446777aa06c3b9968f95b7f89..8b02db2174c830163555b69b9eeea660ac4c461f 100644
+index 61bc2eeefcc48cc1af2cf3f762903d871b14ae35..c6bc9f91e23f0d37429dd3a3d3df1eef12434ada 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -93,7 +93,12 @@
@@ -1431,10 +1431,10 @@ index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..9b3e8d09df475cf4f67ed46ee4f2245a
      llama_fver  fver;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index ae73d58076a0837e53756d0a772d3710bcc89c34..8482278a7d87206bdf300dcd277520785df495a5 100644
+index 418a66d5ab9071c54a2de53d569d04023d7bc215..851933503569bc991ad5973e47bc5cc352eb55a5 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2118,6 +2118,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2107,6 +2107,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      }
                  }
                  for (ggml_backend_buffer_t lock_buf : lock_bufs) {

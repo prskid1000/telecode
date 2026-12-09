@@ -9,7 +9,7 @@ Base: upstream b13043
 Requires: 0007-slot-lending-and-kv-cache-in-host-memory.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index f939dd04c2fa94d6baf13d5ee89ffcc2cf60ac48..8febfed81156a8a8674371cf195032151527b551 100644
+index 3f690c4f4ff1f6ac869cc1007996836b7b498c32..3cc4f4e22b440c5e201aa58730d108fce38481e9 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -3042,6 +3042,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -56,7 +56,7 @@ index f939dd04c2fa94d6baf13d5ee89ffcc2cf60ac48..8febfed81156a8a8674371cf19503215
          {"--no-swa-full"},
          "truncate SWA layers to bounded sliding window size (saves GBs of VRAM on long contexts)",
 diff --git a/common/common.cpp b/common/common.cpp
-index d7acd13073bdc7d5e020703481fd9f1eaec35944..6e3b10b26b4fe46a7430d310d8b08204cc53c21b 100644
+index 4cfeae3322d34c992e5d386ff77d139069d7e281..f93fec72eaf31d483aa07ce8c244a40fe017087d 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1794,7 +1794,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
@@ -71,10 +71,10 @@ index d7acd13073bdc7d5e020703481fd9f1eaec35944..6e3b10b26b4fe46a7430d310d8b08204
      cparams.moe_hybrid_cache_bias  = params.moe_hybrid_cache_bias;
      cparams.moe_hybrid_tail_skip   = params.moe_hybrid_tail_skip;
 diff --git a/common/common.h b/common/common.h
-index 8a6c828ec76d55e0659e9d6cb238a828fbbdd91b..43c977921ea32441807863c267a5a320a63dcd3d 100644
+index 84eb3affa82ee09632bf88b547dc90c96e0e8cc0..c0dfc9b9bd942538699f68486a93b04abc9b5126 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -662,7 +662,10 @@ struct common_params {
+@@ -667,7 +667,10 @@ struct common_params {
      int32_t moe_hybrid_prefetch    = 0;     // prompt batches of at least N tokens copy the next expert tensor while the current one computes
      bool    moe_hybrid_fused_cpu   = false; // the CPU branch of a layer as one fused op
      bool    moe_hybrid_lend        = false; // prompt compute buffer out of the slots of the last layers
@@ -86,10 +86,10 @@ index 8a6c828ec76d55e0659e9d6cb238a828fbbdd91b..43c977921ea32441807863c267a5a320
      float   moe_hybrid_cache_bias  = 0.0f;  // routing bias towards the resident experts (+F on their router logit), 0 = off (lossy)
      int32_t moe_hybrid_tail_skip   = 6;     // skip CPU execution of non-resident experts whose rank >= tail_skip
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index cb66c36f5233e98cb2c3ce072db4de9fc4f7823c..44d2b1724ed9fa3c1806db5ef674b30c5cb2624a 100644
+index 634d073e2f24e5ba44afbae3852dfd01d6fb173b..3b4733af951025145c780a8eae1cb21c21deb894 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -2523,6 +2523,8 @@ extern "C" {
+@@ -2524,6 +2524,8 @@ extern "C" {
      // broadcast:
      //   ne3 % ne33 == 0
      //
@@ -131,10 +131,10 @@ index e98a1770cdf61bbbeaacb1a40752d39f784eec7c..a31f663faec13b2d9f513f05d6ac8fd4
          }
      }
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index c421e236c740c1cc64198e93289acbdef81d7bd3..af75ece8e705acada394bfa1fdd900388fcc5641 100644
+index 347833e1a196572d214e7ba360b6cf5d2e31d909..69ba1b9aeb7b335a9a0358a926ce73008ffd1764 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -883,9 +883,70 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -886,9 +886,70 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      return tile_kernel;
  }
  
@@ -205,7 +205,7 @@ index c421e236c740c1cc64198e93289acbdef81d7bd3..af75ece8e705acada394bfa1fdd90038
      const ggml_tensor * Q = dst->src[0];
      const ggml_tensor * K = dst->src[1];
      const ggml_tensor * V = dst->src[2];
-@@ -1068,8 +1129,191 @@ static bool ggml_cuda_flash_attn_ext_mapped(ggml_backend_cuda_context & ctx, ggm
+@@ -1071,8 +1132,191 @@ static bool ggml_cuda_flash_attn_ext_mapped(ggml_backend_cuda_context & ctx, ggm
      return true;
  }
  
@@ -398,7 +398,7 @@ index c421e236c740c1cc64198e93289acbdef81d7bd3..af75ece8e705acada394bfa1fdd90038
          return;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..6c905e3dec00bf8b3a68bef784c779a942d99f66 100644
+index 11df6d810a9d54e7f1ff248669d4867175c9345f..082c7dabc4e9c93beab4493bfc4582ab1549d5af 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -78,6 +78,15 @@
@@ -674,7 +674,7 @@ index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..6c905e3dec00bf8b3a68bef784c779a9
          }
  
  #ifdef USE_CUDA_GRAPH
-@@ -5205,6 +5380,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -5208,6 +5383,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }
@@ -685,7 +685,7 @@ index 1cfa6c443bd579d5574bd87f4269d4f62b7ccbdf..6c905e3dec00bf8b3a68bef784c779a9
          return (void *)ggml_backend_cuda_unregister_host_buffer;
      }
 diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
-index b5a5b14911d1f4a410843f8ff1d05359895fe4e5..3695ea825ea181ebf860cc4baf8628ad6cc9cc9f 100644
+index adff1e0afafa5b38beaf381ccbd843faff9803c5..5d035cbd35637ac610e3ed95dbab8aecc28ee547 100644
 --- a/ggml/src/ggml-cuda/lightning-indexer.cu
 +++ b/ggml/src/ggml-cuda/lightning-indexer.cu
 @@ -16,6 +16,15 @@
@@ -795,7 +795,7 @@ index 675baebd8c748b6e9210803b0706bc99e660fbd7..e3f1bbda59d1f7e237c429eaece6299a
      GGML_ASSERT(      k->ne[1] == 1);
      GGML_ASSERT(   mask->ne[1] == q->ne[2]);
 diff --git a/include/llama.h b/include/llama.h
-index acad21d5d6323e8cbb05c420e8cdbaf4c6814458..526c941c72f9420a7423889abd320e017b4b9711 100644
+index b8555b21b5137fadf78041626965eff00f3e6026..7b13b3932f979b3ff3ed7cd5e5675e83093d8ddc 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -422,7 +422,10 @@ extern "C" {
@@ -1100,10 +1100,10 @@ index ebd082ab5685215db13b334aef318e03b921e9d2..8618f3a4713789d8f358be66ce113375
      bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index f3ce08a95a1cd24de130583e605c5ee54b50b068..cfc115a118a5544cf300a8a040268805f5ea091a 100644
+index 584fe97f5c72f97e1c96a03f4d7c401d28098a10..e729e50bc489f384f5d1ba585b8421a7ba81210b 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3322,6 +3322,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3247,6 +3247,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                      /* filter_attn       */ std::move(filter_attn),
                      /* filter_recr       */ std::move(filter_recr),
                      /* filter_idx        */ std::move(filter_idx));
@@ -1111,7 +1111,7 @@ index f3ce08a95a1cd24de130583e605c5ee54b50b068..cfc115a118a5544cf300a8a040268805
              } break;
          case LLM_ARCH_MOSHI:
              {
-@@ -3632,6 +3633,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3557,6 +3558,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* filter_attn       */ std::move(filter_attn),
                              /* filter_recr       */ std::move(filter_recr),
                              /* filter_idx        */ std::move(filter_idx));
@@ -1531,7 +1531,7 @@ index 2a28f9582a36b679e8e0733a976c2f24478a98b8..c7b36589f7d1a1150c486a5f3f5107fe
  
  private:
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index e968ea82e044524300b1fbef4452f25859d8c3ea..ecbb427958e3fe972625f98746b9da1cfecaa9af 100644
+index 3e85661d5a38892e63f301a107b287c962ced84f..6eea4765ae31f002d382e78c6791a742720c6b69 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -783,13 +783,17 @@ public:
@@ -1621,13 +1621,13 @@ index e968ea82e044524300b1fbef4452f25859d8c3ea..ecbb427958e3fe972625f98746b9da1c
      cb(score, "indexer_score", il);
  
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index d14fb6fb24ffa335079ab7f4d916f747efcc9180..0e040fdd535a01419c61734399fe1792aa529fd4 100644
+index 9a9cacb9c5518e61d8bbb8037f387fe935e69336..7c07342d7bf0d256e29431446b150bafa75118bd 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -15583,6 +15583,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 256, 2, GGML_TYPE_BF16));
-     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_BF16));
-     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(96, 2, 1, 1000, 512, 256, 2, GGML_TYPE_BF16));
+@@ -16002,6 +16002,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F8_E4M3, true, true));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F8_E4M3, true, true));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2, 2, 1000, 256, 64, 2, GGML_TYPE_F8_E4M3));
 +    // quantized cache, more entries than cells: the CUDA backend converts the slices in chunks (GGML_CUDA_FA_CHUNK_ROWS=2048 makes
 +    // chunks of 2 slices here)
 +    for (ggml_type type_KV : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
@@ -1640,7 +1640,7 @@ index d14fb6fb24ffa335079ab7f4d916f747efcc9180..0e040fdd535a01419c61734399fe1792
          for (int64_t n_slices : {1, 4}) {
              test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, n_slices));
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a06de7520c4b6c9901fff7f192f7b331805a1951..b3a300770bc672435bdb18fda23f31c68bcd098a 100644
+index 1477d4b9a0028851c39103d88afd8cb690075be8..b0d51d6705fb06c49ee2714918569dbff35f5b41 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1183,6 +1183,7 @@ private:
@@ -1651,7 +1651,7 @@ index a06de7520c4b6c9901fff7f192f7b331805a1951..b3a300770bc672435bdb18fda23f31c6
  
      std::unique_ptr<server_prompt_cache> prompt_cache;
      std::unique_ptr<server_lmcache>      lmcache;
-@@ -3987,9 +3988,11 @@ private:
+@@ -3998,9 +3999,11 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -1663,7 +1663,7 @@ index a06de7520c4b6c9901fff7f192f7b331805a1951..b3a300770bc672435bdb18fda23f31c6
          }
  
          // make checkpoints if needed
-@@ -4814,6 +4817,12 @@ private:
+@@ -4825,6 +4828,12 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -1676,7 +1676,7 @@ index a06de7520c4b6c9901fff7f192f7b331805a1951..b3a300770bc672435bdb18fda23f31c6
          // only a whole batch of generated tokens is timed for --spec-adaptive cost
          const bool time_gen = spec && off == 0 && n_gen_batch > 0 && batch.size() == n_gen_batch && (int32_t) batch.view.size() == n_gen_batch;
          // a batch of generated tokens only (the drafts of several slots can be large) is never a prompt for the MoE hybrid mode
-@@ -4901,11 +4910,25 @@ private:
+@@ -4912,11 +4921,25 @@ private:
          // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
          //       for now, always re-evaluate for simplicity
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
