@@ -1,6 +1,6 @@
 Title: MoE hybrid --moe-hybrid-lend, --kv-host (K/V cache in mapped host memory), per-request expert hit rate
 Add-on: Memory placement on a small GPU, both exact and off by default. --moe-hybrid-lend: the compute buffer of prompt batches is a view into the hybrid mode's slot memory (ggml_backend_buffer_new_view, ggml_backend_sched_set_external_buffer); a batch whose layout reaches the slots of the last layers takes them (those layers compute their experts from host memory meanwhile) and they are filled again before the next generated token; a draft / MTP context computes in the same memory (llama_moe_hybrid_share_arena). --kv-host: the attention K/V cache lives in pinned host memory mapped into the device (a CUDA buffer type reached through ggml_backend_reg_get_proc_address); flash attention brings what it reads into device memory with wide reads (the listed rows of a row list, or the used cache in one copy for prompt batches) and SET_ROWS builds rows in device memory before storing them, because byte-sized kernel reads of mapped memory are slow; the cache takes no device memory whatever the context. The indexer keys stay on the device. Also: a rows-only q4_0 -> f16 conversion for attention through row lists (a verify batch converted the whole cache), and llama_moe_hybrid_stats with one line per request in the server log (share of the selected experts found in the slots).
-Base: upstream b13043
+Base: upstream b13119
 Requires: 0006-qsa-attend-through-kv-row-lists.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp

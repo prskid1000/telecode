@@ -62,6 +62,11 @@
       "file": "0009-prompt-defer-steps.patch",
       "exact": true,
       "description": "--prompt-defer-steps: while slots generate, prompt chunks join only every (N+1)-th step"
+    },
+    {
+      "file": "0010-fork-cuda-kernels.patch",
+      "exact": true,
+      "description": "CUDA kernels from the qwen4-5090-stack fork: argmax, top-k, mmq-few, mmvf, sparse FA block scheduling"
     }
   ],
   "tag": "b13119"

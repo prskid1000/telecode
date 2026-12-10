@@ -1,6 +1,6 @@
 Title: MoE Hybrid strata, routing thresholds, layer prune, and dense head subset
 Add-on: Combines MoE CPU/GPU strata offloading, dynamic router thresholding, runtime layer pruning, cache bias for looped architectures, and dense head subset pruning for long context memory efficiency. qwen4exp (Qwen4-35B-A3B): the shared expert overlaps the CPU experts of the hybrid form and the layer skip leaves the per-layer-embedding layers and the last layer alone.
-Base: upstream b13043
+Base: upstream b13119
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 09650bff650efe69f6a0abd6c3a41b8fb11e984a..278852e3483fa41e9178b32ba64fd04646cb881b 100644

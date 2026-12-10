@@ -1,6 +1,6 @@
 Title: Speculative decoding: adaptive draft length (accept / cost, expert-aware) and the ngram-suffix drafter
 Add-on: --spec-adaptive accept steps the MTP / draft-model length +1 after a fully accepted draft and -1 after an early miss (ggml-org/llama.cpp#27210 idea, per sequence); --spec-adaptive cost picks per drafter and step the length with the most expected accepted tokens per second from per-position acceptance and the measured time of verify batches by size (the server times pure generation batches), so on a CPU-offloaded MoE long drafts get shorter or skipped; ngram-suffix (SuffixDecoding, arXiv 2411.04975) drafts from the longest earlier match in the request and in a history of earlier outputs, voted across matches, length <= factor x match. Unit test tests/test-spec-adaptive.cpp (no model).
-Base: upstream b13043
+Base: upstream b13119
 Requires: 0004-fast-load-and-cpu-kernels.patch
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt

@@ -1,6 +1,6 @@
 Title: LMCache tiered prefix restore, server tool checkpoints, and deferred tool loading
 Add-on: Enables instant restoration of conversations from host RAM/disk cache, generation state checkpoints at tool calls, and on-demand deferred loading of server tools.
-Base: upstream b13043
+Base: upstream b13119
 Requires: 0002-cuda-graph-keys-blackwell-mmvq-and-gqa-packing.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp

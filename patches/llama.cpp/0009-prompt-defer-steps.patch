@@ -3,7 +3,7 @@ Add-on: Off by default. While slots generate, a prompt chunk of another slot joi
 in between run the generated tokens alone. A batch with a prompt chunk takes the prompt path, which at a long context lasts seconds, and
 a generating slot waited for that on every token (seen: 1-2 tok/s while another slot read a 190k prompt). Prompts are read about N short
 steps later per chunk.
-Base: upstream b13043
+Base: upstream b13119
 Requires: 0008-index-memory-and-pool-trim.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp

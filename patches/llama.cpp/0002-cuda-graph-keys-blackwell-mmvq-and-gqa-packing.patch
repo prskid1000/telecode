@@ -1,6 +1,6 @@
 Title: CUDA graph per batch size, MMVQ Blackwell rows, GQA head packing in the vec flash attention, opt-in async decode, hc_mix scale+SiLU fusion
 Add-on: CUDA graphs keyed by (first node, node count, batch size) so 1+k draft batches keep their own graph; MMVQ rows for consumer Blackwell (sm_120, beside upstream's Pascal DP4A table); single-token decode packs the query heads of one K/V head into a block (q4_0/q8_0 cache); GGML_CUDA_DISABLE_VMM switch; LLAMA_SERVER_ASYNC_DECODE=1 defers the decode sync; in hc_mix, SCALE -> VIEW -> SILU runs as one kernel with two outputs (the scaled rows keep their second reader); test-backend-ops cases gated=2 for the merged [hc_down | hc_inject] weight (its SIGMOID -> SCALE -> DSV4_HC_POST kernel left at b13043: upstream #33707 fuses that form, and the cases now check upstream's fusion). Batches whose size alternates (verify batches of drafts cut by p_min, n-gram drafts): the CUDA graph key is the full shape of a split's first and last node (one dimension was not the token count for MoE expert outputs), and the scheduler gives every rebuilt batch of up to 64 tokens a layout of its own with sizes in 256 KiB steps (ggml_backend_sched_set_stable_layout), so the same batch size comes back at the same addresses: graphs captured again fell from 6-15% to under 2% of the split graphs.
-Base: upstream b13043
+Base: upstream b13119
 Requires: 0001-moe-hybrid-strata-and-pruning.patch
 
 diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h

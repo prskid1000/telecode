@@ -1,6 +1,6 @@
 Title: qwen4exp: attend to the QSA selection through K/V row lists (ggml-org/llama.cpp#33007, draft)
 Add-on: The last commit of the upstream draft PR, taken as proposed (three conflicts resolved against b12973): GGML_OP_TOP_K_ROWS turns the indexer's top-k selection into lists of K/V cells and the sparse attention layers attend through ggml_flash_attn_ext_rows instead of scanning the whole cache with a mask. Active when the KV cache is unified or the context has one sequence. Leaves the series when upstream merges it.
-Base: upstream b13043
+Base: upstream b13119
 Requires: 0005-speculative-adaptive-length-and-suffix-drafter.patch
 
 diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h

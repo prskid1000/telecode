@@ -12,6 +12,14 @@ slots ahead): 37.2 vs 37.6 and 62.1 vs 62.5 t/s generation (off / 4), no gain; (
 prompt batch: the wait only moved to the next host sync, prompt steps 795 -> 770 ms, within noise. A prompt batch at 30k depth is
 device bound (~770 ms of device work per 2048 tokens; ~6.7 GB of expert uploads per batch overlap it on PCIe 5 x16). A larger slot
 pool does not fit: 5952 MiB peaks at 11,001 MiB at 5 x 150k (vs 9,923 at 5 x 8k), 6900 MiB passed the 11,650 limit.
+`0010` (2026-12-10): nine standalone CUDA kernel commits from the qwen4-5090-stack fork (potto007/llama.cpp, issue
+ggml-org/llama.cpp#34126; none upstream), plus an MSVC fix (C2719, the 128-byte aligned radix top-k state goes by reference).
+test-backend-ops: TOP_K 534, ARGMAX, ARGSORT, MUL_MAT 2883, MUL_MAT_ID 1518, FLASH_ATTN_EXT 4735 pass. Kernel times vs b13119:
+TOP_K on many rows 45-90% faster (e.g. [1000,64] k=16 148.7 -> 14.4 us, [1024,8192] k=32 717 -> 470 us), single-row [1000] k=4
++16%; ARGMAX unchanged. Left out: five commits that depend on fork commits in files of `0001`-`0008` (mmvf reduce, mmq-few
+clusters and wide Q8_0, device buffer copy kernel, PDL in fattn/concat/mmvf) and the swiglu q8_1 write (needs the fork's q8_1
+registry). The fork's QSA work is a port of the same upstream design as `0006` (#33007, merged upstream 2026-12-10): after the
+next rebase `0006` leaves and the fork's QSA speed commits can go on upstream's code.
 Earlier base b13043 (rebased 2026-12-07 from b12973: upstream took over the skip of expert id -1
 in MUL_MAT_ID / ADD_ID (#33618) and the SIGMOID -> SCALE -> DSV4_HC_POST fusion (#33707), so those parts left `0001` / `0002`; the
 build script now counts a run whose only step is "Provisioning UI assets" as up to date, a step that runs on every build since then.

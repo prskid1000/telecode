@@ -1,0 +1,1162 @@
+Title: CUDA kernels from the qwen4-5090-stack fork (potto007/llama.cpp, issue ggml-org/llama.cpp#34126)
+Add-on: Nine standalone CUDA kernel commits of that branch, cherry-picked unchanged (each keeps its "cherry picked from" line in the
+fork's history): multi-block float4 argmax, faster radix and small-k top-k (radix top_k in five kernels, seeded top_k_small merges),
+mmq-few ring sized to the stages in use and a PDL trigger before its K loop, batched small-K multi-channel mmvf, sparse stream-k
+blocks skipped when empty and live sparse FA blocks spread over the SMs. One fix of ours: MSVC cannot pass the 128-byte aligned
+radix top-k state by value (C2719), it goes by reference. None of it is upstream yet
+(the related upstream PRs are open: #33952, #33986, #33819, #26812). Drop each one when upstream merges its own version.
+Base: upstream b13119
+Requires: 0009-prompt-defer-steps.patch
+
+diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
+index 7ef909adfe95cb4b0d150677075aa8b3094abe54..4ee4702d565e38c7535c0739870fc6e37660d4aa 100644
+--- a/ggml/src/ggml-cuda/argmax.cu
++++ b/ggml/src/ggml-cuda/argmax.cu
+@@ -66,6 +66,130 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
+     }
+ }
+ 
++static __device__ __forceinline__ void argmax_update(float & maxval, int & argmax, const float val, const int col) {
++    if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
++        maxval = val;
++        argmax = col;
++    }
++}
++
++static __global__ void argmax_f32_stage1(
++        const float * __restrict__ x,
++        float * __restrict__ part_val,
++        int32_t * __restrict__ part_idx,
++        const int64_t ncols,
++        const int blocks_per_row) {
++    const int64_t row = blockIdx.y;
++    const int blk     = blockIdx.x;
++    const int tid     = threadIdx.x;
++
++    const float * rowx   = x + row * ncols;
++    const int64_t stride = (int64_t) blocks_per_row * blockDim.x;
++
++    float maxval = -INFINITY;
++    int   argmax = -1;
++
++    if ((((uintptr_t) rowx) & 15u) == 0 && (ncols & 3) == 0) {
++        const float4 * rowx4 = (const float4 *) rowx;
++        const int64_t ncols4 = ncols >> 2;
++        for (int64_t c4 = (int64_t) blk * blockDim.x + tid; c4 < ncols4; c4 += stride) {
++            const float4 v = rowx4[c4];
++            const int base = (int) (c4 << 2);
++            argmax_update(maxval, argmax, v.x, base + 0);
++            argmax_update(maxval, argmax, v.y, base + 1);
++            argmax_update(maxval, argmax, v.z, base + 2);
++            argmax_update(maxval, argmax, v.w, base + 3);
++        }
++    } else {
++        for (int64_t col = (int64_t) blk * blockDim.x + tid; col < ncols; col += stride) {
++            argmax_update(maxval, argmax, rowx[col], (int) col);
++        }
++    }
++
++#pragma unroll
++    for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
++        const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
++        const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
++        argmax_update(maxval, argmax, val, col);
++    }
++
++    const int n_warps = blockDim.x / WARP_SIZE;
++    const int lane_id = tid % WARP_SIZE;
++    const int warp_id = tid / WARP_SIZE;
++    if (n_warps > 1) {
++        constexpr int max_warps = 1024 / WARP_SIZE;
++        __shared__ float shared_maxval[max_warps];
++        __shared__ int   shared_argmax[max_warps];
++        if (lane_id == 0) {
++            shared_maxval[warp_id] = maxval;
++            shared_argmax[warp_id] = argmax;
++        }
++        __syncthreads();
++        if (warp_id == 0) {
++            maxval = lane_id < n_warps ? shared_maxval[lane_id] : -INFINITY;
++            argmax = lane_id < n_warps ? shared_argmax[lane_id] : -1;
++#pragma unroll
++            for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
++                const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
++                const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
++                argmax_update(maxval, argmax, val, col);
++            }
++        }
++    }
++
++    if (warp_id == 0 && lane_id == 0) {
++        part_val[row * blocks_per_row + blk] = maxval;
++        part_idx[row * blocks_per_row + blk] = argmax;
++    }
++}
++
++static __global__ void argmax_f32_stage2(
++        const float * __restrict__ part_val,
++        const int32_t * __restrict__ part_idx,
++        int32_t * __restrict__ dst,
++        const int blocks_per_row) {
++    const int64_t row = blockIdx.x;
++    const int tid     = threadIdx.x;
++
++    float maxval = tid < blocks_per_row ? part_val[row * blocks_per_row + tid] : -INFINITY;
++    int   argmax = tid < blocks_per_row ? part_idx[row * blocks_per_row + tid] : -1;
++
++#pragma unroll
++    for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
++        const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
++        const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
++        argmax_update(maxval, argmax, val, col);
++    }
++
++    const int n_warps = blockDim.x / WARP_SIZE;
++    const int lane_id = tid % WARP_SIZE;
++    const int warp_id = tid / WARP_SIZE;
++    if (n_warps > 1) {
++        constexpr int max_warps = 1024 / WARP_SIZE;
++        __shared__ float shared_maxval[max_warps];
++        __shared__ int   shared_argmax[max_warps];
++        if (lane_id == 0) {
++            shared_maxval[warp_id] = maxval;
++            shared_argmax[warp_id] = argmax;
++        }
++        __syncthreads();
++        if (warp_id == 0) {
++            maxval = lane_id < n_warps ? shared_maxval[lane_id] : -INFINITY;
++            argmax = lane_id < n_warps ? shared_argmax[lane_id] : -1;
++#pragma unroll
++            for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
++                const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
++                const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
++                argmax_update(maxval, argmax, val, col);
++            }
++        }
++    }
++
++    if (warp_id == 0 && lane_id == 0) {
++        dst[row] = argmax >= 0 ? argmax : 0;
++    }
++}
++
+ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+ 
+@@ -82,6 +206,20 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     cudaStream_t stream = ctx.stream();
+ 
++    if (nrows <= 16 && ne00 >= 4096) {
++        const int blocks_per_row = (int) std::min<int64_t>(128, (ne00 + 2047) / 2048);
++        ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * blocks_per_row);
++        ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * blocks_per_row);
++
++        const dim3 grid1(blocks_per_row, (unsigned int) nrows, 1);
++        const dim3 block1(256, 1, 1);
++        argmax_f32_stage1<<<grid1, block1, 0, stream>>>(src0_d, part_val.get(), part_idx.get(), ne00, blocks_per_row);
++
++        const int block2_x = ((blocks_per_row + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
++        argmax_f32_stage2<<<(unsigned int) nrows, block2_x, 0, stream>>>(part_val.get(), part_idx.get(), dst_d, blocks_per_row);
++        return;
++    }
++
+     const int64_t num_blocks = nrows;
+     const int64_t num_threads = std::min<int64_t>(1024, (ne00 + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE);
+     const dim3 blocks_dim(num_threads, 1, 1);
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 98b7308e162bf96fb7f7814fea434ed22de7d3ee..43857b7178a14b2a11d83f823fc7ef5293bfb0bd 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1112,24 +1112,57 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
+         rowsum  = tmp.y;
+     }
+ 
+-    // Combine with all previous blocks in this tile.
+-    for (int bidx = b_last - 1; bidx >= b_first; --bidx) {
+-        const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
++    constexpr int nwarps = (D + WARP_SIZE - 1)/WARP_SIZE;
++    __shared__ int    live_bidx[D];
++    __shared__ float2 live_meta[D];
++    __shared__ int    warp_live[nwarps];
++    const int lane = tid % WARP_SIZE;
++    const int warp = tid / WARP_SIZE;
++
++    for (int chunk_last = b_last - 1; chunk_last >= b_first; chunk_last -= D) {
++        const int    bidx = chunk_last - tid;
++        const float2 tmp  = bidx >= b_first ? dst_fixup[(nblocks_stream_k + bidx)*ncols + jc] : make_float2(-FLT_MAX/2.0f, 0.0f);
++        const bool   live = tmp.x != -FLT_MAX/2.0f || tmp.y != 0.0f;
++
++        const int warp_lanes = D - warp*WARP_SIZE < WARP_SIZE ? D - warp*WARP_SIZE : WARP_SIZE;
++        const unsigned int ballot = __ballot_sync(warp_lanes == WARP_SIZE ? 0xFFFFFFFFu : (1u << warp_lanes) - 1u, live);
++        if (lane == 0) {
++            warp_live[warp] = __popc(ballot);
++        }
++        __syncthreads();
++        int pos = __popc(ballot & ((1u << lane) - 1u));
++        int n_live = 0;
++#pragma unroll
++        for (int w = 0; w < nwarps; ++w) {
++            pos    += w < warp ? warp_live[w] : 0;
++            n_live += warp_live[w];
++        }
++        if (live) {
++            live_bidx[pos] = bidx;
++            live_meta[pos] = tmp;
++        }
++        __syncthreads();
+ 
+-        const float2 tmp = dst_fixup[(nblocks_stream_k + bidx)*ncols + jc];
++#pragma unroll 4
++        for (int i = 0; i < n_live; ++i) {
++            const float dst_add = dst_fixup_data[live_bidx[i]*ncols*D + jc*D + tid];
+ 
+-        const float max_val_new = fmaxf(max_val, tmp.x);
++            const float2 tmp = live_meta[i];
+ 
+-        const float diff_val = max_val - max_val_new;
+-        const float diff_add = tmp.x   - max_val_new;
++            const float max_val_new = fmaxf(max_val, tmp.x);
+ 
+-        const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
+-        const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
++            const float diff_val = max_val - max_val_new;
++            const float diff_add = tmp.x   - max_val_new;
+ 
+-        dst_val = scale_val*dst_val + scale_add*dst_add;
+-        rowsum  = scale_val*rowsum  + scale_add*tmp.y;
++            const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
++            const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
+ 
+-        max_val = max_val_new;
++            dst_val = scale_val*dst_val + scale_add*dst_add;
++            rowsum  = scale_val*rowsum  + scale_add*tmp.y;
++
++            max_val = max_val_new;
++        }
++        __syncthreads();
+     }
+ 
+     // Write back final result:
+@@ -1217,23 +1250,25 @@ static __global__ void flash_attn_stream_k_fixup_general(
+             continue;
+         }
+ 
+-        const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
+-
+         const float2 tmp = dst_fixup[(gridDim.x + bidx)*ncols + jc];
+ 
+-        // Scale the current and new value accumulators depending on the max. values.
+-        const float max_val_new = fmaxf(max_val, tmp.x);
++        if (tmp.x != -FLT_MAX/2.0f || tmp.y != 0.0f) {
++            const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
++
++            // Scale the current and new value accumulators depending on the max. values.
++            const float max_val_new = fmaxf(max_val, tmp.x);
+ 
+-        const float diff_val = max_val - max_val_new;
+-        const float diff_add = tmp.x   - max_val_new;
++            const float diff_val = max_val - max_val_new;
++            const float diff_add = tmp.x   - max_val_new;
+ 
+-        const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
+-        const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
++            const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
++            const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
+ 
+-        dst_val = scale_val*dst_val + scale_add*dst_add;
+-        rowsum  = scale_val*rowsum  + scale_add*tmp.y;
++            dst_val = scale_val*dst_val + scale_add*dst_add;
++            rowsum  = scale_val*rowsum  + scale_add*tmp.y;
+ 
+-        max_val = max_val_new;
++            max_val = max_val_new;
++        }
+ 
+         // If this block started in a previous tile we are done and don't need to combine additional partial results.
+         if (fastmodulo(kbc, fd_iter_k) == 0 || fastdiv(kbc, fd_iter_k) < tile_kbc0) {
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 2cc338195ff1b4f3201800ab1021c6e9f70a5d57..98d9e8830fae68dcb3721500e5789c80fe9c7759 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -1159,6 +1159,43 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
+ };
+ #endif // defined(TURING_MMA_AVAILABLE)
+ 
++// A sparse K/V range without a listed key: the partial result of a fully masked tile, without loading Q or K/V.
++template<int DV, int ncols1, int ncols2, int nwarps, bool needs_fixup, bool is_fixup>
++static __device__ __forceinline__ void flash_attn_ext_f16_empty_tile(
++        float2 * const __restrict__ dstk,
++        float2 * const __restrict__ dstk_fixup,
++        const uint3 ne01,
++        const int ne02,
++        const int gqa_ratio,
++        const int jt,
++        const int zt_gqa,
++        const int bidx) {
++    static_assert(needs_fixup != is_fixup, "an empty range is only a part of a tile");
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    constexpr int ncols     = ncols1*ncols2;
++    constexpr int nthreads  = nwarps*warp_size;
++    const int tid = threadIdx.y*warp_size + threadIdx.x;
++
++    float2 * dstk_fixup_meta = dstk_fixup + (is_fixup ? gridDim.x + bidx : bidx)*ncols;
++    for (int jc = tid; jc < ncols; jc += nthreads) {
++        dstk_fixup_meta[jc] = make_float2(-FLT_MAX/2.0f, 0.0f);
++    }
++
++    if (is_fixup) {
++        return;
++    }
++    for (int i = tid; i < ncols*(DV/2); i += nthreads) {
++        const int jc_dst = i / (DV/2);
++        const int k      = i % (DV/2);
++        const int j_dst  = jc_dst / ncols2;
++        const int c_dst  = jc_dst % ncols2;
++        if ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio)) {
++            continue;
++        }
++        dstk[((jt*ncols1 + j_dst)*ne02 + c_dst)*(DV/2) + k] = make_float2(0.0f, 0.0f);
++    }
++}
++
+ template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, typename T_K, typename T_V>
+ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         const float2 * const __restrict__ Q_f2,
+@@ -1185,7 +1222,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         const int zt_gqa,
+         const int kb0_start,
+         const int kb0_stop,
+-        const int kb0_max) {
++        const int kb0_max,
++        const int bidx) {
+ #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
+ 
+@@ -1570,11 +1608,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         if (np == 1) {
+             // No combination is needed, the meta data can be directly written from registers to VRAM.
+             if (needs_fixup && threadIdx.x < T_B_KQ::I) {
+-                float2 * dstk_fixup_meta = dstk_fixup + blockIdx.x*ncols;
++                float2 * dstk_fixup_meta = dstk_fixup + bidx*ncols;
+                 dstk_fixup_meta[jc_cwm] = KQ_cmr;
+             }
+             if (is_fixup && threadIdx.x < T_B_KQ::I) {
+-                float2 * dstk_fixup_meta = dstk_fixup + (gridDim.x + blockIdx.x)*ncols;
++                float2 * dstk_fixup_meta = dstk_fixup + (gridDim.x + bidx)*ncols;
+                 dstk_fixup_meta[jc_cwm] = KQ_cmr;
+             }
+         }
+@@ -1609,11 +1647,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         if (np == 1) {
+             // No combination is needed, the meta data can be directly written from registers to VRAM.
+             if (needs_fixup && thread_should_write) {
+-                float2 * dstk_fixup_meta = dstk_fixup + blockIdx.x*ncols;
++                float2 * dstk_fixup_meta = dstk_fixup + bidx*ncols;
+                 dstk_fixup_meta[jc_cwm] = KQ_cmr;
+             }
+             if (is_fixup && thread_should_write) {
+-                float2 * dstk_fixup_meta = dstk_fixup + (gridDim.x + blockIdx.x)*ncols;
++                float2 * dstk_fixup_meta = dstk_fixup + (gridDim.x + bidx)*ncols;
+                 dstk_fixup_meta[jc_cwm] = KQ_cmr;
+             }
+         }
+@@ -1682,11 +1720,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+             // Combined KQ max + rowsum.
+             static_assert(cols_per_warp <= warp_size);
+             if (needs_fixup && (cols_per_warp == warp_size || threadIdx.x < cols_per_warp)) {
+-                float2 * dstk_fixup_meta = dstk_fixup + blockIdx.x*ncols;
++                float2 * dstk_fixup_meta = dstk_fixup + bidx*ncols;
+                 dstk_fixup_meta[(threadIdx.y/np)*cols_per_warp + threadIdx.x] = make_float2(KQ_cmn, KQ_crs);
+             }
+             if (is_fixup && (cols_per_warp == warp_size || threadIdx.x < cols_per_warp)) {
+-                float2 * dstk_fixup_meta = dstk_fixup + (gridDim.x + blockIdx.x)*ncols;
++                float2 * dstk_fixup_meta = dstk_fixup + (gridDim.x + bidx)*ncols;
+                 dstk_fixup_meta[(threadIdx.y/np)*cols_per_warp + threadIdx.x] = make_float2(KQ_cmn, KQ_crs);
+             }
+         }
+@@ -1758,7 +1796,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         if (np == 1 || threadIdx.y % np == 0) {
+             // The first 2*2*gridDim.x*ncols floats in dstk_fixup are for storing max. values and row sums.
+             // The values after that are for the partial results of the individual blocks.
+-            float2 * dstk_fixup_data = dstk_fixup + gridDim.x*(2*ncols) + blockIdx.x*(ncols*(DV/2));
++            float2 * dstk_fixup_data = dstk_fixup + gridDim.x*(2*ncols) + bidx*(ncols*(DV/2));
+ 
+ #pragma unroll
+             for (int stride_k : {warp_size, warp_size/2, warp_size/4, warp_size/8}) {
+@@ -1783,7 +1821,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+                     const int j_dst = jc_dst / ncols2;
+                     const int c_dst = jc_dst % ncols2;
+ 
+-                    if (!is_fixup && ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio))) {
++                    if ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio)) {
+                         continue;
+                     }
+ 
+@@ -1944,9 +1982,14 @@ static __global__ void flash_attn_ext_f16(
+         KV_max = KV_max_ptr + int64_t(iter_j)*ne33*ne11;
+     }
+ 
++    // sparse tiles do their live work in their first blocks, interleave the tiles so those blocks spread over the SMs
++    const int ntiles = iter_j*iter_z_gqa*ne12*ne03;
++    const int bidx   = use_sparse && gridDim.x % ntiles == 0 ?
++        (blockIdx.x % ntiles)*(gridDim.x/ntiles) + blockIdx.x/ntiles : blockIdx.x;
++
+     // kbc == k block continuous, current index in continuous ijk space.
+-    int       kbc      = int64_t(blockIdx.x + 0)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
+-    const int kbc_stop = int64_t(blockIdx.x + 1)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
++    int       kbc      = int64_t(bidx + 0)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
++    const int kbc_stop = int64_t(bidx + 1)*(iter_k*iter_j*iter_z_gqa*ne12*ne03) / gridDim.x;
+ 
+     // If the seams of 2 CUDA blocks fall within an output tile their results need to be combined.
+     // For this we need to track both the block that starts the tile (needs_fixup) and the block that finishes the tile (is_fixup).
+@@ -2003,12 +2046,15 @@ static __global__ void flash_attn_ext_f16(
+             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
+             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+-                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
++                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, bidx);
++        } else if (use_sparse && kb0_stop <= kb0_start && !sinks_f) {
++            constexpr bool needs_fixup = true;
++            flash_attn_ext_f16_empty_tile<DV, ncols1, ncols2, nwarps, needs_fixup, is_fixup>(dstk, dst_meta, ne01, ne02, gqa_ratio, jt, zt_gqa, bidx);
+         } else {
+             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
+             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+-                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
++                 ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, bidx);
+         }
+ 
+         kbc += iter_k;
+@@ -2054,9 +2100,13 @@ static __global__ void flash_attn_ext_f16(
+ 
+     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
+     constexpr bool needs_fixup = false;
++    if (use_sparse && kb0_stop <= kb0_start) {
++        flash_attn_ext_f16_empty_tile<DV, ncols1, ncols2, nwarps, needs_fixup, is_fixup>(dstk, dst_meta, ne01, ne02, gqa_ratio, jt, zt_gqa, bidx);
++        return;
++    }
+     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
+         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+-         ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
++         ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max, bidx);
+ #else
+     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
+         max_bias, m0, m1, n_head_log2, logit_softcap,
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 3d9408300caed0d5fd6d52a4482f65a87ef12be1..54a43919170040da401c1825e01e5493af4dedbc 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -102,6 +102,23 @@ static constexpr __host__ __device__ bool mmq_few_ksplit(const bool has_ids, con
+     return !has_ids || nunits >= 2*MMQ_FEW_NWARPS;
+ }
+ 
++// A warp iterates over its units with a stride, the ring needs no more stages than the iterations of the first warp.
++// Short rows then take less shared memory and more blocks fit into an SM.
++static constexpr __host__ __device__ int mmq_few_nstages_used(const ggml_type type, const int ncg, const int nmt, const bool fp4,
++        const bool has_ids, const int nunits) {
++    const int iu_step = (mmq_few_ksplit(has_ids, nunits) ? MMQ_FEW_NWARPS : 1)*mmq_few_nunits_stage(type, ncg, nmt, fp4);
++    const int niter   = (nunits + iu_step - 1)/iu_step;
++    return niter < mmq_few_nstages(type) ? (niter > 0 ? niter : 1) : mmq_few_nstages(type);
++}
++
++static constexpr __host__ __device__ int mmq_few_nbytes_shared_used(const ggml_type type, const int ncg, const int nmt, const bool fp4,
++        const bool has_ids, const int nunits) {
++    const int nbytes_ring = MMQ_FEW_NWARPS*mmq_few_nstages_used(type, ncg, nmt, fp4, has_ids, nunits)*nmt*MMQ_FEW_NROWS*
++        mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4));
++    const int nbytes_sum  = (MMQ_FEW_NWARPS - 1)*nmt*ncg*4*32*int(sizeof(float));
++    return nbytes_ring > nbytes_sum ? nbytes_ring : nbytes_sum;
++}
++
+ #if defined(CP_ASYNC_AVAILABLE)
+ 
+ // The src1 fragments of a lane for one unit of 256 values, see quantize.cuh.
+@@ -713,7 +730,7 @@ static __global__ void mul_mat_q_few(
+     static_assert(unit_size > 0, "unsupported type");
+ 
+     extern __shared__ char data_mmq_few[];
+-    char * ring = data_mmq_few + threadIdx.y*nstages*nbytes_stage;
++    char * ring = data_mmq_few + threadIdx.y*mmq_few_nstages_used(type, ncg, nmt, fp4, has_ids, nunits)*nbytes_stage;
+ 
+     const bool ksplit   = mmq_few_ksplit(has_ids, nunits);
+     const int  row0_blk = blockIdx.x*(ksplit ? nrows : nwarps*nrows);
+@@ -808,6 +825,7 @@ static __global__ void mul_mat_q_few(
+     if (x_is_constant) {
+         ggml_cuda_pdl_sync();
+     }
++    ggml_cuda_pdl_lc();
+ 
+     auto load_y = [&](y_frag_t (&yf)[ncg], const int iu) {
+ #pragma unroll
+@@ -866,8 +884,6 @@ static __global__ void mul_mat_q_few(
+     }
+     cp_async_wait_all();
+ 
+-    ggml_cuda_pdl_lc();
+-
+     // reduce the sums over the warps as one flat array
+     if (ksplit) {
+         constexpr int nsum = nmt*ncg*4;
+@@ -1307,7 +1323,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
+     const int  nrows_blk = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS)*nmt*MMQ_FEW_NROWS;
+     const dim3 block_nums((ne01 + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
+     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
+-    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
++    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, mmq_few_nbytes_shared_used(type, ncg, nmt, fp4, has_ids, nunits), stream);
+     ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params,
+         (const char *) src0->data, src1_q, y_scale, x_scale, (float *) dst->data,
+         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index c016dfb0df2ff4aed52210ef04e6b4ae0a544cec..19d65d3dc9e78a1e1550e0c6fca2d64a46c56be6 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -453,6 +453,166 @@ static __global__ void mul_mat_vec_f(
+     }
+ }
+ 
++template <typename T, int ncols_dst, typename T_y = float>
++static __global__ void mul_mat_vec_f_small_k(
++        const T * x_ptr, const T_y * y_ptr, float * dst_ptr,
++        const int ncols2, const int nchannels_dst, const int stride_col_y2, const int stride_col_dst,
++        const uint3 channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
++        const uint3 sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst) {
++    using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>;
++
++    ggml_cuda_pdl_lc();
++
++    const int channel_dst = blockIdx.x * blockDim.x + threadIdx.x;
++    if (channel_dst >= nchannels_dst) {
++        return;
++    }
++    const int sample_dst = blockIdx.y;
++    const int channel_x  = fastdiv((uint32_t) channel_dst, channel_ratio);
++    const int sample_x   = fastdiv((uint32_t) sample_dst,  sample_ratio);
++
++    const T   * GGML_CUDA_RESTRICT x   = x_ptr   + int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x;
++    const T_y * GGML_CUDA_RESTRICT y   = y_ptr   + int64_t(sample_dst)*stride_sample_y   + int64_t(channel_dst)*stride_channel_y;
++    float     * GGML_CUDA_RESTRICT dst = dst_ptr + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
++
++    ggml_cuda_pdl_sync();
++
++    float sum[ncols_dst];
++
++    if constexpr (std::is_same_v<T, float>) {
++        if ((ncols2 & 1) == 0 && (stride_col_y2 & 1) == 0 && (((uintptr_t) x | (uintptr_t) y) & 15) == 0) {
++            const float4 * x4 = (const float4 *) x;
++            const float4 * y4 = (const float4 *) y;
++            const int ncols4    = ncols2 >> 1;
++            const int stride_y4 = stride_col_y2 >> 1;
++            float s[2][ncols_dst] = {{0.0f}};
++#pragma unroll
++            for (int col4 = 0; col4 < 2; ++col4) {
++                if (col4 < ncols4) {
++                    const float4 tmpx = x4[col4];
++#pragma unroll
++                    for (int j = 0; j < ncols_dst; ++j) {
++                        const float4 tmpy = y4[j*stride_y4 + col4];
++                        float v = 0.0f;
++                        v = fmaf(tmpx.x, tmpy.x, v);
++                        v = fmaf(tmpx.y, tmpy.y, v);
++                        v = fmaf(tmpx.z, tmpy.z, v);
++                        v = fmaf(tmpx.w, tmpy.w, v);
++                        s[col4][j] = v;
++                    }
++                }
++            }
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                sum[j] = s[0][j] + s[1][j];
++            }
++        } else {
++            const float2 * x2 = (const float2 *) x;
++            const float2 * y2 = (const float2 *) y;
++            float s[4][ncols_dst] = {{0.0f}};
++#pragma unroll
++            for (int col2 = 0; col2 < 4; ++col2) {
++                if (col2 < ncols2) {
++                    const float2 tmpx = x2[col2];
++#pragma unroll
++                    for (int j = 0; j < ncols_dst; ++j) {
++                        const float2 tmpy = y2[j*stride_col_y2 + col2];
++                        ggml_cuda_mad(s[col2][j], tmpx.x, tmpy.x);
++                        ggml_cuda_mad(s[col2][j], tmpx.y, tmpy.y);
++                    }
++                }
++            }
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                sum[j] = (s[0][j] + s[2][j]) + (s[1][j] + s[3][j]);
++            }
++        }
++    } else if constexpr (std::is_same_v<T, half>) {
++        const half2  * x2 = (const half2 *) x;
++        const float2 * y2 = (const float2 *) y;
++        float s[4][ncols_dst] = {{0.0f}};
++#pragma unroll
++        for (int col2 = 0; col2 < 4; ++col2) {
++            if (col2 < ncols2) {
++                const float2 tmpx = __half22float2(x2[col2]);
++#pragma unroll
++                for (int j = 0; j < ncols_dst; ++j) {
++                    const float2 tmpy = y2[j*stride_col_y2 + col2];
++                    ggml_cuda_mad(s[col2][j], tmpx.x, tmpy.x);
++                    ggml_cuda_mad(s[col2][j], tmpx.y, tmpy.y);
++                }
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            sum[j] = (s[0][j] + s[2][j]) + (s[1][j] + s[3][j]);
++        }
++    } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
++        const T_y2 * y2 = (const T_y2 *) y;
++        float s[4][ncols_dst] = {{0.0f}};
++#if defined(GGML_USE_HIP)
++        const int * x2 = (const int *) x;
++#pragma unroll
++        for (int col2 = 0; col2 < 4; ++col2) {
++            if (col2 < ncols2) {
++                const int tmpx = x2[col2];
++                const float tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
++                const float tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
++#pragma unroll
++                for (int j = 0; j < ncols_dst; ++j) {
++                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
++                    ggml_cuda_mad(s[col2][j], tmpx0, tmpy.x);
++                    ggml_cuda_mad(s[col2][j], tmpx1, tmpy.y);
++                }
++            }
++        }
++#else
++        const nv_bfloat162 * x2 = (const nv_bfloat162 *) x;
++#pragma unroll
++        for (int col2 = 0; col2 < 4; ++col2) {
++            if (col2 < ncols2) {
++                const nv_bfloat162 tmpx = x2[col2];
++#pragma unroll
++                for (int j = 0; j < ncols_dst; ++j) {
++                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
++                    ggml_cuda_mad(s[col2][j], tmpx.x, tmpy.x);
++                    ggml_cuda_mad(s[col2][j], tmpx.y, tmpy.y);
++                }
++            }
++        }
++#endif
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            sum[j] = (s[0][j] + s[2][j]) + (s[1][j] + s[3][j]);
++        }
++    } else if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
++        const T_y2 * y2 = (const T_y2 *) y;
++        float s[4][ncols_dst] = {{0.0f}};
++#pragma unroll
++        for (int col2 = 0; col2 < 4; ++col2) {
++            if (col2 < ncols2) {
++                const float2 tmpx = mmvf_load_fp8x2(x, col2);
++#pragma unroll
++                for (int j = 0; j < ncols_dst; ++j) {
++                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
++                    ggml_cuda_mad(s[col2][j], tmpx, tmpy);
++                }
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            sum[j] = (s[0][j] + s[2][j]) + (s[1][j] + s[3][j]);
++        }
++    } else {
++        static_assert(std::is_same_v<T, void>, "unsupported type");
++    }
++
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++        dst[j*stride_col_dst] = sum[j];
++    }
++}
++
+ template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float>
+ static void mul_mat_vec_f_switch_fusion(
+         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+@@ -520,7 +680,21 @@ void launch_mul_mat_vec_f_cuda(
+         }
+     }
+ 
+-    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
++    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
++        fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
++
++    if constexpr (!is_multi_token_id && std::is_same_v<type_acc, float>) {
++        if (!ids && !has_fusion && nrows == 1 && ncols <= 8 && nchannels_dst >= 256) {
++            constexpr int small_k_block = 64;
++            const dim3 small_nums((unsigned int) ((nchannels_dst + small_k_block - 1) / small_k_block), (unsigned int) nsamples_or_ntokens, 1);
++            const dim3 small_dims(small_k_block, 1, 1);
++            ggml_cuda_kernel_launch(mul_mat_vec_f_small_k<T, ncols_dst, T_y>, {small_nums, small_dims, 0, stream},
++                x, y, dst, (int) (ncols/2), (int) nchannels_dst, (int) (stride_col_y/2), (int) stride_col_dst,
++                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
++            return;
++        }
++    }
+ 
+     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
+     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 2639a664d034c1cc3250426e4799b38c8b721378..a1c14a4cc682855a0413c80cb98fc4f4f33e1745 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -96,21 +96,82 @@ struct alignas(128) top_k_radix_state {
+     int greater_count;
+ };
+ 
+-static __global__ void top_k_radix_init(top_k_radix_state * states, int nrows, int k) {
+-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+-    if (row < nrows) {
+-        states[row] = {0, 0, k, 0};
++static constexpr int top_k_radix_max_blocks = 64;
++
++// the digit of the previous pass, every block of the row selects it from the histograms of all blocks of the row
++template<int BLOCK_SIZE, int RADIX_BITS>
++static __device__ __forceinline__ top_k_radix_state top_k_radix_select_block(
++        const int * __restrict__ block_histograms, const top_k_radix_state & state, int blocks_per_row, int shift, int row) {
++    constexpr int NBINS     = 1 << RADIX_BITS;
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    constexpr int nwarps    = BLOCK_SIZE / warp_size;
++    static_assert(BLOCK_SIZE == NBINS && warp_size == 32, "one bin per thread");
++
++    const int tid  = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    constexpr int load_batch = 32;
++    const int * hist = block_histograms + (size_t) row * blocks_per_row * NBINS + tid;
++    int count = 0;
++    for (int row_block0 = 0; row_block0 < blocks_per_row; row_block0 += load_batch) {
++        int counts[load_batch];
++#pragma unroll
++        for (int i = 0; i < load_batch; ++i) {
++            counts[i] = row_block0 + i < blocks_per_row ? hist[(row_block0 + i) * NBINS] : 0;
++        }
++#pragma unroll
++        for (int i = 0; i < load_batch; ++i) {
++            count += counts[i];
++        }
++    }
++
++    // Inclusive reverse prefix sum within warp (sum of lanes [lane .. 31]).
++    int val = count;
++#pragma unroll
++    for (int offset = 1; offset < 32; offset <<= 1) {
++        const int other = __shfl_down_sync(0xffffffff, val, offset);
++        if (lane + offset < 32) {
++            val += other;
++        }
++    }
++    __shared__ int warp_totals[nwarps];
++    __shared__ top_k_radix_state selected;
++    if (lane == 0) {
++        warp_totals[warp] = val;
+     }
++    __syncthreads();
++
++    int hi = 0;
++#pragma unroll
++    for (int ow = 0; ow < nwarps; ++ow) {
++        if (ow > warp) {
++            hi += warp_totals[ow];
++        }
++    }
++    const int suffix_incl = val + hi;
++    const int suffix_excl = suffix_incl - count;
++
++    if (suffix_excl < state.rank && (suffix_incl >= state.rank || tid == 0)) {
++        selected = {state.prefix | (uint32_t) tid << shift, state.prefix_mask | (uint32_t) (NBINS - 1) << shift,
++            state.rank - suffix_excl, 0};
++    }
++    __syncthreads();
++    return selected;
+ }
+ 
++// one radix pass: the select of the previous pass, then the histogram of this one
+ template<int BLOCK_SIZE, int RADIX_BITS>
+-static __global__ void top_k_radix_histogram(
++static __global__ void top_k_radix_pass(
+         const float * __restrict__ src,
+-        const top_k_radix_state * __restrict__ states,
+-        int * __restrict__ block_histograms,
++        const int * __restrict__ hist_prev,
++        int * __restrict__ hist,
++        const top_k_radix_state * __restrict__ state_prev,
++        top_k_radix_state * __restrict__ state,
+         int ncols,
+         int block_cols,
+         int blocks_per_row,
++        int k,
+         int shift) {
+     constexpr int NBINS = 1 << RADIX_BITS;
+ 
+@@ -122,61 +183,248 @@ static __global__ void top_k_radix_histogram(
+     const int64_t col_end   = min(col_begin + block_cols, (int64_t) ncols);
+     __shared__ int histogram[NBINS];
+ 
++    top_k_radix_state cur = {0, 0, k, 0};
++    if (hist_prev) {
++        if (state_prev) {
++            cur = {state_prev[row].prefix, state_prev[row].prefix_mask, state_prev[row].rank, 0};
++        }
++        cur = top_k_radix_select_block<BLOCK_SIZE, RADIX_BITS>(hist_prev, cur, blocks_per_row, shift + RADIX_BITS, row);
++        if (row_block == 0 && tid == 0) {
++            state[row] = cur;
++        }
++    }
++
+     histogram[tid] = 0;
+     __syncthreads();
+ 
+-    const top_k_radix_state state = states[row];
+     for (int64_t col = col_begin + tid; col < col_end; col += BLOCK_SIZE) {
+         const uint32_t key = top_k_float_to_ordered(row_src[col]);
+-        if ((key & state.prefix_mask) == state.prefix) {
++        if ((key & cur.prefix_mask) == cur.prefix) {
+             atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
+         }
+     }
+     __syncthreads();
+ 
+-    const size_t histogram_offset =
+-        ((size_t) row * blocks_per_row + row_block) * NBINS;
+-    block_histograms[histogram_offset + tid] = histogram[tid];
++    hist[((size_t) row * blocks_per_row + row_block) * NBINS + tid] = histogram[tid];
+ }
+ 
+-template<int BLOCK_SIZE, int RADIX_BITS>
+-static __global__ void top_k_radix_select(
+-        const int * __restrict__ block_histograms,
+-        top_k_radix_state * __restrict__ states,
+-        int blocks_per_row,
+-        int shift) {
+-    constexpr int NBINS = 1 << RADIX_BITS;
++static __global__ void top_k_iota_kernel(int * dst_ptr, int ncols, int64_t nrows) {
++    int * GGML_CUDA_RESTRICT dst = dst_ptr;
++    ggml_cuda_pdl_lc();
++    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t total = (int64_t) ncols * nrows;
++    ggml_cuda_pdl_sync();
++    if (idx < total) {
++        dst[idx] = (int) (idx % ncols);
++    }
++}
+ 
+-    const int row = blockIdx.x;
+-    const int tid = threadIdx.x;
+-    __shared__ int histogram[NBINS];
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// Pack (ordered float key, ~col) into uint64_t so higher key wins, lowest col wins ties,
++// and 0ULL is strictly smaller than every valid entry (since ~uint32_t(col) >= 0x80000000u).
++static __device__ __forceinline__ uint64_t top_k_pack(float v, int col) {
++    return ((uint64_t) top_k_float_to_ordered(v) << 32) | (uint32_t) (~col);
++}
+ 
+-    int count = 0;
+-    for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
+-        const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
+-        count += block_histograms[offset + tid];
++// Merge 32 candidate packed values across a warp into the warp's descending-sorted
++// top-32 register state (lane 0 = best, lane k-1 = k-th best).
++static __device__ __forceinline__ void warp_topk_merge(uint64_t & my_val, uint64_t cand, int k, int lane) {
++    const uint64_t kth = __shfl_sync(0xffffffff, my_val, k - 1);
++    const bool better  = cand > kth;
++    if (!__any_sync(0xffffffff, better)) {
++        return;
+     }
+-    histogram[tid] = count;
+-    __syncthreads();
++    if (!better) {
++        cand = 0ULL;
++    }
++    // Bitonic sort candidates ASCENDING (lane 0 = worst, lane 31 = best).
++#pragma unroll
++    for (int size = 2; size <= 32; size <<= 1) {
++        const bool dir = ((lane & size) == 0);
++#pragma unroll
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            const uint64_t other       = __shfl_xor_sync(0xffffffff, cand, stride);
++            const bool     want_better = ((lane & stride) != 0) == dir;
++            if ((other > cand) == want_better) {
++                cand = other;
++            }
++        }
++    }
++    if (cand > my_val) {
++        my_val = cand;
++    }
++    // 5-step bitonic merge back into DESCENDING order (lane 0 = best).
++#pragma unroll
++    for (int stride = 16; stride > 0; stride >>= 1) {
++        const uint64_t other       = __shfl_xor_sync(0xffffffff, my_val, stride);
++        const bool     want_better = (lane & stride) == 0;
++        if ((other > my_val) == want_better) {
++            my_val = other;
++        }
++    }
++}
++
++// pairwise tree over the warps of a block, leaving the block's top k in warp 0
++template <int NWARPS>
++static __device__ __forceinline__ void warp_topk_reduce_block(uint64_t & my_val, int k, int lane, int warp) {
++    __shared__ uint64_t s_val[NWARPS][32];
++    if (lane >= k) {
++        my_val = 0ULL;
++    }
++#pragma unroll
++    for (int stride = 1; stride < NWARPS; stride <<= 1) {
++        if (warp % (2 * stride) == stride) {
++            s_val[warp][lane] = my_val;
++        }
++        __syncthreads();
++        if (warp % (2 * stride) == 0) {
++            warp_topk_merge(my_val, s_val[warp + stride][lane], k, lane);
++        }
++        __syncthreads();
++    }
++}
++
++template <int NWARPS>
++static __global__ void top_k_small_stage1(
++        const float * __restrict__ src,
++        uint64_t * __restrict__ tmp_packed,
++        int ncols, int k, int blocks_per_row) {
++    constexpr int BLOCK_SIZE = NWARPS * 32;
++    const int row       = blockIdx.y;
++    const int row_block = blockIdx.x;
++    const int tid       = threadIdx.x;
++    const int lane      = tid & 31;
++    const int warp      = tid >> 5;
++
++    const float * row_src = src + (size_t) row * ncols;
++    // Align chunk boundaries to 4 floats for vectorized float4 loads.
++    const int64_t cols_per_blk = (((int64_t) ncols + blocks_per_row - 1) / blocks_per_row + 3) & ~3LL;
++    const int64_t col_begin    = (int64_t) row_block * cols_per_blk;
++    const int64_t col_end      = min(col_begin + cols_per_blk, (int64_t) ncols);
++
++    const bool aligned4 = (((uintptr_t) row_src) & 15u) == 0;
++    const int64_t vec_end = aligned4 ? (col_begin + ((col_end - col_begin) & ~3LL)) : col_begin;
++
++    // seeding the warp with the lane maxima puts its k-th best near the final threshold before the
++    // merge pass, so almost every merge is rejected by one vote instead of running a bitonic sort
++    uint64_t lane_max = 0ULL;
++    auto keep_max = [&](const uint64_t p) {
++        lane_max = p > lane_max ? p : lane_max;
++    };
++    for (int64_t c0 = col_begin + warp * 128 + lane * 4; c0 < vec_end; c0 += BLOCK_SIZE * 4) {
++        const float4 v4 = *(const float4 *) (row_src + c0);
++        keep_max(top_k_pack(v4.x, (int) (c0 + 0)));
++        keep_max(top_k_pack(v4.y, (int) (c0 + 1)));
++        keep_max(top_k_pack(v4.z, (int) (c0 + 2)));
++        keep_max(top_k_pack(v4.w, (int) (c0 + 3)));
++    }
++    for (int64_t col = vec_end + warp * 32 + lane; col < col_end; col += BLOCK_SIZE) {
++        keep_max(top_k_pack(row_src[col], (int) col));
++    }
++
++    uint64_t my_val = 0ULL;
++    warp_topk_merge(my_val, lane_max, k, lane);
++
++    auto unseeded = [&](const uint64_t p) {
++        return p == lane_max ? 0ULL : p;
++    };
++    for (int64_t base = col_begin + warp * 128; base < vec_end; base += BLOCK_SIZE * 4) {
++        const int64_t c0 = base + lane * 4;
++        if (base + 127 < vec_end) {
++            const float4 v4 = *(const float4 *) (row_src + c0);
++            warp_topk_merge(my_val, unseeded(top_k_pack(v4.x, (int) (c0 + 0))), k, lane);
++            warp_topk_merge(my_val, unseeded(top_k_pack(v4.y, (int) (c0 + 1))), k, lane);
++            warp_topk_merge(my_val, unseeded(top_k_pack(v4.z, (int) (c0 + 2))), k, lane);
++            warp_topk_merge(my_val, unseeded(top_k_pack(v4.w, (int) (c0 + 3))), k, lane);
++        } else {
++            float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++            const bool valid = (c0 + 3 < vec_end);
++            if (valid) {
++                v4 = *(const float4 *) (row_src + c0);
++            }
++            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.x, (int) (c0 + 0))) : 0ULL, k, lane);
++            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.y, (int) (c0 + 1))) : 0ULL, k, lane);
++            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.z, (int) (c0 + 2))) : 0ULL, k, lane);
++            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.w, (int) (c0 + 3))) : 0ULL, k, lane);
++        }
++    }
++    for (int64_t base = vec_end + warp * 32; base < col_end; base += BLOCK_SIZE) {
++        const int64_t col = base + lane;
++        const uint64_t p  = col < col_end ? unseeded(top_k_pack(row_src[col], (int) col)) : 0ULL;
++        warp_topk_merge(my_val, p, k, lane);
++    }
++
++    warp_topk_reduce_block<NWARPS>(my_val, k, lane, warp);
+ 
+-    if (tid == 0) {
+-        top_k_radix_state state = states[row];
+-        int bin = NBINS - 1;
+-        while (bin > 0 && histogram[bin] < state.rank) {
+-            state.rank -= histogram[bin--];
++    if (warp == 0) {
++        if (lane < k) {
++            const size_t out_off = ((size_t) row * blocks_per_row + row_block) * k + lane;
++            tmp_packed[out_off] = my_val;
+         }
+-        state.prefix |= (uint32_t) bin << shift;
+-        state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+-        states[row] = state;
+     }
+ }
+ 
++template <int NWARPS>
++static __global__ void top_k_small_stage2(
++        const uint64_t * __restrict__ tmp_packed,
++        int * __restrict__ dst,
++        int n_cand, int k) {
++    constexpr int BLOCK_SIZE = NWARPS * 32;
++    const int row  = blockIdx.x;
++    const int tid  = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    const uint64_t * r_packed = tmp_packed + (size_t) row * n_cand;
++
++    uint64_t lane_max = 0ULL;
++    for (int pos = warp * 32 + lane; pos < n_cand; pos += BLOCK_SIZE) {
++        const uint64_t cand = r_packed[pos];
++        lane_max = cand > lane_max ? cand : lane_max;
++    }
++    uint64_t my_val = 0ULL;
++    warp_topk_merge(my_val, lane_max, k, lane);
++
++    for (int base = warp * 32; base < n_cand; base += BLOCK_SIZE) {
++        const int pos = base + lane;
++        const uint64_t cand = pos < n_cand ? r_packed[pos] : 0ULL;
++        warp_topk_merge(my_val, cand == lane_max ? 0ULL : cand, k, lane);
++    }
++
++    warp_topk_reduce_block<NWARPS>(my_val, k, lane, warp);
++
++    if (warp == 0) {
++        if (lane < k) {
++            dst[(size_t) row * k + lane] = (int) (~(uint32_t) my_val);
++        }
++    }
++}
++
++static void top_k_small_warp_cuda(
++        ggml_cuda_pool & pool,
++        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
++    constexpr int NWARPS = 8;
++    // about two blocks per SM: the seeded merges stay cheap however few columns a warp sees
++    const int64_t fill_sms = (2 * ggml_cuda_info().devices[ggml_cuda_get_device()].nsm + nrows - 1) / nrows;
++    const int blocks_per_row = (int) std::max<int64_t>(1, std::min<int64_t>((ncols + 1023) / 1024, std::max<int64_t>(32, fill_sms)));
++    const int n_cand = blocks_per_row * k;
++
++    ggml_cuda_pool_alloc<uint64_t> tmp_packed(pool, (size_t) nrows * n_cand);
++
++    const dim3 grid1(blocks_per_row, (unsigned int) nrows, 1);
++    top_k_small_stage1<NWARPS><<<grid1, NWARPS * 32, 0, stream>>>(
++        src, tmp_packed.get(), ncols, k, blocks_per_row);
++    top_k_small_stage2<NWARPS><<<(unsigned int) nrows, NWARPS * 32, 0, stream>>>(
++        tmp_packed.get(), dst, n_cand, k);
++}
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++
+ template<int BLOCK_SIZE, int RADIX_BITS>
+ static __global__ void top_k_radix_gather(
+         const float * __restrict__ src,
+         int * __restrict__ dst,
+         const int * __restrict__ block_histograms,
+-        top_k_radix_state * __restrict__ states,
++        top_k_radix_state * states,
+         int ncols,
+         int block_cols,
+         int k,
+@@ -193,8 +441,10 @@ static __global__ void top_k_radix_gather(
+     const float * row_src = src + (size_t) row * ncols;
+     int * row_dst = dst + (size_t) row * k;
+     top_k_radix_state * state = &states[row];
+-    const uint32_t threshold = state->prefix;
+-    const int rank = state->rank;
++    const top_k_radix_state prev = {state->prefix, state->prefix_mask, state->rank, 0};
++    const top_k_radix_state last = top_k_radix_select_block<BLOCK_SIZE, RADIX_BITS>(block_histograms, prev, blocks_per_row, 0, row);
++    const uint32_t threshold = last.prefix;
++    const int rank = last.rank;
+ 
+     // each warp reads a contiguous part of the contiguous range of the block
+     const int     warp_cols  = block_cols / nwarps;
+@@ -254,35 +504,36 @@ static void top_k_radix_cuda(
+     constexpr int BLOCK_SIZE = 256;
+     constexpr int RADIX_BITS = 8;
+     constexpr int NBINS = 1 << RADIX_BITS;
+-    const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 1023) / 1024, 64);
++    const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 1023) / 1024, top_k_radix_max_blocks);
+     // each block of a row reads a contiguous range of whole tiles
+     const int block_cols = (int) (((int64_t) ncols + blocks_per_row * BLOCK_SIZE - 1) / (blocks_per_row * BLOCK_SIZE) * BLOCK_SIZE);
+ 
+     // chunk the rows to bound the histogram memory to 64 MB
+     const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) blocks_per_row * NBINS * sizeof(int), nrows);
+ 
+-    ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, chunk_nrows);
+-    ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) chunk_nrows * blocks_per_row * NBINS);
+-    top_k_radix_state * states = states_alloc.get();
+-    int * histograms = histograms_alloc.get();
++    // ping-pong buffers: a pass reads the histograms and the state of the pass before it while it writes its own
++    ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, 2 * chunk_nrows);
++    ggml_cuda_pool_alloc<int> histograms_alloc(pool, 2 * (size_t) chunk_nrows * blocks_per_row * NBINS);
++    top_k_radix_state * states[2] = { states_alloc.get(), states_alloc.get() + chunk_nrows };
++    int * histograms[2] = { histograms_alloc.get(), histograms_alloc.get() + (size_t) chunk_nrows * blocks_per_row * NBINS };
+ 
+     for (int64_t i = 0; i < nrows; i += chunk_nrows) {
+         const int iter_nrows = std::min(chunk_nrows, nrows - i);
+ 
+-        top_k_radix_init<<<(iter_nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, iter_nrows, k);
+-
+         const dim3 row_grid(blocks_per_row * iter_nrows);
+-        for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+-            top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
++        int pass = 0;
++        for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS, ++pass) {
++            top_k_radix_pass<BLOCK_SIZE, RADIX_BITS>
+                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
+-                    src, states, histograms, ncols, block_cols, blocks_per_row, shift);
+-            top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
+-                <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
++                    src, pass > 0 ? histograms[(pass - 1) & 1] : nullptr, histograms[pass & 1],
++                    pass > 1 ? states[pass & 1] : nullptr, states[(pass - 1) & 1],
++                    ncols, block_cols, blocks_per_row, k, shift);
+         }
+ 
++        // the last pass wrote the state of the pass before it, the gather selects the last digit itself
+         top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>
+             <<<row_grid, BLOCK_SIZE, 0, stream>>>(
+-                src, dst, histograms, states, ncols, block_cols, k, blocks_per_row);
++                src, dst, histograms[(pass - 1) & 1], states[pass & 1], ncols, block_cols, k, blocks_per_row);
+ 
+         src += (size_t) ncols * iter_nrows;
+         dst += (size_t) k     * iter_nrows;
+@@ -335,6 +586,23 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     const int device = ggml_cuda_get_device();
+ 
++    // TOP_K output order within each row is unspecified: when selecting all columns, iota is exact.
++    if (k >= ncols) {
++        const int64_t total = ncols * nrows;
++        const int block = 256;
++        const int grid  = (int) ((total + block - 1) / block);
++        ggml_cuda_kernel_launch(top_k_iota_kernel, {dim3(grid), dim3(block), 0, stream}, dst_d, (int) ncols, (int64_t) nrows);
++        return;
++    }
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    // Fast 2-kernel warp top-k for small k on large rows (e.g. vocab sampling top-20 on 248k logits).
++    if (k <= 32 && ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT && nrows <= 16) {
++        top_k_small_warp_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
++        return;
++    }
++#endif
++
+ #ifdef CUB_TOP_K_AVAILABLE
+     // a single row always uses DeviceTopK if available
+     const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;

@@ -5,7 +5,7 @@ shared form lays out about 1 GB larger). --moe-hybrid-lend sizes the lent memory
 graph: 3,277 MiB at 96% against 2,107 at 100%, Qwen4-35B at 600k cells). GGML_CUDA_POOL_TRIM_MIB frees outgrown cached temporaries.
 Diagnostics: LLAMA_SERVER_STEP_TRACE=1, GGML_CUDA_OP_PROFILE=1|2 (with GGML_CUDA_DISABLE_GRAPHS=1), GGML_CUDA_POOL_TRACE=1.
 Measured: 3 slots x 190k, 400-token answers: peak 11,447 -> 10,028 MiB.
-Base: upstream b13043
+Base: upstream b13119
 Requires: 0007-slot-lending-and-kv-cache-in-host-memory.patch
 
 diff --git a/common/arg.cpp b/common/arg.cpp

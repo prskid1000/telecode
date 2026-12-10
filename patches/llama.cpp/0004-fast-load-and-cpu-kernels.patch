@@ -1,6 +1,6 @@
 Title: Fast parallel model loader and CPU AVX2 kernels for MUL_MAT_ID (IQ4_XS and IQ3_S row kernels, four-row Q4_0 / Q4_1 / Q5_0)
 Add-on: Parallel multi-threaded GGUF chunk loading directly from disk. CPU MUL_MAT_ID (the missed experts of the MoE hybrid): a leaner IQ4_XS row kernel (two 256-bit table lookups per 32 weight bytes, scales built once per block as a vector; +16% on one P-core), a leaner IQ3_S row kernel (grid indices built in scalar registers from qs / qh, grid entries joined in 64-bit pairs, scales built once per block; 1,132 -> 757 us per MUL_MAT_ID call on one P-core, 96-105 against 102-104 us with 8 threads, measured 2026-12-08; a vpgatherdd variant was slower than upstream, 1,221 us) and generated four-row kernels for Q4_0 / Q4_1 / Q5_0 (arch/x86/quants-x4.inc, written by telecode tools/gen_vec_dot_x4.py). All are bit-identical to the single-row kernels (tests/test-vec-dot-x4.cpp, no model; --bench [threads] times them); GGML_CPU_VEC_DOT_X4=0 turns them off. The earlier four-row Q4_K / Q5_K kernels were removed: measured 13-29% slower than the single-row kernels on a Core Ultra 9 275HX.
-Base: upstream b13043
+Base: upstream b13119
 Requires: 0003-lmcache-and-server-tool-checkpoints.patch
 
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants-x4.inc b/ggml/src/ggml-cpu/arch/x86/quants-x4.inc
