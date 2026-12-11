@@ -6,11 +6,14 @@ from the working tree and `verify` proves that the series, applied in order to a
 usage: python tools/patch_series.py regen   [SERIES_DIR]
        python tools/patch_series.py verify  [SERIES_DIR]
        python tools/patch_series.py upgrade-check TAG [SERIES_DIR]
+       python tools/patch_series.py independent [SERIES_DIR]
   SERIES_DIR  default patches/llama.cpp (it holds series.json and the .patch files)
   regen          rewrite every patch that has "paths" from the working tree (git diff of those paths), keeping or setting its header
   verify         (1) every patch reverses on the working tree (2) apply all in order to a clean checkout of HEAD (3) compare every touched file
   upgrade-check  fetch TAG, apply the series in order to a clean copy of it in a temp folder and say which patch fails and on which file
                  (the working tree is not touched; to really move: git checkout TAG, apply the patches, fix the rejected hunks by hand, regen)
+  independent    every non-empty subset of the series applies, in series order, to a clean worktree of series.json "tag" with
+                 `git apply --3way` and the telecode-union merge driver (llamacpp/patch_union.py), as the patcher applies it
 
 series.json
   {
@@ -161,8 +164,43 @@ def upgrade_check(series_dir: Path, tag: str) -> int:
     return 0 if ok else 1
 
 
+def independent(series_dir: Path) -> int:
+    spec, repo = load(series_dir)
+    files = [series_dir / p["file"] for p in spec["patches"]]
+    tag = spec.get("tag") or "HEAD"
+    w = Path(tempfile.mkdtemp(prefix="series_ind_")) / "wt"
+    run(["git", "worktree", "add", "-q", "--detach", str(w), tag], repo, check=True)
+    fails = 0
+    try:
+        driver = (ROOT / "llamacpp" / "patch_union.py").as_posix()
+        exe = Path(sys.executable).as_posix()
+        run(["git", "config", "merge.telecode-union.driver", f'"{exe}" "{driver}" %O %A %B'], w, check=True)
+        info = Path(run(["git", "rev-parse", "--git-path", "info"], w, check=True).stdout.decode().strip())
+        info = info if info.is_absolute() else w / info
+        info.mkdir(parents=True, exist_ok=True)
+        (info / "attributes").write_text("* merge=telecode-union\n", encoding="utf-8")
+        for mask in range(1, 1 << len(files)):
+            run(["git", "reset", "-q", "--hard", tag], w, check=True)
+            run(["git", "clean", "-qfd"], w)
+            picked = [f for i, f in enumerate(files) if mask >> i & 1]
+            for f in picked:
+                r = run(["git", "apply", "--3way", "--whitespace=nowarn", str(f)], w)
+                if r.returncode != 0:
+                    fails += 1
+                    print(f"FAIL {' + '.join(x.name[:4] for x in picked)} at {f.name}: "
+                          + r.stderr.decode("utf-8", "replace").strip().splitlines()[-1][:200])
+                    break
+        print(f"{(1 << len(files)) - 1} subsets, {fails} failed")
+    finally:
+        run(["git", "worktree", "remove", "--force", str(w)], repo)
+        shutil.rmtree(w.parent, ignore_errors=True)
+    return 0 if fails == 0 else 1
+
+
 def main() -> int:
     a = sys.argv[1:]
+    if a and a[0] == "independent":
+        return independent(Path(a[1]) if len(a) > 1 else DEFAULT_DIR)
     if not a or a[0] not in ("regen", "verify", "upgrade-check"):
         print(__doc__)
         return 2

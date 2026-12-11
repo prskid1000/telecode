@@ -170,12 +170,21 @@ class ServerMatrixSpec(MatrixSpec):
     a model overrides while `llamacpp.models.<m>.<k>` is present, exactly as `argv.build_argv` reads them."""
 
     def __init__(self, rows: list, defaults: dict, legend: str) -> None:
-        self.rows = rows
+        self._all_rows = rows
         self.defaults = defaults
         self.legend = legend
         self.global_sub = "llamacpp.*"
         self.model_sub = "llamacpp.models.<m>.*"
         self.bus_prefixes = tuple(f"llamacpp.{r.key}" for r in rows) + ("llamacpp.models",)
+
+    @property
+    def rows(self) -> list:
+        """The rows whose patch is switched on (a row of a patched-build flag is left out while its patch is off)."""
+        try:
+            from llamacpp import patcher
+            return [r for r in self._all_rows if patcher.setting_patch_on(r.key)]
+        except Exception:
+            return list(self._all_rows)
 
     def tip_paths(self, key: str) -> str:
         return (f"Global: llamacpp.{key}<br>Per model: llamacpp.models.&lt;m&gt;.{key} "

@@ -31,16 +31,17 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    **The series and its measurement history live in [docs/llama-patch-series.md](llama-patch-series.md)**: what each
    patch does, every rebase, every option tried (kept or removed, with numbers). Read it before touching a patch or a
    Qwen4 profile setting. In short:
-   - **Base upstream b13119** (`llamacpp.custom_build.tag`), nine patches (`patches/llama.cpp/series.json`): `0001` MoE hybrid
-     (expert slots on the GPU, misses on the CPU) + qwen4exp hooks, `0002` CUDA graph keys / Blackwell MMVQ / GQA head packing /
-     `GGML_CUDA_DISABLE_VMM`, `0003` LMCache + tool checkpoints + defer_loading, `0004` fast load + CPU MUL_MAT_ID kernels (IQ4_XS and IQ3_S rows, four-row Q4_0 / Q4_1 / Q5_0)
+   - **Base upstream b13186** (`llamacpp.custom_build.tag`), seven **independent** patches (`patches/llama.cpp/series.json`; any
+     subset applies, each builds alone): `0001` pruning (head subset, layer prune, MoE threshold), `0002` MoE hybrid (slots,
+     lending, doorbell, rebalance), `0003` Qwen4 attention memory (`--kv-host`, index memory, in-place indexer), `0004` CUDA graphs
+     + kernels (incl. the fork kernels), `0005` server (LMCache, tool checkpoints, defer_loading, prompt defer, async decode),
+     `0006` speculative (adaptive length, joint rows, ngram-suffix), `0007` fast load + CPU MUL_MAT_ID kernels
      (`arch/x86/quants-x4.inc` from `tools/gen_vec_dot_x4.py`: run it again after a rebase; bit-identity test
-     `tests/test-vec-dot-x4.cpp`, `--bench [threads]`, `GGML_CPU_VEC_DOT_X4=0` = off), `0005` adaptive draft length + suffix
-     drafter, `0006` upstream draft #33007 (QSA row lists; keep `kv_unified` on a multi-slot Qwen4 profile), `0007` slot lending +
-     K/V cache in RAM, `0008` index memory by cache size + per-token cell lists + CUDA pool trim, `0009` prompt defer steps.
-     Every option is off by default; a stock build behaves as before.
+     `tests/test-vec-dot-x4.cpp`, `GGML_CPU_VEC_DOT_X4=0` = off). Applied with `git apply --3way` and the `telecode-union` merge
+     driver (`llamacpp/patch_union.py`: insertions at one place keep both). Cross-patch code is guarded by macros the other patch
+     defines (`LLAMA_KPOOL_RESERVE_WALK`, `GGML_SCHED_STABLE_LAYOUT`). Every option is off by default; a stock build behaves as before.
    - **Rules.** Whatever upstream merges leaves the series at the next rebase. Patches are regenerated per patch from per-patch
-     commits with `--full-index` (rebase in a scratch worktree, `git apply --3way`) and `tools/patch_series.py verify` must pass.
+     commits with `--full-index` (rebase in a scratch worktree, `git apply --3way`) and `tools/patch_series.py independent` must pass (every subset applies).
      A kernel or option stays only if measured: time CPU kernels pinned to a P-core and with 8 threads; judge MoE options by
      hit rate (runs are not deterministic, CPU and GPU experts round differently, so output hashes prove nothing).
    - **Qwen4-35B profile** (`qwen4-35b-a3b`, file `D:\.models\qwen4-35B\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*`, n-gram table

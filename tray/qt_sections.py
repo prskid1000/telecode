@@ -160,21 +160,71 @@ def _has_lookup_table(model_path: str, model_key: str = "") -> bool:
     return False
 
 
+_INDEX_CACHE: dict[str, bool] = {}
+
+
+def _has_attn_index(model_path: str, model_key: str = "") -> bool:
+    """Does the model pick the cells it attends to with an indexer (Qwen4 QSA, DeepSeek V4 / GLM5 DSA)? Read from the GGUF
+    header on a worker like _has_lookup_table; False until it answers."""
+    model_path = str(model_path or "")
+    if not model_path:
+        return False
+    cache_key = f"{model_key}:{model_path}"
+    if cache_key in _INDEX_CACHE:
+        return _INDEX_CACHE[cache_key]
+
+    def _read():
+        import os
+        from llamacpp import config as _lcfg, gguf_info
+        resolved = _lcfg.resolve_path(model_path)
+        return os.path.exists(resolved) and gguf_info.attention_index_quick(resolved)
+
+    def _done(has, err) -> None:
+        _INDEX_CACHE[cache_key] = bool(has) and err is None
+        if model_key and _INDEX_CACHE[cache_key]:
+            from tray.qt_helpers import _emit_setting_changed
+            _emit_setting_changed(f"llamacpp.models.{model_key.replace('.', chr(92) + '.')}.path")
+
+    run_in_bg(_read, _done, key=f"gguf-index:{cache_key}")
+    return False
+
+
 def _bind_patch_toggle_visibility(widget: QWidget, patch_prefix: str) -> None:
-    """Dynamically enable/disable (grey out) `widget` based on whether the patch matching `patch_prefix` is enabled."""
+    """Show `widget` only while the patch matching `patch_prefix` is switched on in the Patched Build card (hidden when it is
+    off or the patch file is gone): its settings do nothing without the patch."""
     try:
         from llamacpp import patcher
         matching = [p for p in patcher.patches() if p.name.startswith(patch_prefix)]
         if not matching:
-            widget.setEnabled(False)
+            _set_vis(widget, "patch", False)
             return
         key = f"llamacpp.custom_build.patches.{patcher.patch_setting_name(matching[0])}"
         def _apply(val: Any) -> None:
-            widget.setEnabled(bool(val if val is not None else True))
+            _set_vis(widget, "patch", val is not False)
         _apply(get_path(read_settings(), key, True))
         _follow_setting(key, widget, _apply)
     except Exception:
         pass
+
+
+def _patch_path(patch_prefix: str) -> str:
+    """The settings path of the switch of the patch matching `patch_prefix` (llamacpp.custom_build.patches.<name>), "" when
+    no such patch file exists."""
+    try:
+        from llamacpp import patcher
+        matching = [p for p in patcher.patches() if p.name.startswith(patch_prefix)]
+        return f"llamacpp.custom_build.patches.{patcher.patch_setting_name(matching[0])}" if matching else ""
+    except Exception:
+        return ""
+
+
+def _patch_dep(row: QWidget, patch_prefix: str, parent_paths: list[str] | None = None, predicate=None) -> QWidget:
+    """A row of one patch: hidden while that patch is switched off in the Patched Build card (or missing), and, with
+    parent_paths, greyed while predicate(*their values) is False (_dependent). For rows in a card not bound to their patch."""
+    if parent_paths:
+        _dependent(row, list(parent_paths), predicate if predicate is not None else (lambda *v: True))
+    _bind_patch_toggle_visibility(row, patch_prefix)
+    return row
 
 
 def _card(title: str, sub: str = "", patched: bool = False, patch: str = "") -> tuple[QFrame, QVBoxLayout]:
@@ -369,6 +419,27 @@ def _expander(title: str, sub: str = "") -> tuple[QWidget, QVBoxLayout]:
     return box, bl
 
 
+_VIS_CONDS: dict[int, dict[str, bool]] = {}
+
+
+def _set_vis(widget: QWidget, name: str, on: bool) -> None:
+    """One of several independent show conditions of `widget` (a _shown_when predicate, its patch being switched on): the widget
+    shows only while all of them hold, so two controllers never undo each other."""
+    wid = id(widget)
+    if wid not in _VIS_CONDS:
+        _VIS_CONDS[wid] = {}
+        try:
+            widget.destroyed.connect(lambda *_a, _w=wid: _VIS_CONDS.pop(_w, None))
+        except (RuntimeError, TypeError):
+            pass
+    conds = _VIS_CONDS[wid]
+    conds[name] = bool(on)
+    if not all(conds.values()):
+        widget.hide()
+    elif widget.parentWidget() is not None:
+        widget.show()      # never show() a parentless widget: it would become a window
+
+
 def _shown_when(widget: QWidget, parent_paths: list[str], predicate) -> QWidget:
     """Like _dependent, but hides instead of greying: for groups that do not
     apply at all (a spec type that is not selected, MoE cards on a dense model)."""
@@ -378,10 +449,7 @@ def _shown_when(widget: QWidget, parent_paths: list[str], predicate) -> QWidget:
             on = bool(predicate(*[get_path(snap, p) for p in parent_paths]))
         except Exception:
             on = True
-        if not on:
-            widget.hide()
-        elif widget.parentWidget() is not None:
-            widget.show()      # never show() a parentless widget: it would become a window
+        _set_vis(widget, f"shown_when:{id(predicate)}", on)
 
     bus = settings_bus()
 
@@ -5133,6 +5201,31 @@ def _num_gt0(v) -> bool:
         return False
 
 
+def _with_patch_binding(fn):
+    """Wrap a row builder: a row whose setting belongs to a patch (llamacpp.patcher.setting_patch_map: the patch that adds its
+    flag or environment variable) shows only while that patch is switched on in the Patched Build card."""
+    def wrapped(path: str, *args, **kwargs):
+        row = fn(path, *args, **kwargs)
+        try:
+            if path.startswith("llamacpp."):
+                from llamacpp import patcher
+                name = patcher.setting_patch_map().get(path.rsplit(".", 1)[-1])
+                if name:
+                    _bind_patch_toggle_visibility(row, name)
+        except Exception:
+            pass
+        return row
+    wrapped.__name__ = fn.__name__
+    wrapped.__doc__ = fn.__doc__
+    return wrapped
+
+
+_toggle_row = _with_patch_binding(_toggle_row)
+_number_row = _with_patch_binding(_number_row)
+_enum_row = _with_patch_binding(_enum_row)
+_line_row = _with_patch_binding(_line_row)
+
+
 def _enum_row_strs(path: str, label: str, options: list[tuple[str, str]],
                    help_text: str = "") -> QWidget:
     return _enum_row(path, label, [(d, v) for d, v in options], help_text)
@@ -5363,6 +5456,31 @@ def _models(window) -> QWidget:
                                   "a graph about 1 GB larger that the generated-batch reserve then holds in VRAM. 0 = default.",
                                   default=0))
         yield
+        _idx_for = lambda pth: _has_attn_index(str(pth or ""), key)
+        _sl.addWidget(_shown_when(_patch_dep(
+            _enum_row_strs(f"{p}.kv_index_vram", "Attention Index in VRAM",
+                           [("Off (RAM with the cache)", ""), ("Pooled keys only (~0.9 GB at 1M)", "pooled"),
+                            ("Whole index (~1.7 GB at 1M)", "full")],
+                           "LLAMA_KV_INDEX_VRAM (patch 0011, Qwen4, with KV Cache in RAM): every generated token reads all "
+                           "pooled index keys; from RAM that took about 2.75 ms per layer at 5 x 150k, from VRAM 0.66 ms. "
+                           "Pooled keys only keeps the part read each step on the GPU. The VRAM comes out of what the expert "
+                           "slots can use: check the VRAM plan."),
+            "0011-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _toggle_row(f"{p}.indexer_inplace", "Index Scored in Place",
+                        "LLAMA_INDEXER_INPLACE (patch 0011, Qwen4): the attention index scores each pooled key where it lies "
+                        "instead of first copying all of them into one f32 tensor per layer and step. Same result, less "
+                        "memory traffic; off = the copy, as before.", default=False),
+            "0011-"), [f"{p}.path"], _idx_for))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _number_row(f"{p}.indexer_chunk", "Index Prompt Chunk", 0, 4096, 32, 0, "tok",
+                        "LLAMA_INDEXER_CHUNK (patch 0008, Qwen4): prompt batches score and pick their attended cells in chunks "
+                        "of this many tokens, so the score of a whole 2048-token batch (about 2 GB at 250k pools) is never held "
+                        "at once. Exact. 0 = off (one score for the batch), default 256.", default=256),
+            "0008-"), [f"{p}.path"], _idx_for))
+        yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.prompt_defer_steps", "Generation Steps between Prompt Chunks", 0, 64, 1, 0, "",
                         "--prompt-defer-steps (patched build): while some slots generate, another slot's prompt joins the batch "
@@ -5376,6 +5494,50 @@ def _models(window) -> QWidget:
                                   "fits, free the cached ones first instead of keeping every outgrown size. Attention buffers grow "
                                   "with long answers at deep context (1.2 GB kept at 3 x 190k). 0 = keep all, as upstream.",
                                   default=0))
+        yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.fattn_vec_pack", "Pack Heads in Decode Attention",
+                        "GGML_CUDA_FATTN_VEC_PACK (patch 0002): single-token flash attention runs the query heads that share a "
+                        "K/V head in one block, so a quantized cache row is dequantized once instead of once per head. On by "
+                        "default; off only to compare.", default=True),
+            "0002-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _number_row(f"{p}.fa_chunk_rows", "Attention Conversion Chunk Cap", 0, 1048576, 1024, 0, "rows",
+                        "GGML_CUDA_FA_CHUNK_ROWS (patch 0008): caps the cells converted per chunk when flash attention converts "
+                        "a quantized cache (smaller scratch buffer, more chunks). 0 = the build's own size.", default=0),
+            "0008-"))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _toggle_row(f"{p}.cpu_vec_dot_x4", "Four-Row CPU Expert Kernels",
+                        "GGML_CPU_VEC_DOT_X4 (patch 0004): CPU expert matmuls of Q4_0 / Q4_1 / Q5_0 weights compute four rows "
+                        "per pass (bit-identical results). On by default; off only to compare.", default=True),
+            "0004-"), [f"{p}.path"], lambda pth: _is_moe_model(str(pth or ""), key)))
+        yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.host_register_alloc", "Fast Pinned Allocation",
+                        "GGML_CUDA_HOST_REGISTER_ALLOC (patch 0004, Windows): large pinned buffers are allocated, touched from "
+                        "several threads and registered, several times faster than cudaMallocHost at model load. On by "
+                        "default; off = cudaMallocHost.", default=True),
+            "0004-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.trace_steps", "Log: Step Trace",
+                        "LLAMA_SERVER_STEP_TRACE (patch 0008): one line per decoded batch in llama.log (tokens, slots, draft / "
+                        "target time). Diagnostics only.", default=False),
+            "0008-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.trace_op_profile", "Log: Time per GPU Op",
+                        "GGML_CUDA_OP_PROFILE (patch 0008): time of every GPU op in llama.log. Turns CUDA graphs off and "
+                        "synchronizes after every op, so everything runs slower while it is on. Diagnostics only.", default=False),
+            "0008-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.trace_cuda_pool", "Log: CUDA Pool",
+                        "GGML_CUDA_POOL_TRACE (patch 0008): every temporary buffer the CUDA pool allocates or frees, in "
+                        "llama.log. Diagnostics only.", default=False),
+            "0008-"))
         yield
         # n_gpu_layers is greyed when fit is on — the auto-fitter aborts if it
         # sees a user-pinned ngl, so argv.build_argv() suppresses --n-gpu-layers
@@ -5481,6 +5643,40 @@ def _models(window) -> QWidget:
                         "up to 2048 move at once.", default=32),
             [f"{p}.moe_hybrid"], _hy_on))
         yield
+        # rebalance tuning (patch 0011): absent = the build's values
+        _sl_hy.addWidget(_patch_dep(
+            _number_row(f"{p}.moe_swap_decay", "Rebalance: Score Decay", 0.0, 1.0, 0.01, 2, "",
+                        help_text="LLAMA_MOE_SWAP_DECAY (patch 0011): the routing scores are multiplied by this after every "
+                                  "rebalance that moved experts. With several slots a rebalance runs every step, so 0.7 forgets in "
+                                  "about two steps; Strata keeps 0.92 every two steps. Higher = steadier slots. Default 0.7.",
+                        default=0.7),
+            "0011-", [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        _sl_hy.addWidget(_patch_dep(
+            _number_row(f"{p}.moe_swap_steps", "Rebalance Every", 0, 64, 1, 0, "steps",
+                        help_text="LLAMA_MOE_SWAP_STEPS (patch 0011): rebalance every N generated batches instead of every Swap "
+                                  "Every tokens (with 5 slots a batch holds 5-15 tokens, so Swap Every 4 means every batch). "
+                                  "0 = by tokens (default).", default=0),
+            "0011-", [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        _sl_hy.addWidget(_patch_dep(
+            _number_row(f"{p}.moe_swap_ratio", "Rebalance: Win Ratio", 0.0, 4.0, 0.05, 2, "x",
+                        help_text="LLAMA_MOE_SWAP_RATIO (patch 0011): an expert takes a slot only if its score is this many times "
+                                  "the score of the one it replaces (Strata: 1.5). 0 = off (default).", default=0.0),
+            "0011-", [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        _sl_hy.addWidget(_patch_dep(
+            _number_row(f"{p}.moe_swap_margin", "Rebalance: Win Margin", 0.0, 16.0, 0.1, 1, "",
+                        help_text="LLAMA_MOE_SWAP_MARGIN (patch 0011): and by at least this much (routing counts). Default 1.5.",
+                        default=1.5),
+            "0011-", [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        _sl_hy.addWidget(_patch_dep(
+            _number_row(f"{p}.moe_swap_floor", "Rebalance: Minimum Score", 0.0, 16.0, 0.1, 1, "",
+                        help_text="LLAMA_MOE_SWAP_FLOOR (patch 0011): an expert needs at least this score to take a slot (ignores "
+                                  "one-off picks). Default 2.0.", default=2.0),
+            "0011-", [f"{p}.moe_hybrid"], _hy_on))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_skip_weight", "Tail Skip Weight", 0.0, 0.5, 0.005, 3, "",
                         help_text="--moe-hybrid-skip-weight: skip CPU computation of non-resident experts whose router weight is below this threshold, 0 = off (default: 0.04).", default=0.04),
@@ -5503,6 +5699,35 @@ def _models(window) -> QWidget:
             _toggle_row(f"{p}.moe_hybrid_gpu_only", "GPU-Only Resident MoE",
                         "--moe-hybrid-gpu-only: only compute resident experts on GPU and skip host CPU fallback entirely. "
                         "Eliminates CPU OpenMP thread bottleneck and achieves 45+ tok/s throughput during parallel generation.", default=False),
+            [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        # doorbell (patch 0011)
+        _sl_hy.addWidget(_patch_dep(
+            _toggle_row(f"{p}.moe_doorbell", "One GPU Graph per Step (Doorbell)",
+                        "LLAMA_MOE_DOORBELL (patch 0011, EXPERIMENTAL): a generated batch runs as one GPU graph; each layer's "
+                        "CPU experts are handed to a CPU thread through pinned memory and the GPU waits for the answer inside the "
+                        "graph, instead of 41 CPU splits per step. Removes the launch and split overhead (4-8 ms per step, more when "
+                        "the CPU is busy). Needs expert types the fused CPU kernels take; not with Dedup. If the GPU ever waits "
+                        "1.5 s for an answer it goes on without the CPU experts and llama.log says so: then turn this off.",
+                        default=False),
+            "0011-", [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], lambda on, gpu_only: bool(on) and not bool(gpu_only)))
+        yield
+        _sl_hy.addWidget(_patch_dep(
+            _number_row(f"{p}.moe_doorbell_threads", "Doorbell CPU Threads", 1, 32, 1, 0, "",
+                        help_text="LLAMA_MOE_DOORBELL_THREADS (patch 0011): threads that compute the CPU experts for the doorbell "
+                                  "(they spin while a step runs). Default 8.", default=8),
+            "0011-", [f"{p}.moe_hybrid", f"{p}.moe_doorbell"], lambda on, db: bool(on) and bool(db)))
+        yield
+        _sl_hy.addWidget(_patch_dep(
+            _toggle_row(f"{p}.trace_lend", "Log: Slot Lending",
+                        "LLAMA_MOE_HYBRID_LEND_TRACE (patch 0007): one line per loan and refill of the expert slots, in "
+                        "llama.log. Diagnostics only.", default=False),
+            "0007-", [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        _sl_hy.addWidget(_dependent(
+            _line_row(f"{p}.moe_hybrid_dump", "Log: Routing Dump File", "",
+                      "LLAMA_MOE_HYBRID_DUMP: append every routing decision to this file, to replay slot policies offline. "
+                      "Grows quickly. Empty = off."),
             [f"{p}.moe_hybrid"], _hy_on))
         yield
         # additions of 2026-11-24 (inferzero / FreeToken ideas): all off by default, none adds VRAM
@@ -5937,12 +6162,15 @@ def _models(window) -> QWidget:
         # draft length control (patch 0005)
         _sl.addWidget(_dependent(
             _enum_row_strs(f"{p}.spec_adaptive", "Adaptive Draft Length",
-                           [("Off", ""), ("accept (MTP +1 / -1)", "accept"), ("cost (measured, expert-aware)", "cost")],
+                           [("Off", ""), ("accept (MTP +1 / -1)", "accept"), ("cost (measured, expert-aware)", "cost"),
+                            ("joint (cost, rows shared across slots; patch 0011)", "joint")],
                            "PATCHED BUILD. --spec-adaptive. accept: MTP / draft-model drafts go one token longer after a fully "
                            "accepted draft and one shorter after an early miss, up to Draft Max Tokens (set that to 4-5 as the ceiling). "
                            "cost: every drafter, the n-gram ones too, drafts the length with the most expected accepted tokens per second, "
                            "from its acceptance by position and the measured time of verify batches by size; with experts on the CPU a "
-                           "long verify batch costs more, so drafts get shorter or are skipped."),
+                           "long verify batch costs more, so drafts get shorter or are skipped. joint (patch 0011): cost with the "
+                           "acceptance of each slot and the draft rows of all slots of a step chosen together, the likeliest rows "
+                           "first (set Draft Max Tokens above 2 so rows can move to the slots that accept them)."),
             [f"{p}.spec_type"], _spec_value_is_active))
         yield
 

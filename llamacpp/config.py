@@ -455,6 +455,78 @@ def parse_env_text(text: Any, source: str = "env") -> dict[str, str]:
     return out
 
 
+# Patched-build knobs that llama-server reads from its environment, by model setting:
+# (setting, variable, kind). kind: "on" = "1" when true (absent / false sets nothing), "off" = "0" when false (the build's default
+# is on), "int" = the number when > 0, "int0" = the number when set (0 included), "float" = the number when set, "str" = the text
+# when not empty. A knob whose patch is switched off in the Patched Build card (or missing) sets nothing.
+PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
+    # (setting, variable, kind); the patch that reads a variable is the one whose added lines name it (patcher.setting_patch_map)
+    # decode step as one device graph, CPU experts through a mailbox in mapped host memory
+    ("moe_doorbell",          "LLAMA_MOE_DOORBELL",            "on"),
+    ("moe_doorbell_threads",  "LLAMA_MOE_DOORBELL_THREADS",    "int"),
+    # expert rebalance tuning
+    ("moe_swap_decay",        "LLAMA_MOE_SWAP_DECAY",          "float"),
+    ("moe_swap_floor",        "LLAMA_MOE_SWAP_FLOOR",          "float"),
+    ("moe_swap_margin",       "LLAMA_MOE_SWAP_MARGIN",         "float"),
+    ("moe_swap_ratio",        "LLAMA_MOE_SWAP_RATIO",          "float"),
+    ("moe_swap_steps",        "LLAMA_MOE_SWAP_STEPS",          "int"),
+    # Qwen4 attention index
+    ("kv_index_vram",         "LLAMA_KV_INDEX_VRAM",           "str"),
+    ("indexer_inplace",       "LLAMA_INDEXER_INPLACE",         "on"),
+    ("indexer_chunk",         "LLAMA_INDEXER_CHUNK",           "int0"),
+    # kernel switches, on in the build
+    ("fattn_vec_pack",        "GGML_CUDA_FATTN_VEC_PACK",      "off"),
+    ("fa_chunk_rows",         "GGML_CUDA_FA_CHUNK_ROWS",       "int"),
+    ("cpu_vec_dot_x4",        "GGML_CPU_VEC_DOT_X4",           "off"),
+    ("host_register_alloc",   "GGML_CUDA_HOST_REGISTER_ALLOC", "off"),
+    # diagnostics (logs only)
+    ("trace_steps",           "LLAMA_SERVER_STEP_TRACE",       "on"),
+    ("trace_cuda_pool",       "GGML_CUDA_POOL_TRACE",          "on"),
+    ("trace_lend",            "LLAMA_MOE_HYBRID_LEND_TRACE",   "on"),
+    ("trace_op_profile",      "GGML_CUDA_OP_PROFILE",          "on"),
+    ("moe_hybrid_dump",       "LLAMA_MOE_HYBRID_DUMP",         "str"),
+]
+
+
+def patched_env_for(m_cfg: dict) -> dict[str, str]:
+    """Environment variables of the PATCHED_ENV_KNOBS a model config sets."""
+    out: dict[str, str] = {}
+    try:
+        from llamacpp import patcher
+        owner = patcher.setting_patch_map()
+        on = patcher.setting_patch_on
+    except Exception:
+        owner, on = {}, (lambda _k: False)
+    for key, var, kind in PATCHED_ENV_KNOBS:
+        if key not in m_cfg or m_cfg.get(key) is None:
+            continue
+        # only a variable some patch of the series reads, and only while that patch is switched on
+        if key not in owner or not on(key):
+            continue
+        v = m_cfg.get(key)
+        if kind == "on":
+            if bool(v):
+                out[var] = "1"
+        elif kind == "off":
+            if not bool(v):
+                out[var] = "0"
+        elif kind == "int":
+            if as_int(v) > 0:
+                out[var] = str(as_int(v))
+        elif kind == "int0":
+            out[var] = str(max(as_int(v), 0))
+        elif kind == "float":
+            out[var] = f"{as_float(v):g}"
+        elif kind == "str":
+            t = str(v).strip()
+            if t and t.lower() not in ("off", "0", "none"):
+                out[var] = t
+    # the op profile times each op of an uncaptured graph: CUDA graphs must be off for it
+    if out.get("GGML_CUDA_OP_PROFILE") == "1":
+        out.setdefault("GGML_CUDA_DISABLE_GRAPHS", "1")
+    return out
+
+
 def extra_env(model_name: str = "") -> dict[str, str]:
     """Environment variables to add for a llama-server spawn: global `llamacpp.env`,
     then the model's own `llamacpp.models.<m>.env` on top (it overrides)."""
@@ -520,6 +592,12 @@ def extra_env(model_name: str = "") -> dict[str, str]:
         m_trim = as_int(m_cfg.get("cuda_pool_trim_mib"))
         if m_trim > 0 and "GGML_CUDA_POOL_TRIM_MIB" not in (m_cfg.get("env") or {}):
             env["GGML_CUDA_POOL_TRIM_MIB"] = str(m_trim)
+
+        # Patched-build environment knobs (tray: the model page). An explicit model env entry wins; an absent key sets nothing.
+        own_env = m_cfg.get("env") or {}
+        for k, v in patched_env_for(m_cfg).items():
+            if k not in own_env:
+                env[k] = v
 
         m_async = m_cfg.get("async_decode")
         if m_async is not None and "LLAMA_SERVER_ASYNC_DECODE" not in (m_cfg.get("env") or {}):

@@ -3,7 +3,34 @@
 Moved out of CLAUDE.md on 2026-12-08 (it pushed CLAUDE.md past the 150k-character limit; the other long sections followed to docs/dev/ the same day). CLAUDE.md keeps a summary;
 this file is the full record, newest material first within each dated entry. Append new results here.
 
-**Base: upstream b13119** (`llamacpp.custom_build.tag`; rebased 2026-12-09 from b13043, 76 upstream commits: GDN conv state /
+**Base: upstream b13186** (2026-12-11). **The series is now seven independent patches** (earlier: a chain `0001`-`0011`, each
+needing the one before). Each applies alone to the tag, and any subset applies (all 127 checked); the tray switches each one on or
+off on its own, and every setting row of a patch hides while it is off. Apply = `git apply --3way` with the `telecode-union` merge
+driver (`llamacpp/patch_union.py`, configured in the checkout's own `.git`): where two patches add lines at the same place (a params
+field, a command line option, a hook in one function) both insertions are kept, the earlier patch first; where two patches would
+change the same lines the apply fails. The patcher records what it applied (`.git/telecode-applied.json`) because a reverse check
+cannot see a patch whose lines were merged next to another's. Code that needs another patch is guarded by a macro that patch
+defines: `LLAMA_KPOOL_RESERVE_WALK` (`0003`, read by `0002`'s lend sizing), `GGML_SCHED_STABLE_LAYOUT` (`0004`, read by `0002`).
+Each patch keeps its own copy of what it shares (the server's generated-batch size: `hy_n_gen` in `0002`, `n_gen_batch` in
+`0006`, `defer_n_gen` in `0005`). Every group builds alone (CPU build) and all seven together (CUDA).
+
+| New patch | Old parts |
+|---|---|
+| `0001-pruning` | head subset, layer prune, MoE threshold, `--no-swa-full` (from old `0001`) |
+| `0002-moe-hybrid` | hybrid core (old `0001`), lending + hit rate (`0007`), lend sizing (`0008`), doorbell + rebalance knobs (`0011`), sched prof |
+| `0003-qwen4-attention-memory` | `--kv-host` + rows-only conversion (`0007`), index memory / rows per token / indexer chunk / FA chunk rows (`0008`), index VRAM + in-place indexer (`0011`) |
+| `0004-cuda-graphs-and-kernels` | old `0002` (without async decode), fork kernels `0010`, pool trim / op profile (`0008`) |
+| `0005-server-cache-and-scheduling` | old `0003`, `0009`, async decode (`0002`), step trace (`0008`) |
+| `0006-speculative` | old `0005`, joint rows (`0011`) |
+| `0007-fast-load-and-cpu-kernels` | old `0004` |
+
+Old `0006` (QSA through K/V row lists) left the series: upstream merged it in b13186 as `ggml_internal_top_k_rows`; the chunked
+indexer path of `0003` calls upstream's `qsa_top_k_rows`. Rebase conflicts with b13186: the scheduler's split inputs became structs
+(`0002`'s early CPU inputs keep the input index for `ggml_backend_sched_split_input_copy`), upstream fused the hc weights (BF16)
+and added a `merged` hc_post test that covers the old `gated=2` case, `sched_copy_experts` now bails on `n_copies > 1`.
+The sections below keep the old numbering of the measurements.
+
+Previous base b13119 (rebased 2026-12-09 from b13043, 76 upstream commits: GDN conv state /
 prologue fusion, MMQ stream-k tile order, sparse FA decode for a q8_0 cache. Two textual conflicts, both kept on both sides:
 `fusion.cu` (upstream's GDN fusions next to our `scale_view_silu` in `0002`) and `test-backend-ops.cpp` (upstream's F8_E4M3 kv_rows
 cases next to our chunked-conversion cases in `0008`); `quants-x4.inc` regenerates identical.)
@@ -27,6 +54,25 @@ node's own free later releases its rounded size, so part of the tail was freed t
 on the `attn_inp_k_idxs` copy). Dead code until upstream #34030 (b13119, "ggml-alloc: reuse view parents in place") made a smaller
 view at offset 0 (e.g. `attn_pregate`, a view of the q+gate matmul) reuse its parent; which run crashed depended on the layout
 (top-k MoE fusion alloc deps on or off moved it). `free_extra_space` now uses the layout sizes. Not a reason to disable fusion.
+`0011` (2026-12-11, ideas from a source review of Strata / PolyStrata / Basalt / FreeToken / Betelgeuse; every part off unless
+switched on, and the tray (`llamacpp/config.py` `PATCHED_ENV_KNOBS`) turns the model page's settings into these variables only while
+the patch is enabled): **doorbell** (`LLAMA_MOE_DOORBELL=1`, tray "One GPU Graph per Step", EXPERIMENTAL): a hybrid MoE generated
+batch runs as one device graph. `GGML_OP_MOE_DOORBELL` (one CUDA block, `ggml-cuda/moe-doorbell.cuh`) copies the layer input, ids
+and router weights into a mailbox in mapped host memory and bumps a sequence word; a poller thread in `llama_moe_hybrid` runs
+`route()` and the fused CPU kernels on its own spin-then-park pool and sets the done word; `GGML_OP_MOE_DOORBELL_WAIT` adds the answer
+after the device's own experts. One layer is in flight at a time, so one mailbox serves all. `graph_compute` queries the stream
+once after launching a graph that rings (WDDM may otherwise hold the work back); the wait gives up after 1.5 s (below the 2 s TDR),
+sets an error word and llama.log says the output was wrong. Not with `--moe-hybrid-dedup` (route may wait for the device there).
+**Index**: `LLAMA_KV_INDEX_VRAM=pooled|full` with `--kv-host` (the idx cache was built with the tag `idx_` but never
+`is_indexer`, so under `--kv-host` it lived in mapped RAM; the line above is about the DSA cache): the gather of every pooled key
+measured 2.75 ms per layer from RAM, 0.66 ms from VRAM (5 x 150k). `pooled` adds a device tensor holding only the pooled half
+(`kv_layer::k_aux`); a restore or a seq edit stales the pools, so they are re-pooled into it. `LLAMA_INDEXER_INPLACE=1`:
+`ggml_lightning_indexer_rows` scores the keys through `pool_cells`, no f32 copy. **Rebalance**: `LLAMA_MOE_SWAP_DECAY / FLOOR /
+MARGIN / RATIO / STEPS` expose the constants (0.7 / 2.0 / 1.5 / off / by tokens). With 5 slots `swap_every 4` (tokens) meant a
+rebalance every step, decaying the scores by 0.7 each time. **`--spec-adaptive joint`**: cost mode with acceptance per sequence and
+the draft rows of a step handed out greedily across sequences (Basalt). Not done: a grouped expert kernel (the second read of an
+expert in one step mostly hits L2) and GPU reads of missed experts from RAM (would pin ~16 GB).
+
 Earlier base b13043 (rebased 2026-12-07 from b12973: upstream took over the skip of expert id -1
 in MUL_MAT_ID / ADD_ID (#33618) and the SIGMOID -> SCALE -> DSV4_HC_POST fusion (#33707), so those parts left `0001` / `0002`; the
 build script now counts a run whose only step is "Provisioning UI assets" as up to date, a step that runs on every build since then.
@@ -65,7 +111,8 @@ buffer is a view into the hybrid's slot buffer (`ggml_backend_buffer_new_view` +
 (`lend_mark`) and they are refilled after (`lend_refill`); the draft / MTP context computes in the same memory
 (`llama_moe_hybrid_share_arena`), so neither context owns a compute buffer. `--kv-host` (`kv_host`, tray "KV Cache in RAM"): K/V
 tensors live in pinned host memory mapped into the device (a CUDA buffer type reached with
-`ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_mapped_host_buffer_type")`; the Qwen4 indexer cache stays in VRAM). A kernel
+`ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_mapped_host_buffer_type")`; the DSA indexer cache stays in VRAM, the Qwen4 one moves too unless
+`0011`'s LLAMA_KV_INDEX_VRAM keeps it on the device). A kernel
 reads mapped memory at 25-40 GB/s in 16-byte words and ~3 GB/s byte by byte, so flash attention stages what it reads in device memory
 first (the listed rows packed when the list is at most half the cache, else one copy of the prefix into a grow-only buffer capped at
 320 MiB per tensor, else in place) and SET_ROWS builds rows in device scratch and scatters them with wide stores; the q4_0 -> f16

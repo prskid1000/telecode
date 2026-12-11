@@ -158,6 +158,36 @@ def expert_count_quick(path: str) -> int:
     return 0
 
 
+def attention_index_quick(path: str) -> bool:
+    """Does the model pick its attended cells with an indexer (`<arch>.attention.indexer.*` metadata, or a qwen4exp
+    architecture)? Stops at the tokenizer arrays like expert_count_quick. ValueError on a file that is not a GGUF."""
+    size = os.path.getsize(path)
+    if size < 24:
+        raise ValueError("file too small to be a GGUF")
+    with open(path, "rb", buffering=1 << 20) as f:
+        r = _Reader(f, size)
+        if r.read(4) != _MAGIC:
+            raise ValueError("not a GGUF file (bad magic)")
+        if r.u32() not in (2, 3):
+            raise ValueError("unsupported GGUF version")
+        _n_tensors, n_kv = r.u64(), r.u64()
+        if n_kv > MAX_KV:
+            raise ValueError(f"{n_kv} metadata entries exceeds the {MAX_KV} cap")
+        seen_arch = False
+        for _ in range(n_kv):
+            key = r.string() or ""
+            if key.startswith("tokenizer.") and seen_arch:
+                return False
+            val = _read_value(r, r.u32())
+            if key == "general.architecture" and str(val) == "qwen4exp":
+                return True
+            if ".attention.indexer." in key:
+                return True
+            if key.endswith(".block_count"):
+                seen_arch = True
+    return False
+
+
 # Lookup tables read by row (Qwen4's per-layer n-gram embedding, DeepSeek V4.1's Engram, Gemma 4's per-layer embedding, ...).
 # The detection is llama.cpp's own rule, not a list of architectures: every architecture that has such a table stores it as
 # this one tensor and marks it TENSOR_READ_LAZY, and `--lazy-mode auto` reads it by row once it is larger than 4 GiB

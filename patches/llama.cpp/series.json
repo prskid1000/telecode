@@ -1,73 +1,72 @@
 {
   "repo": "build/llama.cpp",
   "new_files": [
+    "ggml/src/ggml-cuda/moe-doorbell.cuh",
+    "src/llama-moe-hybrid-cpu.h",
     "src/llama-moe-hybrid.cpp",
     "src/llama-moe-hybrid.h",
-    "src/llama-moe-hybrid-cpu.h",
     "tests/test-moe-hybrid-fused.cpp",
     "tools/server/server-lmcache.cpp",
     "tools/server/server-lmcache.h",
-    "include/llama-fast-read.h",
-    "src/llama-fast-read.cpp",
     "common/spec-adaptive.cpp",
     "common/spec-adaptive.h",
     "common/spec-suffix.cpp",
     "common/spec-suffix.h",
     "tests/test-spec-adaptive.cpp",
     "ggml/src/ggml-cpu/arch/x86/quants-x4.inc",
-    "tests/test-vec-dot-x4.cpp"
+    "include/llama-fast-read.h",
+    "src/llama-fast-read.cpp",
+    "tests/test-vec-dot-x4.cpp",
+    "src/llama-pruning.h",
+    "src/llama-pruning.cpp",
+    "src/llama-moe-hybrid-ctx.cpp",
+    "ggml/src/ggml-cuda/fattn-kv-host.cu",
+    "ggml/src/ggml-cuda/fattn-kv-host.cuh"
   ],
   "patches": [
     {
-      "file": "0001-moe-hybrid-strata-and-pruning.patch",
+      "file": "0001-pruning.patch",
       "exact": true,
-      "description": "MoE Hybrid strata, routing thresholds, layer prune, cache bias, dense head subset, qwen4exp hooks"
+      "independent": true,
+      "description": "Pruning: output-head subset, layer prune, MoE routing threshold, SWA truncation"
     },
     {
-      "file": "0002-cuda-graph-keys-blackwell-mmvq-and-gqa-packing.patch",
+      "file": "0002-moe-hybrid.patch",
       "exact": true,
-      "description": "CUDA graph per batch size, MMVQ Blackwell rows, GQA head packing in the vec flash attention, opt-in async decode, hc_mix scale+SiLU fusion for Qwen4, CUDA graphs kept across alternating batch sizes"
+      "independent": true,
+      "description": "MoE hybrid: expert slots in VRAM, CPU for the rest, lending, doorbell, rebalance"
     },
     {
-      "file": "0003-lmcache-and-server-tool-checkpoints.patch",
+      "file": "0003-qwen4-attention-memory.patch",
       "exact": true,
-      "description": "LMCache tiered prefix restore, server tool checkpoints, and deferred tool loading"
+      "independent": true,
+      "description": "Qwen4 attention memory: K/V cache in host memory, index memory, in-place indexer"
     },
     {
-      "file": "0004-fast-load-and-cpu-kernels.patch",
+      "file": "0004-cuda-graphs-and-kernels.patch",
       "exact": true,
-      "description": "Fast parallel model loader; CPU MUL_MAT_ID kernels: leaner IQ4_XS, four-row Q4_0 / Q4_1 / Q5_0 (bit-identical)"
+      "independent": true,
+      "description": "CUDA: graphs per batch size, stable layout, Blackwell MMVQ, GQA packing, fork kernels, pool trim"
     },
     {
-      "file": "0005-speculative-adaptive-length-and-suffix-drafter.patch",
+      "file": "0005-server-cache-and-scheduling.patch",
       "exact": true,
-      "description": "Speculative decoding: --spec-adaptive accept|cost (expert-aware draft length, model drafters only) and the ngram-suffix drafter"
+      "independent": true,
+      "description": "Server: LMCache, tool-call checkpoints, deferred tools, prompt defer, async decode"
     },
     {
-      "file": "0006-qsa-attend-through-kv-row-lists.patch",
+      "file": "0006-speculative.patch",
       "exact": true,
-      "description": "Qwen4 sparse attention reads only the selected K/V cells (upstream draft #33007)"
+      "independent": true,
+      "description": "Speculative decoding: adaptive draft length, joint rows, ngram-suffix drafter"
     },
     {
-      "file": "0007-slot-lending-and-kv-cache-in-host-memory.patch",
+      "file": "0007-fast-load-and-cpu-kernels.patch",
       "exact": true,
-      "description": "Slot memory lent to prompt batches (--moe-hybrid-lend), K/V cache in RAM (--kv-host), expert hit rate per request"
-    },
-    {
-      "file": "0008-index-memory-and-pool-trim.patch",
-      "exact": true,
-      "description": "Qwen4 index memory by cache size (--kv-index-unshared), cell lists per token (--kv-rows-per-token), lent memory sized over the index fill, CUDA pool trim, step trace and op profile"
-    },
-    {
-      "file": "0009-prompt-defer-steps.patch",
-      "exact": true,
-      "description": "--prompt-defer-steps: while slots generate, prompt chunks join only every (N+1)-th step"
-    },
-    {
-      "file": "0010-fork-cuda-kernels.patch",
-      "exact": true,
-      "description": "CUDA kernels from the qwen4-5090-stack fork: argmax, top-k, mmq-few, mmvf, sparse FA block scheduling"
+      "independent": true,
+      "description": "Fast model load and CPU MUL_MAT_ID kernels"
     }
   ],
-  "tag": "b13119"
+  "tag": "b13186",
+  "apply": "git apply --3way with the telecode-union merge driver (llamacpp/patch_union.py); any subset applies"
 }
