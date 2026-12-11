@@ -9,7 +9,7 @@ a custom build is reverted exactly like a bad release.
 That shape matters. A permanent fork was tried before and abandoned: the cost
 was never the patch, it was keeping it alive across upstream churn. So the
 source tree here is disposable, the patches are the artifact, and
-`git apply --check` failing is the signal that a patch has been upstreamed or
+a patch failing to apply is the signal that a patch has been upstreamed or
 has bit-rotted — not something to paper over.
 
 The one standing trap: `updater.py` overlays release zips onto the same
@@ -17,10 +17,11 @@ directory, so **a release update silently replaces a custom build**.
 `status()` reports that (`build_is_installed`) by comparing the built binary
 against the installed one.
 
-Current series:
-  0001-common-add-defer_loading-to-tool-definitions.patch
-      Declares a tool to the sampling grammar while leaving its schema out of
-      the rendered prompt. Upstream: ggml-org/llama.cpp#28179.
+The series (patches/llama.cpp, series.json) is a set of independent patches: each applies alone to the
+tag and any subset applies, so the tray can switch each one off. They go in with `git apply --3way`
+and the telecode-union merge driver (llamacpp/patch_union.py): two patches that add lines at the
+same place both keep theirs; two that change the same lines fail the apply, which is a bug in the
+series. `python tools/patch_series.py independent` checks every subset.
 
 A subdirectory is applied as a unit and keyed by relative path (`patch_key`),
 so two vendors both numbering from 0001 do not alias each other.
@@ -281,6 +282,28 @@ def _vcvars() -> Optional[Path]:
     return p if p.is_file() else None
 
 
+def _configured_msvc(bdir: Path, vcvars: Path) -> str:
+    """The MSVC toolset the build folder was configured with, when it is still installed, else ''.
+
+    vcvars picks the newest toolset, but CMakeCache.txt keeps the cl.exe of the first configure: a Visual Studio update
+    then compiles with the old cl against the new STL headers (STL1001), and CUDA 13.3's cudafe++ crashed with MSVC 14.52.
+    Same rule as tools/build_llama.ps1.
+    """
+    try:
+        text = (bdir / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r"^CMAKE_CXX_COMPILER:FILEPATH=.*/MSVC/([0-9.]+)/", text, re.M)
+    if not m:
+        return ""
+    ver = m.group(1)
+    # vcvars64.bat is <vs>/VC/Auxiliary/Build/vcvars64.bat
+    if (vcvars.parents[2] / "Tools" / "MSVC" / ver).is_dir():
+        return ver
+    log.warning("the llama.cpp build folder was configured with MSVC %s, which is no longer installed", ver)
+    return ""
+
+
 def find_ninja() -> Optional[str]:
     """ninja on PATH, else the one Visual Studio ships.
 
@@ -415,6 +438,92 @@ def patch_description(p: Path) -> str:
     return text if len(text) <= 420 else text[:419].rstrip() + "…"
 
 
+_SETTING_PATCH_MEMO: dict[tuple, dict[str, str]] = {}
+
+# settings that reach a patched feature without an argv spec or PATCHED_ENV_KNOBS entry of their own: the flag ("--...") telecode
+# derives from them, or the environment variable llamacpp/config.py (or load_bench.env_for) sets from them
+_SETTING_PATCH_EXTRA: dict[str, str] = {
+    "moe_hybrid": "--moe-hybrid-mib",
+    "moe_hybrid_auto": "--moe-hybrid-mib",
+    "moe_hybrid_auto_headroom_mib": "--moe-hybrid-mib",
+    "lmcache_disk_dir": "--lmcache-disk-dir",
+    "cuda_pool_trim_mib": "GGML_CUDA_POOL_TRIM_MIB",
+    "async_decode": "LLAMA_SERVER_ASYNC_DECODE",
+    "moe_threshold": "GGML_CUDA_MOE_THRESHOLD",
+    "layer_drop_range": "LLAMA_PRUNE_LAYERS",
+    "prune_layers": "LLAMA_PRUNE_LAYERS",
+    "layer_prune_ratio": "LLAMA_KEEP_RATIO",
+    "keep_ratio": "LLAMA_KEEP_RATIO",
+    "fast_load": "LLAMA_FAST_READ",
+    "load_readers": "LLAMA_FAST_READ_THREADS",
+    "load_chunk_mb": "LLAMA_FAST_READ_CHUNK_MB",
+}
+
+
+def setting_patch_map() -> dict[str, str]:
+    """Model / llamacpp setting key -> the name of the patch file that adds what it controls (the flag the setting becomes in
+    llamacpp/argv.py, or the environment variable in llamacpp/config.py PATCHED_ENV_KNOBS). The tray shows a setting only while
+    its patch is switched on. Read from the patch files themselves (a flag the patch adds is a `+ {"--flag"` line of its
+    common/arg.cpp hunk, a variable a quoted "LLAMA_..." / "GGML_..." name on an added line), cached by the files' sizes and
+    times."""
+    files = patches()
+    key = tuple((f.name, f.stat().st_size, int(f.stat().st_mtime)) for f in files if f.is_file())
+    if key in _SETTING_PATCH_MEMO:
+        return _SETTING_PATCH_MEMO[key]
+    flag_patch: dict[str, str] = {}
+    env_patch: dict[str, str] = {}
+    for f in files:
+        if not f.is_file():
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r'^\+.*?\{"(--[a-z0-9][a-z0-9-]*)"', text, re.M):
+            flag_patch.setdefault(m.group(1), f.name)
+        # every quoted LLAMA_* / GGML_* name on an added line: getenv("..."), and the helpers that wrap it
+        for line in re.findall(r'^\+.*$', text, re.M):
+            for name in re.findall(r'"((?:LLAMA|GGML)_[A-Z0-9_]+)"', line):
+                env_patch.setdefault(name, f.name)
+    out: dict[str, str] = {}
+    try:
+        from llamacpp import argv as _argv
+        specs = list(_argv._GLOBAL_FLAG_SPECS) + list(_argv._MODEL_FLAG_SPECS)
+    except Exception:
+        specs = []
+    for setting, flag, _kind in specs:
+        flags = [f for f in (flag if isinstance(flag, (tuple, list)) else (flag,)) if isinstance(f, str)]
+        # a pair (--x / --no-x) belongs to a patch only when the patch adds both: --swa-full is upstream, --no-swa-full is not
+        if flags and all(f in flag_patch for f in flags):
+            out.setdefault(setting, flag_patch[flags[0]])
+    for setting, ref in _SETTING_PATCH_EXTRA.items():
+        src = flag_patch if ref.startswith("--") else env_patch
+        if ref in src:
+            out.setdefault(setting, src[ref])
+    try:
+        from llamacpp.config import PATCHED_ENV_KNOBS
+        for setting, var, _kind in PATCHED_ENV_KNOBS:
+            if var in env_patch:
+                out.setdefault(setting, env_patch[var])
+    except Exception:
+        pass
+    _SETTING_PATCH_MEMO.clear()
+    _SETTING_PATCH_MEMO[key] = out
+    return out
+
+
+def setting_patch_on(setting: str) -> bool:
+    """False when `setting` (a llamacpp / model setting key) belongs to a patch (setting_patch_map) that is switched off or
+    gone; True for every other setting."""
+    name = setting_patch_map().get(setting)
+    if name is None:
+        return True
+    for p in patches():
+        if p.name == name:
+            return patch_enabled(p)
+    return False
+
+
 def patch_enabled(p: Path) -> bool:
     """Patches are add-ons: `llamacpp.custom_build.patches.<name>: false` leaves one out of the build.
 
@@ -423,12 +532,34 @@ def patch_enabled(p: Path) -> bool:
     return bool(flags.get(patch_setting_name(p), True)) if isinstance(flags, dict) else True
 
 
+def _applied_record() -> Path:
+    """What apply_patches() put into the checkout, written after it: {"head": <commit>, "applied": [keys]}."""
+    return source_dir() / ".git" / "telecode-applied.json"
+
+
+def _union_driver_setup(progress: Progress = _noop) -> None:
+    """Let `git apply --3way` keep both sides where two patches add lines at the same place (llamacpp/patch_union.py).
+
+    The driver is configured in the checkout's own .git (config + info/attributes), never in a tracked file."""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe" and (exe.parent / "python.exe").is_file():
+        exe = exe.parent / "python.exe"
+    driver = Path(__file__).with_name("patch_union.py")
+    cmd = f'"{exe.as_posix()}" "{driver.as_posix()}" %O %A %B'
+    _git(["config", "merge.telecode-union.name", "telecode patch series: keep both insertions"], progress)
+    _git(["config", "merge.telecode-union.driver", cmd], progress)
+    info = source_dir() / ".git" / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "attributes").write_text("* merge=telecode-union\n", encoding="utf-8")
+
+
 def applied_patches() -> list[str]:
     """Patches whose changes are already present in the working tree.
 
-    Determined by asking git to reverse-apply: if that succeeds the patch is in.
-    For stacked patches that depend on earlier ones, a topmost applied patch
-    implies all of its prerequisites are in the tree as well.
+    apply_patches() records what it applied (with the commit it applied to); that record answers while HEAD is still that
+    commit. Without one (a tree patched by hand), git is asked to reverse-apply each patch: if that succeeds the patch is in.
+    The reverse check can miss a patch whose lines were merged next to another patch's (the series' patches are
+    independent and may add at the same place), which is why the record comes first.
     """
     src = source_dir()
     if not (src / ".git").is_dir():
@@ -436,6 +567,16 @@ def applied_patches() -> list[str]:
     all_patches = patches()
     if not all_patches:
         return []
+
+    rec = _applied_record()
+    if rec.is_file():
+        try:
+            data = json.loads(rec.read_text(encoding="utf-8"))
+            if data.get("head") and data.get("head") == _git_out(["rev-parse", "HEAD"]):
+                keys = set(data.get("applied") or [])
+                return [patch_key(p) for p in all_patches if patch_key(p) in keys]
+        except Exception:
+            pass
 
     kwargs: dict[str, Any] = {"cwd": str(src), "capture_output": True, "timeout": 60}
     if sys.platform == "win32":
@@ -587,6 +728,10 @@ def fetch_source(tag: str = "", progress: Progress = _noop) -> dict[str, Any]:
                 f"checkout {target} failed — the tag may not exist upstream"}
     _git(["reset", "--hard"], progress)
     _git(["clean", "-fd"], progress)
+    try:
+        _applied_record().unlink(missing_ok=True)
+    except OSError:
+        pass
     return {"ok": True, "tag": target, "head": _git_out(["rev-parse", "--short", "HEAD"])}
 
 
@@ -606,6 +751,7 @@ def apply_patches(progress: Progress = _noop) -> dict[str, Any]:
     failed: list[dict[str, str]] = []
     already = set(applied_patches())
     left_out: set[str] = set()  # switched off in the settings, or depending on one that is
+    union_ready = False
 
     for p in series:
         key = patch_key(p)
@@ -630,15 +776,28 @@ def apply_patches(progress: Progress = _noop) -> dict[str, Any]:
             skipped.append(key)
             continue
         progress(f"-- {key}")
-        if _git(["apply", "--check", str(p)], progress) != 0:
-            progress(f"!! {key} does not apply — upstreamed, or bit-rotted")
+        if not union_ready:
+            _union_driver_setup(progress)
+            union_ready = True
+        # --3way: a patch written against the clean tag still goes in after others that added lines next to its own (the
+        # union driver keeps both); it also keeps the index in step, which the next --3way apply needs
+        if _git(["apply", "--3way", "--whitespace=nowarn", str(p)], progress) != 0:
+            progress(f"!! {key} does not apply: upstreamed, bit-rotted, or it changes the same lines as an earlier patch")
             failed.append({"patch": key, "reason": "does not apply"})
-            continue
-        if _git(["apply", str(p)], progress) != 0:
-            failed.append({"patch": key, "reason": "apply failed after check passed"})
+            # leave no conflict markers behind: back to the tag, then the patches that went in
+            _git(["reset", "--hard"], progress)
+            _git(["clean", "-fd"], progress)
+            for q in series:
+                if patch_key(q) in already or patch_key(q) in applied:
+                    _git(["apply", "--3way", "--whitespace=nowarn", str(q)], progress)
             continue
         applied.append(key)
 
+    try:
+        _applied_record().write_text(json.dumps({"head": _git_out(["rev-parse", "HEAD"]),
+                                                 "applied": sorted(set(applied) | already)}), encoding="utf-8")
+    except OSError:
+        pass
     return {"ok": not failed, "applied": applied, "skipped": skipped, "failed": failed}
 
 
@@ -716,9 +875,13 @@ def build(progress: Progress = _noop, *, cuda: Optional[bool] = None,
         # failed vcvars otherwise looks like "no CMAKE_CXX_COMPILER".
         bat = bdir.parent / "telecode-build.bat"
         bat.parent.mkdir(parents=True, exist_ok=True)
+        ver = _configured_msvc(bdir, Path(tc["vcvars"]))
+        vcvars_args = f" -vcvars_ver={ver}" if ver else ""
+        if ver:
+            progress(f"MSVC toolset {ver} (the one the build folder was configured with)")
         lines = [
             "@echo off",
-            f'call "{tc["vcvars"]}" >nul',
+            f'call "{tc["vcvars"]}"{vcvars_args} >nul',
             'if "%VSCMD_VER%"=="" ( echo VCVARS_FAILED & exit /b 90 )',
             "echo VSCMD_VER=%VSCMD_VER%",
             f'set "TMP={build_tmp}"',
