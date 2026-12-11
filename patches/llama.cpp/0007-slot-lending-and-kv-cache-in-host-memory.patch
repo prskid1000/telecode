@@ -144,7 +144,7 @@ index 0aaf9e0b1a4517c2040160c31aed3d7c481a3457..9c064d2d3e60136da3e1c8ca74dce535
      // Set a callback to be called when the compute buffers of a graph are being reallocated
      GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
-index 846f0cbb89eb1268000858475ebaf3577f060523..967e7772ac575645ccc472b1815ecddfc7822f45 100644
+index 0af57c88ae116a2af8a6ad129f5d8d4ec032126d..7da548d846fa94a91c8b025d3ea036bf45f4de88 100644
 --- a/ggml/src/ggml-alloc.c
 +++ b/ggml/src/ggml-alloc.c
 @@ -395,13 +395,14 @@ static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chu
@@ -189,7 +189,7 @@ index 846f0cbb89eb1268000858475ebaf3577f060523..967e7772ac575645ccc472b1815ecddf
      free(galloc->buf_tallocs);
      free(galloc->node_allocs);
      free(galloc->leaf_allocs);
-@@ -932,6 +938,24 @@ static bool ggml_gallocr_reserve_n_impl(
+@@ -934,6 +940,24 @@ static bool ggml_gallocr_reserve_n_impl(
                  realloc = true;
              }
          }
@@ -214,7 +214,7 @@ index 846f0cbb89eb1268000858475ebaf3577f060523..967e7772ac575645ccc472b1815ecddf
          if (realloc) {
  #ifndef NDEBUG
              {
-@@ -1107,12 +1131,42 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
+@@ -1109,12 +1133,42 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
      return true;
  }
  

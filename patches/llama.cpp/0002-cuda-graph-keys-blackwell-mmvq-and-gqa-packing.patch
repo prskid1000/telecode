@@ -35,7 +35,7 @@ index 2a6f93b858232f308ccd60034643a2a1eb33070b..0aaf9e0b1a4517c2040160c31aed3d7c
      // Set a callback to be called when the compute buffers of a graph are being reallocated
      GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
-index c50475a75ebc8b5c91ce974c7e08c29dcc680b80..846f0cbb89eb1268000858475ebaf3577f060523 100644
+index c50475a75ebc8b5c91ce974c7e08c29dcc680b80..0af57c88ae116a2af8a6ad129f5d8d4ec032126d 100644
 --- a/ggml/src/ggml-alloc.c
 +++ b/ggml/src/ggml-alloc.c
 @@ -478,6 +478,7 @@ struct node_alloc {
@@ -46,8 +46,8 @@ index c50475a75ebc8b5c91ce974c7e08c29dcc680b80..846f0cbb89eb1268000858475ebaf357
      ggml_backend_buffer_type_t * bufts; // [n_buffers]
      struct vbuffer ** buffers; // [n_buffers]
      struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
-@@ -618,6 +619,19 @@ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_ten
-     }
+@@ -594,13 +595,24 @@ static bool ggml_gallocr_is_allocated(ggml_gallocr_t galloc, struct ggml_tensor
+         || ggml_gallocr_is_own(galloc, t); // tensor will be allocated by galloc
  }
  
 +static size_t ggml_gallocr_layout_size(ggml_gallocr_t galloc, ggml_backend_buffer_type_t buft, const struct ggml_tensor * node) {
@@ -59,6 +59,24 @@ index c50475a75ebc8b5c91ce974c7e08c29dcc680b80..846f0cbb89eb1268000858475ebaf357
 +    return size;
 +}
 +
+ // free the extra space at the end if the new tensor is smaller
++// the sizes are layout sizes: the parent was allocated, and the node will be freed, with the size rounded to the granularity, so the
++// tail freed here must start where the node's rounded size ends, or the node's free would release part of the tail a second time
+ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_tensor * node, struct ggml_tensor * parent) {
+     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
+     struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+ 
+-    size_t parent_size = ggml_backend_buft_get_alloc_size(galloc->bufts[p_hn->buffer_id], parent);
+-    size_t node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
++    size_t parent_size = ggml_gallocr_layout_size(galloc, galloc->bufts[p_hn->buffer_id], parent);
++    size_t node_size = ggml_gallocr_layout_size(galloc, galloc->bufts[hn->buffer_id], node);
+ 
+     GGML_ASSERT(parent_size >= node_size);
+ 
+@@ -618,6 +630,10 @@ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_ten
+     }
+ }
+ 
 +void ggml_gallocr_set_size_granularity(ggml_gallocr_t galloc, size_t bytes) {
 +    galloc->size_granularity = bytes;
 +}
@@ -66,7 +84,7 @@ index c50475a75ebc8b5c91ce974c7e08c29dcc680b80..846f0cbb89eb1268000858475ebaf357
  static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id) {
      GGML_ASSERT(buffer_id >= 0);
      struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
-@@ -678,7 +692,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
+@@ -678,7 +694,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
          // allocate tensor from the buffer
          struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
          ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
@@ -75,7 +93,7 @@ index c50475a75ebc8b5c91ce974c7e08c29dcc680b80..846f0cbb89eb1268000858475ebaf357
          hn->buffer_id = buffer_id;
          hn->addr = ggml_dyn_tallocr_alloc(alloc, size, node);
      }
-@@ -695,7 +709,7 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
+@@ -695,7 +711,7 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
      int buffer_id = hn->buffer_id;
      struct ggml_dyn_tallocr * alloc = galloc->buf_tallocs[buffer_id];
      ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];

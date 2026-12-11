@@ -20,6 +20,13 @@ TOP_K on many rows 45-90% faster (e.g. [1000,64] k=16 148.7 -> 14.4 us, [1024,81
 clusters and wide Q8_0, device buffer copy kernel, PDL in fattn/concat/mmvf) and the swiglu q8_1 write (needs the fork's q8_1
 registry). The fork's QSA work is a port of the same upstream design as `0006` (#33007, merged upstream 2026-12-10): after the
 next rebase `0006` leaves and the fork's QSA speed commits can go on upstream's code.
+**Fix in `0002` (2026-12-10): b13119 crashed at warmup** (`unspecified launch failure` in the SET_ROWS of `cache_idx_k_l7`,
+the K index input held float data). Cause: `0002`'s stable layout rounds every allocation to 256 KiB
+(`ggml_gallocr_layout_size`), but `ggml_gallocr_free_extra_space` freed a reused parent's tail from the unrounded node size. The
+node's own free later releases its rounded size, so part of the tail was freed twice and handed to two tensors (`hc_gate-3` landed
+on the `attn_inp_k_idxs` copy). Dead code until upstream #34030 (b13119, "ggml-alloc: reuse view parents in place") made a smaller
+view at offset 0 (e.g. `attn_pregate`, a view of the q+gate matmul) reuse its parent; which run crashed depended on the layout
+(top-k MoE fusion alloc deps on or off moved it). `free_extra_space` now uses the layout sizes. Not a reason to disable fusion.
 Earlier base b13043 (rebased 2026-12-07 from b12973: upstream took over the skip of expert id -1
 in MUL_MAT_ID / ADD_ID (#33618) and the SIGMOID -> SCALE -> DSV4_HC_POST fusion (#33707), so those parts left `0001` / `0002`; the
 build script now counts a run whose only step is "Provisioning UI assets" as up to date, a step that runs on every build since then.
