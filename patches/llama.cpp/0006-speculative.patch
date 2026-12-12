@@ -1,27 +1,52 @@
-Title: Speculative decoding: adaptive draft length, joint rows, ngram-suffix drafter
-Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit test tests/test-spec-adaptive.cpp.
+Title: Speculative decoding: adaptive draft length, joint rows, ngram-suffix drafter, block verification, Qwen4 DFlash2 tap
+Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-adaptive.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams (LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean).
 Base: upstream b13186. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..69352f8cb0b426ac9b891885ae2fcb7df24b1a53 100644
+index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..1dd504ad731a9fcb0dc67d4461f15b458e0f9988 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
-@@ -111,6 +111,10 @@ add_library(${TARGET}
+@@ -111,6 +111,12 @@ add_library(${TARGET}
      sampling.h
      speculative.cpp
      speculative.h
 +    spec-adaptive.cpp
 +    spec-adaptive.h
++    spec-block.cpp
++    spec-block.h
 +    spec-suffix.cpp
 +    spec-suffix.h
      subproc.cpp
      subproc.h
      trie.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index bd8b7c4e9db87a1455bfea1279622443a94a5d11..c6d847a2cebf4fe0238a104e71d4fdc22006693b 100644
+index bd8b7c4e9db87a1455bfea1279622443a94a5d11..df2a4b44eb8ef8fb6b46e048205ae24684f924a5 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -4404,6 +4404,91 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4327,6 +4327,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             }
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
++    add_opt(common_arg(
++        {"--spec-verify"}, "{token,block}",
++        string_format("how a sampled draft is verified: token stops at the first rejected token, block decides on the "
++                      "whole draft at once and keeps more tokens per step, same output distribution; only with "
++                      "--spec-draft-sampling probabilistic and a temperature above 0 (default: %s)",
++                      params.speculative.draft.block_verify ? "block" : "token"),
++        [](common_params & params, const std::string & value) {
++            if (value == "token") {
++                params.speculative.draft.block_verify = false;
++            } else if (value == "block") {
++                params.speculative.draft.block_verify = true;
++            } else {
++                throw std::invalid_argument("invalid value, must be one of: token, block");
++            }
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_VERIFY"));
+     add_opt(common_arg(
+         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
+         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
+@@ -4404,6 +4420,91 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
  
@@ -114,7 +139,7 @@ index bd8b7c4e9db87a1455bfea1279622443a94a5d11..c6d847a2cebf4fe0238a104e71d4fdc2
          {"--spec-ngram-simple-size-n"}, "N",
          string_format("ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_simple.size_n),
 diff --git a/common/common.h b/common/common.h
-index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..28ba9abfb66989867ff55833248f938b46a091fa 100644
+index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..293fcba363d5baae55eb27e9f3cdd17cc7cfb78a 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -192,6 +192,7 @@ enum common_speculative_type {
@@ -125,7 +150,15 @@ index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..28ba9abfb66989867ff55833248f938b
      COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
  };
  
-@@ -391,6 +392,15 @@ struct common_params_speculative_ngram_map {
+@@ -357,6 +358,7 @@ struct common_params_speculative_draft {
+     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
+ 
+     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
++    bool block_verify  = false; // --spec-verify block: verify a sampled draft as one block (common/spec-block.h)
+ 
+     common_params_model mparams;
+ 
+@@ -391,6 +393,15 @@ struct common_params_speculative_ngram_map {
      uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
  };
  
@@ -141,7 +174,7 @@ index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..28ba9abfb66989867ff55833248f938b
  struct common_params_speculative_ngram_cache {
      std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
      std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
-@@ -412,6 +422,10 @@ struct common_params_speculative {
+@@ -412,6 +423,10 @@ struct common_params_speculative {
  
      common_params_speculative_ngram_cache ngram_cache;
  
@@ -152,6 +185,109 @@ index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..28ba9abfb66989867ff55833248f938b
      bool has_dft() const {
          return !draft.mparams.empty();
      }
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984f424573199841633a7fb419ea5d5591..98e6f7a1abba80e618269d6a2e9a19b0faa88413 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -1,4 +1,5 @@
+ #include "sampling.h"
++#include "spec-block.h"
+ 
+ #include "common.h"
+ #include "fit.h"
+@@ -847,6 +848,78 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+     return result;
+ }
+ 
++// --spec-verify block: the target distribution after every draft prefix is read on copies of the sampler state (chain,
++// reasoning budget, history), then common_spec_block_verify picks the kept prefix and the next token, and only those are
++// accepted. A grammar decides token by token and a sampler that cannot be copied has state we would corrupt: token
++// rejection for both.
++static bool sampler_can_clone(const struct llama_sampler * smpl) {
++    if (smpl == nullptr) {
++        return true;
++    }
++    if (std::string(llama_sampler_name(smpl)) == "chain") {
++        auto * chain = const_cast<struct llama_sampler *>(smpl);
++        for (int32_t i = 0; i < llama_sampler_chain_n(chain); ++i) {
++            if (!sampler_can_clone(llama_sampler_chain_get(chain, i))) {
++                return false;
++            }
++        }
++        return true;
++    }
++    return smpl->iface->clone != nullptr || smpl->ctx == nullptr;
++}
++
++std::vector<llama_token> common_sampler_sample_and_accept_n_block(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
++    GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
++    GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
++
++    if (gsmpl->grmr || !sampler_can_clone(gsmpl->chain) || !sampler_can_clone(gsmpl->rbudget)) {
++        return common_sampler_sample_and_accept_n_rejection(gsmpl, ctx, idxs, draft, draft_q, grammar_first);
++    }
++
++    struct llama_sampler * chain0 = gsmpl->chain;
++    struct llama_sampler * rb0    = gsmpl->rbudget;
++    const auto             prev0  = gsmpl->prev;
++    gsmpl->chain   = llama_sampler_clone(chain0);
++    gsmpl->rbudget = rb0 ? llama_sampler_clone(rb0) : nullptr;
++
++    std::vector<std::vector<llama_token_data>> p(draft.size() + 1);
++    for (size_t i = 0; i <= draft.size(); ++i) {
++        common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
++        const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
++        p[i].assign(cur_p->data, cur_p->data + cur_p->size);
++        if (i < draft.size()) {
++            common_sampler_accept(gsmpl, draft[i], true);
++        }
++    }
++
++    llama_sampler_free(gsmpl->chain);
++    gsmpl->chain = chain0;
++    if (rb0) {
++        llama_sampler_free(gsmpl->rbudget);
++        gsmpl->rbudget = rb0;
++    }
++    gsmpl->prev = prev0;
++
++    const common_spec_block_result r = common_spec_block_verify(p, draft_q, draft, gsmpl->rng);
++
++    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
++
++    std::vector<llama_token> result;
++    result.reserve(r.n_accept + 1);
++    for (int i = 0; i < r.n_accept; ++i) {
++        common_sampler_accept(gsmpl, draft[i], true);
++        result.push_back(draft[i]);
++        // nothing after an end of generation is output, as in the token verifiers
++        if (llama_vocab_is_eog(vocab, draft[i])) {
++            return result;
++        }
++    }
++    common_sampler_accept(gsmpl, r.next, true);
++    result.push_back(r.next);
++
++    return result;
++}
++
+ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first) {
+     std::vector<int> idxs(draft.size() + 1);
+     for (size_t i = 0; i < idxs.size(); ++i) {
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27c40f8b41de21d409caaa9e343a1eb7d5b..9113d4e5f6fe6f30876c70bba7fd3c751dad0383 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -88,6 +88,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+ // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
+ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
+ 
++// the same contract, verified as one block (--spec-verify block, common/spec-block.h); token rejection under a grammar
++std::vector<llama_token> common_sampler_sample_and_accept_n_block(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
++
+ // assume idxs == [ 0, 1, 2, ..., draft.size() ]
+ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
+ 
 diff --git a/common/spec-adaptive.cpp b/common/spec-adaptive.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..48a2284809bdace47671b2c0b1cb588e5413ac65
@@ -498,6 +634,139 @@ index 0000000000000000000000000000000000000000..12e9df5829c5a6954811e81280d3a3e6
 +
 +// --spec-adaptive accept: the next length after a draft of n_drafted tokens of which n_accepted were accepted
 +int32_t common_spec_accept_step(int32_t cur, int32_t n_drafted, int32_t n_accepted, int32_t n_lo, int32_t n_hi);
+diff --git a/common/spec-block.cpp b/common/spec-block.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..280f04175ee5baf2807213ae4a87ecd96553f20a
+--- /dev/null
++++ b/common/spec-block.cpp
+@@ -0,0 +1,95 @@
++#include "spec-block.h"
++
++#include <algorithm>
++
++static double prob_in(const std::vector<llama_token_data> & d, llama_token id) {
++    for (const auto & e : d) {
++        if (e.id == id) {
++            return e.p;
++        }
++    }
++    return 0.0;
++}
++
++// sum over x of max(w p(x) - q(x), 0): a token outside p's support gives nothing, so walking p is enough
++static double residual_mass(const std::vector<llama_token_data> & p, const std::vector<llama_token_data> & q, double w) {
++    double s = 0.0;
++    for (const auto & e : p) {
++        const double r = w*e.p - prob_in(q, e.id);
++        if (r > 0.0) {
++            s += r;
++        }
++    }
++    return s;
++}
++
++// a draw from norm(max(w p - q, 0)), or from p itself when q is null or nothing is left of it
++static llama_token draw(const std::vector<llama_token_data> & p, const std::vector<llama_token_data> * q, double w, std::mt19937 & rng) {
++    std::vector<double> m(p.size());
++    double sum = 0.0;
++    for (size_t k = 0; k < p.size(); ++k) {
++        const double r = q ? w*p[k].p - prob_in(*q, p[k].id) : (double) p[k].p;
++        m[k] = r > 0.0 ? r : 0.0;
++        sum += m[k];
++    }
++    if (sum <= 0.0) {
++        if (q) {
++            return draw(p, nullptr, 1.0, rng);
++        }
++        // an empty or all-zero target: its first candidate (the sampler sorted them)
++        return p.empty() ? LLAMA_TOKEN_NULL : p[0].id;
++    }
++
++    double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng)*sum;
++    for (size_t k = 0; k < p.size(); ++k) {
++        u -= m[k];
++        if (u <= 0.0 && m[k] > 0.0) {
++            return p[k].id;
++        }
++    }
++    // round-off: the last candidate with mass
++    for (size_t k = p.size(); k-- > 0;) {
++        if (m[k] > 0.0) {
++            return p[k].id;
++        }
++    }
++    return p[0].id;
++}
++
++common_spec_block_result common_spec_block_verify(
++        const std::vector<std::vector<llama_token_data>> & p,
++        const std::vector<std::vector<llama_token_data>> & q,
++        const std::vector<llama_token>                   & draft,
++        std::mt19937                                     & rng) {
++    const int n = (int) std::min({ draft.size(), q.size(), p.empty() ? (size_t) 0 : p.size() - 1 });
++
++    std::uniform_real_distribution<double> uni(0.0, 1.0);
++
++    // w = p_i of the paper: the chance that the prefix of length i stays in the output
++    double w     = 1.0;
++    int    tau   = 0;
++    double w_tau = 1.0;
++    for (int i = 1; i <= n; ++i) {
++        const double pt = prob_in(p[i - 1], draft[i - 1]);
++        const double qt = prob_in(q[i - 1], draft[i - 1]);
++        w = qt > 0.0 ? std::min(w*pt/qt, 1.0) : 0.0;
++
++        double h = w; // the last position: h = p_n
++        if (i < n) {
++            const double r   = residual_mass(p[i], q[i], w);
++            const double den = r + 1.0 - w;
++            // den = 0 only when w = 1 and p = q at the next position: nothing can go wrong by keeping the prefix
++            h = den > 0.0 ? r/den : 1.0;
++        }
++        // every position draws, no early exit: the longest kept prefix wins
++        if (uni(rng) < h) {
++            tau   = i;
++            w_tau = w;
++        }
++    }
++
++    common_spec_block_result res;
++    res.n_accept = tau;
++    res.next     = tau == n ? draw(p[n], nullptr, 1.0, rng) : draw(p[tau], &q[tau], w_tau, rng);
++    return res;
++}
+diff --git a/common/spec-block.h b/common/spec-block.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b3c15c0710f32bb088af5a32129da615c5b3665
+--- /dev/null
++++ b/common/spec-block.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include "llama.h"
++
++#include <random>
++#include <vector>
++
++// Block verification (Sun et al., "Block Verification Accelerates Speculative Decoding", ICLR 2025, Algorithm 2).
++// Decides on the whole drafted block at once instead of stopping at the first rejected token. Exact: the output
++// follows the target distribution, and no other verifier keeps more tokens per step on average. It gains over token
++// rejection only with a sampled draft (--spec-draft-sampling probabilistic): for a greedy draft (q a point mass) both
++// keep the same number of tokens.
++//
++// p[i]: the target distribution (ids with probabilities) for draft position i, i = 0 .. n: n + 1 entries, the last one
++//       for the token after a fully kept draft
++// q[i]: the distribution draft[i] was sampled from, i = 0 .. n - 1
++struct common_spec_block_result {
++    int         n_accept; // draft tokens kept (tau)
++    llama_token next;     // the token that follows them
++};
++
++common_spec_block_result common_spec_block_verify(
++        const std::vector<std::vector<llama_token_data>> & p,
++        const std::vector<std::vector<llama_token_data>> & q,
++        const std::vector<llama_token>                   & draft,
++        std::mt19937                                     & rng);
 diff --git a/common/spec-suffix.cpp b/common/spec-suffix.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..007bfba2d8cb155f201417f5bd4c39610413ff8d
@@ -1208,16 +1477,43 @@ index 949114f356096c5e54352783ad279ed3fba96819..1f4dfc46591a8f5766c01d4be130ceb1
  // (optional) get/set internal state
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
  void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 29950e3ae7bd54c6a16f44547bfdf9ba15f8907b..ed0f1d962b1594aebff1f7c6e04f2729ccbc7b8d 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -525,6 +525,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
+ 
++        // DFlash2 drafts for Qwen4 were trained on the stream this layer's attention reads, the gated mix above, not on the
++        // plain mean of the residual streams taken at the top of the loop (in vLLM 3.26 against 2.36 tokens per step);
++        // LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean
++        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++            static const bool tap_mean = [] {
++                const char * e = getenv("LLAMA_QWEN4_DFLASH_TAP");
++                return e != nullptr && std::string(e) == "mean";
++            }();
++            if (!tap_mean) {
++                res->t_layer_inp[il] = cur;
++                cb(res->t_layer_inp[il], "layer_inp", il);
++            }
++        }
++
+         ggml_build_forward_expand(gf, cur);
+ 
+         if (hparams.is_recr(il)) {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 034a53b8780411b0e01c228016ef257ea52d9e67..4357dbc05491cbbcbc30909c5f8bd5d6d185b8d2 100644
+index 034a53b8780411b0e01c228016ef257ea52d9e67..010239468be5b0c34cd47ddfab1decbf7bac0e88 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -181,6 +181,9 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -181,6 +181,11 @@ set(LLAMA_CONTEXT_TEST_SRC
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
  
 +# --spec-adaptive draft length control and the ngram-suffix drafter (no model)
 +llama_build_and_test(test-spec-adaptive.cpp     LABEL behavior)
++# --spec-verify block: exact output distribution, never fewer tokens per step than token rejection (no model)
++llama_build_and_test(test-spec-block.cpp        LABEL behavior)
 +
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
@@ -1391,8 +1687,187 @@ index 0000000000000000000000000000000000000000..800e675cad0f93cd00b06de1966cde8c
 +    printf("test-spec-adaptive: OK\n");
 +    return 0;
 +}
+diff --git a/tests/test-spec-block.cpp b/tests/test-spec-block.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f101e6bd56f966f6191b39e4e355d464d2248333
+--- /dev/null
++++ b/tests/test-spec-block.cpp
+@@ -0,0 +1,173 @@
++// block verification (--spec-verify block, common/spec-block.h), no model needed: on a Markov target the generated
++// stream must follow the target's transitions exactly, and block keeps at least as many tokens per step as token rejection
++
++#include "spec-block.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <vector>
++
++#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
++
++static const int V = 4; // vocabulary
++
++using dist = std::vector<llama_token_data>;
++
++static dist row(const double (*m)[V], int prev) {
++    dist d;
++    for (int x = 0; x < V; ++x) {
++        if (m[prev][x] > 0.0) {
++            d.push_back({ (llama_token) x, 0.0f, (float) m[prev][x] });
++        }
++    }
++    return d;
++}
++
++static int sample(const dist & d, std::mt19937 & rng) {
++    double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
++    for (const auto & e : d) {
++        u -= e.p;
++        if (u <= 0.0) {
++            return e.id;
++        }
++    }
++    return d.back().id;
++}
++
++static double prob(const dist & d, int id) {
++    for (const auto & e : d) {
++        if (e.id == id) {
++            return e.p;
++        }
++    }
++    return 0.0;
++}
++
++// token rejection (the stock verifier) for the comparison: accept with min(1, p/q), else draw from norm(max(p - q, 0))
++static int token_verify(const std::vector<dist> & p, const std::vector<dist> & q, const std::vector<llama_token> & draft,
++                        std::vector<int> & out, std::mt19937 & rng) {
++    std::uniform_real_distribution<double> uni(0.0, 1.0);
++    for (size_t i = 0; i < draft.size(); ++i) {
++        const double pt = prob(p[i], draft[i]);
++        const double qt = prob(q[i], draft[i]);
++        if (uni(rng) < std::min(1.0, pt/qt)) {
++            out.push_back(draft[i]);
++            continue;
++        }
++        dist r;
++        double s = 0.0;
++        for (const auto & e : p[i]) {
++            const double v = e.p - prob(q[i], e.id);
++            if (v > 0.0) {
++                r.push_back({ e.id, 0.0f, (float) v });
++                s += v;
++            }
++        }
++        for (auto & e : r) {
++            e.p = (float) (e.p/s);
++        }
++        out.push_back(sample(r, rng));
++        return (int) i;
++    }
++    out.push_back(sample(p[draft.size()], rng));
++    return (int) draft.size();
++}
++
++// generate a stream with drafts of length n; returns tokens per step, fills the transition counts
++static double run(bool block, int n, int steps, const double (*P)[V], const double (*Q)[V], std::vector<std::vector<double>> & cnt, uint32_t seed) {
++    std::mt19937 rng(seed);
++    int prev = 0;
++    long produced = 0;
++    for (int s = 0; s < steps; ++s) {
++        std::vector<llama_token> draft;
++        std::vector<dist> p, q;
++        int c = prev;
++        for (int i = 0; i < n; ++i) {
++            q.push_back(row(Q, c));
++            p.push_back(row(P, c));
++            const int x = sample(q.back(), rng);
++            draft.push_back(x);
++            c = x;
++        }
++        p.push_back(row(P, c));
++
++        std::vector<int> out;
++        if (block) {
++            const common_spec_block_result r = common_spec_block_verify(p, q, draft, rng);
++            CHECK(r.n_accept >= 0 && r.n_accept <= n);
++            for (int i = 0; i < r.n_accept; ++i) {
++                out.push_back(draft[i]);
++            }
++            out.push_back(r.next);
++        } else {
++            token_verify(p, q, draft, out, rng);
++        }
++        for (const int x : out) {
++            cnt[prev][x] += 1.0;
++            prev = x;
++        }
++        produced += (long) out.size();
++    }
++    return (double) produced / steps;
++}
++
++int main() {
++    // a sharp target and a draft that is close but not equal, with a token the draft never proposes after 2
++    static const double P[V][V] = {
++        { 0.70, 0.20, 0.05, 0.05 },
++        { 0.10, 0.60, 0.25, 0.05 },
++        { 0.25, 0.25, 0.25, 0.25 },
++        { 0.05, 0.05, 0.10, 0.80 },
++    };
++    static const double Q[V][V] = {
++        { 0.50, 0.30, 0.10, 0.10 },
++        { 0.20, 0.50, 0.20, 0.10 },
++        { 0.40, 0.30, 0.30, 0.00 },
++        { 0.10, 0.10, 0.10, 0.70 },
++    };
++
++    for (const int n : { 1, 3, 7 }) {
++        std::vector<std::vector<double>> cb(V, std::vector<double>(V, 0.0)), ct = cb;
++        const int steps = 400000;
++        const double tb = run(true,  n, steps, P, Q, cb, 1234u + n);
++        const double tt = run(false, n, steps, P, Q, ct, 4321u + n);
++
++        // the stream follows P: every transition frequency within 0.01 of the target
++        double worst = 0.0;
++        for (int a = 0; a < V; ++a) {
++            double tot = 0.0;
++            for (int b = 0; b < V; ++b) {
++                tot += cb[a][b];
++            }
++            CHECK(tot > 1000.0);
++            for (int b = 0; b < V; ++b) {
++                worst = std::max(worst, std::fabs(cb[a][b]/tot - P[a][b]));
++            }
++        }
++        printf("n = %d: block %.4f tokens per step, token %.4f, worst transition error %.4f\n", n, tb, tt, worst);
++        CHECK(worst < 0.01);
++        // never worse than token rejection (small slack for the sampling noise)
++        CHECK(tb > tt - 0.01);
++        if (n == 1) {
++            // one draft token: both verifiers are the same
++            CHECK(std::fabs(tb - tt) < 0.01);
++        }
++    }
++
++    // a point-mass draft: block equals token
++    {
++        static const double G[V][V] = {
++            { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 1, 0, 0, 0 }, { 0, 0, 0, 1 },
++        };
++        std::vector<std::vector<double>> cb(V, std::vector<double>(V, 0.0)), ct = cb;
++        const double tb = run(true,  3, 200000, P, G, cb, 7u);
++        const double tt = run(false, 3, 200000, P, G, ct, 8u);
++        printf("point-mass draft: block %.4f, token %.4f\n", tb, tt);
++        CHECK(std::fabs(tb - tt) < 0.02);
++    }
++
++    printf("ok\n");
++    return 0;
++}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..ede0b120c2d9a035299f36a5375a33e59bb58f7e 100644
+index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..dd3ac70b16a7f45bf14f8727a5db7220ac4560fe 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1146,6 +1146,8 @@ private:
@@ -1431,3 +1906,12 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..ede0b120c2d9a035299f36a5375a33e5
          });
  
          if (ret != 0) {
+@@ -4935,6 +4945,8 @@ private:
+                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                 } else if (slot.spec_is_replay) {
+                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
++                } else if (use_rejection && params_base.speculative.draft.block_verify) {
++                    accepted = common_sampler_sample_and_accept_n_block(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                 } else if (use_rejection) {
+                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                 } else {

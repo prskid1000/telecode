@@ -170,6 +170,8 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     # How the draft is sampled (greedy argmax vs probabilistic + rejection sampling) and
     # whether that sampling runs on the backend (stock default: enabled).
     ("spec_draft_sampling",         "--spec-draft-sampling",   "value"),
+    # patch 0006: verify a sampled draft token by token (stock) or as one block
+    ("spec_verify",                 "--spec-verify",           "value"),
     ("spec_draft_backend_sampling",
      ("--spec-draft-backend-sampling", "--no-spec-draft-backend-sampling"), "bool_pair"),
     ("threads_draft",            "--threads-draft",        "value_nz"),
@@ -479,6 +481,7 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("draft_p_split",               "--spec-draft-p-split",           "value_nz"),
     ("spec_draft_override_tensor",  "--spec-draft-override-tensor",   "value"),
     ("spec_draft_sampling",         "--spec-draft-sampling",          "value"),
+    ("spec_verify",                 "--spec-verify",                  "value"),
     ("spec_draft_backend_sampling",
      ("--spec-draft-backend-sampling", "--no-spec-draft-backend-sampling"), "bool_pair"),
     ("threads_draft",               "--threads-draft",                "value_nz"),

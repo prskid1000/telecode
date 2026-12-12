@@ -30,9 +30,10 @@ sets() {
     dist2)  echo "--set kv_host_distinct=2" ;;
     ng16)   echo "--set spec_ngram_mod_n_max=16" ;;
     ng24)   echo "--set spec_ngram_mod_n_max=24" ;;
-    nong)   echo "--set spec_type=draft-mtp" ;;
-    mtp3)   echo "--set spec_type=draft-mtp --set draft_n=3" ;;
-    mtp1)   echo "--set spec_type=draft-mtp --set draft_n=1" ;;
+    mtpng)  echo "--set spec_type=draft-mtp,ngram-mod --set draft_model=null --set draft_n=2" ;;
+    nong)   echo "--set spec_type=draft-mtp --set draft_model=null --set draft_n=2" ;;
+    mtp3)   echo "--set spec_type=draft-mtp --set draft_model=null --set draft_n=3" ;;
+    mtp1)   echo "--set spec_type=draft-mtp --set draft_model=null --set draft_n=1" ;;
     dflr4)  echo "--set spec_type=draft-dflash2 --set draft_model=D:/.models/qwen4-35B/dflash2-radixark/dflash2-Qwen4-35B-A3B-Q8_0.gguf --set draft_n=4" ;;
     dfli4)  echo "--set spec_type=draft-dflash2 --set draft_model=D:/.models/qwen4-35B/dflash2-incoai/incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf --set draft_n=4" ;;
     dfli4ng) echo "--set spec_type=draft-dflash2,ngram-mod --set draft_model=D:/.models/qwen4-35B/dflash2-incoai/incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf --set draft_n=4" ;;
@@ -40,6 +41,9 @@ sets() {
     dfli7)  echo "--set spec_type=draft-dflash2 --set draft_model=D:/.models/qwen4-35B/dflash2-incoai/incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf --set draft_n=7" ;;
     kvpool56) echo "--set kv_index_vram=pooled --set moe_hybrid_mib=5600" ;;
     mib56)  echo "--set moe_hybrid_mib=5600" ;;
+    kvp50)  echo "--set kv_index_vram=pooled --set moe_hybrid_mib=5000" ;;
+    mib63)  echo "--set moe_hybrid_mib=6300" ;;
+    oprof)  echo "--set trace_op_profile=true" ;;
   esac
 }
 i=0

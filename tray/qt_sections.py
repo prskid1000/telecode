@@ -1135,7 +1135,7 @@ def _model_load_card(window, p: str, key: str) -> QWidget:
                        "How the weights are read from disk: parallel unbuffered reads at the drive's full speed, nothing "
                        "left in the file cache after unload. Benchmark & tune finds the fastest readers and read size "
                        "for this model on its drive; 0 = llama-server picks them while it loads.",
-                       patch="0004-fast-load-and-cpu-kernels")
+                       patch="0007-fast-load-and-cpu-kernels")
     body.addWidget(_shown_when(
         _enum_row_strs(f"{p}.table_memory", "N-gram Table",
                        [("(manual: Load Mode / Large Table Reading)", ""),
@@ -6063,6 +6063,15 @@ def _models(window) -> QWidget:
             _enum_row_strs(f"{p}.spec_draft_sampling", "Draft Sampling",
                            [("Default", ""), ("greedy", "greedy"), ("probabilistic", "probabilistic")],
                            "--spec-draft-sampling: how the draft is sampled. Empty = server default.")
+        )
+        yield
+        _gd.addWidget(
+            _patch_dep(_enum_row_strs(f"{p}.spec_verify", "Draft Verification",
+                           [("Default", ""), ("token", "token"), ("block", "block")],
+                           "--spec-verify (patch 0006): block decides on the whole sampled draft at once and keeps more "
+                           "tokens per step with the same output distribution. Needs Draft Sampling = probabilistic and "
+                           "a temperature above 0; empty = token."), "0006-",
+                       [f"{p}.spec_draft_sampling"], lambda v: v == "probabilistic")
         )
         yield
         _gd.addWidget(
