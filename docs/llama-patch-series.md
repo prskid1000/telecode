@@ -106,6 +106,11 @@ CPU / energy, never on a single round-2 number.)
   5.7 t/s, slowest..fastest 6.0..15.7 vs 5.1..24.8, VRAM 10,973 vs 11,349 MiB, RAM 28.3 vs 30.0 GB, CPU 0.33 vs 0.44 s per
   generated token, 9.96 vs 10.75 Wh. `draft_n 4` with ngram: 26.7 t/s (+2 %), the rest about the same. A DFlash draft replaces
   MTP (one draft context per server). settings.json was backed up to `data/settings.json.bak-20261212-dflash`.
+- **Each group builds alone (CUDA, 2026-12-12): all seven pass** after three fixes in `0003`, which had only ever built with the
+  others: its host buffer release reads `0007`'s registered-buffer table (now behind `GGML_CUDA_HOST_REGISTERED_TABLE`, defined by
+  `0007`; without it nothing is registered, so nothing is released), it carried one of `0004`'s pool-trace log lines (removed),
+  and it called `ggml_cuda_tensor_is_mapped`, defined by `0002` (`0002` now defines `GGML_CUDA_HAS_MAPPED_BUFT` in `common.cuh`;
+  `0003` alone falls back to "not mapped", there being no mapped buffer type without `0002`).
 
 Old `0006` (QSA through K/V row lists) left the series: upstream merged it in b13186 as `ggml_internal_top_k_rows`; the chunked
 indexer path of `0003` calls upstream's `qsa_top_k_rows`. Rebase conflicts with b13186: the scheduler's split inputs became structs

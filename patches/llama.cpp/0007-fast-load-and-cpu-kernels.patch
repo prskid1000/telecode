@@ -703,7 +703,7 @@ index 2459b768d76e22f66d734a36fc0ee4a8ebda1a3e..e62269662b9b8a56e0b401fb4cb4e263
  void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..849fbbeb6c53efffc443cadda52566f668975ef5 100644
+index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..00f5246085f2fdfb7695025931ecf0e95cf91fbc 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -93,7 +93,12 @@
@@ -719,7 +719,7 @@ index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..849fbbeb6c53efffc443cadda52566f6
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  #include "ggml-backend-dl.h"
-@@ -1776,8 +1781,81 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+@@ -1776,8 +1781,82 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
      return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  }
  
@@ -730,6 +730,7 @@ index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..849fbbeb6c53efffc443cadda52566f6
 +// base -> the ranges registered now: the whole allocation, or what ggml_backend_cuda_host_buffer_release left of it
 +static std::mutex ggml_cuda_host_registered_mutex;
 +static std::unordered_map<void *, std::vector<std::pair<char *, size_t>>> ggml_cuda_host_registered;
++#define GGML_CUDA_HOST_REGISTERED_TABLE 1 // the table above; 0003's host buffer release reads it
 +
 +static void * ggml_cuda_host_malloc_registered(size_t size) {
 +#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -802,7 +803,7 @@ index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..849fbbeb6c53efffc443cadda52566f6
  }
  
  static void * ggml_cuda_host_malloc(size_t size) {
-@@ -1785,7 +1863,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
+@@ -1785,7 +1864,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
          return nullptr;
      }
  

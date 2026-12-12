@@ -219,16 +219,24 @@ index 4d8bb792ddbd1d31dc3ffc69484cdd935849dda5..aa40b1054c756834292464dc258f2003
  
 diff --git a/ggml/src/ggml-cuda/fattn-kv-host.cu b/ggml/src/ggml-cuda/fattn-kv-host.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..cba837c26731d17c0eba01611e0107ba34a87dce
+index 0000000000000000000000000000000000000000..4616daada7574883faccde5b0508dece480aaf26
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-kv-host.cu
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,497 @@
 +#include "fattn-kv-host.cuh"
 +#include "fattn-common.cuh"
 +#include "fattn.cuh"
 +
 +#include <algorithm>
 +#include <cstdlib>
++
++#ifndef GGML_CUDA_HAS_MAPPED_BUFT
++// without 0002 there is no mapped host buffer type (--kv-host gets none through the registry and keeps the cache on the device)
++bool ggml_cuda_tensor_is_mapped(const ggml_tensor * t) {
++    GGML_UNUSED(t);
++    return false;
++}
++#endif
 +
 +// rows of whole 16 byte words, one after the other: [ne0, n_kv, n_head] with the heads of a cell next to each other
 +static bool fattn_rows_layout(const ggml_tensor * t) {
@@ -784,7 +792,7 @@ index 9515082e7e97202b10fe6aea9573fe7815b7f6bd..958818f82ec60d66288f147deb34014a
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..a4bef2b3bac688c372db4a2d096cc7851e810648 100644
+index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..48626f751b7b3bb2a8548fd1aaf95cf03b208dc4 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -78,6 +78,15 @@
@@ -803,17 +811,7 @@ index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..a4bef2b3bac688c372db4a2d096cc785
  #include <charconv>
  #include <cinttypes>
  #include <condition_variable>
-@@ -643,6 +652,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
-         CUDA_CHECK(err);
-         *actual_size = look_ahead_size;
-         pool_size += look_ahead_size;
-+        if (pool_trace && look_ahead_size >= ((size_t) 8 << 20)) {
-+            GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: new buffer of %.1f MiB, pool %.1f MiB\n", device, look_ahead_size/1048576.0, pool_size/1048576.0);
-+        }
- #ifdef DEBUG_CUDA_MALLOC
-         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
-                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
-@@ -1798,6 +1810,68 @@ static void * ggml_cuda_host_malloc(size_t size) {
+@@ -1798,6 +1807,69 @@ static void * ggml_cuda_host_malloc(size_t size) {
      return ptr;
  }
  
@@ -821,7 +819,8 @@ index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..a4bef2b3bac688c372db4a2d096cc785
 +// the rest of the buffer stays pinned. For buffers of ggml_cuda_host_malloc_registered only (else 0 is returned and nothing
 +// changes); no copy may be in flight from or to the buffer. Returns the bytes given back
 +static size_t ggml_backend_cuda_host_buffer_release(ggml_backend_buffer_t buffer, const size_t * offs, const size_t * lens, int n) {
-+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// the registered host buffers are 0007's (GGML_CUDA_HOST_REGISTERED_TABLE); without it no buffer is registered, nothing to release
++#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(GGML_CUDA_HOST_REGISTERED_TABLE)
 +    const size_t page = 4096;
 +    std::lock_guard<std::mutex> lock(ggml_cuda_host_registered_mutex);
 +    auto it = buffer != nullptr ? ggml_cuda_host_registered.find(buffer->context) : ggml_cuda_host_registered.end();
@@ -882,7 +881,7 @@ index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..a4bef2b3bac688c372db4a2d096cc785
  static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
      void * ptr = ggml_cuda_host_malloc(size);
  
-@@ -4908,6 +4982,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -4908,6 +4980,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }

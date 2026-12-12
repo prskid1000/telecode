@@ -1007,6 +1007,20 @@ index 4c6499dfea3236cf8d8823d75e05b08890267163..308cb44681fa696cd969f4b8b55c05f7
          case GGML_OP_FLASH_ATTN_EXT:
              // Q is read as F32 (a BF16 Q is not supported yet)
              return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index a5b13d60ec35a4b2d8641e19bc509efa505763ea..0524ea2ab04658523a9097b7e205861bfa989a2f 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -40,6 +40,9 @@
+ 
+ #include "ggml-common.h"
+ 
++// 0002: ggml-cuda.cu defines ggml_cuda_tensor_is_mapped (the mapped host buffer type); 0003 has a fallback without it
++#define GGML_CUDA_HAS_MAPPED_BUFT 1
++
+ #define STRINGIZE_IMPL(...) #__VA_ARGS__
+ #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
+ 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..58261134545ffd3567ac93209890dd5fb1728a5d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
