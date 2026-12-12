@@ -84,8 +84,10 @@ def _settings_dir() -> Path:
 
 
 def patch_dir() -> Path:
-    """Where the patch series lives. Committed to the telecode repo."""
-    return _settings_dir() / "patches" / "llama.cpp"
+    """Where the patch series lives. Committed to the telecode repo, so it is found next to the code, not next to
+    settings.json: a relocated settings file (TELECODE_SETTINGS, e.g. the benches' temp copy) found no patches, and
+    with no patches every patch knob of the tray was dropped from argv and the environment (2026-12-11)."""
+    return Path(__file__).resolve().parent.parent / "patches" / "llama.cpp"
 
 
 def patches() -> list[Path]:
