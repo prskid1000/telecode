@@ -180,6 +180,9 @@ def main() -> int:
     ap.add_argument("--pad", type=int, default=0, help="prepend this many filler sentences (about 12 tokens each) so prompts reach the prompt-batch paths")
     ap.add_argument("--prompts", type=int, default=len(PROMPTS), help="how many prompts to run (cycles the 4 built-in)")
     ap.add_argument("--n-predict", type=int, default=192)
+    ap.add_argument("--sampling", choices=("greedy", "agent"), default="greedy",
+                    help="--slots runs: greedy (temperature 0, top_k 1: repeatable output, drafts almost always accepted) or agent "
+                         "(temperature 1.0, top_p 0.95, top_k 20, as Claude Code's requests through the proxy: real draft acceptance)")
     ap.add_argument("--label", default="run")
     ap.add_argument("--out", default=str(ROOT / "data" / "logs" / "moe_bench"), help="directory for the log and outputs")
     ap.add_argument("--max-threads", type=int, default=8, help="thread cap in safe mode")
@@ -285,11 +288,13 @@ def main() -> int:
             cut = [len(filler) * k // args.slots for k in range(args.slots)]
             fills = [f"Conversation {k + 1}.\n" + filler[cut[k]:] + filler[:cut[k]] for k in range(args.slots)]
             slot_runs, wall = [], []
+            samp = ({"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0} if args.sampling == "agent"
+                    else {"temperature": 0, "top_k": 1})
 
             def one(k: int, i: int) -> dict:
                 return _post(args.port, "/completion",
-                             {"prompt": fills[k] + PROMPTS[(i + k) % len(PROMPTS)], "n_predict": args.n_predict, "temperature": 0,
-                              "top_k": 1, "seed": 1, "cache_prompt": bool(args.cache_prompt), "id_slot": k}, timeout=7200)
+                             {"prompt": fills[k] + PROMPTS[(i + k) % len(PROMPTS)], "n_predict": args.n_predict, **samp,
+                              "seed": 1, "cache_prompt": bool(args.cache_prompt), "id_slot": k}, timeout=7200)
 
             with cf.ThreadPoolExecutor(args.slots) as ex:
                 for i in range(max(1, args.prompts)):
