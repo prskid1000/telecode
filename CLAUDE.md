@@ -190,7 +190,12 @@ in-flight requests and confirms the unload before the next load. `argv.py` is ta
 `_MODEL_FLAG_SPECS`); server-wide flags must not appear in `_MODEL_DEFAULTS`, but any of them may be set per model and is lifted over
 the global value. The Version Manager audits every emitted flag against the binary's `--help` and restores `.bak-<ts>` builds.
 **Patched build:** read [docs/llama-patch-series.md](docs/llama-patch-series.md) before touching a patch or a Qwen4 profile setting,
-and [tools/README.md](tools/README.md) before writing a script (`vram_plan.py` before ANY test that loads a model).
+and [tools/README.md](tools/README.md) before writing a script (`vram_plan.py` before ANY test that loads a model). Its two rule
+blocks are binding: **writing a group patch** (seven independent groups, code in the group's own files behind thin hooks, insert
+never edit shared lines, cross-group code behind a macro, `patch_series.py independent` + each group building alone) and
+**measuring a tweak** (a win = any of prefill, ms per step, VRAM, RAM, GPU energy / load, CPU per token, slot spread better with
+none worse; step-time method at 5 x 150k; same session and power mode; quiet CPU; drafting tweaks with `SAMPLING=agent`, each
+candidate next to a `base` run).
 **GPU safety on this 12 GB laptop:** dedicated GPU memory near 11.7 GB hard-crashes the machine; stay at or below 11,650 MiB in total
 (including the desktop and the Android emulator), one server at a time; `llamacpp.vram_ceiling_mib` kills llama-server above a level;
 the 27B with MTP needs a ceiling below 10.8 GB in tests. **One conversation cache per model:** the prompt cache (`cache_ram`) or

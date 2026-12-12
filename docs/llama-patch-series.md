@@ -14,6 +14,43 @@ defines: `LLAMA_KPOOL_RESERVE_WALK` (`0003`, read by `0002`'s lend sizing), `GGM
 Each patch keeps its own copy of what it shares (the server's generated-batch size: `hy_n_gen` in `0002`, `n_gen_batch` in
 `0006`, `defer_n_gen` in `0005`). Every group builds alone (CPU build) and all seven together (CUDA).
 
+### Writing a group patch (rules, owner 2026-12-11)
+
+1. **One group = one patch file = one feature area**, applying alone to the clean tag. No `Requires:`; a group never needs another.
+2. **Code in files of its own.** The group's logic lives in new files (`src/llama-pruning.*`, `src/llama-moe-hybrid*.cpp`,
+   `ggml-cuda/fattn-kv-host.*`, `tools/server/server-lmcache.*`, `common/spec-*.cpp`); upstream files get thin hooks only (an include,
+   a params field, a CLI option, a one-line call). A member of an upstream class may be defined in the group's file
+   (`llama-moe-hybrid-ctx.cpp` defines `llama_context::moe_hybrid_*`). New `.cpp` files go into the CMake list; `ggml-cuda/*.cu` is globbed.
+3. **Two groups touching one spot:** insert, never edit the same lines. Insertions at one place are union-merged (earlier patch
+   first), so each group uses its own names and no line identical to another group's insertion (`hy_n_gen` / `n_gen_batch` /
+   `defer_n_gen`, not one shared counter).
+4. **Code that needs another group** is guarded by a macro that group defines in a header (`#ifdef LLAMA_KPOOL_RESERVE_WALK`,
+   `#ifdef GGML_SCHED_STABLE_LAYOUT`), so it compiles away when that group is off.
+5. **Every knob reaches the tray:** a CLI flag in `llamacpp/argv.py` or an env variable in `llamacpp/config.py`
+   `PATCHED_ENV_KNOBS`; `patcher.setting_patch_map()` finds the owning patch from the patch text, so the row shows only while its
+   patch is enabled (and by dense / MoE). Off by default unless measured.
+6. **Done means:** `python tools/patch_series.py independent` (all subsets apply), each group builds alone (CPU and CUDA), all seven
+   build together, `test-backend-ops` for every op the group touches passes, then the patch files are regenerated with
+   `git diff --full-index --binary <tag> <group-branch>` under the existing header.
+
+### Measuring a tweak (rules, owner 2026-12-11)
+
+- **A win is any aspect better with none worse:** prefill t/s, generation ms per step, peak VRAM, server RAM, GPU energy (Wh) and
+  load, CPU seconds per generated token, the spread between the slowest and fastest slot, and output that matches the baseline.
+  Lower memory or load at equal speed is a win (freed VRAM can hold more hybrid experts). **Trade-off limit:** generation t/s may
+  drop by at most 5 % and only for a clear gain elsewhere (prefill, VRAM, spread); prefill must not drop.
+- **Method:** `tools/knob_bench.sh` (5 slots x ~150k, `--prompts 2`: round 2 = all slots decoding at depth, `trace_steps`
+  on) + `tools/bench_sampler.ps1` (GPU power / util / temp, server CPU every 2 s) + `tools/step_times.py` (ms per step at equal
+  batch size: a step's work does not depend on the text, unlike per-slot t/s, which loops and drafts skew). `base` first and last.
+- **Agent sampling and neighbours (2026-12-12):** anything that touches drafting is measured with `SAMPLING=agent` (temperature
+  1.0 / top_p 0.95 / top_k 20, as Claude Code's requests; greedy output loops and inflates draft acceptance), and every candidate
+  runs next to a `base` (`base A base B base`): on this laptop the same config drifted 42 -> 23 t/s over a 2.5 h batch.
+- **Same session only:** compare runs of one session and one power mode (Lenovo Vantage quiet = 70 W GPU limit); the CPU quiet
+  (< 35 %) before each run; note which wins are kernel / CPU side (larger at full power) and re-check those at full power.
+- **Uniform speed at n = 5:** in an all-generating step every slot advances 1 + its drafts, so the spread comes from prompt chunks
+  blocking generating slots (`prompt_defer_steps`, `--gen-during-prefill` measures it) and from draft acceptance
+  (`--spec-adaptive joint`). Report the spread for every tweak.
+
 | New patch | Old parts |
 |---|---|
 | `0001-pruning` | head subset, layer prune, MoE threshold, `--no-swa-full` (from old `0001`) |
@@ -23,6 +60,52 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
 | `0005-server-cache-and-scheduling` | old `0003`, `0009`, async decode (`0002`), step trace (`0008`) |
 | `0006-speculative` | old `0005`, joint rows (`0011`) |
 | `0007-fast-load-and-cpu-kernels` | old `0004` |
+
+**Knob batch 2026-12-11 / 12** (b13186, 7 patches, `tools/knob_bench.sh`, 5 slots x 150k, `moe_hybrid_mib` 5952 fixed, Vantage
+quiet on AC, `data/bench/d1211/p5`; `base` first and last: prefill 573.8 / 574.3 t/s, so prefill is repeatable to ~0.1 %. Round 2
+(all slots decoding at depth) is not: 42.7 vs 27.4 t/s aggregate for the two `base` runs, so decode was judged on ms per step and
+CPU / energy, never on a single round-2 number.)
+
+- **`0003` fix, `GGML_CUDA_KV_HOST_DISTINCT` (default 1): the win of the night.** With `--kv-host` the prompt attention of a QSA
+  layer copies the mapped K / V into device memory whole while that is under 320 MiB; past it (the unified cache holds every slot,
+  so from ~330k cells filled = the 3rd slot) nothing was copied and the f16 conversion read host memory a few bytes at a time. The
+  MTP draft context's prompt step went from ~0.4 s to ~2.1 s per 4096 tokens, and slot 3 prefilled at 645 t/s against 1083 for
+  slot 1. Now such a batch claims the rows its lists name (its own sequence's cells), copies them with wide reads and remaps the
+  lists. Per-slot prefill 1078 / 921 / 846 / 893 / 852 t/s (was 1083 / 922 / 645 / ...); whole run 574 vs 481 t/s with it off
+  (`nodist`, same session) = +19 %; server CPU 0.34 vs 0.40 s per generated token; VRAM 11,307 vs 11,287 MiB; energy 10.1 vs
+  10.3 Wh. Mode 2 (also instead of the whole copy) 537 t/s: off.
+- No other knob won: `moe_doorbell` (+ dedup off) prefill 581 (+1 %, noise) but RAM +3.5 GB and CPU 0.42 s/token; `moe_swap_steps
+  4` prefill 508; `ubatch 4096` 559; `prompt_defer_steps 16` prefill equal, CPU 0.55 s/token and 12.1 Wh; `spec_adaptive joint`
+  prefill equal, CPU 0.45 s/token; `spec_ngram_mod_n_max 16` prefill 510 (steps where one slot drafts 48 ngram tokens take 600+ ms
+  for all five slots, capped at 16 they take 377-491 ms, but prefill dropped). `kv_index_vram=pooled` passed the 11,650 MiB limit
+  at 5952 MiB of experts (guard kill at 11,666).
+- **`LLAMA_INDEXER_INPLACE` never ran:** `ggml_lightning_indexer_rows` asserted `ggml_nrows(rows) == rows->ne[0]` on the 1-D
+  `pool_cells` list (true only for one pool), so the server aborted at load. Fixed to a 1-D check; there is no test-backend-ops
+  case for the rows variant yet, so it stays off until one compares it with the gathered path.
+- Decode at depth is the open problem: an all-generating step of 5 x 3 tokens at 5 x 150k takes ~210-330 ms (9-14 t/s per slot).
+- **The greedy bench flatters speculative decoding.** `moe_cache_bench.py` sent temperature 0 / top_k 1: the outputs loop, and
+  the ngram drafter had slots at 742 of 742 drafts accepted (mean run 30). Claude Code's requests run at temperature 1.0 / top_p
+  0.95 / top_k 20. `--sampling agent` (`SAMPLING=agent` in `knob_bench.sh`) sends those; `step_times.py` now prints the draft
+  acceptance and the round-2 aggregate.
+- **Agent sampling, 5 x 150k** (`data/bench/d1212/s1`, round 2 aggregate / accepted / slowest..fastest slot): MTP 2 + ngram-mod 48
+  (the profile) 42.4 t/s / 70 % / 10.0..26.3; ngram max 16 41.1 / 73 % / 10.0..23.4; MTP 3 36.2 / 74 % / 8.6..13.7; MTP alone
+  33.1 / 69 % / 7.7..9.7; DFlash2 Inco AI (long-context fine-tune, `D:/.models/qwen4-35B/dflash2-incoai`, Q8_0, n_max 4) 35.5 /
+  28 % / 8.3..10.0 with prefill +9 % (no MTP context to fill), VRAM -440 MiB, RAM -2.5 GB; DFlash2 RadixArk (Q8_0, n_max 4) 19.0 /
+  26 % / 4.1..5.5. The local 106 MB `dflash2/` file is not the 411 MiB RadixArk Q8_0 (stripped or incomplete): not used.
+- **Drift over hours:** the same `base` gave 42.4 t/s first and 22.9 last (the 15-token step 215 -> 280 ms, GPU load 78 -> 71 %,
+  CPU 0.38 -> 0.45 s/token, battery 53 -> 34 % on AC in quiet mode; p5 drifted the same way, 42.7 -> 27.4). Round-2 numbers of
+  runs hours apart do not compare; candidates are now run next to a `base` (ABAB).
+- **Power:** quiet mode enforces 45 W on the GPU (not 70), it sits at the cap (throttle reason SW power cap) at 1.1-1.3 GHz of
+  3.09 GHz. GPU-bound parts (prefill, attention, experts in VRAM) should gain most at full power.
+- Live check (Claude Code x 5 through the proxy, ~22k contexts, 25 / 20 / 20 min dungeon / physics / research): every agent hit
+  the time limit with partial work; generation 4-9 t/s per request (median 4.7). Turn 2 kept only ~64 % of the slot cache because
+  Claude Code's MCP servers connect after the first request (26 -> 60 tools); from turn 3 the cache keeps 98-99.5 %.
+- **Winner, now the Qwen4 profile (2026-12-12): `spec_type draft-dflash2,ngram-mod`, `draft_model` = the Inco AI DFlash2 Q8_0,
+  `draft_n 3`** (was `draft-mtp,ngram-mod`, `draft_n 2`). Interleaved with `base` (`data/bench/d1212/s2`, agent sampling, 5 x
+  150k): round 2 27.3 t/s vs 24.6 (the two neighbouring `base` runs) = +11 %, prefill 601 vs 554 = +8.5 %, median slot 8.3 vs
+  5.7 t/s, slowest..fastest 6.0..15.7 vs 5.1..24.8, VRAM 10,973 vs 11,349 MiB, RAM 28.3 vs 30.0 GB, CPU 0.33 vs 0.44 s per
+  generated token, 9.96 vs 10.75 Wh. `draft_n 4` with ngram: 26.7 t/s (+2 %), the rest about the same. A DFlash draft replaces
+  MTP (one draft context per server). settings.json was backed up to `data/settings.json.bak-20261212-dflash`.
 
 Old `0006` (QSA through K/V row lists) left the series: upstream merged it in b13186 as `ggml_internal_top_k_rows`; the chunked
 indexer path of `0003` calls upstream's `qsa_top_k_rows`. Rebase conflicts with b13186: the scheduler's split inputs became structs
