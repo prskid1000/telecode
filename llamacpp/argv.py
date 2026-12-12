@@ -836,7 +836,7 @@ def moe_hybrid_state_path(model_name: str):
 
 # flags that only a patched llama.cpp (llamacpp/patcher.py) or a recent build has: a binary that does not list them in --help refuses to start
 _PATCHED_PREFIXES = ("--kv-host", "--kv-index-unshared", "--kv-rows-per-token", "--prompt-defer-steps", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
-                     "--ctx-checkpoint-tool-call", "--spec-adaptive", "--spec-suffix-")
+                     "--ctx-checkpoint-tool-call", "--spec-adaptive", "--spec-suffix-", "--spec-verify")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}
 
 

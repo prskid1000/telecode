@@ -1,0 +1,277 @@
+# llama.cpp feature catalogue (Telecode patch series)
+
+One list of every llama.cpp feature, knob and experiment of the Telecode patch series: what exists, what is on, what was
+measured, what was tried and dropped, and what is still only an idea. It is an index. The full story stays in the linked docs.
+
+**How to use it.**
+
+- Before proposing or building anything, search this file by keyword (flag name, env variable, setting key, idea name).
+  If a row exists, read its Details link first. Many ideas were already measured and dropped.
+- When a feature is added, measured, changed or removed, update its row in the same commit. A new measurement goes into
+  the Measured result cell with its date, and the full record still goes into llama-patch-series.md.
+- Numbers come from the linked sources. "not measured" means no source gives a number.
+- Speeds only compare inside one session and power mode (see PS "Measuring a tweak" below). Round-2 decode numbers of runs
+  hours apart do not compare.
+
+**Status values.**
+
+| Status | Meaning |
+|---|---|
+| on (profile) | set in the `qwen4-35b-a3b` profile (or the global llamacpp settings it inherits) |
+| on (default) | built in and active without any setting (an env variable or flag can turn it off) |
+| off (default) | in the build, off unless set |
+| off (profile) | on by default in the build, but the profile turns it off |
+| experimental | in the build, off, known to be incomplete or unproven |
+| upstream | upstream llama.cpp has it (ours left the series, or we only set it) |
+| removed (date) | was in the series or the profile, taken out |
+| written, untested | code exists in the scratch repo `D:/q9`, never compiled or measured |
+
+**Source keys** used in the Details column:
+PS = [llama-patch-series.md](llama-patch-series.md) (dated bold paragraphs, quoted by their opening words),
+MH = [moe-hybrid.md](moe-hybrid.md), DEV = [dev/llamacpp.md](dev/llamacpp.md), SP = [strata-port.md](strata-port.md),
+SPAR = [strata-parity.md](strata-parity.md), SDB = [strata-default-behaviours.md](strata-default-behaviours.md),
+PWR = [laptop-power-tuning.md](laptop-power-tuning.md), RX = [research-expert-offload.md](research-expert-offload.md),
+RD = [research-dense-offload.md](research-dense-offload.md), RM = [research-moe-engines.md](research-moe-engines.md),
+OWNER = the owner's 2026-12-12 notes (not yet in PS), Q9 = a branch of the scratch repo `D:/q9`.
+
+Base: upstream b13186, seven independent patches (`patches/llama.cpp/series.json`). Group letters follow the scratch
+branches `g-A` .. `g-G`. Rules for writing a group patch and for measuring: PS
+[Writing a group patch](llama-patch-series.md#writing-a-group-patch-rules-owner-2026-12-11) and
+[Measuring a tweak](llama-patch-series.md#measuring-a-tweak-rules-owner-2026-12-11).
+
+---
+
+## 0001 pruning (group G)
+
+| Feature | Flag / setting / env | Status | Measured result (with date) | Details |
+|---|---|---|---|---|
+| Output-head subset in VRAM (dense models) | `--head-subset N`, `--head-subset-ids` / `head_subset`, `head_subset_ids` | off (default) | not measured | 0001 header |
+| Output-head subset for MTP / draft steps | `--spec-draft-head-subset N`, `-ids` / `spec_draft_head_subset*` | off (default) | dense 27B with MTP +48 % (date not given) | [MH 3](moe-hybrid.md#3-what-was-dropped-and-why), MH 7 row 11 |
+| Layer prune at run time (never PLE layers or the last one) | `LLAMA_PRUNE_LAYERS` / `prune_layers`, `layer_drop_range` | off (default) | not measured (lossy) | 0001 header, PS "Earlier base b13043" |
+| Keep ratio of layers | `LLAMA_KEEP_RATIO` / `layer_prune_ratio`, `keep_ratio` | off (default) | not measured (lossy) | 0001 header |
+| MoE routing threshold: fused routing drops low-weight experts (ids -1) | `GGML_CUDA_MOE_THRESHOLD` / `moe_threshold` | off (default) | not measured (lossy) | 0001 header |
+| SWA layers truncated to the window | `--no-swa-full` / `swa_full: false` | on (profile) | not measured | 0001 header (global setting) |
+| Own CUDA skip of expert id -1 (`mm_ids_fix_neg`) | none | upstream | upstream #33618 skips -1 in every MUL_MAT_ID path; ours removed 2026-12-08 | [PS: Earlier base b13043, Cleanup 2026-12-08](llama-patch-series.md) |
+
+## 0002 moe-hybrid (group A)
+
+| Feature | Flag / setting / env | Status | Measured result (with date) | Details |
+|---|---|---|---|---|
+| Hybrid core: per-layer expert slots in VRAM, CPU computes the misses at the same time | `moe_hybrid` -> `--cpu-moe` + `--moe-hybrid-mib` | on (profile) | 35B exact 62.0-62.9 tok/s (2026-11-26); old upstream cache 36.2 vs static split 54.6 (2026-10-14) | [MH 2](moe-hybrid.md#2-what-the-patch-does-piece-by-piece), [MH slot policy](moe-hybrid.md#slot-policy-and-other-polystrata-ideas-2026-11-26) |
+| Auto Slot Memory (memory gate; configured size = ceiling) | `moe_hybrid_auto`, `moe_hybrid_mib` (6,600 ceiling), `vram_budget_mib` | on (profile) | gate picks 6,144 MiB on an empty GPU (date not given) | DEV "Expert-slot auto size = the memory gate" |
+| Early CPU inputs: GPU split copies a CPU split's inputs early, event wait | none (scheduler) | on (default) | not measured alone | MH 2 table, 0002 header |
+| Shared expert overlaps the CPU experts (qwen4exp / qwen35moe) | none | on (default) | not measured alone | MH 2, PS "b12973 was rebased" |
+| Largest batch run in hybrid form | `--moe-hybrid-max-tokens` / `moe_hybrid_max_tokens` (64) | on (profile) | not measured | MH 2 "Flags" |
+| Rebalance cadence | `--moe-hybrid-swap-every`, `--moe-hybrid-swap-max` (4 / 48) | on (profile) | 4/48: hits 94/93/95/93 % vs 8/32 93/92/85/74 % (2026-12-05); 8/32 vs 32/32 43.9 -> 47.5 tok/s (2026-11-26) | PS "Same day, second pass", MH slot policy |
+| Rebalance constants (decay 0.7, floor 2.0, margin 1.5, ratio off, steps) | `LLAMA_MOE_SWAP_DECAY / FLOOR / MARGIN / RATIO / STEPS` / `moe_swap_*` | off (default) | `moe_swap_steps 4`: prefill 508 vs base 573.8 t/s (2026-12-11/12) | [PS: Knob batch 2026-12-11 / 12](llama-patch-series.md), PS "`0011`" |
+| Lossy skip of low-weight / low-rank CPU experts | `--moe-hybrid-skip-weight F`, `--moe-hybrid-tail-skip N` (0 / 0) | off (profile) | skip 0.04/6: 61.4-66.6 vs exact 62.0-62.9 tok/s (2026-11-26) | MH "Exact mode costs nothing now" |
+| Configured skip values hold on multi-row generation batches (no forced 0.06 / 3) | same | on (default) | speed not measured (2026-12-08) | PS "2026-12-08 LMCache with a draft context" |
+| Prefer GPU experts in routing (+F on their logit, lossy) | `--moe-hybrid-cache-bias F` | off (default) | not measured | PS "`0010`-`0013`" |
+| GPU-only timing mode (no CPU branch) | `--moe-hybrid-gpu-only` | off (default) | diagnostic | PS "Benchmarks here are not deterministic" |
+| Fill on Miss (missed experts take a slot at once, score-admitted) | `--moe-hybrid-fill N` | off (default) | sim: LRU fill 64.3 -> 58.7 %, score admission 64.3 -> 65.1 % (2026-11-24); fill 8 "much worse" (2026-12-05) | [MH 8](moe-hybrid.md#8-additions-of-2026-11-24-ideas-from-inferzero-and-freetoken) |
+| Fill weights draft misses by D^t | `--moe-hybrid-fill-spec D` (needs fill) | off (default) | not measured | argv.py comment |
+| Short prompts run hybrid | `--moe-hybrid-prompt-max N` | off (default) | not measured | MH 8 |
+| Prefetch prompt experts on a second stream | `--moe-hybrid-prefetch N` (1024) | on (profile) | not measured | MH 8 |
+| Fused CPU experts (two ops) | `--moe-hybrid-fused-cpu` | off (default) | bit-exact 48/48 tests (2026-11-24); speed not measured | [MH verified](moe-hybrid.md#verified-without-a-model-2026-11-24) |
+| Remember Slots across restarts | `--moe-hybrid-state` / `moe_hybrid_remember` | on (profile) | not measured here (inferzero's claim: first prompt 3.4 -> ~1 s) | MH 8 |
+| Lend slot memory to prompt batches | `--moe-hybrid-lend` | on (profile) | with kv_host: 61-75 % hits / 87 tok/s -> 87-92 % / 114-120 tok/s, same peak (2026-12-05) | PS "2026-12-05 (`0007` slot lending" |
+| Lend sizing walks 48 index fill levels at start (needs 0003) | `LLAMA_KPOOL_RESERVE_WALK` (macro) | on (default) | ~0.5 s at start; without it 3 x 190k failed (2026-12-07) | PS "2026-12-07 (`0008`" |
+| Prompt Weight: prompt routing counts scaled to N tokens | `--moe-hybrid-prompt-seed N` (64) | on (profile) | after 135k prefill: 133/34/37 -> 114/95/123 tok/s (2026-12-05) | PS "Same day, second pass" |
+| Refill all slots after a prompt | `--moe-hybrid-prompt-all` | on (profile) | hits 87.8/86.7/88.1/87.0 -> 88.4/88.5/90.3/88.0 % (2026-12-05) | PS "Same day, third pass" |
+| Experts once in memory (host keeps only non-slot experts) | `--moe-hybrid-dedup` | on (profile) | RAM 32.3 -> 28.6 GB, decode 41.3 -> 45.9 tok/s (2026-12-08) | PS "2026-12-08 experts once in memory" |
+| Generation hint: generated-only batches never treated as prompts | `llama_moe_hybrid_set_generation` (server) | on (default) | prompt 401/401 -> 416/424 tok/s, decode within noise (2026-12-08) | PS "2026-12-08 generation hint" |
+| Doorbell: decode step as one device graph, CPU experts via mailbox | `LLAMA_MOE_DOORBELL`, `_THREADS` / `moe_doorbell` | experimental | prefill +1 % (noise), RAM +3.5 GB, CPU 0.42 s/token (2026-12-11/12) | PS "Knob batch", PS "`0011`" |
+| Diagnostics: hit-rate log, routing dump, lend trace, scheduler timing | `LLAMA_MOE_HYBRID_DUMP`, `LLAMA_MOE_HYBRID_LEND_TRACE`, `GGML_SCHED_PROF` | off (default) | logs only | 0002 header, MH 8 |
+| Upstream MoE cache (excluded while hybrid is on) | `--moe-cache-mib` / `moe_cache_mib` | upstream | 36.2 tok/s vs static 54.6 (2026-10-14) | SP "Revision after reading our base" |
+
+## 0003 qwen4-attention-memory (group B)
+
+| Feature | Flag / setting / env | Status | Measured result (with date) | Details |
+|---|---|---|---|---|
+| K/V cache in pinned host memory mapped into the device | `--kv-host` / `kv_host` | on (profile) | 500k loads (96 tok/s, 25.8 GB RAM); decode ~20 % slower at ~100k vs VRAM (2026-12-05) | PS "2026-12-05 (`0007` slot lending" |
+| Rows-only q4_0 -> f16 conversion, wide staged reads, SET_ROWS via scratch | part of `--kv-host` | on (default) | not measured alone | PS "2026-12-05" |
+| Distinct-rows copy for prompt batches on a RAM cache | `GGML_CUDA_KV_HOST_DISTINCT=0/1/2` (default 1) / `kv_host_distinct` | on (default) | whole run 574 vs 481 t/s off (+19 %); mode 2: 537 (2026-12-11/12) | [PS: Knob batch 2026-12-11 / 12](llama-patch-series.md) |
+| Index graph sized by the cache alone | `--kv-index-unshared` / `kv_index_unshared` | on (profile) | plan at 600k, 3 slots 10,395 -> 9,436 MiB (2026-12-07) | PS "2026-12-07 (`0008`" |
+| Cell list per token for batches up to N | `--kv-rows-per-token 258` / `kv_rows_per_token` | on (profile) | gen-batch reserve 1,466 -> 558 MiB (2026-12-07); off = same speed, +~900 MiB | PS "2026-12-07", PS "2026-12-07 session results" |
+| Chunked indexer + range mask per token | `LLAMA_INDEXER_CHUNK` (256, 0 = off) / `indexer_chunk` | on (default) | arena 4,290 -> 3,523 -> 2,770 MiB, prompt 1,924 -> 1,931 tok/s (2026-12-08) | PS "2026-12-08 smaller prompt arena" |
+| Chunked f16 conversion for QSA attention | `GGML_CUDA_FA_CHUNK_ROWS` (0 = off) / `fa_chunk_rows` | off (default) | arena 2,629 -> 964 MiB, RAM -1.65..-1.85 GB, but 5 x 170k prefill 636 vs 725 (-12 %) (2026-12-08) | PS "2026-12-08 chunked f16 conversion" |
+| Index keys kept in VRAM under kv-host | `LLAMA_KV_INDEX_VRAM=pooled/full` / `kv_index_vram` | off (default) | gather 2.75 vs 0.66 ms/layer; `pooled` passed 11,650 MiB (kill at 11,666) (2026-12-11/12) | PS "`0011`", PS "Knob batch" |
+| In-place indexer (`ggml_lightning_indexer_rows`) | `LLAMA_INDEXER_INPLACE` / `indexer_inplace` | experimental | never ran (assert, fixed); no test-backend-ops case yet (2026-12-11/12) | PS "`LLAMA_INDEXER_INPLACE` never ran" |
+| QSA through K/V row lists (old `0006`) | none | upstream | merged in b13186 as `ggml_internal_top_k_rows` | PS "Old `0006`" |
+
+## 0004 cuda-graphs-and-kernels (group C)
+
+| Feature | Flag / setting / env | Status | Measured result (with date) | Details |
+|---|---|---|---|---|
+| CUDA graphs keyed by first and last node shape | none | on (default) | with stable layout: captured 13 % -> 1.4-1.9 %, run direct 27-39 % -> 3-4 % (2026-12-04) | PS "2026-12-04 (speculative decoding next to the hybrid)" |
+| Stable layout for batches up to 64 tokens (256 KiB steps) | `ggml_backend_sched_set_stable_layout` | on (default) | same as above (2026-12-04) | PS "2026-12-04", PS "Fix in `0002` (2026-12-10)" |
+| MMVQ rows for consumer Blackwell (sm_120) | none | on (default) | upstream table was 15-17 % slower on IQ2_S / IQ3_S (27B -13 %) (2026-11-25) | PS "`0010`-`0013` (2026-11-25" |
+| Vec flash attention packs query heads of one K/V head | `GGML_CUDA_FATTN_VEC_PACK=0` off / `fattn_vec_pack` | on (default) | 2.0-2.3x on 27B attention at 32k-96k (2026-11-25) | PS "`0010`-`0013`" |
+| SCALE -> VIEW -> SILU fused for the merged qwen4exp hc weight | none | on (default) | not measured | 0004 header |
+| VMM pool off (cudaMalloc instead; WDDM budget) | `GGML_CUDA_DISABLE_VMM=1` (telecode sets it on Windows) | on (default) | same speed on both pools; fixes NOT_READY abort (date not given) | PS "`0008` VMM switch" |
+| CUDA pool trim | `GGML_CUDA_POOL_TRIM_MIB` / `cuda_pool_trim_mib` (32) | on (profile) | with other 0008 options: 3 x 190k peak 11,447 -> 10,028 MiB; trim off within spread (2026-12-07) | PS "2026-12-07 (`0008`", PS "2026-12-07 session results" |
+| Op profile and pool trace | `GGML_CUDA_OP_PROFILE=1/2`, `GGML_CUDA_POOL_TRACE` / `trace_op_profile`, `trace_cuda_pool` | off (default) | diagnostic (193k prefill: 79 of 124 s in GPU ops, 2026-12-07) | PS "2026-12-07 session results" |
+| Nine qwen4-5090-stack fork kernels (argmax, top-k, mmq-few, mmvf, sparse FA) | none | on (default) | TOP_K many rows 45-90 % faster, single row +16 %, ARGMAX unchanged (2026-12-10) | PS "`0010` (2026-12-10)" |
+| MoE MMQ tile list (old `GGML_CUDA_MMQ_TILE_MAP`) | none | upstream | ours was Q4_K -2..-10 %, IQ4_XS -8..-20 % kernel time (2026-11-24); upstream since b12723 | MH 8, MH verified |
+| Inkling 2 elementwise fusions, SIGMOID -> SCALE -> DSV4_HC_POST | none | upstream | taken over at b12891 / b13043 (#33707) | PS "At b12891", PS "Earlier base b13043" |
+
+## 0005 server-cache-and-scheduling (group D)
+
+| Feature | Flag / setting / env | Status | Measured result (with date) | Details |
+|---|---|---|---|---|
+| LMCache: finished conversations in RAM, restore by prefix or checkpoint | `--lmcache`, `--lmcache-ram-mb` (4096), `-chunk-size`, `-checkpoints` | on (profile) | restore read 140 tokens instead of ~15k (2.2 s vs ~10 s) (2026-12-08) | PS "2026-12-08 LMCache with a draft context", [MH 3](moe-hybrid.md#3-what-was-dropped-and-why) |
+| LMCache entries carry draft and speculative state (format LMC3) | same | on (default) | draft acceptance 0.79 on the restored turn; +37 MiB draft at 15k (2026-12-08) | PS "2026-12-08 LMCache with a draft context" |
+| LMCache gate by media chunks (works with mmproj) | same | on (default) | not measured | PS "2026-12-08 LMCache with a draft context" |
+| LMCache disk tier (idle-time writes) | `--lmcache-disk`, `-disk-dir`, `-disk-max-mb`, `-disk-idle-sec` | off (profile) | after a restart the disk entry restored (4 tokens read) (2026-12-08) | MH 3.1 "LMCache, old 0005" |
+| Checkpoint before reasoning end and first tool call | `--ctx-checkpoint-tool-call` / `ctx_checkpoint_tool_call` | off (default) | not measured | MH 8 |
+| `defer_loading` tools (grammar only, left out of the prompt; caps probe) | request field | on (default) | not measured | PS "Current series: `0001-common-add-defer_loading`" |
+| Generation steps between prompt chunks | `--prompt-defer-steps N` (8) / `prompt_defer_steps` | on (profile) | decode beside a 193k prompt 20.9 -> 33.3 tok/s, prompt 1,685 -> 1,654 (2026-12-07) | PS "`0009` `--prompt-defer-steps`" |
+| Short prompt tails (<= 64 tokens with generated) never deferred | same | on (default) | prompt 401/401 -> 416/424 tok/s, decode within noise (2026-12-08) | PS "2026-12-08 generation hint" |
+| Async decode (deferred decode sync) | `LLAMA_SERVER_ASYNC_DECODE` / `async_decode` | off (default) | not measured | 0005 header |
+| Step trace (one line per decoded batch) | `LLAMA_SERVER_STEP_TRACE` / `trace_steps` | off (default) | diagnostic | PS "2026-12-07 (`0008`" |
+| Host-RAM prompt cache and idle-slot save | `--cache-ram` (profile 0), `--cache-idle-slots` (profile off) | upstream | idle-slot save with kv_unified lost 4 conversations at 5 x 193k (2026-12-08) | DEV "Keep `cache_ram` non-zero", "One conversation cache per model" |
+
+## 0006 speculative (group E)
+
+| Feature | Flag / setting / env | Status | Measured result (with date) | Details |
+|---|---|---|---|---|
+| Adaptive draft length: accept / cost | `--spec-adaptive accept/cost` / `spec_adaptive` | off (default) | both modes worse on the Qwen4 profile (2026-12-04, no number given) | PS "2026-12-04 (speculative decoding" |
+| Cost mode caps model drafters only (not n-gram) | same | on (default) | fix: cost mode had cut n-gram drafts to 3 (2026-12-04) | PS "2026-12-04" |
+| Joint draft rows across sequences (Basalt) | `--spec-adaptive joint` | off (default) | prefill equal, CPU 0.45 s/token (base 0.34) (2026-12-11/12) | PS "Knob batch", PS "`0011`" |
+| ngram-suffix drafter (SuffixDecoding) | `--spec-type ngram-suffix`, `--spec-suffix-*` | off (default) | not measured | PS "b12973 was rebased" (old `0005`) |
+| Qwen4 DFlash2 tap = gated stream at the attention input | `LLAMA_QWEN4_DFLASH_TAP=mean` keeps the old mean | on (default) | +33-37 %: 5 x 150k 19.5 -> 26.1 tok/s per slot, acceptance 37.5 -> 52.3 % (2026-12-12) | OWNER, [PS: DFlash2 acceptance, 2026-12-12](llama-patch-series.md) |
+| Block verification of a sampled draft (exact) | `--spec-verify block` / `spec_verify` (with probabilistic drafts) | off (default) | 5 x 150k 26.1 -> 32.3 tok/s (acc. 64.8 %); 5 x 4k 57.3 -> 42.2 (worse); 1 slot T=1 97.9 -> 102.0 (2026-12-12) | OWNER; unit test in PS "DFlash2 acceptance" |
+| Probabilistic draft sampling (token rejection) | `--spec-draft-sampling probabilistic` | upstream | 1 slot T=1 95.0 vs 97.9; 5 x 4k 50.6 vs 57.3 (2026-12-12) | OWNER |
+| Profile drafter: DFlash2 Inco AI Q8_0 + ngram-mod, `draft_n 3` | `spec_type draft-dflash2,ngram-mod`, `draft_model` | on (profile) | vs base: 27.3 vs 24.6 t/s (+11 %), prefill 601 vs 554, VRAM 10,973 vs 11,349 MiB, CPU 0.33 vs 0.44 (2026-12-12) | PS "Winner, now the Qwen4 profile" |
+| MTP depth 2 + ngram-mod (previous profile) | `spec_type draft-mtp,ngram-mod`, `draft_n 2` | upstream | code +45 %, prose +10 %, prefill -13 % vs n-gram only (2026-12-04); replaced 2026-12-12 | PS "2026-12-04", PS "Winner" |
+| ngram-mod lengths | `spec_ngram_mod_n_min/max/match` (16 / 48 / 24) | on (profile) | max 16: prefill 510 (2026-12-11/12); agent sampling 41.1 vs 42.4 t/s (2026-12-12) | PS "Knob batch", PS "Agent sampling, 5 x 150k" |
+| Draft context micro-batch | `--spec-draft-n-ubatch` (256) | upstream | 1024: no faster, +400 MiB (2026-12-07) | PS "2026-12-07 session results" |
+| DFlash device-buffer feature path | `LLAMA_DFLASH_DEV` (upstream) | upstream | crashed (illegal memory access) at 7 drafted, 1 slot; `=0` runs (2026-12-12) | PS "DFlash2 acceptance" |
+
+Note: the 5-slot 4k test has a ~35 % run-to-run spread (B measured 58.5 and 38.2 t/s in one session, OWNER 2026-12-12), so
+the 5 x 4k block-verify and probabilistic results above are weak evidence.
+
+## 0007 fast-load-and-cpu-kernels (group F)
+
+| Feature | Flag / setting / env | Status | Measured result (with date) | Details |
+|---|---|---|---|---|
+| Parallel unbuffered GGUF reads into the tensors | `LLAMA_FAST_READ`, `_THREADS`, `_CHUNK_MB` / `fast_load`, `load_readers` (8), `load_chunk_mb` (64) | on (default) | 35B 34 s -> ~11 s, 27B ~5.5 s (date not given) | PS "`0007` fast model load" |
+| mlock skips already pinned CUDA_Host memory | none | on (default) | saved ~10 s per 19 GB (date not given) | PS "`0007` fast model load" |
+| Large CUDA host buffers: VirtualAlloc + parallel touch + cudaHostRegister | `GGML_CUDA_HOST_REGISTER_ALLOC` / `host_register_alloc` | on (default) | not measured alone | 0007 header, PS "Each group builds alone" |
+| Leaner IQ4_XS row kernel | `GGML_CPU_VEC_DOT_X4=0` off / `cpu_vec_dot_x4` | on (default) | +16 % on one P-core (2026-12-04) | PS "b12973 was rebased" |
+| Generated four-row Q4_0 / Q4_1 / Q5_0 kernels (bit-identical) | same; `tools/gen_vec_dot_x4.py` | on (default) | speed not given; bit-identity test passes | PS "b12973 was rebased" |
+| IQ3_S row kernel (bit-identical) | same | on (default) | 1 P-core 1,132-1,140 -> 757-762 us; 8 threads ~103.5 -> ~100 us; no model run (2026-12-08) | PS "2026-12-08 IQ3_S CPU row kernel" |
+| Four-row Q4_K / Q5_K kernels | none | removed (2026-12-04) | 13-29 % slower than single-row | PS "b12973 was rebased" |
+
+## Outside the patches (telecode settings that shape the profile)
+
+| Feature | Flag / setting / env | Status | Measured result (with date) | Details |
+|---|---|---|---|---|
+| Lookup-table memory (disk / ram / locked) | `table_memory` (disk) -> `--load-mode none --lazy-mode on` | on (profile) | mmap prompts 3.3x slower (690 vs 2,250); disk 18.8 GB RAM vs 29.8 (2026-12-04) | DEV "Lookup-table models" |
+| VRAM kill ceiling | `llamacpp.vram_ceiling_mib` (11,700) | on (profile) | safe whole-GPU limit 11,650 MiB | DEV "GPU safety", CLAUDE.md |
+| Load benchmark (readers x chunk) | `python -m llamacpp.load_bench MODEL --apply` | on (default) | only real loads used; file stand-in mispredicted | PS "`0007` fast model load" |
+
+---
+
+## Tried and rejected
+
+Every experiment that was measured and dropped, removed, or kept off by default because of a number.
+
+| Experiment | Patch / area | Date | Number that decided it | Details |
+|---|---|---|---|---|
+| Resident K/V pool (`GGML_CUDA_KV_POOL=1`, device row slots for K/V in RAM) | 0003 (old `0007`) | removed 2026-12-08 | exact but not faster: 217-229 vs 220-223 tok/s at 135k, ~250 MiB | PS "Resident K/V pool, tried and removed" |
+| 2-bit `q2_1` V cache | old `0008` | removed 2026-12-07 | top-token prob 0.634 -> 0.432; saves only ~735 MiB RAM at 600k, no VRAM | PS "Tried and removed 2026-12-07" |
+| Router lookahead (`--moe-hybrid-lookahead N`) | 0002 | 2026-11-26 | residency 62 -> 81-88 %, but decode 3-8 % slower in every pairing | MH "Router lookahead" |
+| Router lookahead again on b13043 | 0002 | 2026-12-09 | 37.2 vs 37.6 and 62.1 vs 62.5 t/s (off / 4): no gain | PS "Measured on b13043 the same day" |
+| No host wait before the prompt expert copy callback | 0002 | 2026-12-09 | prompt steps 795 -> 770 ms, within noise | PS "Measured on b13043" |
+| Larger slot pool 6,900 MiB at 5 x 150k | profile | 2026-12-09 | passed the 11,650 MiB limit (5,952 peaks 11,001) | PS "Measured on b13043" |
+| Doorbell (+ dedup off) | 0002 | 2026-12-11/12 | prefill 581 (+1 %, noise), RAM +3.5 GB, CPU 0.42 s/token | PS "Knob batch" |
+| `moe_swap_steps 4` | 0002 | 2026-12-11/12 | prefill 508 vs base 573.8 / 574.3 t/s | PS "Knob batch" |
+| `ubatch 4096` | profile | 2026-12-11/12 | prefill 559 vs base 573.8 / 574.3 t/s | PS "Knob batch" |
+| `prompt_defer_steps 16` | 0005 | 2026-12-11/12 | prefill equal, CPU 0.55 s/token, 12.1 Wh | PS "Knob batch" |
+| `spec_adaptive joint` | 0006 | 2026-12-11/12 | prefill equal, CPU 0.45 s/token | PS "Knob batch" |
+| `spec_ngram_mod_n_max 16` | profile | 2026-12-11/12 | steps faster (377-491 vs 600+ ms) but prefill 510 | PS "Knob batch" |
+| `kv_index_vram=pooled` | 0003 | 2026-12-11/12 | over the VRAM limit at 5,952 MiB experts (guard kill at 11,666) | PS "Knob batch" |
+| `GGML_CUDA_KV_HOST_DISTINCT=2` (always, not only past 320 MiB) | 0003 | 2026-12-11/12 | 537 vs 574 t/s (mode 1) | PS "`0003` fix" |
+| Cost mode cutting n-gram drafts | 0006 | 2026-12-04 | cut n-gram drafts to 3; now caps model drafters only | PS "2026-12-04" |
+| MTP depth 1 / 3, p_min 0.5 / 0.75, q8_0 draft KV, accept / cost modes | profile, 0006 | 2026-12-04 | all worse than MTP 2 + ngram-mod (numbers not given) | PS "2026-12-04" |
+| MTP depth 3 / 4 and a q4_0 draft cache at larger slots | profile | 2026-12-05 | worse again (numbers not given) | PS "2026-12-05" |
+| q8_0 MTP draft cache | profile | 2026-12-08 | +1,350 MiB VRAM, decode 14 % slower | PS "2026-12-08 generation hint" |
+| MTP 3 / MTP alone / DFlash2 RadixArk (agent sampling) | profile | 2026-12-12 | 36.2 / 33.1 / 19.0 t/s vs 42.4 for MTP 2 + ngram-mod | PS "Agent sampling, 5 x 150k" |
+| `draft_n 4` with DFlash2 + ngram | profile | 2026-12-12 | 26.7 t/s (+2 %), the rest about the same; kept 3 | PS "Winner" |
+| Local 106 MB `dflash2/` file | profile | 2026-12-12 | not the 411 MiB RadixArk Q8_0 (stripped or incomplete): not used | PS "Agent sampling" |
+| `spec_draft_n_ubatch 1024` | profile | 2026-12-07 | read prompts no faster, +400 MiB | PS "2026-12-07 session results" |
+| Fill on Miss 8; swap 2/64 and 4/96 | 0002 | 2026-12-05 | worse hit rates than 4/48 (fill 8 "much worse") | PS "Same day, second pass" |
+| Swap every 32 / max 32 (old setting) | 0002 | 2026-11-26 | 43.9 vs 47.5 tok/s for 8/32 | MH slot policy |
+| Slots per layer shared out by long-run routing (67..133) | 0002 | 2026-12-05 | same hits | PS "Same day, third pass" |
+| Half-life on prompt routing counts (2048..32768) | 0002 | 2026-12-05 | noise, nothing on top of prompt-all | PS "Same day, third pass" |
+| Routing counts per output phase (think / answer / tool) | 0002 | 2026-12-05 | 87.3 % vs 87.4 % hits | PS "Same day, third pass" |
+| First dedup version (copy-out on the device stream) | 0002 | 2026-12-08 | 3-5 % slower | PS "2026-12-08 experts once in memory" |
+| Experts in pageable memory (`--no-host`) | upstream flag | 2026-12-08 | prompts 40 % slower (403 -> 245 tok/s) | PS "2026-12-08 generation hint" |
+| Chunked f16 conversion as default | 0003 | 2026-12-08 | prompt 417 -> 403, decode 31.8 -> 30.4; 5 x 170k prefill -12 %: kept off | PS "2026-12-08 chunked f16 conversion" |
+| Chunked re-pooling gather | 0003 | 2026-12-08 | did not lower the peak: dropped | PS "2026-12-08 smaller prompt arena" |
+| Per-token lists off / pool trim off | 0003, 0004 | 2026-12-07 | same speed (49-55 tok/s), lists off +~900 MiB: both stay on | PS "2026-12-07 session results" |
+| `--image-min-tokens 1024` | upstream flag | 2026-12-08 | CER 0.032 -> 0.064, 10 -> 25 s per image: left unset | PS "2026-12-08 `--image-min-tokens 1024`" |
+| `cache_idle_slots` with several slots on one unified cache | upstream flag | 2026-12-08 | lost four conversations, each re-read for 3.5 min: keep off | DEV "One conversation cache per model" |
+| Batch 8192 / ubatch 4096 at 600k, 3 slots | profile | 2026-12-06 | 8192 read no faster than 4096; ubatch 4096 plan 15.5 GB does not fit | PS "2026-12-06" |
+| mmap weights for the lookup-table model | profile | 2026-12-04 | prompts 3.3x slower (690 vs 2,250 tok/s) | DEV "Lookup-table models" |
+| Four-row Q4_K / Q5_K CPU kernels | 0007 | removed 2026-12-04 | 13-29 % slower than single-row | PS "b12973 was rebased" |
+| `vpgatherdd` IQ3_S variant | 0007 | 2026-12-08 | 1,221 us on one core, slower than upstream | PS "2026-12-08 IQ3_S CPU row kernel" |
+| Sign-mask lookup tables in IQ CUDA dot products | 0004 | 2026-11-26 | exact, but 10 % slower on every IQ type | MH slot policy |
+| Fused add + norm + q8_1 quantize | 0004 | 2026-11-26 | upstream fuses most; rest ~1 %: dropped | MH slot policy |
+| Message-boundary checkpoints | 0005 | 2026-11-26 | upstream b12723 already checkpoints at the last user message | MH slot policy |
+| LMCache blend / compress / async-save flags | 0005 | removed 2026-12-08 | set nothing (never implemented) | PS "Cleanup 2026-12-08", MH 3.1 |
+| Old LMCache (zstd, restores past `n_past`) | old `0005` | replaced ~2026-10-19 | wrong text possible on recurrent models; rewritten | MH 3.1 |
+| Old MoE cache modes: CPU-miss, promotion, foresight, PCIe share, tail skip, route bias, prewarm | old `0003` | dropped ~2026-10-19 | 35.6-38.2 tok/s vs static 54.6 (2026-10-14); none measured faster | SP "Revision after reading our base", MH 3 |
+| Draft KV out of checkpoints (upstream PR #29509) | old `0004` | dropped ~2026-10-19 | no MTP in use then (no number) | MH 3 |
+| Basalt: int8 K/V, elastic K/V, next-layer router warm-up, cumulative draft rule | ideas | 2026-12-05 | lossy / moot with kv_host / equivalents measured slower | PS "Benchmarks here are not deterministic" |
+| NVIDIA driver profile settings (max performance, Force P2 off) | environment | 2026-11-24..26 | no measurable effect; the power budget matters | [PWR](laptop-power-tuning.md#the-finding) |
+
+---
+
+## Written 2026-12-12, not yet compiled or measured
+
+| Feature | Group | Flag / setting / env | Status | Measured result | Details |
+|---|---|---|---|---|---|
+| Multi-token CPU MUL_MAT_ID kernels for 25 types (2-7 tokens per expert; upstream ggml-cpu/tiled takes 8+) | F | `tools/gen_vec_dot_xn.py`; `GGML_CPU_VEC_DOT_XN=0` off; `GGML_CPU_MMID_STATS=N` stats | written, untested | not measured | Q9 `g-F` f94a774; generator docstring |
+| Spec budget: cut every drafter's drafts together by calibrated acceptance and measured verify cost | E | `--spec-adaptive budget`, `--spec-budget-cap N` | written, untested | not measured. Risk: cutting n-gram drafts lost before (2026-12-04; max 16 cost prefill) | Q9 `wip-budget` 6e23707 |
+| ngram-suffix store shared across slots, hybrid gating with the model drafter | E | `--spec-suffix-global N`, `--spec-suffix-tau F` | written, untested | not measured | Q9 `wip-suffix` 60dd69d |
+| HiDraft: DFlash drafter attends to far 64-token pages in host RAM (~2 GB at 5 x 150k q8_0) | E | `--spec-dflash-far-pages N` | written, untested | not measured; target QSA pick not wired yet | Q9 `wip-hidraft` e6864e5 |
+| Prefix log: one JSON line per request on prompt-cache mismatch | D | `--prefix-log FILE` | written, untested | not measured | Q9 `wip-prefix` a460472 |
+| Checkpoint placement where the next prompt resumes, value-per-byte eviction | D | `--ctx-checkpoint-place` | written, untested | not measured | Q9 `wip-prefix` a460472 |
+| LMCache restore fix: compare an entry with where the slot can really resume (get_reuse), not the shared token count | D | `--lmcache` | written, untested | the bug re-read 13 requests / 273k tokens / 782 s slot time last night | Q9 `wip-prefix` 6c8f8bc, OWNER |
+| Overlap trace: per layer, share of gathered rows the previous batch gathered too (CUDA graphs off) | B | `GGML_CUDA_KV_HOST_OVERLAP=N` | written, untested (measuring only) | not measured | Q9 `g-B` 8b82a65..d1abb2a; in 0003 header (uncommitted) |
+
+---
+
+## Ideas not done yet
+
+| Idea | Source | Why not yet |
+|---|---|---|
+| Grouped expert kernel (one read per expert per step) | PS "`0011`" | second read of an expert in one step mostly hits L2 |
+| GPU reads of missed experts straight from RAM | PS "`0011`" | would pin ~16 GB of host memory |
+| Decode at depth (5 x 3-token step at 5 x 150k takes ~210-330 ms) | PS "Knob batch" | open problem; no candidate measured yet |
+| IQ2_S CPU row kernel (13 gate/up layers of the IQ3_XXS file) | PS "2026-12-08 IQ3_S CPU row kernel" | next candidate; IQ3_S kernel not yet run in a model |
+| test-backend-ops case for `ggml_lightning_indexer_rows` | PS "`LLAMA_INDEXER_INPLACE` never ran" | needed before the in-place indexer can be turned on |
+| Fix the DFlash device-buffer path (`LLAMA_DFLASH_DEV`) | PS "DFlash2 acceptance" | crashes at 7 drafted, 1 slot; host copies used meanwhile |
+| Five fork commits (mmvf reduce, mmq-few clusters, wide Q8_0, copy kernel, PDL) + swiglu q8_1 write | PS "`0010` (2026-12-10)" | depend on fork changes in other groups' files |
+| Fork's QSA speed commits on upstream's QSA code | PS "`0010` (2026-12-10)" | wait for the rebase after upstream's QSA merge |
+| Layer-major prompt reading (PolyStrata) | PS "2026-12-07 session results", PS "`0010`-`0013`" | profile says ~10 % at most; a decode-loop rewrite |
+| Raw-key half of the QSA index out of VRAM | PS "Same day, third pass" | 151 MiB at 200k; more slots measured no gain |
+| MTP / draft context re-reads prompts in 256-token batches, f16 K/V (1,172 MiB at 600k) | PS "2026-12-07 (`0008`" | seen and open |
+| Why the shared cell-list layout is ~1 GB larger | PS "2026-12-07 (`0008`" | not known; per-token lists work around it |
+| Measure fused CPU experts, prompt-max, prefetch on / off, tool-call checkpoints | MH "Still to measure on the real models" | never measured on a model |
+| Expert-union-aware verify window (draft length vs added misses) | [RX 4](research-expert-offload.md#4-top-8-ideas-we-have-not-implemented-benefit--effort) | not built; spec budget is the nearest |
+| Cache-conditional routing recipe; residency-aware verify expert limit | RX 4 | lossy; quality check needed |
+| Multi-signal replacement score (frequency + average + router score + age) | RX 4 | gain unknown, noisy per the literature |
+| Calibrated skip of missed experts (ACE); Expert Deferral (KTransformers) | RX 4, RM 4 | lossy; offline tables or graph changes |
+| Draft-vocab subset head for the drafter (FR-Spec) | [RD ranked list](research-dense-offload.md#ranked-list-detail-in-section-8), SDB | model-specific vocab file needed |
+| Async next-layer weight prefetch (PR #21067) for dense offload | RD ranked list | dense offload only; 0 on decode |
+| Lazy KV (`--kv-grow`), VRAM-elastic cache (CUDA VMM segments) | [SPAR still not built](strata-parity.md#still-not-built) | L effort; low value on one 12 GB GPU |
+| Hot-expert pinning by need, WDDM pin cap, large pages | SPAR, [SDB](strata-default-behaviours.md#prioritised-what-to-add-next) | experts are already pinned whole |
+| CPU share of prefill batches (< 1,024 tokens) with an A/B gate | SPAR, SDB | designed for the old MoE cache; not ported to the hybrid |
+| Prefill head alias (output head VRAM lent to prompts) | SDB | low value on 12 GB |
+| MTP sliding window (draft layer attends last 32k) | SDB | not built |
+| AVX2 Q8_K activation quantiser; skip quantising rows with no CPU work | SDB | small, upstreamable; not started |
+| Wave-partitioned prefill (each expert loaded once per ubatch) | [RM 4](research-moe-engines.md#4-techniques-strata-lacks-that-others-have-and-porting-into-llamacpp) | medium; prefill is device bound |
+| SSD tier for experts | RM 4, SPAR | only for models larger than RAM |

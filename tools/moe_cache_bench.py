@@ -181,7 +181,7 @@ def main() -> int:
     ap.add_argument("--prompts", type=int, default=len(PROMPTS), help="how many prompts to run (cycles the 4 built-in)")
     ap.add_argument("--n-predict", type=int, default=192)
     ap.add_argument("--sampling", choices=("greedy", "agent"), default="greedy",
-                    help="--slots runs: greedy (temperature 0, top_k 1: repeatable output, drafts almost always accepted) or agent "
+                    help="every measured request (one slot, --slots, --chat): greedy (temperature 0, top_k 1: repeatable output, drafts almost always accepted) or agent "
                          "(temperature 1.0, top_p 0.95, top_k 20, as Claude Code's requests through the proxy: real draft acceptance)")
     ap.add_argument("--label", default="run")
     ap.add_argument("--out", default=str(ROOT / "data" / "logs" / "moe_bench"), help="directory for the log and outputs")
@@ -282,14 +282,15 @@ def main() -> int:
             print(json.dumps({"label": args.label, "gen_during_prefill": rows, "peak_vram_mib": peak.peak, "ready_s": ready_s,
                               "server_ram_mib": ram.process_mib(proc.pid), "ram_free_mib": ram.available_mib()}))
             return 0
+        # agent sampling for every measured request (one slot too); the warm-ups stay greedy
+        samp = ({"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0} if args.sampling == "agent"
+                else {"temperature": 0, "top_k": 1})
         if args.slots > 1:
             import concurrent.futures as cf
             _post(args.port, "/completion", {"prompt": PROMPTS[0], "n_predict": 16, "temperature": 0})
             cut = [len(filler) * k // args.slots for k in range(args.slots)]
             fills = [f"Conversation {k + 1}.\n" + filler[cut[k]:] + filler[:cut[k]] for k in range(args.slots)]
             slot_runs, wall = [], []
-            samp = ({"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0} if args.sampling == "agent"
-                    else {"temperature": 0, "top_k": 1})
 
             def one(k: int, i: int) -> dict:
                 return _post(args.port, "/completion",
@@ -319,7 +320,7 @@ def main() -> int:
             if args.chat:
                 r = _post(args.port, "/v1/chat/completions",
                           {"messages": [{"role": "user", "content": filler + PROMPTS[i % len(PROMPTS)]}], "max_tokens": args.n_predict,
-                           "temperature": 0, "top_k": 1, "seed": 1, "cache_prompt": bool(args.cache_prompt)})
+                           **samp, "seed": 1, "cache_prompt": bool(args.cache_prompt)})
                 msg = r["choices"][0]["message"]
                 outs.append((msg.get("reasoning_content") or "") + "\n---\n" + (msg.get("content") or ""))
                 probs.append(None)
@@ -327,8 +328,7 @@ def main() -> int:
                 pp.append(r["timings"]["prompt_per_second"])
                 continue
             r = _post(args.port, "/completion",
-                      {"prompt": filler + PROMPTS[i % len(PROMPTS)], "n_predict": args.n_predict, "temperature": 0,
-                       "top_k": 1, "seed": 1, "cache_prompt": bool(args.cache_prompt), **({"n_probs": args.probs} if args.probs else {})})
+                      {"prompt": filler + PROMPTS[i % len(PROMPTS)], "n_predict": args.n_predict, **samp, "seed": 1, "cache_prompt": bool(args.cache_prompt), **({"n_probs": args.probs} if args.probs else {})})
             outs.append(r["content"])
             probs.append(r.get("completion_probabilities"))
             tg.append(r["timings"]["predicted_per_second"])
