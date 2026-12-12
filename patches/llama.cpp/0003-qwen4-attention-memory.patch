@@ -1,5 +1,5 @@
 Title: Qwen4 attention memory: K/V cache in host memory, index memory, in-place indexer
-Add-on: For qwen4exp (pooled attention index, attention through K/V row lists, upstream since b13186), all off by default: --kv-host keeps the K/V cache in pinned host memory mapped into the device (flash attention and SET_ROWS bring what they touch into device memory in wide reads, a rows-only q4_0 -> f16 conversion); --kv-index-unshared sizes the index graph by the cache alone; --kv-rows-per-token gives batches up to N tokens a cell list per token; LLAMA_INDEXER_CHUNK scores a prompt in chunks of tokens with a range mask per token; GGML_CUDA_FA_CHUNK_ROWS converts large quantized caches in chunks; LLAMA_KV_INDEX_VRAM=pooled|full keeps the index keys in device memory under --kv-host; LLAMA_INDEXER_INPLACE scores the pooled keys where they lie (ggml_lightning_indexer_rows).
+Add-on: For qwen4exp (pooled attention index, attention through K/V row lists, upstream since b13186), all off by default: --kv-host keeps the K/V cache in pinned host memory mapped into the device (flash attention and SET_ROWS bring what they touch into device memory in wide reads, a rows-only q4_0 -> f16 conversion); --kv-index-unshared sizes the index graph by the cache alone; --kv-rows-per-token gives batches up to N tokens a cell list per token; LLAMA_INDEXER_CHUNK scores a prompt in chunks of tokens with a range mask per token; GGML_CUDA_FA_CHUNK_ROWS converts large quantized caches in chunks; LLAMA_KV_INDEX_VRAM=pooled|full keeps the index keys in device memory under --kv-host; LLAMA_INDEXER_INPLACE scores the pooled keys where they lie (ggml_lightning_indexer_rows). GGML_CUDA_KV_HOST_DISTINCT=0|1|2: a prompt batch on a RAM cache copies only the rows its lists name (1, default: where the whole cache is past the 320 MiB copy; 2: always).
 Base: upstream b13186. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -219,10 +219,10 @@ index 4d8bb792ddbd1d31dc3ffc69484cdd935849dda5..aa40b1054c756834292464dc258f2003
  
 diff --git a/ggml/src/ggml-cuda/fattn-kv-host.cu b/ggml/src/ggml-cuda/fattn-kv-host.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..acb77054e262bf35c056afebcd36ef2698bd9345
+index 0000000000000000000000000000000000000000..cba837c26731d17c0eba01611e0107ba34a87dce
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-kv-host.cu
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,489 @@
 +#include "fattn-kv-host.cuh"
 +#include "fattn-common.cuh"
 +#include "fattn.cuh"
@@ -353,6 +353,9 @@ index 0000000000000000000000000000000000000000..acb77054e262bf35c056afebcd36ef26
 +    return (char *) b.ptr;
 +}
 +
++static int  fattn_distinct_mode();
++static bool fattn_mapped_distinct(ggml_backend_cuda_context & ctx, ggml_tensor * dst, size_t max_bytes);
++
 +// K / V in host memory mapped into the device (a KV cache kept in RAM). The attention kernels and the f16 conversion read a few bytes
 +// at a time, which is slow there, so what the op reads is brought into device memory first with wide reads:
 +//  - a row list much shorter than the cache: only the listed rows, packed, and the kernels get the list 0, 1, 2, ...
@@ -415,6 +418,8 @@ index 0000000000000000000000000000000000000000..acb77054e262bf35c056afebcd36ef26
 +        R2.view_src = nullptr;
 +        R2.buffer = K2.buffer;
 +        dst2.src[5] = &R2;
++    } else if (fattn_distinct_mode() == 2 && fattn_mapped_distinct(ctx, dst, whole_max)) {
++        return true;
 +    } else if (n_kv*K->nb[1] <= whole_max && n_kv*V->nb[1] <= whole_max) {
 +        k_data = fattn_stage_get(ctx.device, 0, n_kv*K->nb[1] + 256, stream);
 +        v_data = fattn_stage_get(ctx.device, 1, n_kv*V->nb[1] + 256, stream);
@@ -424,7 +429,7 @@ index 0000000000000000000000000000000000000000..acb77054e262bf35c056afebcd36ef26
 +        CUDA_CHECK(cudaMemcpyAsync(k_data, K->data, n_kv*K->nb[1], cudaMemcpyHostToDevice, stream));
 +        CUDA_CHECK(cudaMemcpyAsync(v_data, V->data, n_kv*V->nb[1], cudaMemcpyHostToDevice, stream));
 +    } else {
-+        return false;
++        return fattn_distinct_mode() >= 1 && fattn_mapped_distinct(ctx, dst, whole_max);
 +    }
 +    K2.data = k_data;
 +    V2.data = v_data;
@@ -614,6 +619,97 @@ index 0000000000000000000000000000000000000000..acb77054e262bf35c056afebcd36ef26
 +        fattn_rows_reset<<<nb, 256, 0, stream>>>(list.get(), n, pos.get(), count.get());
 +        fattn_count_zero<<<1, 1, 0, stream>>>(count.get());
 +    }
++    return true;
++}
++
++// The distinct rows of a mapped K / V (prompt batches whose row lists outnumber the cells): the rows the lists name are claimed, read
++// with wide reads into device memory, packed, and the lists remapped to them. A unified cache holds the cells of every slot while a
++// prompt's lists name only its own sequence's cells, so the copy grows with that sequence and not with all the slots. Without it a
++// cache past the whole copy (320 MiB) was converted reading host memory a few bytes at a time: at 5 x 150k the MTP draft context's
++// prompt steps took ~5x longer from the 3rd slot on (2026-12-11). Needs the row count on the host, so not while a graph is captured.
++// GGML_CUDA_KV_HOST_DISTINCT: 0 off, 1 (default) only where the whole copy does not fit, 2 also instead of the whole copy.
++static int fattn_distinct_mode() {
++    static const int mode = [] { const char * e = getenv("GGML_CUDA_KV_HOST_DISTINCT"); return e ? atoi(e) : 1; }();
++    return mode;
++}
++
++static bool fattn_mapped_distinct(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const size_t max_bytes) {
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * V    = dst->src[2];
++    const ggml_tensor * rows = dst->src[5];
++    if (rows == nullptr || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows)) {
++        return false;
++    }
++    cudaStream_t stream = ctx.stream();
++    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    const int64_t n_kv  = K->ne[1];
++    const int64_t n_ent = ggml_nelements(rows);
++    if (n_ent <= 0 || n_ent > INT32_MAX || n_kv > INT32_MAX) {
++        return false;
++    }
++
++    ggml_cuda_pool_alloc<int32_t> pos(ctx.pool(), n_kv);
++    ggml_cuda_pool_alloc<int32_t> list(ctx.pool(), std::min(n_kv, n_ent));
++    ggml_cuda_pool_alloc<int32_t> r2(ctx.pool(), n_ent);
++    ggml_cuda_pool_alloc<int32_t> count(ctx.pool(), 1);
++    CUDA_CHECK(cudaMemsetAsync(pos.get(), 0xFF, n_kv*sizeof(int32_t), stream));
++    CUDA_CHECK(cudaMemsetAsync(count.get(), 0, sizeof(int32_t), stream));
++    const unsigned int nb = (unsigned int) ((n_ent + 255)/256);
++    fattn_rows_claim<<<nb, 256, 0, stream>>>((const int32_t *) rows->data, n_ent, pos.get(), list.get(), count.get());
++    fattn_rows_remap<<<nb, 256, 0, stream>>>((const int32_t *) rows->data, n_ent, pos.get(), r2.get());
++    int32_t n_rows = 0;
++    CUDA_CHECK(cudaMemcpyAsync(&n_rows, count.get(), sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++
++    const int64_t n_pad = GGML_PAD(std::max<int64_t>(n_rows, 1), FATTN_KQ_STRIDE);
++    if (n_pad*K->nb[1] > max_bytes || n_pad*V->nb[1] > max_bytes) {
++        return false;
++    }
++    char * k_st = fattn_stage_get(ctx.device, 0, n_pad*K->nb[1] + 256, stream);
++    char * v_st = fattn_stage_get(ctx.device, 1, n_pad*V->nb[1] + 256, stream);
++    if (k_st == nullptr || v_st == nullptr) {
++        return false;
++    }
++    const int kw = (int) (K->nb[1]/16);
++    const int vw = (int) (V->nb[1]/16);
++    if (n_rows > 0) {
++        fattn_gather_rows<<<(unsigned int) n_rows, std::min(kw, 256), 0, stream>>>((const char *) K->data, k_st, list.get(), kw);
++        fattn_gather_rows<<<(unsigned int) n_rows, std::min(vw, 256), 0, stream>>>((const char *) V->data, v_st, list.get(), vw);
++    }
++    // the padding rows are named by no list, zeros all the same
++    CUDA_CHECK(cudaMemsetAsync(k_st + n_rows*K->nb[1], 0, (n_pad - n_rows)*K->nb[1], stream));
++    CUDA_CHECK(cudaMemsetAsync(v_st + n_rows*V->nb[1], 0, (n_pad - n_rows)*V->nb[1], stream));
++
++    ggml_backend_buffer_t buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
++    ggml_tensor K2 = *K;
++    ggml_tensor V2 = *V;
++    for (ggml_tensor * t : {&K2, &V2}) {
++        t->ne[1] = n_pad;
++        t->nb[3] = n_pad*t->nb[1];
++        t->view_src = nullptr; t->view_offs = 0; t->buffer = buf;
++    }
++    K2.data = k_st;
++    V2.data = v_st;
++    ggml_tensor R2 = *rows;
++    R2.data = r2.get(); R2.view_src = nullptr; R2.view_offs = 0; R2.buffer = buf;
++    ggml_tensor dst2 = *dst;
++    dst2.src[1] = &K2;
++    dst2.src[2] = &V2;
++    dst2.src[5] = &R2;
++    if (!ggml_cuda_fattn_kernel_exists(ggml_cuda_get_device(), &dst2)) {
++        return false;
++    }
++    static bool logged = false;
++    if (!logged) {
++        logged = true;
++        GGML_LOG_INFO("%s: mapped K/V through %d distinct rows of %lld cells (GGML_CUDA_KV_HOST_DISTINCT=%d)\n", __func__, n_rows,
++                (long long) n_kv, fattn_distinct_mode());
++    }
++    ggml_cuda_flash_attn_ext(ctx, &dst2);
 +    return true;
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-kv-host.cuh b/ggml/src/ggml-cuda/fattn-kv-host.cuh
@@ -1034,7 +1130,7 @@ index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..d00dee3dbbd34394b5053e03ada18263
      GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 466f8cc387648429fafba674223c6c92f9f02e5e..2ebb7928fc7675c87f95ab0ecc020bd03cc4dc1a 100644
+index 466f8cc387648429fafba674223c6c92f9f02e5e..13aac46677169988ee670019fd498a0f9a8d5863 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -6655,9 +6655,10 @@ struct ggml_tensor * ggml_lightning_indexer(
@@ -1077,7 +1173,7 @@ index 466f8cc387648429fafba674223c6c92f9f02e5e..2ebb7928fc7675c87f95ab0ecc020bd0
 +    GGML_ASSERT(weights->ne[2] == 1);
 +    GGML_ASSERT(   mask->ne[2] == 1);
 +    GGML_ASSERT(      q->ne[3] == 1 && k->ne[3] == 1 && weights->ne[3] == 1 && mask->ne[3] == 1);
-+    GGML_ASSERT(ggml_nrows(rows) == rows->ne[0]);
++    GGML_ASSERT(ggml_nrows(rows) == 1); // one list: key i is row rows[i] of k
 +
 +    int64_t ne[4] = { rows->ne[0], q->ne[2], 1, 1 };
 +    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);

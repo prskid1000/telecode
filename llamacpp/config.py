@@ -477,6 +477,7 @@ PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     # kernel switches, on in the build
     ("fattn_vec_pack",        "GGML_CUDA_FATTN_VEC_PACK",      "off"),
     ("fa_chunk_rows",         "GGML_CUDA_FA_CHUNK_ROWS",       "int"),
+    ("kv_host_distinct",      "GGML_CUDA_KV_HOST_DISTINCT",    "int0"),
     ("cpu_vec_dot_x4",        "GGML_CPU_VEC_DOT_X4",           "off"),
     ("host_register_alloc",   "GGML_CUDA_HOST_REGISTER_ALLOC", "off"),
     # diagnostics (logs only)

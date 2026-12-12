@@ -5461,25 +5461,25 @@ def _models(window) -> QWidget:
             _enum_row_strs(f"{p}.kv_index_vram", "Attention Index in VRAM",
                            [("Off (RAM with the cache)", ""), ("Pooled keys only (~0.9 GB at 1M)", "pooled"),
                             ("Whole index (~1.7 GB at 1M)", "full")],
-                           "LLAMA_KV_INDEX_VRAM (patch 0011, Qwen4, with KV Cache in RAM): every generated token reads all "
+                           "LLAMA_KV_INDEX_VRAM (patch 0003, Qwen4, with KV Cache in RAM): every generated token reads all "
                            "pooled index keys; from RAM that took about 2.75 ms per layer at 5 x 150k, from VRAM 0.66 ms. "
                            "Pooled keys only keeps the part read each step on the GPU. The VRAM comes out of what the expert "
                            "slots can use: check the VRAM plan."),
-            "0011-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
+            "0003-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
         yield
         _sl.addWidget(_shown_when(_patch_dep(
             _toggle_row(f"{p}.indexer_inplace", "Index Scored in Place",
-                        "LLAMA_INDEXER_INPLACE (patch 0011, Qwen4): the attention index scores each pooled key where it lies "
+                        "LLAMA_INDEXER_INPLACE (patch 0003, Qwen4): the attention index scores each pooled key where it lies "
                         "instead of first copying all of them into one f32 tensor per layer and step. Same result, less "
                         "memory traffic; off = the copy, as before.", default=False),
-            "0011-"), [f"{p}.path"], _idx_for))
+            "0003-"), [f"{p}.path"], _idx_for))
         yield
         _sl.addWidget(_shown_when(_patch_dep(
             _number_row(f"{p}.indexer_chunk", "Index Prompt Chunk", 0, 4096, 32, 0, "tok",
-                        "LLAMA_INDEXER_CHUNK (patch 0008, Qwen4): prompt batches score and pick their attended cells in chunks "
+                        "LLAMA_INDEXER_CHUNK (patch 0003, Qwen4): prompt batches score and pick their attended cells in chunks "
                         "of this many tokens, so the score of a whole 2048-token batch (about 2 GB at 250k pools) is never held "
                         "at once. Exact. 0 = off (one score for the batch), default 256.", default=256),
-            "0008-"), [f"{p}.path"], _idx_for))
+            "0003-"), [f"{p}.path"], _idx_for))
         yield
         _sl.addWidget(_dependent(
             _number_row(f"{p}.prompt_defer_steps", "Generation Steps between Prompt Chunks", 0, 64, 1, 0, "",
@@ -5497,47 +5497,55 @@ def _models(window) -> QWidget:
         yield
         _sl.addWidget(_patch_dep(
             _toggle_row(f"{p}.fattn_vec_pack", "Pack Heads in Decode Attention",
-                        "GGML_CUDA_FATTN_VEC_PACK (patch 0002): single-token flash attention runs the query heads that share a "
+                        "GGML_CUDA_FATTN_VEC_PACK (patch 0004): single-token flash attention runs the query heads that share a "
                         "K/V head in one block, so a quantized cache row is dequantized once instead of once per head. On by "
                         "default; off only to compare.", default=True),
-            "0002-"))
-        yield
-        _sl.addWidget(_patch_dep(
-            _number_row(f"{p}.fa_chunk_rows", "Attention Conversion Chunk Cap", 0, 1048576, 1024, 0, "rows",
-                        "GGML_CUDA_FA_CHUNK_ROWS (patch 0008): caps the cells converted per chunk when flash attention converts "
-                        "a quantized cache (smaller scratch buffer, more chunks). 0 = the build's own size.", default=0),
-            "0008-"))
-        yield
-        _sl.addWidget(_shown_when(_patch_dep(
-            _toggle_row(f"{p}.cpu_vec_dot_x4", "Four-Row CPU Expert Kernels",
-                        "GGML_CPU_VEC_DOT_X4 (patch 0004): CPU expert matmuls of Q4_0 / Q4_1 / Q5_0 weights compute four rows "
-                        "per pass (bit-identical results). On by default; off only to compare.", default=True),
-            "0004-"), [f"{p}.path"], lambda pth: _is_moe_model(str(pth or ""), key)))
-        yield
-        _sl.addWidget(_patch_dep(
-            _toggle_row(f"{p}.host_register_alloc", "Fast Pinned Allocation",
-                        "GGML_CUDA_HOST_REGISTER_ALLOC (patch 0004, Windows): large pinned buffers are allocated, touched from "
-                        "several threads and registered, several times faster than cudaMallocHost at model load. On by "
-                        "default; off = cudaMallocHost.", default=True),
             "0004-"))
         yield
         _sl.addWidget(_patch_dep(
+            _number_row(f"{p}.fa_chunk_rows", "Attention Conversion Chunk Cap", 0, 1048576, 1024, 0, "rows",
+                        "GGML_CUDA_FA_CHUNK_ROWS (patch 0003): caps the cells converted per chunk when flash attention converts "
+                        "a quantized cache (smaller scratch buffer, more chunks). 0 = the build's own size.", default=0),
+            "0003-"))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _number_row(f"{p}.kv_host_distinct", "RAM Cache: Copy Only Used Rows", 0, 2, 1, 0, "",
+                        "GGML_CUDA_KV_HOST_DISTINCT (patch 0003, with KV Cache in RAM): a prompt batch copies only the cache rows "
+                        "its own sequence reads into GPU memory, instead of the whole shared cache or none of it. 1 = where the "
+                        "whole cache is too large to copy (past 320 MiB; before, those prompts read host memory a few bytes at "
+                        "a time and the later slots of 5 x 150k prefilled ~2x slower), 2 = always, 0 = off.", default=1),
+            "0003-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _toggle_row(f"{p}.cpu_vec_dot_x4", "Four-Row CPU Expert Kernels",
+                        "GGML_CPU_VEC_DOT_X4 (patch 0007): CPU expert matmuls of Q4_0 / Q4_1 / Q5_0 weights compute four rows "
+                        "per pass (bit-identical results). On by default; off only to compare.", default=True),
+            "0007-"), [f"{p}.path"], lambda pth: _is_moe_model(str(pth or ""), key)))
+        yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.host_register_alloc", "Fast Pinned Allocation",
+                        "GGML_CUDA_HOST_REGISTER_ALLOC (patch 0007, Windows): large pinned buffers are allocated, touched from "
+                        "several threads and registered, several times faster than cudaMallocHost at model load. On by "
+                        "default; off = cudaMallocHost.", default=True),
+            "0007-"))
+        yield
+        _sl.addWidget(_patch_dep(
             _toggle_row(f"{p}.trace_steps", "Log: Step Trace",
-                        "LLAMA_SERVER_STEP_TRACE (patch 0008): one line per decoded batch in llama.log (tokens, slots, draft / "
+                        "LLAMA_SERVER_STEP_TRACE (patch 0005): one line per decoded batch in llama.log (tokens, slots, draft / "
                         "target time). Diagnostics only.", default=False),
-            "0008-"))
+            "0005-"))
         yield
         _sl.addWidget(_patch_dep(
             _toggle_row(f"{p}.trace_op_profile", "Log: Time per GPU Op",
-                        "GGML_CUDA_OP_PROFILE (patch 0008): time of every GPU op in llama.log. Turns CUDA graphs off and "
+                        "GGML_CUDA_OP_PROFILE (patch 0004): time of every GPU op in llama.log. Turns CUDA graphs off and "
                         "synchronizes after every op, so everything runs slower while it is on. Diagnostics only.", default=False),
-            "0008-"))
+            "0004-"))
         yield
         _sl.addWidget(_patch_dep(
             _toggle_row(f"{p}.trace_cuda_pool", "Log: CUDA Pool",
-                        "GGML_CUDA_POOL_TRACE (patch 0008): every temporary buffer the CUDA pool allocates or frees, in "
+                        "GGML_CUDA_POOL_TRACE (patch 0004): every temporary buffer the CUDA pool allocates or frees, in "
                         "llama.log. Diagnostics only.", default=False),
-            "0008-"))
+            "0004-"))
         yield
         # n_gpu_layers is greyed when fit is on — the auto-fitter aborts if it
         # sees a user-pinned ngl, so argv.build_argv() suppresses --n-gpu-layers
@@ -5643,39 +5651,39 @@ def _models(window) -> QWidget:
                         "up to 2048 move at once.", default=32),
             [f"{p}.moe_hybrid"], _hy_on))
         yield
-        # rebalance tuning (patch 0011): absent = the build's values
+        # rebalance tuning (patch 0002): absent = the build's values
         _sl_hy.addWidget(_patch_dep(
             _number_row(f"{p}.moe_swap_decay", "Rebalance: Score Decay", 0.0, 1.0, 0.01, 2, "",
-                        help_text="LLAMA_MOE_SWAP_DECAY (patch 0011): the routing scores are multiplied by this after every "
+                        help_text="LLAMA_MOE_SWAP_DECAY (patch 0002): the routing scores are multiplied by this after every "
                                   "rebalance that moved experts. With several slots a rebalance runs every step, so 0.7 forgets in "
                                   "about two steps; Strata keeps 0.92 every two steps. Higher = steadier slots. Default 0.7.",
                         default=0.7),
-            "0011-", [f"{p}.moe_hybrid"], _hy_on))
+            "0002-", [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_patch_dep(
             _number_row(f"{p}.moe_swap_steps", "Rebalance Every", 0, 64, 1, 0, "steps",
-                        help_text="LLAMA_MOE_SWAP_STEPS (patch 0011): rebalance every N generated batches instead of every Swap "
+                        help_text="LLAMA_MOE_SWAP_STEPS (patch 0002): rebalance every N generated batches instead of every Swap "
                                   "Every tokens (with 5 slots a batch holds 5-15 tokens, so Swap Every 4 means every batch). "
                                   "0 = by tokens (default).", default=0),
-            "0011-", [f"{p}.moe_hybrid"], _hy_on))
+            "0002-", [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_patch_dep(
             _number_row(f"{p}.moe_swap_ratio", "Rebalance: Win Ratio", 0.0, 4.0, 0.05, 2, "x",
-                        help_text="LLAMA_MOE_SWAP_RATIO (patch 0011): an expert takes a slot only if its score is this many times "
+                        help_text="LLAMA_MOE_SWAP_RATIO (patch 0002): an expert takes a slot only if its score is this many times "
                                   "the score of the one it replaces (Strata: 1.5). 0 = off (default).", default=0.0),
-            "0011-", [f"{p}.moe_hybrid"], _hy_on))
+            "0002-", [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_patch_dep(
             _number_row(f"{p}.moe_swap_margin", "Rebalance: Win Margin", 0.0, 16.0, 0.1, 1, "",
-                        help_text="LLAMA_MOE_SWAP_MARGIN (patch 0011): and by at least this much (routing counts). Default 1.5.",
+                        help_text="LLAMA_MOE_SWAP_MARGIN (patch 0002): and by at least this much (routing counts). Default 1.5.",
                         default=1.5),
-            "0011-", [f"{p}.moe_hybrid"], _hy_on))
+            "0002-", [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_patch_dep(
             _number_row(f"{p}.moe_swap_floor", "Rebalance: Minimum Score", 0.0, 16.0, 0.1, 1, "",
-                        help_text="LLAMA_MOE_SWAP_FLOOR (patch 0011): an expert needs at least this score to take a slot (ignores "
+                        help_text="LLAMA_MOE_SWAP_FLOOR (patch 0002): an expert needs at least this score to take a slot (ignores "
                                   "one-off picks). Default 2.0.", default=2.0),
-            "0011-", [f"{p}.moe_hybrid"], _hy_on))
+            "0002-", [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_skip_weight", "Tail Skip Weight", 0.0, 0.5, 0.005, 3, "",
@@ -5704,25 +5712,25 @@ def _models(window) -> QWidget:
         # doorbell (patch 0011)
         _sl_hy.addWidget(_patch_dep(
             _toggle_row(f"{p}.moe_doorbell", "One GPU Graph per Step (Doorbell)",
-                        "LLAMA_MOE_DOORBELL (patch 0011, EXPERIMENTAL): a generated batch runs as one GPU graph; each layer's "
+                        "LLAMA_MOE_DOORBELL (patch 0002, EXPERIMENTAL): a generated batch runs as one GPU graph; each layer's "
                         "CPU experts are handed to a CPU thread through pinned memory and the GPU waits for the answer inside the "
                         "graph, instead of 41 CPU splits per step. Removes the launch and split overhead (4-8 ms per step, more when "
                         "the CPU is busy). Needs expert types the fused CPU kernels take; not with Dedup. If the GPU ever waits "
                         "1.5 s for an answer it goes on without the CPU experts and llama.log says so: then turn this off.",
                         default=False),
-            "0011-", [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], lambda on, gpu_only: bool(on) and not bool(gpu_only)))
+            "0002-", [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], lambda on, gpu_only: bool(on) and not bool(gpu_only)))
         yield
         _sl_hy.addWidget(_patch_dep(
             _number_row(f"{p}.moe_doorbell_threads", "Doorbell CPU Threads", 1, 32, 1, 0, "",
-                        help_text="LLAMA_MOE_DOORBELL_THREADS (patch 0011): threads that compute the CPU experts for the doorbell "
+                        help_text="LLAMA_MOE_DOORBELL_THREADS (patch 0002): threads that compute the CPU experts for the doorbell "
                                   "(they spin while a step runs). Default 8.", default=8),
-            "0011-", [f"{p}.moe_hybrid", f"{p}.moe_doorbell"], lambda on, db: bool(on) and bool(db)))
+            "0002-", [f"{p}.moe_hybrid", f"{p}.moe_doorbell"], lambda on, db: bool(on) and bool(db)))
         yield
         _sl_hy.addWidget(_patch_dep(
             _toggle_row(f"{p}.trace_lend", "Log: Slot Lending",
-                        "LLAMA_MOE_HYBRID_LEND_TRACE (patch 0007): one line per loan and refill of the expert slots, in "
+                        "LLAMA_MOE_HYBRID_LEND_TRACE (patch 0002): one line per loan and refill of the expert slots, in "
                         "llama.log. Diagnostics only.", default=False),
-            "0007-", [f"{p}.moe_hybrid"], _hy_on))
+            "0002-", [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_dependent(
             _line_row(f"{p}.moe_hybrid_dump", "Log: Routing Dump File", "",
