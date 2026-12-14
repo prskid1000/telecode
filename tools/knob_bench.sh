@@ -1,14 +1,19 @@
-# tools/knob_bench.sh: one run per variant, 5 slots x ~150k, 2 prompts per slot (round 2 = all slots decoding at depth), step trace on.
-# usage: OUT=data/bench/<dir> [VARIANTS="base bell ... base"] [NPRED=768] [SAMPLING=greedy|agent] bash tools/knob_bench.sh   (run tools/bench_sampler.ps1 <dir> alongside)
-# add a variant: one line in sets(). Read the result with: python tools/step_times.py <dir>
+# tools/knob_bench.sh: one run per variant (default 5 slots x ~150k, 2 prompts per slot: round 2 = all slots decoding at depth), step trace on.
+# usage: OUT=data/bench/<dir> [VARIANTS="base pd pd+rowcopy0 ... base"] [NPRED=768] [SAMPLING=greedy|agent] [SLOTS=5] [PAD=150000]
+#        [PROMPTS=2] [EXE=llama/llama-server.exe] [EXTRA="--set k=v ..."] [QUIET=1] bash tools/knob_bench.sh   (run tools/bench_sampler.ps1 <dir> alongside)
+# A variant is one name from sets() / envs() or several joined with "+" (e.g. pd+rowcopy0): sets() gives --set edits, envs() environment
+# variables for llama-server. Variants that only switch an environment variable or a runtime knob can also be measured inside one loaded
+# server (AB=1 below), which saves the prefill of every run. Read the result with: python tools/step_times.py <dir>
+# The CPU is not waited for by default (2026-12-14: real agent runs share the machine with other work); the load at the start of each run
+# is logged next to it. QUIET=1 waits for three readings under 35 % first (no time limit).
 export PYTHONIOENCODING=utf-8
 D=${OUT:?set OUT=data/bench/<dir>}; mkdir -p $D; cp -n tools/bench_state.ps1 $D/state.ps1 2>/dev/null
 quiet() {
-  ok=0; t0=$(date +%s)
+  [ "${QUIET:-0}" = 1 ] || return 0
+  ok=0
   while [ $ok -lt 3 ]; do
     l=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).LoadPercentage"); l=${l//[^0-9]/}
     if [ "${l:-100}" -lt 35 ]; then ok=$((ok+1)); else ok=0; fi
-    if [ $(( $(date +%s) - t0 )) -gt 600 ]; then echo "(CPU still $l% after 10 min, running anyway)"; return; fi
     sleep 10
   done
 }
@@ -44,13 +49,36 @@ sets() {
     kvp50)  echo "--set kv_index_vram=pooled --set moe_hybrid_mib=5000" ;;
     mib63)  echo "--set moe_hybrid_mib=6300" ;;
     oprof)  echo "--set trace_op_profile=true" ;;
+    pd)     echo "--set spec_draft_sampling=probabilistic --set spec_verify=block" ;;
+    ps2048) echo "--set prompt_share_min=2048" ;;
+    budget) echo "--set spec_adaptive=budget" ;;
+    place)  echo "--set ctx_checkpoint_place=true" ;;
   esac
 }
+# environment variables for llama-server (inherited through the bench; the profile's own extras are added on top)
+envs() {
+  case $1 in
+    rowcopy0) echo "GGML_CUDA_KV_HOST_ROWCOPY=0" ;;          # kv-host attention: no row copy / padded gather
+    pathtr)   echo "GGML_CUDA_KV_HOST_PATH=200" ;;           # log the kv-host attention path every 200 calls
+    sprof)    echo "GGML_SCHED_PROF=20" ;;                   # scheduler split timing every 20 graphs
+    opprof)   echo "GGML_CUDA_OP_PROFILE=2 GGML_CUDA_DISABLE_GRAPHS=1" ;;  # GPU time per op and shape
+    q8off)    echo "GGML_CPU_Q8K_AVX2=0 GGML_CPU_MMID_SKIP_UNUSED=0" ;;    # reference Q8_K quantiser, no unused-row skip
+    xnoff)    echo "GGML_CPU_VEC_DOT_XN=0" ;;                # CPU multi-token dot products off
+  esac
+}
+# "a+b": the --set edits and environment variables of every part
+vsets() { local o=""; for p in ${1//+/ }; do o="$o $(sets $p)"; done; echo $o; }
+venvs() { local o=""; for p in ${1//+/ }; do o="$o $(envs $p)"; done; echo $o; }
 i=0
 for V in ${VARIANTS:-base bell swap kvpool inpl nopack nox4 sacc sjoint ub4096 defer16 base}; do
   i=$((i+1)); quiet
   st=$(powershell -NoProfile -ExecutionPolicy Bypass -File $D/state.ps1 | tr -d "\r")
-  telecode-venv/Scripts/python.exe tools/moe_cache_bench.py --model qwen4-35b-a3b --no-safe --ctx 1000000 --slots 5 --pad-tokens 150000 --cache-prompt --pad-file proxy/server.py --pad-file proxy/translate.py --pad-file tray/qt_sections.py --prompts 2 --n-predict ${NPRED:-768} --sampling ${SAMPLING:-greedy} --vram-limit 11650 --ready-timeout 300 --exe llama/llama-server.exe --out $D/r${i}_$V --set moe_hybrid_auto=false --set moe_hybrid_mib=5952 --set trace_steps=true $(sets $V) --label $V > $D/r${i}_$V.txt 2>&1
-  rc=$?; echo "run $i $V exit $rc [$st]: $(tail -1 $D/r${i}_$V.txt | cut -c1-160)"
+  E=$(venvs $V)
+  env X=1 $E telecode-venv/Scripts/python.exe tools/moe_cache_bench.py --model qwen4-35b-a3b --no-safe --ctx 1000000 --slots ${SLOTS:-5} \
+    --pad-tokens ${PAD:-150000} --cache-prompt --pad-file proxy/server.py --pad-file proxy/translate.py --pad-file tray/qt_sections.py \
+    --prompts ${PROMPTS:-2} --n-predict ${NPRED:-768} --sampling ${SAMPLING:-greedy} --vram-limit 11650 --ready-timeout 300 \
+    --exe ${EXE:-llama/llama-server.exe} --out $D/r${i}_$V --set moe_hybrid_auto=false --set moe_hybrid_mib=5952 --set trace_steps=true \
+    ${EXTRA:-} $(vsets $V) --label $V > $D/r${i}_$V.txt 2>&1
+  rc=$?; echo "run $i $V exit $rc [$st] env [$E]: $(tail -1 $D/r${i}_$V.txt | cut -c1-160)"
 done
-echo P2_DONE
+echo KNOB_BENCH_DONE

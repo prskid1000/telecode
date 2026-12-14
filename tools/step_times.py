@@ -1,6 +1,7 @@
 """Step-time summary of the single-phase knob test.
 
-For each run: the steps in which all 5 slots generate and the batch holds generated tokens only (no prompt), grouped by batch size.
+For each run: the steps in which every slot generates (the most slots the run had busy) and the batch holds generated tokens only
+(no prompt), grouped by batch size; then per variant (repeats such as r1_base and r6_base pooled).
 A step's work depends on its batch size and depth, not on the text, so the ms per step of equal batches compare across runs.
 usage: python tools/step_times.py DIR   (the OUT folder of tools/knob_bench.sh: r*_* runs + samples.csv)
 """
@@ -20,14 +21,17 @@ HERE = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.getcwd()
 def summarize(run_dir):
     logs = glob.glob(os.path.join(run_dir, "*.log"))
     by_n = {}
+    steps = []
     for log in logs:
         for line in open(log, encoding="utf-8", errors="replace"):
             m = STEP.search(line)
-            if not m:
-                continue
+            if m:
+                steps.append(m)
+    full = max((int(m.group(3)) for m in steps), default=0)
+    for m in steps:
             n, gen, busy = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            slots = m.group(7).split()
-            if busy != 5 or n != gen or not all(s.isdigit() for s in slots):
+            slots = [s for s in m.group(7).split() if s != "-"]
+            if busy != full or n != gen or len(slots) != full or not all(s.isdigit() for s in slots):
                 continue
             ms = float(m.group(4)) + float(m.group(5)) + float(m.group(6))
             by_n.setdefault(n, []).append(ms)
@@ -105,7 +109,7 @@ def main():
         cells = []
         for n in common:
             med = st.median(by_n[n])
-            cells.append(f"n={n}: {med:6.1f} ms ({n * 1000 / med / 5:5.1f} t/s/slot)")
+            cells.append(f"n={n}: {med:6.1f} ms")
         pp = res.get("pp_tok_s", "-")
         vram = res.get("peak_vram_mib", "-")
         ram = res.get("server_ram_mib", "-")
@@ -117,6 +121,18 @@ def main():
         r2 = (res.get("rounds") or [{}])[-1].get("wall_tok_s", "-")
         print(f"{name:12} pp {pp:>7}  round2 {r2:>5} t/s  {accs}  vram {vram:>6}  ram {ram:>6}  {spread}  steps {steps:4}  "
               + "  ".join(cells))
+    # per variant: the runs of one name pooled (rN_<variant>), median ms per batch size and of the small steps (<= 24 tokens)
+    by_v = {}
+    for name, by_n, _ in rows:
+        by_n_all = by_v.setdefault(name.split("_", 1)[1], {})
+        for n, ms in by_n.items():
+            by_n_all.setdefault(n, []).extend(ms)
+    print("per variant (runs pooled):")
+    for v, by_n in by_v.items():
+        small = [x for n, ms in by_n.items() if n <= 24 for x in ms]
+        cells = [f"n={n}: {st.median(by_n[n]):6.1f}" for n in common if n in by_n]
+        s24 = f"{st.median(small):6.1f} ms (n={len(small)})" if small else "-"
+        print(f"  {v:16} steps <= 24 tokens {s24}   " + "  ".join(cells))
 
 
 if __name__ == "__main__":

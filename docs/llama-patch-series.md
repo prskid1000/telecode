@@ -41,7 +41,11 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
   drop by at most 5 % and only for a clear gain elsewhere (prefill, VRAM, spread); prefill must not drop.
 - **Method:** `tools/knob_bench.sh` (5 slots x ~150k, `--prompts 2`: round 2 = all slots decoding at depth, `trace_steps`
   on) + `tools/bench_sampler.ps1` (GPU power / util / temp, server CPU every 2 s) + `tools/step_times.py` (ms per step at equal
-  batch size: a step's work does not depend on the text, unlike per-slot t/s, which loops and drafts skew). `base` first and last.
+  batch size: a step's work does not depend on the text, unlike per-slot t/s, which loops and drafts skew; per variant with repeats
+  pooled). `base` first and last. Variants can carry environment variables (`envs()`) and combine with `+` (`pd+rowcopy0`);
+  `EXE=` runs a scratch build, `SLOTS` / `PAD` / `PROMPTS` / `EXTRA` change the shape. Since 2026-12-14 the bench does not wait for
+  a quiet CPU (real agent runs share the machine with other work); the load at the start of each run is logged next to it (`QUIET=1`
+  waits). One-off batch scripts per day are not written any more: a new variant is a line in `sets()` / `envs()`.
 - **Agent sampling and neighbours (2026-12-12):** anything that touches drafting is measured with `SAMPLING=agent` (temperature
   1.0 / top_p 0.95 / top_k 20, as Claude Code's requests; greedy output loops and inflates draft acceptance), and every candidate
   runs next to a `base` (`base A base B base`): on this laptop the same config drifted 42 -> 23 t/s over a 2.5 h batch.

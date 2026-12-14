@@ -199,7 +199,7 @@ and [tools/README.md](tools/README.md) before writing a script (`vram_plan.py` b
 blocks are binding: **writing a group patch** (seven independent groups, code in the group's own files behind thin hooks, insert
 never edit shared lines, cross-group code behind a macro, `patch_series.py independent` + each group building alone) and
 **measuring a tweak** (a win = any of prefill, ms per step, VRAM, RAM, GPU energy / load, CPU per token, slot spread better with
-none worse; step-time method at 5 x 150k; same session and power mode; quiet CPU; drafting tweaks with `SAMPLING=agent`, each
+none worse; step-time method at 5 x 150k; same session and power mode; no waiting for a quiet CPU (real agent runs share the machine), the load is logged per run and A/B runs go back to back; drafting tweaks with `SAMPLING=agent`, each
 candidate next to a `base` run).
 **GPU safety on this 12 GB laptop:** dedicated GPU memory near 11.7 GB hard-crashes the machine; stay at or below 11,650 MiB in total
 (including the desktop and the Android emulator), one server at a time; `llamacpp.vram_ceiling_mib` kills llama-server above a level;
