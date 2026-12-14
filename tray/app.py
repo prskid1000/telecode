@@ -321,13 +321,35 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
     menu_timer = QTimer()
     menu_timer.setInterval(2000)
 
+    # Everything _refresh_info shows is gathered on the tray's worker pool (status of llama / proxy / MCP / sessions, settings, the
+    # bot snapshot, DocGraph's status, which makes an HTTP request): on the Qt thread these blocked the UI for up to 4 s while the
+    # machine was busy. Only the label updates run on the Qt thread. Coalesced: one gather at a time.
+    def _gather() -> dict:
+        snap: dict = {"st": build_status(), "settings": read_settings(), "bot": {}, "dg_alive": False}
+        try:
+            from bot.supervisor import status_snapshot as _bot_snap
+            snap["bot"] = _bot_snap()
+        except Exception:
+            pass
+        try:
+            from docgraph.process import status_snapshot as _dg_status
+            snap["dg_alive"] = bool(_dg_status().get("host", {}).get("alive"))
+        except Exception:
+            pass
+        return snap
+
     def _refresh_info():
-        st = build_status()
+        from tray.qt_bg import run_in_bg
+        run_in_bg(_gather, lambda snap, err: _apply_info(snap) if err is None and snap else None,
+                  key="tray-menu-info", name="tray menu info")
+
+    def _apply_info(snap: dict):
+        st = snap["st"]
         llama = st.get("llama") or {}
         proxy = st.get("proxy") or {}
         mcp   = st.get("mcp")   or {}
         sessions = st.get("sessions") or []
-        settings = read_settings()
+        settings = snap["settings"]
 
         # ── Llama ────────────────────────────────────────────────────
         alive_bool = bool(llama.get("alive"))
@@ -367,11 +389,7 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
             mcp_tools.setText("Tools: 0")
 
         # ── Bot ──────────────────────────────────────────────────────
-        try:
-            from bot.supervisor import status_snapshot as _bot_snap
-            bot_snap = _bot_snap()
-        except Exception:
-            bot_snap = {}
+        bot_snap = snap["bot"] or {}
         bot_alive = bool(bot_snap.get("alive"))
         bot_busy  = bool(bot_snap.get("busy"))
         bot_err   = bot_snap.get("last_error") or ""
@@ -395,13 +413,7 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
         bot_users.setText(f"Allowed Users: {len(allowed)}")
 
         # ── DocGraph: surface the "Open UI" link only when host is alive ──
-        try:
-            from docgraph.process import status_snapshot as _dg_status
-            dg = _dg_status()
-            host_alive = bool(dg.get("host", {}).get("alive"))
-            open_docgraph_action.setVisible(host_alive)
-        except Exception:
-            open_docgraph_action.setVisible(False)
+        open_docgraph_action.setVisible(bool(snap["dg_alive"]))
 
         # Tray hover tooltip — newline-separated so every piece of info
         # is visible at once on hover instead of one collapsed line.
