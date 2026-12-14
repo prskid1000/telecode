@@ -75,6 +75,7 @@ envs() {
     nodedup)  echo "GGML_CUDA_KV_HOST_DEDUP=0" ;;
     rescache) echo "GGML_CUDA_KV_HOST_DEDUP=1 GGML_CUDA_KV_HOST_RESCACHE=1" ;;
     gvar)     echo "GGML_CUDA_GRAPH_VARIANTS=512" ;;        # CUDA graphs cached per node fingerprint (busy-slot sets replay)
+    gvar0)    echo "GGML_CUDA_GRAPH_VARIANTS=0" ;;          # variants off (B of a reversed A/B: A = gvar)
   esac
 }
 # "a+b": the --set edits and environment variables of every part

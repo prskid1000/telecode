@@ -186,6 +186,7 @@ Every experiment that was measured and dropped, removed, or kept off by default 
 
 | Experiment | Patch / area | Date | Number that decided it | Details |
 |---|---|---|---|---|
+| CUDA graph variants: one graph per fingerprint of every node (`GGML_CUDA_GRAPH_VARIANTS=N`, scratch) | 0004 area | 2026-12-14 | exact; re-captures mostly became replays, 20-token steps -7 %, but 65-token steps slower and whole-round wall t/s lower in a forward and a reversed in-server A/B (91.6 -> 90.0, 32.9 -> 29.5) | PS "2026-12-14 CUDA graph variants, rejected" |
 | K/V row cache: last decode gather's rows kept on the device (`GGML_CUDA_KV_HOST_RESCACHE`, scratch; re-try of the pool below after dedup) | 0003 area | 2026-12-14 | exact after five fixes; 5 x 150k in-server A/B: 20-token steps -5 %, 65-token steps +11 % (all three runs), ~150-300 MiB VRAM the profile can only take from expert slots | PS "2026-12-14 K/V row cache, rejected" |
 | Resident K/V pool (`GGML_CUDA_KV_POOL=1`, device row slots for K/V in RAM) | 0003 (old `0007`) | removed 2026-12-08 | exact but not faster: 217-229 vs 220-223 tok/s at 135k, ~250 MiB | PS "Resident K/V pool, tried and removed" |
 | 2-bit `q2_1` V cache | old `0008` | removed 2026-12-07 | top-token prob 0.634 -> 0.432; saves only ~735 MiB RAM at 600k, no VRAM | PS "Tried and removed 2026-12-07" |
@@ -265,8 +266,8 @@ Round 1 of the 5 x 4k A/B (agent sampling, 140 W, one run each, per-slot tok/s /
 |---|---|---|
 | Grouped expert kernel (one read per expert per step) | PS "`0011`" | second read of an expert in one step mostly hits L2 |
 | GPU reads of missed experts straight from RAM | PS "`0011`" | would pin ~16 GB of host memory |
-| Decode at depth (5 x 3-token step at 5 x 150k takes ~210-330 ms) | PS "Knob batch" | row copy: no gain (above). The op profile (2026-12-14) put the QSA pooled-key gather from RAM first (GET_ROWS 53 of 256 ms GPU per step): compact `kv_index_vram=pooled` took 18 % off the step (on). Next: attention (52.5 ms) and CUDA graph changes |
-| CUDA graphs that change or cannot be used at depth | in-server A/B 2026-12-14 | per 500 computes at 5 x 150k: ~280 "changed" (0.4-0.6 ms each, run direct), ~8 "incompatible" (a MUL_MAT_ID that syncs, 17-20 ms); graphs on vs off 186 vs 211 ms per step. `GGML_CUDA_GRAPH_WHY=N` (Q9 745cd6e4f) counts what changed; fix next |
+| Decode at depth (5 x 3-token step at 5 x 150k takes ~210-330 ms) | PS "Knob batch" | row copy: no gain (above). The op profile (2026-12-14) put the QSA pooled-key gather from RAM first (GET_ROWS 53 of 256 ms GPU per step): compact `kv_index_vram=pooled` took 18 % off the step (on). Then dedup (2026-12-14, on); a row cache and graph variants were tried and rejected (below) |
+| CUDA graphs that change or cannot be used at depth | in-server A/B 2026-12-14 | per 500 computes at 5 x 150k: ~280 "changed" (0.4-0.6 ms each, run direct), ~8 "incompatible" (a MUL_MAT_ID that syncs, 17-20 ms); graphs on vs off 186 vs 211 ms per step. `GGML_CUDA_GRAPH_WHY=N` (Q9 745cd6e4f) counts what changed. Incompatible graphs left decode with `GGML_CUDA_MMID_CHUNK`; graph variants for the changed ones were rejected (below) |
 | Faster gather of pooled keys from mapped RAM (one warp per 72-byte row, 16-byte loads) | research 2026-12-14 | the upstream get_rows kernel reads ~2.7 GB/s here (rows 576 bytes apart); maybe 3x. Moot if the compact VRAM copy fits |
 | IQ2_S CPU row kernel (13 gate/up layers of the IQ3_XXS file) | PS "2026-12-08 IQ3_S CPU row kernel" | next candidate; IQ3_S kernel not yet run in a model |
 | test-backend-ops case for `ggml_lightning_indexer_rows` | PS "`LLAMA_INDEXER_INPLACE` never ran" | needed before the in-place indexer can be turned on |

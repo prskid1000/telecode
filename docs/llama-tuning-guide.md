@@ -176,7 +176,9 @@ Graphs on vs off in one server (in-server A/B, 3 pairs): 186.4 vs 210.8 ms per s
   layer) runs as MMVQ chunks with no stream sync. It remains in prompt batches above 64 tokens (<1 % of their time).
 - "Changed": `GGML_CUDA_GRAPH_WHY` (scratch) names the first property that moved. Here it is the node count (a new key) and the
   data pointers of the `cache_r_l*` views (the recurrent state of the busy slots, which move when the set of busy slots
-  changes). Fixing those views is the open item.
+  changes). Caching one graph per node fingerprint (`GGML_CUDA_GRAPH_VARIANTS`, 2026-12-14) made most of them replay but lowered
+  whole-round throughput (new slot sets are run direct, then instantiated); rejected. What is left would need the GDN / conv
+  kernels to take a cell-index input so the views stop moving.
 
 **Power dominates everything.** Same profile, same 5 x 150k, by GPU power band (`tools/bench_index.py` over all runs):
 quiet (<60 W) 240-280 ms per step, prefill 556 t/s, round 2 28.5-35.9 t/s; 60-110 W 147.5 ms, 940, 61.5; >110 W 144.4 ms, 1,013,

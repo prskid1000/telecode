@@ -107,6 +107,17 @@ which the profile can only take from expert slots. Not a win (one batch size bet
 the profile has no VRAM headroom left (run-to-run peak spread ~250 MiB); extra device allocations showed up as RAM (30.1-30.2 GB
 guard kills, likely WDDM demoting device memory to system memory) before they hit the VRAM limit.
 
+**2026-12-14 CUDA graph variants, rejected** (scratch only, `GGML_CUDA_GRAPH_VARIANTS=N`, r-graph 448f97625). Cause of the
+"changed" graphs: the recurrent-state views start at the ubatch's first cell (`llama_memory_recurrent::find_slot`), which follows
+the busy-slot set, and drafts of different lengths change that set every step (`split_equal` / `n_keep_tail`), so one key per
+shape was captured again on every change. Index inputs instead of views would break three GDN / conv fusions and copy ~1.2 GB of
+state per step, so the fix cached one graph per fingerprint of every node (op, shape, data pointer), LRU-capped. Exact (1-slot
+greedy hash equal). Graph stats: up to 462 replays / 20 changed per 500 computes vs ~210 / 280. In-server A/B, 5 x 150k, 5 pairs,
+forward (B = on, full power) and reversed (A = on, low power): 20-token steps faster in both (102.4 -> 95.5; 500 -> 419 ms),
+65-token steps slower in both (269 -> 305; 700 -> 1,439 ms), whole-round wall t/s lower in both (91.6 -> 90.0; 32.9 -> 29.5).
+Each new slot set is first run direct, then instantiated as a new executable before it can replay; the larger batches meet new
+sets often. Not a win. The reversed run also showed the 65-token slowdowns follow the feature, not the A/B layout.
+
 **Knob batch 2026-12-11 / 12** (b13186, 7 patches, `tools/knob_bench.sh`, 5 slots x 150k, `moe_hybrid_mib` 5952 fixed, Vantage
 quiet on AC, `data/bench/d1211/p5`; `base` first and last: prefill 573.8 / 574.3 t/s, so prefill is repeatable to ~0.1 %. Round 2
 (all slots decoding at depth) is not: 42.7 vs 27.4 t/s aggregate for the two `base` runs, so decode was judged on ms per step and
