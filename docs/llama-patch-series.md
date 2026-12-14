@@ -49,8 +49,8 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
 - **Agent sampling and neighbours (2026-12-12):** anything that touches drafting is measured with `SAMPLING=agent` (temperature
   1.0 / top_p 0.95 / top_k 20, as Claude Code's requests; greedy output loops and inflates draft acceptance), and every candidate
   runs next to a `base` (`base A base B base`): on this laptop the same config drifted 42 -> 23 t/s over a 2.5 h batch.
-- **Same session only:** compare runs of one session and one power mode (Lenovo Vantage quiet = 70 W GPU limit); the CPU quiet
-  (< 35 %) before each run; note which wins are kernel / CPU side (larger at full power) and re-check those at full power.
+- **Same session only:** compare runs of one session and one power mode (Lenovo Vantage quiet measured at a 45 W GPU cap on 2026-12-11, not the 70 W it claims; Performance / Custom on the charger: 130-141 W); the CPU load
+  at the start of each run is logged (no quiet wait since 2026-12-14); note which wins are kernel / CPU side (larger at full power) and re-check those at full power.
 - **Uniform speed at n = 5:** in an all-generating step every slot advances 1 + its drafts, so the spread comes from prompt chunks
   blocking generating slots (`prompt_defer_steps`, `--gen-during-prefill` measures it) and from draft acceptance
   (`--spec-adaptive joint`). Report the spread for every tweak.

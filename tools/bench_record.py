@@ -1,0 +1,309 @@
+"""The standard per-run record of every llama.cpp benchmark: run.json in the run's output folder (schema: docs/dev/bench-record.md).
+
+Every bench tool builds one Recorder, fills it as the run goes and calls finish(); the record holds what the run was (tool, arguments,
+build, model, the exact llama-server command line, the environment overrides), the conditions it ran under (AC / battery, GPU power
+cap, CPU load at the start), its results, the step times and profiler summaries parsed from the server log, and GPU / server-CPU
+samples every 2 s taken in-process (no separate sampler to start). tools/bench_index.py and tools/step_times.py read it first.
+
+    rec = Recorder("moe_cache_bench", sys.argv[1:], out_dir, label)
+    rec.set_build(exe); rec.set_config(model=..., argv=cmd, env=env, slots=5, depth=150000, sampling="agent")
+    rec.start_samples(server_pid)
+    ...
+    rec.finish(results_dict, server_log_path)
+"""
+from __future__ import annotations
+
+import ctypes
+import datetime as _dt
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import statistics as st
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+SCHEMA = 1
+ROOT = Path(__file__).resolve().parent.parent
+ENV_PREFIXES = ("GGML_", "LLAMA_", "CUDA_")
+
+STEP = re.compile(r"step: (\d+) tokens \((\d+) generated\), (\d+) slots busy, draft ([\d.]+) ms, target ([\d.]+) ms, "
+                  r"draft ctx ([\d.]+) ms, per slot (.*)$")
+ACC = re.compile(r"task (\d+) \| draft acceptance = [\d.]+ \(\s*(\d+) accepted /\s*(\d+) generated\), mean len =\s*([\d.]+)")
+SCHED = re.compile(r"sched_prof: \d+ graphs of (\d+) splits \((\d+) on the CPU\): ([\d.]+) ms = CPU compute ([\d.]+) \+ device launch ([\d.]+) \+ "
+                   r"waits ([\d.]+) \+ input copies ([\d.]+) \+ device tail ([\d.]+)")
+GRAPH = re.compile(r"cuda graph stats, (\d+) computes:(.*)$")
+GRAPH_KIND = re.compile(r" (\w+) (\d+) \(([\d.]+) ms")
+PATH = re.compile(r"kv-host path: ([a-z]+[^,]*), cells (\d+), row entries (\d+), ([\d.]+) MiB")
+OPPROF = re.compile(r"cuda op profile: (\d+) graphs ([\d.]+) ms:(.*)$")
+OP = re.compile(r" (\S+?)\[[^\]]*\] ([\d.]+)/(\d+)")
+
+
+def _run(cmd: list[str], timeout: float = 10) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+def _ps(expr: str) -> str:
+    return _run(["powershell", "-NoProfile", "-Command", expr], 20).strip() if sys.platform == "win32" else ""
+
+
+def conditions() -> dict:
+    """AC / battery, charge, CPU load now, the GPU's power cap and clocks (the power mode shows as the cap: quiet 45 W, full 140 W)."""
+    c: dict = {}
+    if sys.platform == "win32":
+        out = _ps("$b = Get-CimInstance Win32_Battery; $p = (Get-CimInstance Win32_Processor).LoadPercentage; "
+                  "\"$($b.BatteryStatus),$($b.EstimatedChargeRemaining),$p\"")
+        f = out.split(",")
+        if len(f) == 3:
+            c["ac"] = f[0] == "2" if f[0] else None
+            c["charge_pct"] = int(f[1]) if f[1].isdigit() else None
+            c["cpu_load_start_pct"] = int(f[2]) if f[2].isdigit() else None
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        q = _run([smi, "--query-gpu=name,power.limit,enforced.power.limit,power.draw,clocks.max.sm,memory.used,driver_version",
+                  "--format=csv,noheader,nounits"]).strip().splitlines()
+        if q:
+            f = [x.strip() for x in q[0].split(",")]
+            keys = ["gpu", "gpu_power_limit_w", "gpu_power_cap_w", "gpu_power_idle_w", "gpu_sm_max_mhz", "gpu_mem_used_start_mib", "driver"]
+            for k, v in zip(keys, f):
+                try:
+                    c[k] = float(v) if k not in ("gpu", "driver") else v
+                except ValueError:
+                    c[k] = v
+    # the heaviest other processes right now (load on the machine that is not the bench)
+    if sys.platform == "win32":
+        top = _ps("Get-Process | Sort-Object CPU -Descending | Select-Object -First 6 Name,Id,@{n='cpu_s';e={[int]$_.CPU}} | "
+                  "ConvertTo-Json -Compress")
+        try:
+            c["top_processes"] = json.loads(top) if top else []
+        except ValueError:
+            pass
+    return c
+
+
+def build_info(exe: str) -> dict:
+    """The binary that ran: path, the DLLs' times and short hashes, and the source commit when it was built from a git tree."""
+    b: dict = {"exe": os.path.abspath(exe) if exe else ""}
+    d = os.path.dirname(b["exe"])
+    files = {}
+    for name in ("llama-server.exe", "llama-server-impl.dll", "llama.dll", "ggml-cuda.dll", "ggml-cpu.dll", "ggml-base.dll"):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            h = hashlib.sha256()
+            with open(p, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 22), b""):
+                    h.update(chunk)
+            files[name] = {"mtime": _dt.datetime.fromtimestamp(os.path.getmtime(p)).isoformat(timespec="seconds"),
+                           "sha256_12": h.hexdigest()[:12]}
+    b["files"] = files
+    # a scratch tree (D:/q9rb/build-cuda/bin, D:/q9rb/bench-*) or the patcher's source: the commit and whether it had local edits
+    for up in (d, os.path.dirname(d), os.path.dirname(os.path.dirname(d))):
+        if os.path.isdir(os.path.join(up, ".git")) or os.path.isfile(os.path.join(up, ".git")):
+            b["source"] = up
+            b["commit"] = _run(["git", "-C", up, "rev-parse", "--short=12", "HEAD"]).strip()
+            b["branch"] = _run(["git", "-C", up, "branch", "--show-current"]).strip()
+            b["dirty"] = bool(_run(["git", "-C", up, "status", "--porcelain", "--untracked-files=no"]).strip())
+            break
+    try:
+        b["series_tag"] = json.load(open(ROOT / "patches" / "llama.cpp" / "series.json", encoding="utf-8")).get("tag")
+    except Exception:
+        pass
+    return b
+
+
+def env_overrides(env: dict | None = None) -> dict:
+    e = env if env is not None else dict(os.environ)
+    return {k: v for k, v in sorted(e.items()) if k.startswith(ENV_PREFIXES) and not k.startswith("CUDA_PATH")}
+
+
+def _cpu_seconds(pid: int) -> float | None:
+    if sys.platform != "win32":
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                f = fh.read().split(")")[-1].split()
+            return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+        except Exception:
+            return None
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        ft = [ctypes.c_ulonglong() for _ in range(4)]
+        if not k32.GetProcessTimes(h, *[ctypes.byref(x) for x in ft]):
+            return None
+        return (ft[2].value + ft[3].value) / 1e7
+    finally:
+        k32.CloseHandle(h)
+
+
+class _Sampler(threading.Thread):
+    def __init__(self, pid: int, every: float = 2.0) -> None:
+        super().__init__(daemon=True)
+        self.pid, self.every, self.rows = pid, every, []
+        self._stop = threading.Event()
+        self.smi = shutil.which("nvidia-smi")
+
+    def run(self) -> None:
+        t0 = time.time()
+        while not self._stop.is_set():
+            row = {"t": round(time.time() - t0, 1)}
+            if self.smi:
+                q = _run([self.smi, "--query-gpu=power.draw,utilization.gpu,temperature.gpu,clocks.sm,memory.used",
+                          "--format=csv,noheader,nounits"], 5).strip().split(",")
+                if len(q) == 5:
+                    try:
+                        row.update(power_w=float(q[0]), gpu_util=float(q[1]), temp_c=float(q[2]), sm_mhz=float(q[3]), vram_mib=float(q[4]))
+                    except ValueError:
+                        pass
+            cs = _cpu_seconds(self.pid)
+            if cs is not None:
+                row["srv_cpu_s"] = round(cs, 2)
+            self.rows.append(row)
+            self._stop.wait(self.every)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+def parse_log(path: str) -> dict:
+    """Step times (every busy slot generating, by batch size; split A / B when the run was an in-server A/B), acceptance, and the
+    profiler lines present (sched_prof, cuda graph stats, kv-host path, cuda op profile) summarised."""
+    out: dict = {}
+    if not path or not os.path.exists(path):
+        return out
+    steps, acc, sched, graphs, paths, ops = [], [0, 0, []], [], {}, {}, {}
+    n_op = 0
+    for line in open(path, encoding="utf-8", errors="replace"):
+        m = STEP.search(line)
+        if m:
+            steps.append(m)
+            continue
+        m = ACC.search(line)
+        if m and m.group(1) != "0":
+            acc[0] += int(m.group(2)); acc[1] += int(m.group(3)); acc[2].append(float(m.group(4)))
+            continue
+        m = SCHED.search(line)
+        if m:
+            sched.append((int(m.group(1)), [float(m.group(i)) for i in range(3, 9)]))
+            continue
+        m = GRAPH.search(line)
+        if m:
+            for k, n, ms in GRAPH_KIND.findall(m.group(2)):
+                g = graphs.setdefault(k, [0, 0.0])
+                g[0] += int(n); g[1] += int(n) * float(ms)
+            continue
+        m = PATH.search(line)
+        if m:
+            p = paths.setdefault(m.group(1), [0, 0.0])
+            p[0] += 1; p[1] += float(m.group(4))
+            continue
+        m = OPPROF.search(line)
+        if m and float(m.group(2)) <= 400:   # decode prints; prompt batches are far larger
+            n_op += 1
+            for name, ms, _ in OP.findall(m.group(3)):
+                ops[name] = ops.get(name, 0.0) + float(ms)
+    full = max((int(s.group(3)) for s in steps), default=0)
+    by: dict = {}
+    for s in steps:
+        n, gen, busy = int(s.group(1)), int(s.group(2)), int(s.group(3))
+        per = s.group(7)
+        v = "B" if per.rstrip().endswith("ab 1") else "A"
+        cells = [c for c in per.replace(" ab 1", "").split() if c != "-"]
+        if busy != full or n != gen or len(cells) != full or not all(c.isdigit() for c in cells):
+            continue
+        by.setdefault(v, {}).setdefault(n, []).append(float(s.group(4)) + float(s.group(5)) + float(s.group(6)))
+    out["steps"] = {"busy_slots": full, "by_variant": {
+        v: {str(n): {"median_ms": round(st.median(x), 2), "n": len(x)} for n, x in sorted(d.items())} for v, d in by.items()}}
+    for v, d in by.items():
+        small = [x for n, xs in d.items() if n <= 24 for x in xs]
+        if small:
+            out["steps"].setdefault("small_steps_median_ms", {})[v] = round(st.median(small), 2)
+    if acc[1]:
+        out["acceptance"] = {"accepted": acc[0], "drafted": acc[1], "rate": round(acc[0] / acc[1], 4),
+                             "mean_len": round(st.mean(acc[2]), 2)}
+    if sched:
+        prof: dict = {}
+        for splits, v in sched:
+            prof.setdefault(splits, []).append(v)
+        out["sched_prof"] = {str(k): dict(zip(["wall_ms", "cpu_ms", "launch_ms", "waits_ms", "copies_ms", "tail_ms"],
+                                              [round(st.median(c), 2) for c in zip(*v)]), n=len(v)) for k, v in prof.items()}
+    if graphs:
+        out["cuda_graphs"] = {k: {"count": n, "avg_ms": round(t / n, 3)} for k, (n, t) in graphs.items() if n}
+    if paths:
+        out["kv_host_paths"] = {k: {"count": n, "avg_mib": round(t / n, 2)} for k, (n, t) in paths.items()}
+    if n_op:
+        out["gpu_ops_decode_ms"] = {k: round(v / n_op, 3) for k, v in sorted(ops.items(), key=lambda kv: -kv[1])[:30]}
+    return out
+
+
+class Recorder:
+    def __init__(self, tool: str, args: list[str], out_dir: str, label: str, variant: str = "") -> None:
+        self.out_dir, self.sampler = out_dir, None
+        self.rec: dict = {"schema": SCHEMA,
+                          "meta": {"time": _dt.datetime.now().isoformat(timespec="seconds"), "tool": tool, "args": list(args),
+                                   "label": label, "variant": variant or os.environ.get("BENCH_VARIANT", ""),
+                                   "ab_env": os.environ.get("GGML_AB", "")},
+                          "conditions": conditions()}
+
+    def set_build(self, exe: str) -> None:
+        self.rec["build"] = build_info(exe)
+
+    def set_config(self, **kw) -> None:
+        cfg = dict(kw)
+        if "env" in cfg:
+            cfg["env"] = env_overrides(cfg["env"])
+        self.rec["config"] = cfg
+
+    def start_samples(self, pid: int) -> None:
+        self.sampler = _Sampler(pid)
+        self.sampler.start()
+
+    def finish(self, results: dict, log_path: str = "") -> str:
+        if self.sampler:
+            self.sampler.stop()
+            rows = self.sampler.rows
+            self.rec["samples"] = rows
+            pw = [r["power_w"] for r in rows if "power_w" in r]
+            if pw:
+                self.rec["conditions"]["gpu_power_avg_w"] = round(st.mean(pw), 1)
+                self.rec["conditions"]["gpu_util_avg_pct"] = round(st.mean(r.get("gpu_util", 0) for r in rows), 1)
+                self.rec["conditions"]["gpu_temp_max_c"] = max(r.get("temp_c", 0) for r in rows)
+            cs = [r["srv_cpu_s"] for r in rows if "srv_cpu_s" in r]
+            if cs:
+                self.rec["conditions"]["server_cpu_s"] = cs[-1]
+        self.rec["results"] = results
+        self.rec.update(parse_log(log_path))
+        self.rec["meta"]["end"] = _dt.datetime.now().isoformat(timespec="seconds")
+        os.makedirs(self.out_dir, exist_ok=True)
+        path = os.path.join(self.out_dir, "run.json")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(self.rec, fh, indent=1)
+        return path
+
+
+def load(run_dir: str) -> dict | None:
+    """The record of a run folder, or None for runs older than the standard (tools/bench_index.py parses those)."""
+    p = os.path.join(run_dir, "run.json")
+    if os.path.exists(p):
+        try:
+            return json.load(open(p, encoding="utf-8"))
+        except ValueError:
+            return None
+    return None
+
+
+if __name__ == "__main__":
+    # python tools/bench_record.py RUN_DIR [LOG]: (re)parse a server log into the steps / profiler blocks, for a quick look
+    d = sys.argv[1] if len(sys.argv) > 1 else "."
+    logs = sys.argv[2:] or glob.glob(os.path.join(d, "*.log"))
+    for lg in logs:
+        print(lg, json.dumps(parse_log(lg), indent=1)[:4000])

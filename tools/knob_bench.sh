@@ -1,6 +1,10 @@
 # tools/knob_bench.sh: one run per variant (default 5 slots x ~150k, 2 prompts per slot: round 2 = all slots decoding at depth), step trace on.
 # usage: OUT=data/bench/<dir> [VARIANTS="base pd pd+rowcopy0 ... base"] [NPRED=768] [SAMPLING=greedy|agent] [SLOTS=5] [PAD=150000]
-#        [PROMPTS=2] [EXE=llama/llama-server.exe] [EXTRA="--set k=v ..."] [QUIET=1] bash tools/knob_bench.sh   (run tools/bench_sampler.ps1 <dir> alongside)
+#        [PROMPTS=2] [EXE=llama/llama-server.exe] [EXTRA="--set k=v ..."] [QUIET=1] [AB=N ABV=<env variant>] bash tools/knob_bench.sh
+#        (run tools/bench_sampler.ps1 <dir> alongside)
+# AB=N ABV=v: each listed variant is A, and N pairs of extra rounds (A B B A ...) run in the same loaded server with v's environment
+# variables as variant B (GGML_AB, needs a build with ggml-ab.h and a knob that reads it). Rounds after the first prefill only the
+# new suffix, so a pair costs two decode rounds. step_times.py splits the steps of such a run into A and B.
 # A variant is one name from sets() / envs() or several joined with "+" (e.g. pd+rowcopy0): sets() gives --set edits, envs() environment
 # variables for llama-server. Variants that only switch an environment variable or a runtime knob can also be measured inside one loaded
 # server (AB=1 below), which saves the prefill of every run. Read the result with: python tools/step_times.py <dir>
@@ -64,6 +68,8 @@ envs() {
     opprof)   echo "GGML_CUDA_OP_PROFILE=2 GGML_CUDA_DISABLE_GRAPHS=1" ;;  # GPU time per op and shape
     q8off)    echo "GGML_CPU_Q8K_AVX2=0 GGML_CPU_MMID_SKIP_UNUSED=0" ;;    # reference Q8_K quantiser, no unused-row skip
     xnoff)    echo "GGML_CPU_VEC_DOT_XN=0" ;;                # CPU multi-token dot products off
+    gstats)   echo "GGML_CUDA_GRAPH_STATS=500" ;;
+    nograph)  echo "GGML_CUDA_DISABLE_GRAPHS=1" ;;           # CUDA graphs off (A/B-aware with ggml-ab.h)           # CUDA graph replay / capture / direct (and why) every 500 computes
   esac
 }
 # "a+b": the --set edits and environment variables of every part
@@ -73,12 +79,15 @@ i=0
 for V in ${VARIANTS:-base bell swap kvpool inpl nopack nox4 sacc sjoint ub4096 defer16 base}; do
   i=$((i+1)); quiet
   st=$(powershell -NoProfile -ExecutionPolicy Bypass -File $D/state.ps1 | tr -d "\r")
-  E=$(venvs $V)
-  env X=1 $E telecode-venv/Scripts/python.exe tools/moe_cache_bench.py --model qwen4-35b-a3b --no-safe --ctx 1000000 --slots ${SLOTS:-5} \
+  E=$(venvs $V); L=$V; ABA=""
+  if [ -n "${AB:-}" ]; then E="$E GGML_AB=$(venvs ${ABV:?set ABV with AB} | tr ' ' ',')"; L="${V}_ab_${ABV}"; ABA="--ab $AB"; fi
+  env BENCH_VARIANT=$V $E telecode-venv/Scripts/python.exe tools/moe_cache_bench.py --model qwen4-35b-a3b --no-safe --ctx 1000000 --slots ${SLOTS:-5} \
     --pad-tokens ${PAD:-150000} --cache-prompt --pad-file proxy/server.py --pad-file proxy/translate.py --pad-file tray/qt_sections.py \
     --prompts ${PROMPTS:-2} --n-predict ${NPRED:-768} --sampling ${SAMPLING:-greedy} --vram-limit 11650 --ready-timeout 300 \
-    --exe ${EXE:-llama/llama-server.exe} --out $D/r${i}_$V --set moe_hybrid_auto=false --set moe_hybrid_mib=5952 --set trace_steps=true \
-    ${EXTRA:-} $(vsets $V) --label $V > $D/r${i}_$V.txt 2>&1
-  rc=$?; echo "run $i $V exit $rc [$st] env [$E]: $(tail -1 $D/r${i}_$V.txt | cut -c1-160)"
+    --exe ${EXE:-llama/llama-server.exe} --out $D/r${i}_$L --set moe_hybrid_auto=false --set moe_hybrid_mib=5952 --set trace_steps=true \
+    ${EXTRA:-} $ABA $(vsets $V) --label $L > $D/r${i}_$L.txt 2>&1
+  rc=$?; echo "run $i $L exit $rc [$st] env [$E]: $(tail -1 $D/r${i}_$L.txt | cut -c1-160)"
+  # the batch index: one line per run, its record is $D/r${i}_$L/run.json (docs/dev/bench-record.md)
+  printf '{"i": %d, "variant": "%s", "label": "%s", "dir": "r%d_%s", "exit": %d, "state": "%s"}\n' $i "$V" "$L" $i "$L" $rc "$st" >> $D/batch.jsonl
 done
 echo KNOB_BENCH_DONE

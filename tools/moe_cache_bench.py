@@ -179,6 +179,10 @@ def main() -> int:
                          "answer are both generated; the output kept is the reasoning plus the content")
     ap.add_argument("--pad", type=int, default=0, help="prepend this many filler sentences (about 12 tokens each) so prompts reach the prompt-batch paths")
     ap.add_argument("--prompts", type=int, default=len(PROMPTS), help="how many prompts to run (cycles the 4 built-in)")
+    ap.add_argument("--ab", type=int, default=0, metavar="N",
+                    help="with --slots > 1: after the --prompts rounds, N pairs of rounds in one loaded server, A B B A ..., every request of a "
+                         "round sending \"ab\": 0 / 1 (variant B = the environment in GGML_AB, ggml-ab.h of the patched build). The prefix "
+                         "stays cached (--cache-prompt), so a pair costs two decode rounds, not two loads and prefills. Adds ab_rounds / ab")
     ap.add_argument("--n-predict", type=int, default=192)
     ap.add_argument("--sampling", choices=("greedy", "agent"), default="greedy",
                     help="every measured request (one slot, --slots, --chat): greedy (temperature 0, top_k 1: repeatable output, drafts almost always accepted) or agent "
@@ -222,20 +226,39 @@ def main() -> int:
     log = open(os.path.join(args.out, f"tc_{args.label}.log"), "w")
     peak = _VramPeak(args.vram_limit)
     proc = None
+    # the standard run record (tools/bench_record.py, docs/dev/bench-record.md): run.json next to the server log
+    import bench_record
+    rec = bench_record.Recorder("moe_cache_bench", sys.argv[1:], args.out, args.label)
+    rec.set_build(cmd[0])
+    child_env = lcfg.spawn_env(args.model)
+    rec.set_config(model=args.model, model_file=next((cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a in ("--model", "-m")), ""),
+                   argv=cmd, env=child_env if child_env is not None else dict(os.environ), slots=args.slots,
+                   depth=args.pad_tokens or None, prompts=args.prompts, n_predict=args.n_predict, sampling=args.sampling,
+                   sets=args.set, extra=args.extra, ab_pairs=getattr(args, "ab", 0))
+
+    def _emit(summary: dict) -> None:
+        print(json.dumps(summary))
+        try:
+            log.flush()
+            rec.finish(summary, log.name)
+        except Exception as e:  # the record must never cost the run its result line
+            print(f"(run.json not written: {e})", file=sys.stderr)
+
     try:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                env=lcfg.spawn_env(args.model),
+                                env=child_env,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        rec.start_samples(proc.pid)
         # force: nothing graceful ends a windowless llama-server (a run once went on to 11,895 MiB past the limit)
         peak.kill = lambda: kill_process_tree(proc.pid, force=True)
         peak.start()
         t0 = time.time()
         while True:
             if proc.poll() is not None:
-                print(json.dumps({"label": args.label, "error": f"server exited ({proc.returncode}); see {log.name}"}))
+                _emit(({"label": args.label, "error": f"server exited ({proc.returncode}); see {log.name}"}))
                 return 1
             if time.time() - t0 > args.ready_timeout:
-                print(json.dumps({"label": args.label, "error": "NOT READY"}))
+                _emit(({"label": args.label, "error": "NOT READY"}))
                 return 1
             try:
                 url = f"http://{BENCH_HOST}:{args.port}/health"
@@ -279,7 +302,7 @@ def main() -> int:
                 outs.append(ra["content"])
             with open(os.path.join(args.out, f"tc_{args.label}.json"), "w", encoding="utf-8") as fh:
                 json.dump(outs, fh)
-            print(json.dumps({"label": args.label, "gen_during_prefill": rows, "peak_vram_mib": peak.peak, "ready_s": ready_s,
+            _emit(({"label": args.label, "gen_during_prefill": rows, "peak_vram_mib": peak.peak, "ready_s": ready_s,
                               "server_ram_mib": ram.process_mib(proc.pid), "ram_free_mib": ram.available_mib()}))
             return 0
         # agent sampling for every measured request (one slot too); the warm-ups stay greedy
@@ -292,10 +315,10 @@ def main() -> int:
             fills = [f"Conversation {k + 1}.\n" + filler[cut[k]:] + filler[:cut[k]] for k in range(args.slots)]
             slot_runs, wall = [], []
 
-            def one(k: int, i: int) -> dict:
+            def one(k: int, i: int, ab: int = 0) -> dict:
                 return _post(args.port, "/completion",
                              {"prompt": fills[k] + PROMPTS[(i + k) % len(PROMPTS)], "n_predict": args.n_predict, **samp,
-                              "seed": 1, "cache_prompt": bool(args.cache_prompt), "id_slot": k}, timeout=7200)
+                              "seed": 1, "cache_prompt": bool(args.cache_prompt), "id_slot": k, **({"ab": ab} if ab else {})}, timeout=7200)
 
             with cf.ThreadPoolExecutor(args.slots) as ex:
                 for i in range(max(1, args.prompts)):
@@ -309,11 +332,28 @@ def main() -> int:
                     wall.append({"s": round(dt, 1), "prompt_tokens": sum(r["timings"]["prompt_n"] for r in rs),
                                  "tokens": sum(r["timings"]["predicted_n"] for r in rs),
                                  "wall_tok_s": round(sum(r["timings"]["predicted_n"] for r in rs) / dt, 1)})
+                ab_rounds = []
+                for j in range(2 * max(0, args.ab)):
+                    v = (0, 1, 1, 0)[j % 4]
+                    i = max(1, args.prompts) + j
+                    t1 = time.time()
+                    rs = list(ex.map(lambda k: one(k, i, v), range(args.slots)))
+                    dt = time.time() - t1
+                    ab_rounds.append({"v": "AB"[v], "s": round(dt, 1), "tokens": sum(r["timings"]["predicted_n"] for r in rs),
+                                      "wall_tok_s": round(sum(r["timings"]["predicted_n"] for r in rs) / dt, 1),
+                                      "tg_tok_s": round(sum(r["timings"]["predicted_per_second"] for r in rs) / len(rs), 2)})
             with open(os.path.join(args.out, f"tc_{args.label}.json"), "w", encoding="utf-8") as fh:
                 json.dump(outs, fh)
-            print(json.dumps({"label": args.label, "pp_tok_s": round(sum(pp) / len(pp), 1), "tg_tok_s": round(sum(tg) / len(tg), 2),
+            ab = {}
+            if args.ab:
+                import statistics
+                for v in "AB":
+                    w = [r["wall_tok_s"] for r in ab_rounds if r["v"] == v]
+                    ab[v] = {"wall_tok_s_median": statistics.median(w), "rounds": w}
+            _emit(({"label": args.label, "pp_tok_s": round(sum(pp) / len(pp), 1), "tg_tok_s": round(sum(tg) / len(tg), 2),
                               "slot_runs": slot_runs, "rounds": wall, "peak_vram_mib": peak.peak, "ready_s": ready_s,
-                              "server_ram_mib": ram.process_mib(proc.pid), "ram_free_mib": ram.available_mib()}))
+                              "server_ram_mib": ram.process_mib(proc.pid), "ram_free_mib": ram.available_mib(),
+                              **({"ab_rounds": ab_rounds, "ab": ab} if args.ab else {})}))
             return 0
         _post(args.port, "/completion", {"prompt": filler + PROMPTS[0], "n_predict": 16, "temperature": 0, "cache_prompt": bool(args.cache_prompt)})
         for i in range(max(1, args.prompts)):
@@ -338,7 +378,7 @@ def main() -> int:
         if args.probs:
             with open(os.path.join(args.out, f"tc_{args.label}_probs.json"), "w", encoding="utf-8") as fh:
                 json.dump(probs, fh)
-        print(json.dumps({
+        _emit(({
             "label": args.label,
             "pp_tok_s": round(sum(pp) / len(pp), 1),
             "tg_tok_s": round(sum(tg) / len(tg), 2),

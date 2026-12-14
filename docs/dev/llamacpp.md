@@ -31,7 +31,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    **The series and its measurement history live in [docs/llama-patch-series.md](llama-patch-series.md)**: what each
    patch does, every rebase, every option tried (kept or removed, with numbers). Read it before touching a patch or a
    Qwen4 profile setting. In short:
-   - **Base upstream b13186** (`llamacpp.custom_build.tag`), seven **independent** patches (`patches/llama.cpp/series.json`; any
+   - **Base upstream b13258** (since 2026-12-14) (`llamacpp.custom_build.tag`), seven **independent** patches (`patches/llama.cpp/series.json`; any
      subset applies, each builds alone): `0001` pruning (head subset, layer prune, MoE threshold), `0002` MoE hybrid (slots,
      lending, doorbell, rebalance), `0003` Qwen4 attention memory (`--kv-host`, index memory, in-place indexer), `0004` CUDA graphs
      + kernels (incl. the fork kernels), `0005` server (LMCache, tool checkpoints, defer_loading, prompt defer, async decode),
@@ -47,8 +47,8 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    - **Qwen4-35B profile** (`qwen4-35b-a3b`, file `D:\.models\qwen4-35B\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*`, n-gram table
      `shard` = ISTA's `Qwen4-35B-A3B-ngram-Q8_0.gguf` in place of part 2's IQ4_NL one): 1M context shared
      by 5 slots (5 x 200k), `kv_unified`, ubatch 2048, slots auto with a 6,600 MiB ceiling and `vram_budget_mib` 11,600 (the gate picks 6,144 on an empty
-     GPU), `cache_ram` 2048 + `ctx_checkpoints` 8 (RAM: 68 MiB per DeltaNet checkpoint), lend + kv_host, prompt seed 64, swap 4 / 48,
-     prompt-all, MTP depth 2 + ngram-mod, `kv_index_unshared`, `kv_rows_per_token` 258, `cuda_pool_trim_mib` 32,
+     GPU), `cache_ram` 0 with LMCache (`lmcache`, 4,096 MiB RAM, disk tier off) + `ctx_checkpoints` 8 (RAM: 68 MiB per DeltaNet checkpoint), lend + kv_host, prompt seed 64, swap 4 / 48,
+     prompt-all, DFlash2 (Inco Q8_0) + ngram-mod with `draft_n` 3 (since 2026-12-12; was MTP depth 2 + ngram-mod), `kv_index_unshared`, `kv_rows_per_token` 258, `cuda_pool_trim_mib` 32,
      `prompt_defer_steps` 8. Speeds only compare inside one session and at full GPU power.
      **The WDDM budget (11,176 MiB) is not a CUDA limit:** a no-model probe kept 11,543 MiB in VRAM at full speed; the safe
      whole-GPU limit is 11,650 MiB (kill at 11,700). 3 x 192k at 6,200 slots peaked 11,208 with the emulator's 439 MiB; 5 x 193k at 1M / 5,952 slots peaked 11,106 on an empty GPU, 32.4 GB server RAM.
@@ -59,8 +59,8 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    `build_llama.ps1`, `sanitize_server.py`, `parallel_download.py`, the settings audits and the planner fuzzer.
    **Laptop power before benchmarks:** [docs/laptop-power-tuning.md](laptop-power-tuning.md) - Legion Custom mode with "GPU to CPU
    Dynamic Boost" > 0 held the GPU at ~95 W (decode in P4, memory 9001 MHz); check `nvidia-smi` power (130-141 W) before comparing speeds.
-   **GPU safety on this 12 GB laptop:** dedicated GPU memory of about 11.7 GB (Task Manager GiB) hard-crashes the machine; stay at or below 11.5 GiB
-   (11776 MiB) including the desktop and the Android emulator (~3.4 GB), one server at a time, plan first, speeds only compare inside one session.
+   **GPU safety on this 12 GB laptop:** dedicated GPU memory of about 11.7 GB (Task Manager GiB) hard-crashes the machine; stay at or below 11,650 MiB
+   including the desktop and the Android emulator (~3.4 GB), one server at a time, plan first, speeds only compare inside one session.
    Rules for this series: the options travel as ONE `llama_moe_cache_params` pointer (`llama_context_params::moe_cache_params`); upstream's
    `build_moe_ffn` expert block stays byte for byte (the CPU miss form runs it twice in a loop); regenerate the patches from the working
    tree with the 0004 picks taken out, and prove the series applies in order to a clean `git archive HEAD`.
@@ -93,7 +93,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
   check that catches it). **Resolution rule: upstream-latest PLUS the vendor's feature, never one side
   wholesale — and check first whether upstream has since implemented the feature itself.**
 
-**Keep `cache_ram` non-zero.** `--cache-ram N` is the host-RAM prompt cache in MiB (upstream default
+**Keep one conversation cache on.** Since 2026-12-08 that is LMCache (`lmcache`, with `cache_ram` 0); without LMCache, keep `cache_ram` non-zero. `--cache-ram N` is the host-RAM prompt cache in MiB (upstream default
 8192; **0 disables it**), and `--cache-idle-slots` saves an idle slot's KV there when a new task claims
 the slot instead of destroying it. With both off, a single short request evicts a long conversation and
 forces a full re-prefill — measured 2026-09-03: a 2,206-token session-title call took the one slot

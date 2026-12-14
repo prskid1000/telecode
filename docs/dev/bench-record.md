@@ -1,0 +1,28 @@
+# Benchmark run record (`run.json`, schema 1)
+
+Every llama.cpp benchmark run writes one `run.json` into its output folder, next to the server log (`tc_<label>.log`). It is written
+by `tools/bench_record.py` (`Recorder`), so every tool records the same things in the same shape. `tools/bench_index.py` and
+`tools/step_times.py` read it first; runs older than 2026-12-14 have no record and are parsed from their logs and summary lines.
+
+Rule: a new bench tool, or a new measurement in an existing one, goes through `Recorder`. No tool invents its own result file. The
+one-line JSON summary on stdout stays (scripts read it), and it is the `results` block of the record.
+
+| block | contents |
+|---|---|
+| `schema` | `1`; bump it when a field changes meaning |
+| `meta` | `time` / `end` (local ISO), `tool`, `args` (the tool's own arguments), `label`, `variant` (`BENCH_VARIANT`, set by `knob_bench.sh`), `ab_env` (`GGML_AB`: variant B of an in-server A/B) |
+| `build` | `exe`; `files`: mtime + first 12 hex of the sha256 of `llama-server.exe`, `llama-server-impl.dll`, `llama.dll`, `ggml-cuda.dll`, `ggml-cpu.dll`, `ggml-base.dll`; `source` / `commit` / `branch` / `dirty` when the binary sits in (or under) a git tree such as `D:/q9rb`; `series_tag` from `patches/llama.cpp/series.json` |
+| `config` | `model` (the telecode model name), `model_file`, `argv` (the exact llama-server command line), `env` (every `GGML_*` / `LLAMA_*` / `CUDA_*` variable the server got: the profile's extras, the variant's, `GGML_AB`), `slots`, `depth` (padded prompt tokens per slot), `prompts`, `n_predict`, `sampling` (`greedy` / `agent`), `sets`, `extra`, `ab_pairs` |
+| `conditions` | at the start: `ac`, `charge_pct`, `cpu_load_start_pct`, `gpu`, `gpu_power_cap_w` (enforced limit: about 45 in Vantage quiet, 140 in Performance on the charger), `gpu_power_limit_w`, `gpu_sm_max_mhz`, `gpu_mem_used_start_mib`, `driver`, `top_processes` (the six busiest processes, the load that is not the bench); over the run: `gpu_power_avg_w`, `gpu_util_avg_pct`, `gpu_temp_max_c`, `server_cpu_s` |
+| `results` | the tool's summary line: `pp_tok_s`, `tg_tok_s`, `rounds` [{`s`, `prompt_tokens`, `tokens`, `wall_tok_s`}], `slot_runs`, `peak_vram_mib`, `server_ram_mib`, `ram_free_mib`, `ready_s`, `outputs_sha256`, `ab_rounds` / `ab`, or `error` |
+| `steps` | from the step trace: `busy_slots` (the most busy slots of the run), `by_variant` {`A` / `B`: {batch size: {`median_ms`, `n`}}} over the steps in which every busy slot generates and the batch holds generated tokens only, `small_steps_median_ms` (batches of 24 tokens or fewer) |
+| `acceptance` | `accepted`, `drafted`, `rate`, `mean_len` (task 0, the warm-up, left out) |
+| `sched_prof` | per split count (82 = a decode graph of the 35B, 121 = a prompt batch): median `wall_ms`, `cpu_ms`, `launch_ms`, `waits_ms`, `copies_ms`, `tail_ms`, `n` (only with `GGML_SCHED_PROF`) |
+| `cuda_graphs` | per kind (`replay`, `capture`, `changed`, `incompatible`, `off`, `warmup`): `count`, `avg_ms` host time of the compute call (only with `GGML_CUDA_GRAPH_STATS`) |
+| `kv_host_paths` | per kv-host attention path (`gather`, `whole`, `distinct`, `direct (...)`, `device (...)`): `count`, `avg_mib` read from host memory (only with `GGML_CUDA_KV_HOST_PATH`) |
+| `gpu_ops_decode_ms` | top 30 GPU ops by time per decode print of the op profile (only with `GGML_CUDA_OP_PROFILE`, graphs off) |
+| `samples` | every 2 s: `t`, `power_w`, `gpu_util`, `temp_c`, `sm_mhz`, `vram_mib`, `srv_cpu_s` |
+
+Reading a record: `python tools/bench_record.py RUN_DIR` re-parses its log; `bench_record.load(run_dir)` returns the dict.
+
+What the profiler numbers mean (and the traps) is in [docs/llama-tuning-guide.md](../llama-tuning-guide.md) "Reading the profilers".

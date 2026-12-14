@@ -18,19 +18,20 @@ ACC = re.compile(r"task (\d+) \| draft acceptance = [\d.]+ \(\s*(\d+) accepted /
 HERE = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.getcwd()
 
 
-def summarize(run_dir):
+def summarize(run_dir, ab=None):
+    """ab: None = every step; "A" / "B" = only the steps of that variant of an A/B run (step lines of variant B end in "ab 1")"""
     logs = glob.glob(os.path.join(run_dir, "*.log"))
     by_n = {}
     steps = []
     for log in logs:
         for line in open(log, encoding="utf-8", errors="replace"):
             m = STEP.search(line)
-            if m:
+            if m and (ab is None or (ab == "B") == m.group(7).rstrip().endswith("ab 1")):
                 steps.append(m)
     full = max((int(m.group(3)) for m in steps), default=0)
     for m in steps:
             n, gen, busy = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            slots = [s for s in m.group(7).split() if s != "-"]
+            slots = [s for s in m.group(7).replace(" ab 1", "").split() if s != "-"]
             if busy != full or n != gen or len(slots) != full or not all(s.isdigit() for s in slots):
                 continue
             ms = float(m.group(4)) + float(m.group(5)) + float(m.group(6))
@@ -88,7 +89,13 @@ def energy(group):
 def main():
     runs = sorted((d for d in glob.glob(os.path.join(HERE, "r*_*")) if os.path.isdir(d)),
                                   key=lambda d: int(os.path.basename(d)[1:].split("_")[0]))
-    rows = [(os.path.basename(r), *summarize(r)) for r in runs]
+    rows = []
+    for r in runs:
+        name = os.path.basename(r)
+        if "_ab_" in name:   # an A/B run: its steps as two rows (the run's totals belong to both)
+            rows += [(name.replace("_ab_", "_A_vs_") + ":A", *summarize(r, "A")), (name.replace("_ab_", "_A_vs_") + ":B", *summarize(r, "B"))]
+        else:
+            rows.append((name, *summarize(r)))
     groups = load_samples()
     print("power / CPU (run 1 is partly covered: the sampler started during it)")
     for (name, _, res), g in zip(rows, groups):
