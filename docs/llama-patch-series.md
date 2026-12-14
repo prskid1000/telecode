@@ -93,6 +93,20 @@ graph) and the list names the packed copies in the same order. In-server A/B, 5 
 5-slot greedy outputs differ run to run with or without it (batch make-up follows timing), so exactness is checked on one slot.
 Next: keep last step's rows on the device (the other 60 %).
 
+**2026-12-14 K/V row cache, rejected** (scratch only, `GGML_CUDA_KV_HOST_RESCACHE`, code in r-all of the scratch bundle). The
+last decode gather's packed rows stayed on the device per cache tensor (`slot_of[cell]` -> slot), served again next step, dropped on
+every write. Exactness took five fixes, each found by `GGML_CUDA_KV_HOST_RESCACHE_CHECK` (compares served rows with host memory):
+the K of the sliding-window layers is written by the fused RMS_NORM+MUL+ROPE+VIEW+SET_ROWS kernel, which bypasses
+`ggml_cuda_op_set_rows`; writes through views need per-tensor keys (`view_src`) and cell offsets; `ggml_backend_tensor_copy` from
+a device tensor memcpys into mapped memory (`is_host`) past every hook; buffers grown by free + malloc were still named by captured
+graphs (illegal access on replay); the K-shift's in-place ROPE / CPY never dropped (found by review). Final build exact (1-slot greedy
+hash 35eca84d, checker 0 stale rows). In-server A/B, 5 x 150k, `moe_hybrid_mib` 5632, LMCache 2048 MiB: uncapped (40,960 rows)
+20-token steps 108.9 -> 103.2 ms, 65 284 -> 283, 110 662 -> 632; capped at 20,480 rows (half the memory) 102.9 -> 97.8, 65
+261.6 -> 289.5 (+11 %), 110 629.7 -> 635.7; the 65-token slowdown showed in all three runs with the cache. Cost ~150-300 MiB VRAM,
+which the profile can only take from expert slots. Not a win (one batch size better, one worse). Also learned: at 5,952 MiB of slots
+the profile has no VRAM headroom left (run-to-run peak spread ~250 MiB); extra device allocations showed up as RAM (30.1-30.2 GB
+guard kills, likely WDDM demoting device memory to system memory) before they hit the VRAM limit.
+
 **Knob batch 2026-12-11 / 12** (b13186, 7 patches, `tools/knob_bench.sh`, 5 slots x 150k, `moe_hybrid_mib` 5952 fixed, Vantage
 quiet on AC, `data/bench/d1211/p5`; `base` first and last: prefill 573.8 / 574.3 t/s, so prefill is repeatable to ~0.1 %. Round 2
 (all slots decoding at depth) is not: 42.7 vs 27.4 t/s aggregate for the two `base` runs, so decode was judged on ms per step and

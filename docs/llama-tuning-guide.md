@@ -164,8 +164,9 @@ it was the largest single item at depth; the compact `kv_index_vram=pooled` (202
 That is ~16 -> ~26 tok/s per conversation of pure decode. What is left is mostly the mapped K/V attention: per call the copy
 from RAM is ~90 % of it (2.9 ms copy vs 0.3 ms attention for 20 MiB, ~7 GB/s; `GGML_CUDA_KV_HOST_TIME`). A 20-token batch names
 36,864 row entries (2,304 per token), ~17k of them distinct, and ~60 % of those were gathered the step before
-(`GGML_CUDA_KV_HOST_OVERLAP`). Dedup removed the repeats inside a step; the row cache (`GGML_CUDA_KV_HOST_RESCACHE`, scratch,
-2026-12-14) keeps the last gather's rows on the device to remove the repeats across steps (exact; 5 x 150k A/B pending).
+(`GGML_CUDA_KV_HOST_OVERLAP`). Dedup removed the repeats inside a step. Removing the repeats across steps with a device row cache
+(`GGML_CUDA_KV_HOST_RESCACHE`, scratch, 2026-12-14) was exact but not a win: -5 % at 20-token steps, +11 % at 65, and it needs
+~150-300 MiB of VRAM the profile does not have (PS "2026-12-14 K/V row cache, rejected").
 
 **CUDA graphs** (`GGML_CUDA_GRAPH_STATS=500`, per 500 graph computes at 5 x 150k): ~210 replays at 0.02 ms, ~280 "changed"
 (captured again, 0.4-0.6 ms each), ~8 "incompatible" 1-node graphs at 17-20 ms each (a MUL_MAT_ID that needs a stream sync).
@@ -397,6 +398,9 @@ building or retrying anything (CLAUDE.md rule).
 - **A captured CUDA graph replays only what was launched at capture time**: a kernel added later by a lazily created structure
   is missing from it. Create such state on the first uncaptured run (a graph always runs uncaptured before it is captured).
 - **Writes through views**: a SET_ROWS destination can be a view with an offset; key per-tensor state by `view_src`, not `data`.
+- **No VRAM headroom shows up as RAM first.** At 5,952 MiB of slots the 5 x 150k profile peaks within ~250 MiB of the limit; a
+  build that allocated ~100-300 MiB more on the device was killed by the 30 GB RAM guard (30.1-30.2 GB) before the VRAM guard,
+  likely WDDM demoting device memory to system memory. Test anything that allocates device memory at a smaller slot pool.
 - **`kv_index_vram=pooled` before 2026-12-14** allocated one VRAM row per cache cell (720 MiB at 1M), 4x what the pools use.
 - **Old runs** lack power (before 12-08), CPU load (before 12-11) and argv: the index marks them, do not compare blindly.
 
@@ -410,7 +414,7 @@ shape, new hardware, new upstream code).
 **Memory and K/V**
 - Resident K/V pool on the device (2026-12-08): exact, not faster (217-229 vs 220-223 tok/s at 135k), ~250 MiB. Retried
   2026-12-14 as the decode row cache after dedup, with the stated difference that dedup made the copy, not the attention, the
-  cost (`GGML_CUDA_KV_HOST_RESCACHE`, exact, A/B pending).
+  cost (`GGML_CUDA_KV_HOST_RESCACHE`): exact, 20-token steps -5 % but 65-token steps +11 %, ~150-300 MiB VRAM. Rejected again.
 - 2-bit `q2_1` V cache (2026-12-07): top-token probability 0.634 -> 0.432; saves ~735 MiB RAM only, no VRAM.
 - `kv_index_vram=pooled` at 5,952 MiB of slots (2026-12-11/12): over the VRAM limit (guard kill at 11,666). That was the
   one-row-per-cell copy; the compact copy of 2026-12-14 fits and is on.

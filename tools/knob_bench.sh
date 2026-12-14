@@ -74,6 +74,7 @@ envs() {
     dedup)    echo "GGML_CUDA_KV_HOST_DEDUP=1" ;;           # decode gather copies each distinct K/V row once
     nodedup)  echo "GGML_CUDA_KV_HOST_DEDUP=0" ;;
     rescache) echo "GGML_CUDA_KV_HOST_DEDUP=1 GGML_CUDA_KV_HOST_RESCACHE=1" ;;
+    gvar)     echo "GGML_CUDA_GRAPH_VARIANTS=512" ;;        # CUDA graphs cached per node fingerprint (busy-slot sets replay)
   esac
 }
 # "a+b": the --set edits and environment variables of every part
