@@ -1,5 +1,5 @@
 Title: CUDA: graphs per batch size, stable layout, Blackwell MMVQ, GQA packing, fork kernels, pool trim
-Add-on: CUDA graphs keyed by the shape of a split's first and last node so alternating draft / verify batch sizes keep their graphs, and a stable layout for batches up to 64 tokens (ggml_backend_sched_set_stable_layout, sizes in 256 KiB steps); MMVQ rows for consumer Blackwell (sm_120); single-token vec flash attention packs the query heads of one K/V head (q4_0 / q8_0 cache, GGML_CUDA_FATTN_VEC_PACK=0 turns it off); SCALE -> VIEW -> SILU fused for the merged qwen4exp hc weight; GGML_CUDA_DISABLE_VMM; GGML_CUDA_POOL_TRIM_MIB / GGML_CUDA_POOL_TRACE; GGML_CUDA_OP_PROFILE; nine standalone kernels from the qwen4-5090-stack fork (argmax, top-k, mmq-few, mmvf, sparse FA block scheduling).
+Add-on: CUDA graphs keyed by the shape of a split's first and last node so alternating draft / verify batch sizes keep their graphs, and a stable layout for batches up to 64 tokens (ggml_backend_sched_set_stable_layout, sizes in 256 KiB steps); MMVQ rows for consumer Blackwell (sm_120); single-token vec flash attention packs the query heads of one K/V head (q4_0 / q8_0 cache, GGML_CUDA_FATTN_VEC_PACK=0 turns it off); SCALE -> VIEW -> SILU fused for the merged qwen4exp hc weight; GGML_CUDA_DISABLE_VMM; GGML_CUDA_POOL_TRIM_MIB / GGML_CUDA_POOL_TRACE; GGML_CUDA_OP_PROFILE; nine standalone kernels from the qwen4-5090-stack fork (argmax, top-k, mmq-few, mmvf, sparse FA block scheduling). GGML_CUDA_MMID_CHUNK (default 1, 0 = off): a quantized MUL_MAT_ID above the MMVQ batch of a type MMQ lacks (IQ1_M) runs as MMVQ over chunks of tokens instead of the syncing fallback, so the split stays in CUDA graphs.
 Base: upstream b13258. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
@@ -1047,7 +1047,7 @@ index 1fe1960fbdc68c9d76f7c18c20cb61c0705b2106..6fb3a67ad07392ee4f2bb25bcec5085b
              return ggml_cuda_try_fuse_rel_bias(cuda_ctx, cgraph, i);
          default:
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..428efa6469ebbbb34aadbdad66be55bc2fddb505 100644
+index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..fbea37056df8f214bb38371a6a95f0c5f74d8872 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -396,7 +396,16 @@ static ggml_cuda_device_info ggml_cuda_init() {
@@ -1140,7 +1140,69 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..428efa6469ebbbb34aadbdad66be55bc
      }
      it->second->last_used_time = time_now;
      return it->second.get();
-@@ -3152,14 +3196,31 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+@@ -2303,6 +2347,22 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+ 
+ // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+ // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
++// GGML_CUDA_MMID_CHUNK (default 1, 0 = off): a quantized MUL_MAT_ID with more tokens than MMVQ takes and a type MMQ lacks (IQ1_M)
++// runs as MMVQ over chunks of tokens instead of the fallback, which syncs the stream and so keeps the split out of CUDA graphs
++#define GGML_CUDA_MMID_CHUNK_MAX 64
++static bool ggml_cuda_mmid_chunk_on() {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMID_CHUNK"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++}
++
++static bool ggml_cuda_mul_mat_id_chunkable(const ggml_tensor * dst, const int cc) {
++    const ggml_tensor * src0 = dst->src[0];
++    return ggml_is_quantized(src0->type) && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
++           dst->ne[2] <= GGML_CUDA_MMID_CHUNK_MAX && get_mmvq_mmid_max_batch(src0->type, cc) > 0 &&
++           (dst->src[1]->type == GGML_TYPE_F32 || dst->src[1]->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32 &&
++           ggml_get_src_scale(dst, 0) == NULL && ggml_cuda_mmid_chunk_on();
++}
++
+ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+@@ -2334,6 +2394,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+         return false;
+     }
+ 
++    if (ggml_cuda_mul_mat_id_chunkable(dst, cc)) {
++        return false;
++    }
++
+     return true;
+ }
+ 
+@@ -2397,6 +2461,27 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         }
+     }
+ 
++    // MMVQ over chunks of tokens, see GGML_CUDA_MMID_CHUNK: views of src1 / ids / dst on the stack
++    if (ggml_cuda_mul_mat_id_chunkable(dst, cc)) {
++        const int64_t step = get_mmvq_mmid_max_batch(src0->type, cc);
++        for (int64_t i0 = 0; i0 < ne2; i0 += step) {
++            const int64_t n = std::min(step, ne2 - i0);
++            ggml_tensor s1 = *src1;
++            s1.ne[2] = n;
++            s1.data  = (char *) src1->data + i0*src1->nb[2];
++            ggml_tensor id = *ids;
++            id.ne[1] = n;
++            id.data  = (char *) ids->data + i0*ids->nb[1];
++            ggml_tensor d = *dst;
++            d.ne[2] = n;
++            d.data  = (char *) dst->data + i0*dst->nb[2];
++            d.src[1] = &s1;
++            d.src[2] = &id;
++            ggml_cuda_mul_mat_vec_q(ctx, src0, &s1, &id, &d, nullptr);
++        }
++        return false;
++    }
++
+     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
+     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
+     cudaStream_t stream = ctx.stream();
+@@ -3152,14 +3237,31 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
      return use_cuda_graph;
  }
  
@@ -1175,7 +1237,7 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..428efa6469ebbbb34aadbdad66be55bc
      ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
  
      if (cgraph->uid != 0 &&
-@@ -3303,7 +3364,40 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+@@ -3303,7 +3405,40 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
  }
  #endif // USE_CUDA_GRAPH
  
@@ -1217,7 +1279,7 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..428efa6469ebbbb34aadbdad66be55bc
      bool graph_evaluated_or_captured = false;
  
      // flag used to determine whether it is an integrated_gpu
-@@ -3495,11 +3589,37 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -3495,11 +3630,37 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                  GGML_UNUSED(integrated);
  #endif  // NDEBUG
  
@@ -1255,7 +1317,7 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..428efa6469ebbbb34aadbdad66be55bc
  
                  if (!is_concurrent_event_active) {
                      try_launch_concurrent_event(node);
-@@ -3507,6 +3627,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -3507,6 +3668,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
              }
  
              ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
@@ -1265,7 +1327,7 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..428efa6469ebbbb34aadbdad66be55bc
          }
  
  #ifdef USE_CUDA_GRAPH
-@@ -3542,7 +3665,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -3542,7 +3706,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
  }
  
  #ifdef USE_CUDA_GRAPH
@@ -1274,7 +1336,7 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..428efa6469ebbbb34aadbdad66be55bc
      ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
  
      if (graph->instances.empty()) {
-@@ -3565,7 +3688,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3565,7 +3729,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  
      bool use_cuda_graph             = false;
      bool cuda_graph_update_required = false;
@@ -1283,7 +1345,7 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..428efa6469ebbbb34aadbdad66be55bc
  
  #ifdef USE_CUDA_GRAPH
      graph_key = ggml_cuda_graph_get_key(cgraph);
-@@ -3658,7 +3781,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3658,7 +3822,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  
  #ifdef USE_CUDA_GRAPH

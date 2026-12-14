@@ -70,6 +70,7 @@ envs() {
     xnoff)    echo "GGML_CPU_VEC_DOT_XN=0" ;;                # CPU multi-token dot products off
     gstats)   echo "GGML_CUDA_GRAPH_STATS=500" ;;
     nograph)  echo "GGML_CUDA_DISABLE_GRAPHS=1" ;;           # CUDA graphs off (A/B-aware with ggml-ab.h)           # CUDA graph replay / capture / direct (and why) every 500 computes
+    nochunk)  echo "GGML_CUDA_MMID_CHUNK=0" ;;              # IQ1_M MUL_MAT_ID above 6 tokens back on the syncing fallback
   esac
 }
 # "a+b": the --set edits and environment variables of every part
