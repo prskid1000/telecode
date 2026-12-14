@@ -188,7 +188,8 @@ exported off-box. Read the doc before changing an adapter or adding an engine (c
 **Before proposing or building any llama.cpp feature, knob or experiment**, search
 [docs/llama-feature-catalog.md](docs/llama-feature-catalog.md) (every feature by group, its flag, status in the profile, measured result,
 and the "tried and rejected" list): extend what exists, never rebuild it, and never retry a rejected idea without saying what is
-different this time. When a feature is added, measured, changed or removed, update its catalogue row in the same commit.
+different this time. Tuning a new model (or re-tuning one): follow [docs/llama-tuning-guide.md](docs/llama-tuning-guide.md)
+(limits, step anatomy, profilers, method, procedure, pitfalls). When a feature is added, measured, changed or removed, update its catalogue row in the same commit.
 
 `LlamaSupervisor` owns the one llama-server (rule 4): callers use `async with sup.use_model(name)` / `ensure_model`; a switch drains
 in-flight requests and confirms the unload before the next load. `argv.py` is table-driven (`_GLOBAL_FLAG_SPECS` /

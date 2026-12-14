@@ -12,6 +12,8 @@ measured, what was tried and dropped, and what is still only an idea. It is an i
 - Numbers come from the linked sources. "not measured" means no source gives a number.
 - Speeds only compare inside one session and power mode (see PS "Measuring a tweak" below). Round-2 decode numbers of runs
   hours apart do not compare.
+- Tuning a new model: [llama-tuning-guide.md](llama-tuning-guide.md) is the playbook (limits, where memory and step time go,
+  the profilers, the measuring method, the procedure, pitfalls). It links rows here instead of copying them.
 
 **Status values.**
 
