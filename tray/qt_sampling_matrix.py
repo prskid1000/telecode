@@ -651,13 +651,19 @@ CACHE_ROWS: list[_Row] = [
          "--ctx-checkpoint-tool-call (patched build): also checkpoint just before </think> and the first tool call of a "
          "reply, so an agent's next request does not process the reply again on a model whose state cannot be cut back "
          "(Qwen3.5-3.8 DeltaNet, SWA). RAM only, one checkpoint each (counted in Ctx Checkpoints)."),
+    _Row("ctx_checkpoint_place", "Checkpoint Where Prompts Resume", "bool",
+         "--ctx-checkpoint-place (patch 0005): also checkpoint at the start of the generation prompt and at message "
+         "boundaries where earlier prompts of the slot left the cache, and when the checkpoints are full evict the one "
+         "that saves the fewest re-processed tokens per byte instead of the oldest. Recurrent / hybrid / SWA models; "
+         "needs Ctx Checkpoints above 0."),
 ]
 
 # llama-server's own defaults (common.h), shown while llamacpp.<k> is absent
 CACHE_DEFAULTS = {"cache_ram": 8192, "cache_idle_slots": True, "ctx_checkpoints": 32, "checkpoint_min_step": 8192,
                   "swa_full": False, "lmcache": False, "lmcache_ram_mb": 8192,
                   "lmcache_chunk_size": 256, "lmcache_checkpoints": 4, "lmcache_disk": False,
-                  "lmcache_disk_max_mb": 65536, "lmcache_disk_idle_sec": 30, "ctx_checkpoint_tool_call": False}
+                  "lmcache_disk_max_mb": 65536, "lmcache_disk_idle_sec": 30, "ctx_checkpoint_tool_call": False,
+                  "ctx_checkpoint_place": False}
 
 
 def build_cache_matrix() -> SamplingMatrix:

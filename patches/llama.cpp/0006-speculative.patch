@@ -1,12 +1,12 @@
 Title: Speculative decoding: adaptive draft length, joint rows, ngram-suffix drafter, block verification, Qwen4 DFlash2 tap
-Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-adaptive.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams (LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean).
+Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-adaptive.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams (LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean). --spec-adaptive budget: after drafting, each sequence keeps the draft rows that raise expected accepted tokens per verify time (TETRIS-style, per-position acceptance priors; --spec-budget-cap N); --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp).
 Base: upstream b13186. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..1dd504ad731a9fcb0dc67d4461f15b458e0f9988 100644
+index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..6975bab27162255a3568afdbfa7e482b58e00ca1 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
-@@ -111,6 +111,12 @@ add_library(${TARGET}
+@@ -111,6 +111,14 @@ add_library(${TARGET}
      sampling.h
      speculative.cpp
      speculative.h
@@ -14,16 +14,18 @@ index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..1dd504ad731a9fcb0dc67d4461f15b45
 +    spec-adaptive.h
 +    spec-block.cpp
 +    spec-block.h
++    spec-farpage.cpp
++    spec-farpage.h
 +    spec-suffix.cpp
 +    spec-suffix.h
      subproc.cpp
      subproc.h
      trie.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index bd8b7c4e9db87a1455bfea1279622443a94a5d11..df2a4b44eb8ef8fb6b46e048205ae24684f924a5 100644
+index bd8b7c4e9db87a1455bfea1279622443a94a5d11..3f9db2944165d8d3538b9bddd6c6a710d711e6ee 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -4327,6 +4327,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4327,6 +4327,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              }
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
@@ -43,21 +45,37 @@ index bd8b7c4e9db87a1455bfea1279622443a94a5d11..df2a4b44eb8ef8fb6b46e048205ae246
 +            }
 +        }
 +    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_VERIFY"));
++    add_opt(common_arg(
++        {"--spec-dflash-far-pages"}, "N",
++        string_format("DFlash drafts with sliding-window attention: show the draft, beside its window, up to N pages of 64 "
++                      "older positions per step, picked by key similarity and n-gram matches (HiDraft); keeps the draft's "
++                      "K/V of every position in host memory (q8_0: about 2.7 KB per position for the Qwen4 DFlash2 draft, "
++                      "LLAMA_HIDRAFT_TYPE=f16 doubles it); needs flash attention and --kv-unified; output unchanged, "
++                      "0 = off (default: %d)", params.speculative.draft.dflash_far_pages),
++        [](common_params & params, int value) {
++            if (value < 0 || value > 64) {
++                throw std::invalid_argument("--spec-dflash-far-pages must be between 0 and 64");
++            }
++            params.speculative.draft.dflash_far_pages = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DFLASH_FAR_PAGES"));
      add_opt(common_arg(
          {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
          "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
-@@ -4404,6 +4420,91 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4404,6 +4434,132 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
  
 +    add_opt(common_arg(
-+        {"--spec-adaptive"}, "{none,accept,cost,joint}",
++        {"--spec-adaptive"}, "{none,accept,cost,joint,budget}",
 +        "draft length control (default: none):\n"
 +        "- accept: draft-model drafters (MTP, ...) go one token longer after a fully accepted draft and one shorter after an early miss, "
 +        "between 1 and --spec-draft-n-max\n"
 +        "- cost: every drafter drafts the length with the most expected accepted tokens per second, from its acceptance by position and "
 +        "the measured time of verify batches by size (with experts on the CPU, long drafts cost more and get shorter); 0 = skip the drafter\n"
-+        "- joint: cost, with acceptance per slot and the draft rows of all slots of a step chosen together (the likeliest rows first)",
++        "- joint: cost, with acceptance per slot and the draft rows of all slots of a step chosen together (the likeliest rows first)\n"
++        "- budget: joint, then the drafts of every drafter (n-gram ones included) cut together after drafting: the likeliest rows of all "
++        "slots first while the expected tokens per verify time of the whole step rise (--spec-budget-cap: rows per slot at most)",
 +        [](common_params & params, const std::string & value) {
 +            if (value == "none") {
 +                params.speculative.adaptive = 0;
@@ -67,11 +85,23 @@ index bd8b7c4e9db87a1455bfea1279622443a94a5d11..df2a4b44eb8ef8fb6b46e048205ae246
 +                params.speculative.adaptive = 2;
 +            } else if (value == "joint") {
 +                params.speculative.adaptive = 3;
++            } else if (value == "budget") {
++                params.speculative.adaptive = 4;
 +            } else {
-+                throw std::invalid_argument("--spec-adaptive must be none, accept, cost or joint");
++                throw std::invalid_argument("--spec-adaptive must be none, accept, cost, joint or budget");
 +            }
 +        }
 +    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_ADAPTIVE"));
++    add_opt(common_arg(
++        {"--spec-budget-cap"}, "N",
++        string_format("--spec-adaptive budget: at most N draft rows per slot and step (default: %d, 0 = no cap)", params.speculative.budget_cap),
++        [](common_params & params, int value) {
++            if (value < 0 || value > 1024) {
++                throw std::invalid_argument("--spec-budget-cap must be between 0 and 1024");
++            }
++            params.speculative.budget_cap = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_BUDGET_CAP"));
 +    add_opt(common_arg(
 +        {"--spec-suffix-n-max"}, "N",
 +        string_format("ngram-suffix: longest draft (default: %d)", params.speculative.ngram_suffix.n_max),
@@ -134,12 +164,39 @@ index bd8b7c4e9db87a1455bfea1279622443a94a5d11..df2a4b44eb8ef8fb6b46e048205ae246
 +            params.speculative.ngram_suffix.history = value;
 +        }
 +    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
++    add_opt(common_arg(
++        {"--spec-suffix-global"}, "N",
++        string_format("ngram-suffix: one store shared by all slots holding every request's prompt and output, at most N tokens "
++                      "(about 20 bytes each, the oldest requests evicted first; 1048576 holds five 150k conversations); the request's "
++                      "own tokens and the shared store each give a draft and the higher score wins; replaces "
++                      "--spec-suffix-history; 0 = off (default: %d)", params.speculative.ngram_suffix.global),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("--spec-suffix-global must be >= 0");
++            }
++            params.speculative.ngram_suffix.global = value;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_SUFFIX_GLOBAL"));
++    add_opt(common_arg(
++        {"--spec-suffix-tau"}, "F",
++        string_format("ngram-suffix with a model drafter after it (e.g. --spec-type ngram-suffix,mtp): a suffix draft whose score "
++                      "(expected accepted tokens) is below F is dropped and the model drafts instead; F < 0 = auto (the model "
++                      "drafter's running mean of accepted tokens per step, -F until it is measured); 0 = off, any suffix draft "
++                      "is used (default: %.2f)", (double) params.speculative.ngram_suffix.tau),
++        [](common_params & params, const std::string & value) {
++            const float v = std::stof(value);
++            if (v < -64.0f || v > 64.0f) {
++                throw std::invalid_argument("--spec-suffix-tau must be between -64 and 64");
++            }
++            params.speculative.ngram_suffix.tau = v;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_SUFFIX_TAU"));
 +
      add_opt(common_arg(
          {"--spec-ngram-simple-size-n"}, "N",
          string_format("ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_simple.size_n),
 diff --git a/common/common.h b/common/common.h
-index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..293fcba363d5baae55eb27e9f3cdd17cc7cfb78a 100644
+index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..6b95dcc67d9ffc756a61725a95789e86fc803db5 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -192,6 +192,7 @@ enum common_speculative_type {
@@ -150,15 +207,17 @@ index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..293fcba363d5baae55eb27e9f3cdd17c
      COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
  };
  
-@@ -357,6 +358,7 @@ struct common_params_speculative_draft {
+@@ -357,6 +358,9 @@ struct common_params_speculative_draft {
      bool backend_sampling = true; // offload draft sampling to the backend (default: on)
  
      bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 +    bool block_verify  = false; // --spec-verify block: verify a sampled draft as one block (common/spec-block.h)
++
++    int32_t dflash_far_pages = 0; // --spec-dflash-far-pages: pages of distant context beside a SWA draft's window (common/spec-farpage.h), 0 = off
  
      common_params_model mparams;
  
-@@ -391,6 +393,15 @@ struct common_params_speculative_ngram_map {
+@@ -391,6 +395,17 @@ struct common_params_speculative_ngram_map {
      uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
  };
  
@@ -169,18 +228,21 @@ index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..293fcba363d5baae55eb27e9f3cdd17c
 +    float   factor  = 1.0f;   // draft length <= factor * match length
 +    float   p_min   = 0.1f;   // stop when the share of the voted token is below this
 +    int32_t history = 262144; // tokens of earlier outputs kept, 0 = request only
++    int32_t global  = 0;      // global store of all requests' prompts and outputs: tokens kept, 0 = off
++    float   tau     = 0.0f;   // hybrid gating: drop a suffix draft scored below tau for the model drafter, < 0 = auto, 0 = off
 +};
 +
  struct common_params_speculative_ngram_cache {
      std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
      std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
-@@ -412,6 +423,10 @@ struct common_params_speculative {
+@@ -412,6 +427,11 @@ struct common_params_speculative {
  
      common_params_speculative_ngram_cache ngram_cache;
  
 +    common_params_speculative_ngram_suffix ngram_suffix;
 +
 +    int32_t adaptive = 0; // draft length control, enum common_spec_adaptive_mode (0 = none, 1 = accept, 2 = cost)
++    int32_t budget_cap = 0; // --spec-adaptive budget: at most this many draft rows per sequence and step (0 = no cap)
 +
      bool has_dft() const {
          return !draft.mparams.empty();
@@ -290,10 +352,10 @@ index f19bd27c40f8b41de21d409caaa9e343a1eb7d5b..9113d4e5f6fe6f30876c70bba7fd3c75
  
 diff --git a/common/spec-adaptive.cpp b/common/spec-adaptive.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..48a2284809bdace47671b2c0b1cb588e5413ac65
+index 0000000000000000000000000000000000000000..0d8386e30d5a115fb47693cec46f96aa66e1992f
 --- /dev/null
 +++ b/common/spec-adaptive.cpp
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,339 @@
 +#include "spec-adaptive.h"
 +
 +#include <algorithm>
@@ -556,12 +618,89 @@ index 0000000000000000000000000000000000000000..48a2284809bdace47671b2c0b1cb588e
 +    }
 +    return std::clamp(cur, n_lo, n_hi);
 +}
++
++std::vector<int32_t> common_spec_budget_lens(const std::vector<std::vector<double>> & surv, const common_spec_cost_table & cost,
++        int32_t n_base, int32_t cap, bool explore) {
++    const size_t ns = surv.size();
++    std::vector<int32_t> full(ns, 0);
++    for (size_t s = 0; s < ns; ++s) {
++        full[s] = cap > 0 ? std::min<int32_t>((int32_t) surv[s].size(), cap) : (int32_t) surv[s].size();
++    }
++    n_base = std::max(n_base, 1);
++    if (cost.estimate(n_base) < 0.0) {
++        return full; // nothing measured yet: verify everything, the measurements follow
++    }
++    // all rows, likeliest first; a sequence's rows stay in order (survival does not rise along a draft, ties go to the earlier row)
++    struct row {
++        double  p;
++        int32_t s;
++        int32_t i;
++    };
++    std::vector<row> rows;
++    for (size_t s = 0; s < ns; ++s) {
++        double prev = 1.0;
++        for (int32_t i = 0; i < full[s]; ++i) {
++            const double p = std::min(std::max(surv[s][i], 0.0), prev);
++            prev = p;
++            rows.push_back({ p, (int32_t) s, i });
++        }
++    }
++    std::stable_sort(rows.begin(), rows.end(), [](const row & a, const row & b) {
++        return a.p > b.p || (a.p == b.p && a.i < b.i);
++    });
++    std::vector<int32_t> k(ns, 0);
++    std::vector<int32_t> best(ns, 0);
++    double e_sum  = (double) n_base;
++    double best_v = -1.0;
++    {
++        const double t = cost.estimate(n_base);
++        if (t > 0.0) {
++            best_v = e_sum / t;
++        }
++    }
++    int32_t n_rows = 0;
++    int32_t n_best = 0;
++    for (const row & r : rows) {
++        if (r.i != k[r.s]) {
++            continue; // cannot happen with non-increasing survival; keeps prefixes if it ever does
++        }
++        k[r.s]++;
++        n_rows++;
++        e_sum += r.p;
++        const double t = cost.estimate(n_base + n_rows);
++        if (t <= 0.0) {
++            continue;
++        }
++        const double v = e_sum / t;
++        if (v > best_v * (1.0 + 1e-9)) {
++            best_v = v;
++            best   = k;
++            n_best = n_rows;
++        }
++    }
++    if (explore && n_best < n_rows && !cost.measured(n_base + n_best + 1)) {
++        // the next row in likeliness order
++        std::vector<int32_t> kk(ns, 0);
++        int32_t taken = 0;
++        for (const row & r : rows) {
++            if (r.i != kk[r.s]) {
++                continue;
++            }
++            kk[r.s]++;
++            if (++taken == n_best + 1) {
++                best[r.s] = std::max(best[r.s], r.i + 1);
++                break;
++            }
++        }
++    }
++    return best;
++}
 diff --git a/common/spec-adaptive.h b/common/spec-adaptive.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..12e9df5829c5a6954811e81280d3a3e6e0bc55a0
+index 0000000000000000000000000000000000000000..51e4f3a93b31b1cc8746963ae98ce722f6afcaf1
 --- /dev/null
 +++ b/common/spec-adaptive.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,83 @@
 +#pragma once
 +
 +#include <cstdint>
@@ -583,6 +722,7 @@ index 0000000000000000000000000000000000000000..12e9df5829c5a6954811e81280d3a3e6
 +    COMMON_SPEC_ADAPTIVE_ACCEPT = 1,
 +    COMMON_SPEC_ADAPTIVE_COST   = 2,
 +    COMMON_SPEC_ADAPTIVE_JOINT  = 3, // cost, with acceptance per sequence and the draft rows of all sequences chosen together
++    COMMON_SPEC_ADAPTIVE_BUDGET = 4, // joint, then every drafter's drafts (n-gram ones included) cut together after drafting
 +};
 +
 +// time of a target decode by the number of tokens of the batch (generation batches only: sampled tokens + drafts)
@@ -631,6 +771,16 @@ index 0000000000000000000000000000000000000000..12e9df5829c5a6954811e81280d3a3e6
 +// sequences. With explore, one row more than the best when that batch size has not been measured yet
 +std::vector<int32_t> common_spec_joint_lens(const std::vector<const common_spec_accept_stats *> & seq, const common_spec_accept_stats & drafter,
 +        const common_spec_cost_table & cost, int32_t k_max, int32_t n_other, double t_draft_us_per_tok, bool explore);
++
++// --spec-adaptive budget: the verify budget of one step over the drafts every sequence already has (any drafter: an n-gram draft is free
++// to make but not to verify, and with experts on the CPU a long one makes every sequence of the batch wait). surv[s][i]: the chance that
++// draft token i of sequence s is accepted, the tokens before it included (non-increasing in i). Rows are taken likeliest first
++// (TETRIS), as long as the expected tokens per microsecond of the whole step, (n_base + sum surv) / T(n_base + rows), keeps rising
++// (Hybrid Spark's goodput). n_base: the batch's tokens without drafts (one sampled token per sequence). cap > 0: at most cap rows per
++// sequence. With explore, one row more than the best when that batch size has not been measured yet. Returns the rows to keep per
++// sequence; the full lengths when no time is measured yet
++std::vector<int32_t> common_spec_budget_lens(const std::vector<std::vector<double>> & surv, const common_spec_cost_table & cost,
++        int32_t n_base, int32_t cap, bool explore);
 +
 +// --spec-adaptive accept: the next length after a draft of n_drafted tokens of which n_accepted were accepted
 +int32_t common_spec_accept_step(int32_t cur, int32_t n_drafted, int32_t n_accepted, int32_t n_lo, int32_t n_hi);
@@ -767,12 +917,425 @@ index 0000000000000000000000000000000000000000..1b3c15c0710f32bb088af5a32129da61
 +        const std::vector<std::vector<llama_token_data>> & q,
 +        const std::vector<llama_token>                   & draft,
 +        std::mt19937                                     & rng);
+diff --git a/common/spec-farpage.cpp b/common/spec-farpage.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..69d967019536112fdbcfb1705f656097c6360edc
+--- /dev/null
++++ b/common/spec-farpage.cpp
+@@ -0,0 +1,274 @@
++// HiDraft far pages for a SWA-bounded DFlash draft (--spec-dflash-far-pages), see spec-farpage.h
++
++#include "spec-farpage.h"
++
++#include "common.h"
++#include "log.h"
++
++#include "llama-hidraft.h"
++
++#include <algorithm>
++#include <cmath>
++
++int32_t common_farpage_n_before_window(llama_pos pos0, int32_t n_swa, int32_t page) {
++    if (page <= 0 || n_swa <= 0) {
++        return 0;
++    }
++    // the window of the first query sees positions >= pos0 - n_swa + 1
++    const int64_t window_lo = (int64_t) pos0 - n_swa + 1;
++    return window_lo > 0 ? (int32_t) (window_lo / page) : 0;
++}
++
++std::vector<int32_t> common_farpage_pick(const std::vector<float> & score, const std::vector<uint8_t> & eligible, int32_t n) {
++    std::vector<int32_t> cand;
++    cand.reserve(score.size());
++    for (int32_t p = 0; p < (int32_t) score.size(); ++p) {
++        if (p < (int32_t) eligible.size() && eligible[p] && !std::isnan(score[p])) {
++            cand.push_back(p);
++        }
++    }
++    const auto better = [&](int32_t a, int32_t b) {
++        return score[a] != score[b] ? score[a] > score[b] : a > b;
++    };
++    const size_t k = std::min<size_t>(cand.size(), (size_t) std::max(n, 0));
++    std::partial_sort(cand.begin(), cand.begin() + k, cand.end(), better);
++    cand.resize(k);
++    return cand;
++}
++
++uint64_t common_farpage_ngram_index::hash(const llama_token * t, int32_t n) {
++    uint64_t h = 1469598103934665603ull;
++    for (int32_t i = 0; i < n; ++i) {
++        h ^= (uint64_t) (uint32_t) t[i];
++        h *= 1099511628211ull;
++    }
++    return h;
++}
++
++void common_farpage_ngram_index::clear() {
++    ends.clear();
++    n_indexed = 0;
++}
++
++void common_farpage_ngram_index::extend(const llama_token * toks, int32_t upto) {
++    for (int32_t p = std::max(n_indexed, n - 1); p < upto; ++p) {
++        ends[hash(toks + p - n + 1, n)].push_back(p);
++    }
++    n_indexed = std::max(n_indexed, upto);
++}
++
++void common_farpage_ngram_index::hits(const llama_token * toks, int32_t n_toks, int32_t n_recent, int32_t max_occ,
++        int32_t page, int32_t n_pages, std::vector<float> & out) const {
++    out.assign(std::max(n_pages, 0), 0.0f);
++    if (n_toks < n || n_recent <= 0 || page <= 0) {
++        return;
++    }
++    const float share = 1.0f / (float) n_recent;
++    std::vector<int32_t> seen; // pages already counted for this n-gram
++    for (int32_t r = 0; r < n_recent; ++r) {
++        const int32_t end = n_toks - 1 - r;
++        if (end < n - 1) {
++            break;
++        }
++        const auto it = ends.find(hash(toks + end - n + 1, n));
++        if (it == ends.end() || (int32_t) it->second.size() > max_occ) {
++            continue;
++        }
++        seen.clear();
++        for (const int32_t p : it->second) {
++            const int32_t pg = p / page;
++            if (pg >= n_pages || std::find(seen.begin(), seen.end(), pg) != seen.end()) {
++                continue;
++            }
++            seen.push_back(pg);
++            out[pg] += share;
++        }
++    }
++}
++
++common_farpage::common_farpage(llama_context * ctx_dft, llama_context * ctx_tgt, int32_t n_pages, uint32_t n_seq)
++    : ctx_dft(ctx_dft), n_pages(n_pages) {
++    if (!ctx_dft || n_pages <= 0) {
++        return;
++    }
++    page  = llama_hidraft_page_size();
++    n_swa = llama_model_n_swa(llama_get_model(ctx_dft));
++
++    // every position the target can hold, over all sequences
++    const uint32_t n_tok = ctx_tgt ? llama_n_ctx(ctx_tgt) : 0;
++    enabled = llama_hidraft_init(ctx_dft, n_pages, n_tok);
++    if (!enabled) {
++        LOG_WRN("%s: --spec-dflash-far-pages %d: this draft cannot use far pages, running without\n", __func__, n_pages);
++        return;
++    }
++    seqs.resize(n_seq);
++    LOG_INF("%s: far pages on: up to %d pages of %d positions before the %d-position window\n", __func__, n_pages, page, n_swa);
++}
++
++common_farpage::~common_farpage() {
++    if (!enabled) {
++        return;
++    }
++    for (llama_seq_id s = 0; s < (llama_seq_id) seqs.size(); ++s) {
++        if (seqs[s].n_steps > 0) {
++            log_stats(s, "end");
++        }
++    }
++    const auto st = llama_hidraft_get_stats(ctx_dft);
++    LOG_INF("%s: far store: %llu rows written, %llu decodes with far slots, %.1f visible slots per sequence and decode, %.1f MiB\n",
++            __func__, (unsigned long long) st.n_rows_stored, (unsigned long long) st.n_decodes,
++            st.n_decodes ? (double) st.n_slots_visible / st.n_decodes : 0.0, (double) st.bytes/1024/1024);
++    llama_hidraft_free(ctx_dft);
++}
++
++void common_farpage::begin(llama_seq_id seq_id) {
++    if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) seqs.size()) {
++        return;
++    }
++    auto & sq = seqs[seq_id];
++    // the new request's tokens are compared again; the injected tokens (obs) stay, they say what the store holds
++    sq.verified.clear();
++    sq.last_sel.clear();
++    sq.ngram.clear();
++    sq.pending = false;
++}
++
++void common_farpage::observe(llama_seq_id seq_id, const common_batch & batch, int32_t i_beg, int32_t i_end) {
++    if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) seqs.size() || i_beg < 0 || i_end < i_beg) {
++        return;
++    }
++    auto & sq = seqs[seq_id];
++
++    llama_pos p_min = batch.tokens[i_beg].pos[0];
++    for (int32_t i = i_beg; i <= i_end; ++i) {
++        p_min = std::min(p_min, batch.tokens[i].pos[0]);
++    }
++    if (p_min < 0) {
++        return;
++    }
++    // the positions from p_min on are rewritten, as in the far store
++    if ((size_t) p_min < sq.obs.size()) {
++        sq.obs.resize(p_min);
++    }
++    if ((size_t) (p_min / page) < sq.verified.size()) {
++        sq.verified.resize(p_min / page);
++    }
++    for (int32_t i = i_beg; i <= i_end; ++i) {
++        const llama_pos p = batch.tokens[i].pos[0];
++        if (p < 0) {
++            continue;
++        }
++        if ((size_t) p >= sq.obs.size()) {
++            sq.obs.resize(p + 1, LLAMA_TOKEN_NULL);
++        }
++        sq.obs[p] = batch.tokens[i].embd.data ? LLAMA_TOKEN_NULL : batch.tokens[i].id;
++    }
++}
++
++void common_farpage::select(llama_seq_id seq_id, llama_pos pos0, const llama_tokens * prompt) {
++    if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) seqs.size()) {
++        return;
++    }
++    auto & sq = seqs[seq_id];
++    sq.pending     = true;
++    sq.pending_far = false;
++
++    std::vector<int32_t> sel;
++
++    // token index = position only for a text request: anything else (media) shows no far pages
++    const int32_t n_far = common_farpage_n_before_window(pos0, n_swa, page);
++    if (n_far > 0 && prompt && (llama_pos) prompt->size() == pos0) {
++#ifdef LLAMA_QSA_SEL_EXPORT
++        // TODO: the target's QSA pick of the last verify step (see spec-farpage.h), mapped to pages before the window
++#endif
++        const llama_token * toks = prompt->data();
++
++        // pages whose injected tokens are this request's
++        if ((int32_t) sq.verified.size() < n_far) {
++            sq.verified.resize(n_far, 0);
++        }
++        tmp_ok.assign(n_far, 0);
++        for (int32_t pg = 0; pg < n_far; ++pg) {
++            if (sq.verified[pg] == 0) {
++                bool same = (size_t) (pg + 1)*page <= sq.obs.size();
++                for (int32_t i = 0; same && i < page; ++i) {
++                    const size_t p = (size_t) pg*page + i;
++                    same = sq.obs[p] != LLAMA_TOKEN_NULL && sq.obs[p] == toks[p];
++                }
++                // a page is only final once it is complete in obs; an incomplete one is checked again later
++                if (same) {
++                    sq.verified[pg] = 1;
++                } else if ((size_t) (pg + 1)*page <= sq.obs.size()) {
++                    sq.verified[pg] = 2;
++                }
++            }
++            tmp_ok[pg] = sq.verified[pg] == 1;
++        }
++
++        // the key score marks pages not fully stored with NaN
++        tmp_key.assign(n_far, 0.0f);
++        const bool has_key = w.key != 0.0f &&
++            llama_hidraft_score_pages(ctx_dft, seq_id, pos0 - 4, pos0, n_far, tmp_key.data());
++        if (!has_key) {
++            const int32_t n_stored = llama_hidraft_n_pages_stored(ctx_dft, seq_id);
++            for (int32_t pg = 0; pg < n_far; ++pg) {
++                tmp_key[pg] = pg < n_stored ? 0.0f : NAN;
++            }
++        }
++
++        if (sq.ngram.n_indexed > (int32_t) prompt->size()) {
++            sq.ngram.clear(); // not the request the index was built on
++        }
++        sq.ngram.extend(toks, std::min<int32_t>((int32_t) prompt->size(), n_far*page));
++        sq.ngram.hits(toks, (int32_t) prompt->size(), 8, 64, page, n_far, tmp_hits);
++
++        tmp_score.assign(n_far, 0.0f);
++        for (int32_t pg = 0; pg < n_far; ++pg) {
++            tmp_score[pg] = (has_key ? w.key*tmp_key[pg] : (std::isnan(tmp_key[pg]) ? NAN : 0.0f)) + w.ngram*tmp_hits[pg];
++        }
++        for (const int32_t pg : sq.last_sel) {
++            if (pg < n_far) {
++                tmp_score[pg] += w.sticky;
++            }
++        }
++
++        sel = common_farpage_pick(tmp_score, tmp_ok, n_pages);
++    }
++
++    llama_hidraft_set_pages(ctx_dft, seq_id, sel.data(), (int32_t) sel.size());
++
++    sq.pending_far = !sel.empty();
++    sq.last_sel = std::move(sel);
++}
++
++void common_farpage::accept(llama_seq_id seq_id, uint16_t n_accepted) {
++    if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) seqs.size()) {
++        return;
++    }
++    auto & sq = seqs[seq_id];
++    if (!sq.pending) {
++        return;
++    }
++    sq.pending = false;
++    sq.n_steps++;
++    if (sq.pending_far) {
++        sq.n_steps_far++;
++        sq.n_pages   += sq.last_sel.size();
++        sq.n_acc_far += n_accepted;
++    } else {
++        sq.n_acc_near += n_accepted;
++    }
++    if (sq.n_steps % 256 == 0) {
++        log_stats(seq_id, "progress");
++    }
++}
++
++void common_farpage::log_stats(llama_seq_id seq_id, const char * when) const {
++    const auto & sq = seqs[seq_id];
++    const uint64_t n_near = sq.n_steps - sq.n_steps_far;
++    LOG_INF("far pages (%s) seq %d: %llu steps, %llu with far pages (%.1f pages each), accepted per step: %.3f with, %.3f without\n",
++            when, seq_id, (unsigned long long) sq.n_steps, (unsigned long long) sq.n_steps_far,
++            sq.n_steps_far ? (double) sq.n_pages / sq.n_steps_far : 0.0,
++            sq.n_steps_far ? (double) sq.n_acc_far / sq.n_steps_far : 0.0,
++            n_near ? (double) sq.n_acc_near / n_near : 0.0);
++}
+diff --git a/common/spec-farpage.h b/common/spec-farpage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b5fe656e3247c82ce5678f914306ae373c9a29a
+--- /dev/null
++++ b/common/spec-farpage.h
+@@ -0,0 +1,127 @@
++#pragma once
++
++// HiDraft far pages for a SWA-bounded DFlash draft (--spec-dflash-far-pages N, patch 0006).
++//
++// Before each draft decode the driver picks, per drafting sequence, up to N pages of 64 positions that lie
++// before the draft's sliding window, and hands them to llama_hidraft_set_pages() (include/llama-hidraft.h):
++// the draft then attends to its window plus those pages, whose K/V come from the far store in host memory.
++//
++// Page score (no target state is read, see "QSA selection" below):
++//   key    cosine of the mean draft key of the last 4 positions and the page's mean key (selection layer)
++//   ngram  share of the last 8 4-grams of the context that also occur in the page (each counted once per
++//          page; 4-grams seen more than 64 times are skipped as uninformative)
++//   sticky a small bonus for the pages picked at the previous step
++// A page is a candidate only when it is fully stored and the tokens injected at its positions are the
++// tokens of the current request there (a slot restored from a cache, or reused by a new request, keeps
++// stale rows: they are never shown).
++//
++// QSA selection: the target's sparse attention (qwen4exp QSA layers, the KV index of patch 0003) picks
++// blocks of distant context every step; reading that pick would be the HiDraft paper's signal. It needs the
++// target graph to export the picked blocks of one middle QSA layer as positions, which no patch does yet.
++// With LLAMA_QSA_SEL_EXPORT defined (by the patch that adds such an export) the driver would use it; until
++// then the score above is the fallback.
++//
++// Logging: every 256 verified steps of a sequence and at the end, the share of steps that showed far pages,
++// the pages per such step and the accepted draft tokens per step with and without far pages, so a run with
++// N = 0 (flag off) can be compared against one with far pages.
++
++#include "common.h"
++#include "llama.h"
++
++#include <cstdint>
++#include <memory>
++#include <unordered_map>
++#include <vector>
++
++struct common_farpage_weights {
++    float key    = 1.0f;
++    float ngram  = 0.5f;
++    float sticky = 0.05f;
++};
++
++// pages [0, n) of page positions that end before the window of a draft whose first query is at pos0
++// (the window of a standard SWA of n_swa sees positions > pos0 - n_swa)
++int32_t common_farpage_n_before_window(llama_pos pos0, int32_t n_swa, int32_t page);
++
++// the n best eligible pages by score, best first, NaN scores never picked; ties go to the later page
++std::vector<int32_t> common_farpage_pick(const std::vector<float> & score, const std::vector<uint8_t> & eligible, int32_t n);
++
++// the n-grams of a token sequence by their end position, extended as the sequence grows
++struct common_farpage_ngram_index {
++    int32_t n = 4;
++
++    std::unordered_map<uint64_t, std::vector<int32_t>> ends; // hash of tokens [p - n + 1, p] -> positions p
++    int32_t n_indexed = 0; // the n-grams ending before this position are indexed
++
++    void clear();
++
++    // index the n-grams ending before upto
++    void extend(const llama_token * toks, int32_t upto);
++
++    // hits[p] += 1/n_recent for each of the last n_recent n-grams of toks[0, n_toks) that occurs in page p
++    // of [0, n_pages) (a page holds the n-gram's end position); n-grams with more than max_occ occurrences
++    // are skipped
++    void hits(const llama_token * toks, int32_t n_toks, int32_t n_recent, int32_t max_occ,
++              int32_t page, int32_t n_pages, std::vector<float> & out) const;
++
++    static uint64_t hash(const llama_token * t, int32_t n);
++};
++
++// the per-draft driver, owned by the DFlash speculative implementation
++struct common_farpage {
++    common_farpage(llama_context * ctx_dft, llama_context * ctx_tgt, int32_t n_pages, uint32_t n_seq);
++    ~common_farpage();
++
++    bool on() const { return enabled; }
++
++    // a new request starts on seq_id
++    void begin(llama_seq_id seq_id);
++
++    // rows [i_beg, i_end] of a target batch are being injected for seq_id
++    void observe(llama_seq_id seq_id, const common_batch & batch, int32_t i_beg, int32_t i_end);
++
++    // before the draft decode: pick the far pages of seq_id, whose noise block starts at pos0
++    void select(llama_seq_id seq_id, llama_pos pos0, const llama_tokens * prompt);
++
++    // the draft of seq_id was verified, n_accepted of its tokens accepted
++    void accept(llama_seq_id seq_id, uint16_t n_accepted);
++
++private:
++    struct seq_state {
++        std::vector<llama_token> obs;      // token injected at each position, LLAMA_TOKEN_NULL = embedding / none
++        std::vector<uint8_t>     verified; // per page: 0 unknown, 1 matches the request, 2 differs
++        std::vector<int32_t>     last_sel;
++
++        common_farpage_ngram_index ngram;
++
++        bool pending     = false; // a draft decode ran and was not verified yet
++        bool pending_far = false; // ... and showed far pages
++
++        uint64_t n_steps     = 0;
++        uint64_t n_steps_far = 0;
++        uint64_t n_pages     = 0; // pages shown, summed over the steps with far pages
++        uint64_t n_acc_far   = 0; // accepted tokens on steps with far pages
++        uint64_t n_acc_near  = 0; // ... without
++    };
++
++    void log_stats(llama_seq_id seq_id, const char * when) const;
++
++    bool enabled = false;
++
++    llama_context * ctx_dft = nullptr;
++
++    int32_t n_pages = 0;
++    int32_t page    = 64;
++    int32_t n_swa   = 0;
++
++    common_farpage_weights w;
++
++    std::vector<seq_state> seqs;
++
++    std::vector<float>   tmp_key;
++    std::vector<float>   tmp_hits;
++    std::vector<float>   tmp_score;
++    std::vector<uint8_t> tmp_ok;
++};
++
++using common_farpage_ptr = std::unique_ptr<common_farpage>;
 diff --git a/common/spec-suffix.cpp b/common/spec-suffix.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..007bfba2d8cb155f201417f5bd4c39610413ff8d
+index 0000000000000000000000000000000000000000..62ecd95fbabf17cbc68ef7d4d7c2904490bce983
 --- /dev/null
 +++ b/common/spec-suffix.cpp
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,513 @@
 +#include "spec-suffix.h"
 +
 +#include <algorithm>
@@ -852,11 +1415,274 @@ index 0000000000000000000000000000000000000000..007bfba2d8cb155f201417f5bd4c3961
 +    }
 +}
 +
++// ---- global store -------------------------------------------------------------------------------------------------------------
++
++static constexpr int32_t SUFFIX_RING_MAX_WALK = 4*SUFFIX_MAX_CAND; // chain steps per lookup (other keys share a bucket)
++
++common_spec_suffix_ring::common_spec_suffix_ring(int32_t key_min, int64_t cap) :
++    key_min(std::max(key_min, 1)), cap(std::max<int64_t>(cap, 0)) {
++    if (this->cap > 0) {
++        toks.assign((size_t) this->cap, LLAMA_TOKEN_NULL);
++        prev.assign((size_t) this->cap, -1);
++        uint64_t n_head = 1024;
++        while (n_head < (uint64_t) this->cap) {
++            n_head <<= 1;
++        }
++        head.assign((size_t) n_head, -1);
++        mask = n_head - 1;
++    }
++}
++
++size_t common_spec_suffix_ring::mem_bytes() const {
++    return toks.capacity()*sizeof(llama_token) + prev.capacity()*sizeof(int64_t) + head.capacity()*sizeof(int64_t) +
++        docs.size()*sizeof(int64_t);
++}
++
++uint64_t common_spec_suffix_ring::hash_tokens(const llama_token * key) const {
++    uint64_t h = 1469598103934665603ull;
++    for (int32_t i = 0; i < key_min; ++i) {
++        h ^= (uint64_t) (uint32_t) key[i];
++        h *= 1099511628211ull;
++    }
++    // FNV's low bits mix poorly and the table is indexed by them
++    h ^= h >> 29;
++    h *= 0xbf58476d1ce4e5b9ull;
++    h ^= h >> 32;
++    return h;
++}
++
++llama_token common_spec_suffix_ring::at(int64_t pos) const {
++    if (pos < base || pos >= end) {
++        return LLAMA_TOKEN_NULL;
++    }
++    return toks[(size_t) (pos % cap)];
++}
++
++void common_spec_suffix_ring::push(llama_token t) {
++    const size_t i = (size_t) (end % cap);
++    toks[i] = t;
++    prev[i] = -1;
++    end++;
++}
++
++int64_t common_spec_suffix_ring::add_doc(const llama_token * src, size_t n) {
++    if (cap <= key_min + 1 || src == nullptr || n == 0) {
++        return -1;
++    }
++    if ((int64_t) n > cap - 1) {
++        src += n - (size_t) (cap - 1);
++        n    = (size_t) (cap - 1);
++    }
++
++    // room for the document and a separator: evict the oldest documents whole
++    const int64_t need = (end - base) + 1 + (int64_t) n - cap;
++    if (need > 0) {
++        const int64_t target = base + need;
++        while (!docs.empty() && docs.front() < target) {
++            docs.pop_front();
++            evicted++;
++        }
++        base = docs.empty() ? end : docs.front();
++    }
++
++    if (end > base) {
++        push(LLAMA_TOKEN_NULL);
++    }
++    const int64_t start = end;
++    docs.push_back(start);
++    for (size_t i = 0; i < n; ++i) {
++        push(src[i]);
++    }
++
++    // index every position whose key (the key_min tokens before it) lies in this document
++    for (size_t i = (size_t) key_min; i < n; ++i) {
++        if (src[i] == LLAMA_TOKEN_NULL) {
++            continue;
++        }
++        bool ok = true;
++        for (int32_t k = 1; k <= key_min; ++k) {
++            if (src[i - k] == LLAMA_TOKEN_NULL) {
++                ok = false;
++                break;
++            }
++        }
++        if (!ok) {
++            continue;
++        }
++        const int64_t p = start + (int64_t) i;
++        int64_t & h = head[(size_t) (hash_tokens(src + i - key_min) & mask)];
++        prev[(size_t) (p % cap)] = h;
++        h = p;
++    }
++    return start;
++}
++
++void common_spec_suffix_ring::lookup(const llama_token * key_end, int32_t max_cand, std::vector<int64_t> & out) const {
++    out.clear();
++    if (cap == 0 || end - base <= key_min) {
++        return;
++    }
++    for (int32_t i = 1; i <= key_min; ++i) {
++        if (key_end[-i] == LLAMA_TOKEN_NULL) {
++            return;
++        }
++    }
++    int64_t p = head[(size_t) (hash_tokens(key_end - key_min) & mask)];
++    for (int32_t walk = 0; p >= base && walk < SUFFIX_RING_MAX_WALK && (int32_t) out.size() < max_cand; ++walk) {
++        bool eq = true;
++        for (int32_t i = 1; i <= key_min; ++i) {
++            if (at(p - i) != key_end[-i]) {
++                eq = false;
++                break;
++            }
++        }
++        if (eq) {
++            out.push_back(p);
++        }
++        p = prev[(size_t) (p % cap)]; // valid: p >= base, so the slot still holds position p
++    }
++}
++
++// ---- drafter --------------------------------------------------------------------------------------------------------------------
++
++namespace {
++
++struct sfx_cand {
++    int32_t                  m;    // match length
++    std::vector<llama_token> cont; // the tokens after the match, up to the draft limit
++};
++
++// candidates from a request or history store; own = the store whose end is the query (its own occurrence is skipped)
++void sfx_gather_store(const common_spec_suffix_store & st, bool own, const std::vector<llama_token> & q, const common_spec_suffix_params & params,
++                      int32_t n_lim, std::vector<int32_t> & pos, std::vector<sfx_cand> & out) {
++    const int32_t n_q = (int32_t) q.size();
++    st.lookup(q.data() + n_q, n_q, SUFFIX_MAX_CAND, pos);
++    for (const int32_t p : pos) {
++        if (own && p >= n_q) {
++            continue; // the query itself
++        }
++        int32_t m = 0;
++        while (m < params.key_max && m < p && m < n_q) {
++            const llama_token a = st.tokens[p - 1 - m];
++            if (a == LLAMA_TOKEN_NULL || a != q[n_q - 1 - m]) {
++                break;
++            }
++            m++;
++        }
++        if (m < params.key_min) {
++            continue; // hash collision
++        }
++        sfx_cand c { m, {} };
++        for (int32_t j = 0; j < n_lim; ++j) {
++            const int32_t i = p + j;
++            if (i >= (int32_t) st.tokens.size() || st.tokens[i] == LLAMA_TOKEN_NULL) {
++                break;
++            }
++            c.cont.push_back(st.tokens[i]);
++        }
++        out.push_back(std::move(c));
++    }
++}
++
++// candidates from the global store
++void sfx_gather_ring(const common_spec_suffix_ring & ring, const std::vector<llama_token> & q, const common_spec_suffix_params & params,
++                     int32_t n_lim, std::vector<int64_t> & pos, std::vector<sfx_cand> & out) {
++    const int32_t n_q = (int32_t) q.size();
++    ring.lookup(q.data() + n_q, SUFFIX_MAX_CAND, pos);
++    for (const int64_t p : pos) {
++        int32_t m = 0;
++        while (m < params.key_max && m < n_q) {
++            const llama_token a = ring.at(p - 1 - m);
++            if (a == LLAMA_TOKEN_NULL || a != q[n_q - 1 - m]) {
++                break;
++            }
++            m++;
++        }
++        if (m < params.key_min) {
++            continue;
++        }
++        sfx_cand c { m, {} };
++        for (int32_t j = 0; j < n_lim; ++j) {
++            const llama_token t = ring.at(p + j);
++            if (t == LLAMA_TOKEN_NULL) {
++                break;
++            }
++            c.cont.push_back(t);
++        }
++        out.push_back(std::move(c));
++    }
++}
++
++// the longest matches vote token by token, shorter ones only when they are at least half as long; the draft stops where the
++// top token's share of the voters still alive falls below p_min. score = sum over j of the product of the shares of tokens 0..j,
++// the expected number of accepted tokens when each share estimates the chance the target picks that token
++std::vector<llama_token> sfx_vote(const std::vector<sfx_cand> & cands, int32_t n_lim, const common_spec_suffix_params & params, float & score) {
++    std::vector<llama_token> result;
++    score = 0.0f;
++    if (cands.empty()) {
++        return result;
++    }
++    int32_t best_m = 0;
++    for (const auto & c : cands) {
++        best_m = std::max(best_m, c.m);
++    }
++    std::vector<const sfx_cand *> alive;
++    for (const auto & c : cands) {
++        if (2*c.m >= best_m) {
++            alive.push_back(&c);
++        }
++    }
++
++    const int32_t lim = std::min(n_lim, (int32_t) std::floor(params.factor * (float) best_m));
++
++    std::vector<std::pair<llama_token, int32_t>> votes;
++    double path = 1.0;
++    double sum  = 0.0;
++    for (int32_t j = 0; j < lim && !alive.empty(); ++j) {
++        votes.clear();
++        int32_t n_voters = 0;
++        for (const auto * c : alive) {
++            if (j >= (int32_t) c->cont.size()) {
++                continue;
++            }
++            const llama_token t = c->cont[j];
++            n_voters++;
++            auto it = std::find_if(votes.begin(), votes.end(), [t](const auto & v) { return v.first == t; });
++            if (it == votes.end()) {
++                votes.emplace_back(t, 1);
++            } else {
++                it->second++;
++            }
++        }
++        if (n_voters == 0) {
++            break;
++        }
++        const auto top = *std::max_element(votes.begin(), votes.end(), [](const auto & a, const auto & b) { return a.second < b.second; });
++        const float share = (float) top.second / (float) alive.size();
++        if (share < params.p_min) {
++            break;
++        }
++        result.push_back(top.first);
++        path *= share;
++        sum  += path;
++        alive.erase(std::remove_if(alive.begin(), alive.end(), [&](const sfx_cand * c) {
++            return j >= (int32_t) c->cont.size() || c->cont[j] != top.first;
++        }), alive.end());
++    }
++    score = (float) sum;
++    return result;
++}
++
++} // namespace
++
 +common_spec_suffix::common_spec_suffix(const common_spec_suffix_params & params, uint32_t n_seq) :
 +    params(params), hist(params.key_min) {
 +    seqs.reserve(n_seq);
 +    for (uint32_t i = 0; i < n_seq; ++i) {
 +        seqs.emplace_back(params.key_min);
++    }
++    if (params.global > 0) {
++        ring = std::make_unique<common_spec_suffix_ring>(params.key_min, (int64_t) params.global);
 +    }
 +}
 +
@@ -875,12 +1701,70 @@ index 0000000000000000000000000000000000000000..007bfba2d8cb155f201417f5bd4c3961
 +    }
 +}
 +
++// global mode: one document per request of new tokens only. An agent conversation resends its whole history every turn, so the
++// prompt is added from where it leaves the longest conversation the ring still holds (any sequence's: a conversation may move to
++// another slot), with key_max tokens of overlap so matches near the start of the document keep their left context
++void common_spec_suffix::commit_global(llama_seq_id seq, const std::vector<llama_token> & prompt) {
++    auto & s = seqs[seq];
++    const auto & t = s.store.tokens;
++    const size_t ov = (size_t) std::max(params.key_max, params.key_min);
++    const int64_t room = ring->capacity() - 1;
++
++    // 1. what the last request of seq added after the part already in the ring (its output)
++    if (t.size() > s.n_glob) {
++        const size_t from = s.n_glob > ov ? s.n_glob - ov : 0;
++        const size_t n = t.size() - from;
++        const int64_t start = ring->add_doc(t.data() + from, n);
++        if (from == 0) {
++            s.glob_first = (int64_t) n > room ? -1 : start;
++        }
++        s.n_glob = t.size();
++    }
++
++    // 2. the new prompt
++    size_t  best       = 0;
++    int64_t best_first = -1;
++    for (const auto & sj : seqs) {
++        if (sj.glob_first < 0 || sj.glob_first < ring->pos_begin()) {
++            continue; // not (or no longer) in the ring
++        }
++        const size_t n = std::min(sj.n_glob, std::min(sj.store.tokens.size(), prompt.size()));
++        size_t l = 0;
++        while (l < n && sj.store.tokens[l] == prompt[l]) {
++            l++;
++        }
++        if (l > best) {
++            best       = l;
++            best_first = sj.glob_first;
++        }
++    }
++    int64_t first = best > 0 ? best_first : -1;
++    if (prompt.size() > best) {
++        const size_t from = best > ov ? best - ov : 0;
++        const size_t n = prompt.size() - from;
++        const int64_t start = ring->add_doc(prompt.data() + from, n);
++        if (from == 0) {
++            first = start;
++        }
++        if ((int64_t) n > room) {
++            first = -1; // only the tail fit
++        }
++    }
++    s.n_glob     = prompt.size();
++    s.glob_first = first;
++}
++
 +void common_spec_suffix::begin(llama_seq_id seq, const std::vector<llama_token> & prompt) {
++    std::lock_guard<std::mutex> lock(mtx);
 +    if (seq < 0 || seq >= (llama_seq_id) seqs.size()) {
 +        return;
 +    }
 +    auto & s = seqs[seq];
-+    commit(s);
++    if (ring) {
++        commit_global(seq, prompt);
++    } else {
++        commit(s);
++    }
 +    s.store.clear();
 +    s.store.append(prompt.data(), prompt.size());
 +    s.n_prompt = prompt.size();
@@ -892,7 +1776,9 @@ index 0000000000000000000000000000000000000000..007bfba2d8cb155f201417f5bd4c3961
 +        (t.size() <= ctx.size() ? ctx[t.size() - 1] == t.back() : last == t.back());
 +    if (!same_prefix) {
 +        s.store.clear();
-+        s.n_prompt = std::min(s.n_prompt, ctx.size());
++        s.n_prompt   = std::min(s.n_prompt, ctx.size());
++        s.n_glob     = 0; // the next begin() adds the whole context to the global store again
++        s.glob_first = -1;
 +    }
 +    if (t.size() < ctx.size()) {
 +        s.store.append(ctx.data() + t.size(), ctx.size() - t.size());
@@ -902,8 +1788,16 @@ index 0000000000000000000000000000000000000000..007bfba2d8cb155f201417f5bd4c3961
 +    }
 +}
 +
-+std::vector<llama_token> common_spec_suffix::draft(llama_seq_id seq, const std::vector<llama_token> & ctx, llama_token last, int32_t n_max) {
++std::vector<llama_token> common_spec_suffix::draft(llama_seq_id seq, const std::vector<llama_token> & ctx, llama_token last, int32_t n_max,
++                                                   float * score, int32_t * src) {
++    std::lock_guard<std::mutex> lock(mtx);
 +    std::vector<llama_token> result;
++    if (score) {
++        *score = 0.0f;
++    }
++    if (src) {
++        *src = COMMON_SPEC_SUFFIX_SRC_NONE;
++    }
 +    if (seq < 0 || seq >= (llama_seq_id) seqs.size()) {
 +        return result;
 +    }
@@ -916,98 +1810,59 @@ index 0000000000000000000000000000000000000000..007bfba2d8cb155f201417f5bd4c3961
 +        return result;
 +    }
 +
-+    // candidates: (store, continuation position, match length)
-+    struct cand {
-+        const common_spec_suffix_store * st;
-+        int32_t p;
-+        int32_t m;
-+    };
-+    std::vector<cand> cands;
-+    std::vector<int32_t> pos;
-+    int32_t best_m = 0;
-+    for (const common_spec_suffix_store * st : { &s.store, &hist }) {
-+        st->lookup(q.data() + n_q, n_q, SUFFIX_MAX_CAND, pos);
-+        for (const int32_t p : pos) {
-+            if (st == &s.store && p >= n_q) {
-+                continue; // the query itself
-+            }
-+            int32_t m = 0;
-+            while (m < params.key_max && m < p && m < n_q) {
-+                const llama_token a = st->tokens[p - 1 - m];
-+                if (a == LLAMA_TOKEN_NULL || a != q[n_q - 1 - m]) {
-+                    break;
-+                }
-+                m++;
-+            }
-+            if (m < params.key_min) {
-+                continue; // hash collision
-+            }
-+            best_m = std::max(best_m, m);
-+            cands.push_back({ st, p, m });
-+        }
-+    }
-+    if (cands.empty()) {
-+        return result;
-+    }
-+    // the longest matches vote; shorter ones only when they are at least half as long
-+    std::vector<cand> alive;
-+    for (const auto & c : cands) {
-+        if (2*c.m >= best_m) {
-+            alive.push_back(c);
-+        }
-+    }
++    const int32_t lim = n_max < 0 ? params.n_max : std::min(n_max, params.n_max);
 +
-+    int32_t lim = n_max < 0 ? params.n_max : std::min(n_max, params.n_max);
-+    lim = std::min(lim, (int32_t) std::floor(params.factor * (float) best_m));
-+
-+    std::vector<std::pair<llama_token, int32_t>> votes;
-+    for (int32_t j = 0; j < lim && !alive.empty(); ++j) {
-+        votes.clear();
-+        int32_t n_voters = 0;
-+        for (const auto & c : alive) {
-+            const int32_t i = c.p + j;
-+            if (i >= (int32_t) c.st->tokens.size() || c.st->tokens[i] == LLAMA_TOKEN_NULL) {
-+                continue;
-+            }
-+            const llama_token t = c.st->tokens[i];
-+            n_voters++;
-+            auto it = std::find_if(votes.begin(), votes.end(), [t](const auto & v) { return v.first == t; });
-+            if (it == votes.end()) {
-+                votes.emplace_back(t, 1);
-+            } else {
-+                it->second++;
-+            }
-+        }
-+        if (n_voters == 0) {
-+            break;
-+        }
-+        const auto top = *std::max_element(votes.begin(), votes.end(), [](const auto & a, const auto & b) { return a.second < b.second; });
-+        if ((float) top.second / (float) alive.size() < params.p_min) {
-+            break;
-+        }
-+        result.push_back(top.first);
-+        alive.erase(std::remove_if(alive.begin(), alive.end(), [&](const cand & c) {
-+            const int32_t i = c.p + j;
-+            return i >= (int32_t) c.st->tokens.size() || c.st->tokens[i] != top.first;
-+        }), alive.end());
++    // the request's own tokens, plus the output history when not in global mode: one vote
++    std::vector<sfx_cand> cands;
++    std::vector<int32_t>  pos;
++    sfx_gather_store(s.store, true, q, params, lim, pos, cands);
++    if (!ring) {
++        sfx_gather_store(hist, false, q, params, lim, pos, cands);
 +    }
-+
++    float sc = 0.0f;
++    result = sfx_vote(cands, lim, params, sc);
 +    if ((int32_t) result.size() < params.n_min) {
 +        result.clear();
++        sc = 0.0f;
++    }
++    int32_t from = result.empty() ? COMMON_SPEC_SUFFIX_SRC_NONE : COMMON_SPEC_SUFFIX_SRC_REQUEST;
++
++    // global mode: the global store votes on its own, the higher score wins
++    if (ring) {
++        std::vector<int64_t> pos_g;
++        cands.clear();
++        sfx_gather_ring(*ring, q, params, lim, pos_g, cands);
++        float sc_g = 0.0f;
++        std::vector<llama_token> res_g = sfx_vote(cands, lim, params, sc_g);
++        if ((int32_t) res_g.size() >= params.n_min && !res_g.empty() && sc_g > sc) {
++            result = std::move(res_g);
++            sc     = sc_g;
++            from   = COMMON_SPEC_SUFFIX_SRC_GLOBAL;
++        }
++    }
++
++    if (score) {
++        *score = sc;
++    }
++    if (src) {
++        *src = from;
 +    }
 +    return result;
 +}
 diff --git a/common/spec-suffix.h b/common/spec-suffix.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..799908d8e7607277a39ec99b1f3b2ae69932c825
+index 0000000000000000000000000000000000000000..011d3b48a4e11e4cf6cc3f5b808fdf9dbf86f5f8
 --- /dev/null
 +++ b/common/spec-suffix.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,144 @@
 +#pragma once
 +
 +#include "llama.h"
 +
 +#include <cstdint>
++#include <deque>
++#include <memory>
++#include <mutex>
 +#include <unordered_map>
 +#include <vector>
 +
@@ -1015,6 +1870,11 @@ index 0000000000000000000000000000000000000000..799908d8e7607277a39ec99b1f3b2ae6
 +// suffix, looked up in the request's own tokens and in a global history of earlier outputs (agent loops repeat their own outputs).
 +// Several earlier occurrences vote token by token; the draft stops where the top token's share falls below p_min, and it is at
 +// most factor * (match length) tokens long, so a short match gives a short draft.
++//
++// Global mode (global > 0, the paper's global tree): one store shared by all sequences holds every request's prompt and output
++// (at most `global` tokens, the oldest documents evicted whole). The request's own store and the global store each give a draft;
++// the one with the higher score wins. Score = the expected number of accepted draft tokens, sum over j of the product of the
++// vote shares of tokens 0..j (the paper's estimate from the tree's counts).
 +
 +struct common_spec_suffix_params {
 +    int32_t n_max   = 32;      // longest draft
@@ -1023,7 +1883,8 @@ index 0000000000000000000000000000000000000000..799908d8e7607277a39ec99b1f3b2ae6
 +    int32_t key_max = 64;      // longest suffix compared
 +    float   factor  = 1.0f;    // draft length <= factor * match length
 +    float   p_min   = 0.1f;    // stop when the share of the voted token falls below this
-+    int32_t history = 262144;  // tokens of earlier outputs kept for all requests, 0 = request only
++    int32_t history = 262144;  // tokens of earlier outputs kept for all requests, 0 = request only (unused in global mode)
++    int32_t global  = 0;       // global mode: tokens of all requests' prompts and outputs kept, 0 = off
 +};
 +
 +// one token store with an index from key_min-token keys to the positions after them
@@ -1049,23 +1910,81 @@ index 0000000000000000000000000000000000000000..799908d8e7607277a39ec99b1f3b2ae6
 +    size_t   indexed = 0;
 +};
 +
++// the global store: a ring of at most cap tokens holding documents separated by LLAMA_TOKEN_NULL, indexed by hash chains
++// (head[hash of the key_min tokens before p] = the newest p, prev[p] = the next older p in the same bucket). Positions are
++// absolute and only grow; a position below pos_begin() is gone. Memory is fixed at construction (about 20 bytes per token).
++class common_spec_suffix_ring {
++public:
++    common_spec_suffix_ring(int32_t key_min, int64_t cap);
++
++    // append one document; while the ring would hold more than cap tokens the oldest documents are evicted whole
++    // (a document longer than the ring keeps its last cap - 1 tokens)
++    // returns the absolute start position of the document, -1 when nothing was added
++    int64_t add_doc(const llama_token * toks, size_t n);
++
++    // continuation positions after occurrences of the key_min tokens that end at key_end[-1], most recent first
++    void lookup(const llama_token * key_end, int32_t max_cand, std::vector<int64_t> & out) const;
++
++    // the token at an absolute position, LLAMA_TOKEN_NULL outside [pos_begin(), pos_end()) and at separators
++    llama_token at(int64_t pos) const;
++
++    int64_t pos_begin() const { return base; }
++    int64_t pos_end()   const { return end; }
++    int64_t n_tokens()  const { return end - base; }
++    size_t  n_docs()    const { return docs.size(); }
++    int64_t n_evicted() const { return evicted; }
++    int64_t capacity()  const { return cap; }
++    size_t  mem_bytes() const;
++
++private:
++    int32_t key_min;
++    int64_t cap;
++    int64_t base    = 0;
++    int64_t end     = 0;
++    int64_t evicted = 0; // documents evicted so far
++
++    std::vector<llama_token> toks; // [cap], position p at p % cap
++    std::vector<int64_t>     prev; // [cap]
++    std::vector<int64_t>     head; // [mask + 1], -1 = empty
++    uint64_t                 mask = 0;
++    std::deque<int64_t>      docs; // start position of every document in the ring, oldest first
++
++    uint64_t hash_tokens(const llama_token * key) const;
++    void     push(llama_token t);
++};
++
++// which store a draft came from
++enum common_spec_suffix_src {
++    COMMON_SPEC_SUFFIX_SRC_NONE    = 0,
++    COMMON_SPEC_SUFFIX_SRC_REQUEST = 1, // the request's own tokens (and the output history when not in global mode)
++    COMMON_SPEC_SUFFIX_SRC_GLOBAL  = 2,
++};
++
 +class common_spec_suffix {
 +public:
 +    common_spec_suffix(const common_spec_suffix_params & params, uint32_t n_seq);
 +
-+    // a new request of seq: its previous output goes into the history, the prompt becomes the request's store
++    // a new request of seq: its previous output goes into the history (or the global store), the prompt becomes the request's
++    // store and, in global mode, the part of it the global store does not hold yet is added there
 +    void begin(llama_seq_id seq, const std::vector<llama_token> & prompt);
 +
-+    // draft after the tokens ctx (prompt + accepted output) followed by last; at most n_max tokens (< 0 = params.n_max)
-+    std::vector<llama_token> draft(llama_seq_id seq, const std::vector<llama_token> & ctx, llama_token last, int32_t n_max);
++    // draft after the tokens ctx (prompt + accepted output) followed by last; at most n_max tokens (< 0 = params.n_max).
++    // score (optional) = expected accepted tokens of the draft, src (optional) = enum common_spec_suffix_src
++    std::vector<llama_token> draft(llama_seq_id seq, const std::vector<llama_token> & ctx, llama_token last, int32_t n_max,
++                                   float * score = nullptr, int32_t * src = nullptr);
 +
 +    // the history store, for tests
 +    const common_spec_suffix_store & history() const { return hist; }
 +
++    // the global store, nullptr when global mode is off (read it only while no other thread drafts)
++    const common_spec_suffix_ring * global() const { return ring.get(); }
++
 +private:
 +    struct seq_state {
 +        common_spec_suffix_store store;
-+        size_t n_prompt = 0;
++        size_t  n_prompt   = 0;
++        size_t  n_glob     = 0;  // global mode: store.tokens[0, n_glob) are in the global store ...
++        int64_t glob_first = -1; // ... as long as the ring still holds this position (the oldest document they rely on)
 +        explicit seq_state(int32_t key_min) : store(key_min) {}
 +    };
 +
@@ -1073,23 +1992,28 @@ index 0000000000000000000000000000000000000000..799908d8e7607277a39ec99b1f3b2ae6
 +    std::vector<seq_state>    seqs;
 +    common_spec_suffix_store  hist;
 +
++    std::unique_ptr<common_spec_suffix_ring> ring; // global mode only
++    std::mutex                               mtx;  // guards seqs, hist and ring: begin() and draft() may come from different threads
++
 +    void sync(seq_state & s, const std::vector<llama_token> & ctx, llama_token last);
 +    void commit(seq_state & s);
++    void commit_global(llama_seq_id seq, const std::vector<llama_token> & prompt);
 +};
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58198b4672 100644
+index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b036517163a555fcd 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -9,6 +9,8 @@
+@@ -9,6 +9,9 @@
  #include "ngram-map.h"
  #include "ngram-mod.h"
  #include "sampling.h"
 +#include "spec-adaptive.h"
++#include "spec-farpage.h"
 +#include "spec-suffix.h"
  
  #include <algorithm>
  #include <cassert>
-@@ -82,7 +84,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
+@@ -82,7 +85,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
      {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
      {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
      {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
@@ -1099,7 +2023,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
  };
  
  static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
-@@ -884,7 +887,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -884,7 +888,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
  
                  result.push_back(id);
  
@@ -1108,7 +2032,97 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2385,7 +2388,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -1014,6 +1018,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
+     int32_t swa_bound = 0;
+ 
++    // --spec-dflash-far-pages: pages of distant context shown beside the draft's window, see spec-farpage.h
++    common_farpage_ptr farpage;
++
+     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
+     {
+@@ -1150,6 +1157,11 @@ protected:
+             LOG_INF("%s: DFlash target features via %s\n", __func__, use_dev_features ? "device buffer" : "host copies");
+         }
+ 
++        // before the reserve that the calls below trigger: the far store adds graph nodes
++        if (this->params.dflash_far_pages > 0) {
++            farpage = std::make_unique<common_farpage>(ctx_dft, ctx_tgt, this->params.dflash_far_pages, n_seq);
++        }
++
+         llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
+         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
+     }
+@@ -1158,6 +1170,18 @@ protected:
+     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
+     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+ 
++    // --spec-dflash-far-pages: the far pages of every sequence of the noise batch, before its decode
++    void farpage_select(const common_speculative_draft_params_vec & dparams, const std::vector<int32_t> & i_block_beg) {
++        if (!farpage || !farpage->on()) {
++            return;
++        }
++        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
++            if (i_block_beg[s] >= 0) {
++                farpage->select(s, dparams[s].pos0, dparams[s].prompt);
++            }
++        }
++    }
++
+ public:
+     ~common_speculative_impl_draft_dflash() override {
+         auto * ctx_dft = this->params.ctx_dft;
+@@ -1177,6 +1201,9 @@ public:
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
++        if (farpage) {
++            farpage->begin(seq_id);
++        }
+ 
+         const int32_t N = (int32_t) prompt.size();
+         if (N <= 0) {
+@@ -1232,6 +1259,9 @@ public:
+                 continue;
+             }
+             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
++            if (farpage) {
++                farpage->observe(seq_id, batch_in, i_batch_beg[seq_id], i_batch_end[seq_id]);
++            }
+ 
+             // an M-RoPE image pins all its rows to one position, so a windowed draft
+             // cache cannot free cells for it - skip it, the draft can jump over the gap
+@@ -1347,6 +1377,7 @@ public:
+         }
+ 
+         // decode all sequence's noise block in a single batch
++        farpage_select(dparams, i_block_beg); // --spec-dflash-far-pages
+         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+         if (ret != 0) {
+             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+@@ -1395,8 +1426,10 @@ public:
+         }
+     }
+ 
+-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+-        // noop
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        if (farpage && !is_other) {
++            farpage->accept(seq_id, n_accepted); // --spec-dflash-far-pages statistics
++        }
+     }
+ };
+ 
+@@ -1724,6 +1757,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         }
+ 
+         // decode all sequence's noise block in a single batch
++        farpage_select(dparams, i_block_beg); // --spec-dflash-far-pages
+         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+         if (ret != 0) {
+             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+@@ -2385,7 +2419,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  
@@ -1117,12 +2131,38 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2907,6 +2910,60 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2907,6 +2941,160 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
++static bool common_speculative_is_model_drafter(common_speculative_type type);
++
 +struct common_speculative_impl_ngram_suffix : public common_speculative_impl {
 +    common_spec_suffix sfx;
++
++    // hybrid gating (as in SuffixDecoding): with a model drafter after this one, a suffix draft whose score (expected
++    // accepted tokens) is below tau is dropped and the model drafts instead. tau > 0 fixed, < 0 auto (the running mean of the
++    // model drafter's accepted tokens per step, -tau until 16 steps were seen), 0 = off
++    float   tau      = 0.0f;
++    bool    fallback = false; // set by common_speculative_init: a model drafter comes after this one
++    double  tau_auto = 0.0;
++    int64_t n_auto   = 0;
++
++    // per request of each sequence, for the log line at the end of the request
++    struct req_stats {
++        int32_t n_sfx      = 0; // steps drafted by ngram-suffix
++        int32_t n_sfx_glob = 0; // ... of them from the global store
++        int32_t n_sfx_dft  = 0;
++        int32_t n_sfx_acc  = 0;
++        int32_t n_oth      = 0; // steps drafted by another drafter
++        int32_t n_oth_dft  = 0;
++        int32_t n_oth_acc  = 0;
++        int32_t n_gated    = 0; // suffix drafts dropped below tau
++        double  score_sum  = 0.0; // of the suffix drafts used
++    };
++    std::vector<req_stats> rs;
++    std::vector<int32_t>   last_src;   // [seq] enum common_spec_suffix_src of this step's suffix draft
++    std::vector<float>     last_score; // [seq]
 +
 +    static common_spec_suffix_params to_params(const common_params_speculative_ngram_suffix & p) {
 +        common_spec_suffix_params r;
@@ -1132,19 +2172,35 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
 +        r.factor  = p.factor;
 +        r.p_min   = p.p_min;
 +        r.history = p.history;
++        r.global  = p.global;
 +        return r;
 +    }
 +
 +    common_speculative_impl_ngram_suffix(const common_params_speculative & params, uint32_t n_seq)
 +        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX, n_seq, params.ngram_suffix.n_max)
-+        , sfx(to_params(params.ngram_suffix), n_seq) {
-+        SPC_TRC("adding speculative implementation 'ngram-suffix': n_max=%d, n_min=%d, key_min=%d, factor=%.2f, p_min=%.2f, history=%d\n",
++        , sfx(to_params(params.ngram_suffix), n_seq)
++        , tau(params.ngram_suffix.tau)
++        , rs(n_seq)
++        , last_src(n_seq, COMMON_SPEC_SUFFIX_SRC_NONE)
++        , last_score(n_seq, 0.0f) {
++        SPC_TRC("adding speculative implementation 'ngram-suffix': n_max=%d, n_min=%d, key_min=%d, factor=%.2f, p_min=%.2f, history=%d, global=%d, tau=%.2f\n",
 +                params.ngram_suffix.n_max, params.ngram_suffix.n_min, params.ngram_suffix.key_min,
-+                (double) params.ngram_suffix.factor, (double) params.ngram_suffix.p_min, params.ngram_suffix.history);
++                (double) params.ngram_suffix.factor, (double) params.ngram_suffix.p_min, params.ngram_suffix.history,
++                params.ngram_suffix.global, (double) params.ngram_suffix.tau);
++    }
++
++    float tau_eff() const {
++        if (tau >= 0.0f) {
++            return tau;
++        }
++        return n_auto >= 16 ? (float) tau_auto : -tau;
 +    }
 +
 +    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
 +        sfx.begin(seq_id, prompt);
++        if (seq_id >= 0 && seq_id < (llama_seq_id) rs.size()) {
++            rs[seq_id] = {};
++        }
 +    }
 +
 +    bool process(const common_batch & /*batch*/) override {
@@ -1152,16 +2208,74 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
 +    }
 +
 +    void draft(common_speculative_draft_params_vec & dparams) override {
++        const float t = fallback ? tau_eff() : 0.0f;
 +        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
 +            auto & dp = dparams[seq_id];
 +            if (!dp.drafting) {
 +                continue;
 +            }
-+            *dp.result = sfx.draft(seq_id, *dp.prompt, dp.id_last, dp.n_max > 0 ? std::min(dp.n_max, n_max) : n_max);
++            float   score = 0.0f;
++            int32_t src   = COMMON_SPEC_SUFFIX_SRC_NONE;
++            std::vector<llama_token> d = sfx.draft(seq_id, *dp.prompt, dp.id_last, dp.n_max > 0 ? std::min(dp.n_max, n_max) : n_max, &score, &src);
++            if (!d.empty() && t > 0.0f && score < t) {
++                rs[seq_id].n_gated++;
++                d.clear(); // the model drafter after this one drafts this sequence
++                src = COMMON_SPEC_SUFFIX_SRC_NONE;
++            }
++            last_src[seq_id]   = src;
++            last_score[seq_id] = score;
++            *dp.result = std::move(d);
 +        }
 +    }
 +
 +    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
++    }
++
++    // called by common_speculative_accept for every verified draft of seq; who = the drafter that made it
++    void observe(llama_seq_id seq_id, const common_speculative_impl * who, int32_t n_drafted, int32_t n_accepted) {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) rs.size() || n_drafted <= 0) {
++            return;
++        }
++        auto & x = rs[seq_id];
++        if (who == this) {
++            x.n_sfx++;
++            x.n_sfx_dft += n_drafted;
++            x.n_sfx_acc += n_accepted;
++            x.score_sum += last_score[seq_id];
++            if (last_src[seq_id] == COMMON_SPEC_SUFFIX_SRC_GLOBAL) {
++                x.n_sfx_glob++;
++            }
++            return;
++        }
++        x.n_oth++;
++        x.n_oth_dft += n_drafted;
++        x.n_oth_acc += n_accepted;
++        if (who != nullptr && common_speculative_is_model_drafter(who->type)) {
++            n_auto++;
++            tau_auto += ((double) n_accepted - tau_auto) / (double) std::min<int64_t>(n_auto, 256);
++        }
++    }
++
++    std::string req_stats_str(llama_seq_id seq_id) const {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) rs.size()) {
++            return "";
++        }
++        const auto & x = rs[seq_id];
++        if (x.n_sfx + x.n_oth + x.n_gated == 0) {
++            return "";
++        }
++        std::string s = string_format(
++            "ngram-suffix: suffix %d steps (%d global), %d / %d accepted, %.2f per step, score %.2f; other %d steps, %d / %d accepted, "
++            "%.2f per step; %d gated (tau %.2f)",
++            x.n_sfx, x.n_sfx_glob, x.n_sfx_acc, x.n_sfx_dft, x.n_sfx > 0 ? (double) x.n_sfx_acc / x.n_sfx : 0.0,
++            x.n_sfx > 0 ? x.score_sum / x.n_sfx : 0.0,
++            x.n_oth, x.n_oth_acc, x.n_oth_dft, x.n_oth > 0 ? (double) x.n_oth_acc / x.n_oth : 0.0,
++            x.n_gated, fallback ? (double) tau_eff() : 0.0);
++        if (const auto * g = sfx.global()) {
++            s += string_format("; global store %lld tokens, %zu docs, %lld evicted, %.1f MiB",
++                               (long long) g->n_tokens(), g->n_docs(), (long long) g->n_evicted(), (double) g->mem_bytes() / (1024.0*1024.0));
++        }
++        return s;
 +    }
 +};
 +
@@ -1178,7 +2292,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
  struct common_speculative {
      common_speculative_draft_params_vec dparams;
  
-@@ -2917,8 +2974,55 @@ struct common_speculative {
+@@ -2917,8 +3105,59 @@ struct common_speculative {
      std::vector<common_speculative_impl *> impl_last;
  
      std::vector<double> synth_probs;
@@ -1188,6 +2302,10 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
 +    std::vector<int32_t>                last_len; // [seq] length of the last draft, for the acceptance stats
 +    std::vector<int32_t>                last_impl;
 +    common_spec_cost_table              cost{512};
++    int32_t                             budget_cap   = 0; // --spec-budget-cap
++    int64_t                             budget_steps = 0;
++    int64_t                             budget_cut   = 0; // draft rows cut / kept, for the log
++    int64_t                             budget_kept  = 0;
  };
  
 +static bool common_speculative_is_model_drafter(common_speculative_type type) {
@@ -1215,7 +2333,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
 +    if (spec->adaptive == COMMON_SPEC_ADAPTIVE_ACCEPT) {
 +        return common_speculative_is_model_drafter(impl->type) ? c.cur[seq] : -1;
 +    }
-+    if (spec->adaptive == COMMON_SPEC_ADAPTIVE_JOINT) {
++    if (spec->adaptive == COMMON_SPEC_ADAPTIVE_JOINT || spec->adaptive == COMMON_SPEC_ADAPTIVE_BUDGET) {
 +        if (!common_speculative_is_model_drafter(impl->type)) {
 +            return -1;
 +        }
@@ -1234,7 +2352,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
  static common_ngram_map get_common_ngram_map(
          common_speculative_type type,
          const common_params_speculative_ngram_map & config) {
-@@ -2977,6 +3081,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+@@ -2977,6 +3216,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
          case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
@@ -1242,7 +2360,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
          default:                                     return "unknown";
      }
  }
-@@ -3080,6 +3185,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+@@ -3080,6 +3320,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                  n_max = std::max(n_max, (int32_t) 8);
                  break;
@@ -1252,7 +2370,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
              case COMMON_SPECULATIVE_TYPE_NONE:
              case COMMON_SPECULATIVE_TYPE_COUNT:
                  break;
-@@ -3368,10 +3476,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3368,10 +3611,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
@@ -1265,7 +2383,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
-@@ -3483,6 +3592,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3483,6 +3727,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  impls.push_back(create_state_ngram_cache(config, n_seq));
                  break;
              }
@@ -1276,7 +2394,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
              default:
                  break;
          }
-@@ -3502,6 +3615,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3502,6 +3750,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
              case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
              case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
@@ -1284,26 +2402,51 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
                  return false;
              default:
                  return true;
-@@ -3520,6 +3634,18 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3520,6 +3769,43 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          /* .synth_probs = */ {},
      });
  
 +    result->adaptive = params.adaptive;
++    result->budget_cap = params.budget_cap;
 +    result->ctl.resize(result->impls.size());
 +    for (size_t ii = 0; ii < result->impls.size(); ++ii) {
 +        result->ctl[ii].cur.assign(n_seq, std::max(result->impls[ii]->n_max, 1));
 +    }
 +    result->last_len.assign(n_seq, 0);
 +    result->last_impl.assign(n_seq, -1);
++
++    // ngram-suffix hybrid gating: only when a model drafter comes after it (a dropped draft must have someone to draft instead)
++    {
++        bool model_after = false;
++        for (size_t ii = result->impls.size(); ii-- > 0; ) {
++            auto * impl = result->impls[ii].get();
++            if (impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX) {
++                auto * sfx = static_cast<common_speculative_impl_ngram_suffix *>(impl);
++                sfx->fallback = model_after;
++                if (sfx->tau != 0.0f) {
++                    if (model_after) {
++                        SPC_INF("ngram-suffix: suffix drafts with a score below %s go to the model drafter\n",
++                                sfx->tau > 0.0f ? string_format("%.2f", (double) sfx->tau).c_str() : "the model drafter's mean accepted length");
++                    } else {
++                        LOG_WRN("%s: --spec-suffix-tau has no effect without a model drafter after ngram-suffix\n", __func__);
++                    }
++                }
++            }
++            if (common_speculative_is_model_drafter(impl->type)) {
++                model_after = true;
++            }
++        }
++    }
 +    if (params.adaptive != COMMON_SPEC_ADAPTIVE_NONE) {
 +        SPC_INF("adaptive draft length: %s\n", params.adaptive == COMMON_SPEC_ADAPTIVE_ACCEPT ? "accept (+1 after a full accept, -1 after an early miss)" :
++                params.adaptive == COMMON_SPEC_ADAPTIVE_BUDGET ? "budget (joint, then the drafts of every drafter cut together by verify cost)" :
 +                "cost (best expected tokens per second from measured verify times)");
 +    }
 +
      const int32_t n_max_configured = common_speculative_n_max(&params);
      const int32_t n_max_effective  = common_speculative_n_max(result.get());
      const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
-@@ -3598,28 +3724,75 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3598,28 +3884,75 @@ void common_speculative_draft(common_speculative * spec) {
  
      auto & dparams = spec->dparams;
  
@@ -1338,7 +2481,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
 +        auto & impl = spec->impls[ii];
 +
 +        // --spec-adaptive joint: the lengths of every drafting sequence at once
-+        if (spec->adaptive == COMMON_SPEC_ADAPTIVE_JOINT && common_speculative_is_model_drafter(impl->type)) {
++        if ((spec->adaptive == COMMON_SPEC_ADAPTIVE_JOINT || spec->adaptive == COMMON_SPEC_ADAPTIVE_BUDGET) && common_speculative_is_model_drafter(impl->type)) {
 +            auto & c = spec->ctl[ii];
 +            c.joint.assign(dparams.size(), -1);
 +            c.acc_seq.resize(dparams.size());
@@ -1389,7 +2532,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
  
          int n_drafting = 0;
  
-@@ -3658,6 +3831,10 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3658,6 +3991,10 @@ void common_speculative_draft(common_speculative * spec) {
  
                      impl->n_gen_drafts++;
                      impl->n_gen_tokens += result.size();
@@ -1400,7 +2543,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
                  }
              }
  
-@@ -3666,6 +3843,21 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3666,6 +4003,21 @@ void common_speculative_draft(common_speculative * spec) {
              }
          }
  
@@ -1422,17 +2565,84 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
          if (n_drafting == 0) {
              break;
          }
-@@ -3709,6 +3901,26 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3679,6 +4031,59 @@ void common_speculative_draft(common_speculative * spec) {
+             dp.drafting = false;
+         }
+     }
++
++    // --spec-adaptive budget: cut the drafts of all sequences together (n-gram drafts included) by expected tokens per verify time
++    if (spec->adaptive == COMMON_SPEC_ADAPTIVE_BUDGET) {
++        std::vector<llama_seq_id>        ids;
++        std::vector<std::vector<double>> surv;
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
++            const int32_t ii = spec->last_impl[seq_id];
++            auto & dp = dparams[seq_id];
++            if (ii < 0 || dp.result == nullptr || dp.result->empty()) {
++                continue;
++            }
++            auto & c = spec->ctl[ii];
++            if ((size_t) seq_id >= c.acc_seq.size()) {
++                c.acc_seq.resize(seq_id + 1);
++            }
++            // calibrated: the sequence's own acceptance by position for this drafter, the drafter's over all sequences as prior
++            std::vector<double> sv(dp.result->size());
++            double p = 1.0;
++            for (size_t i = 0; i < sv.size(); ++i) {
++                p *= c.acc_seq[seq_id].rate_prior((int32_t) i, c.acc.rate((int32_t) i), 4.0);
++                sv[i] = p;
++            }
++            ids.push_back(seq_id);
++            surv.push_back(std::move(sv));
++        }
++        if (!ids.empty()) {
++            spec->budget_steps++;
++            const std::vector<int32_t> keep = common_spec_budget_lens(surv, spec->cost, std::max(n_drafting0, 1), spec->budget_cap,
++                    spec->budget_steps % 16 == 0);
++            for (size_t j = 0; j < ids.size(); ++j) {
++                auto & dp = dparams[ids[j]];
++                const int32_t n_old = (int32_t) dp.result->size();
++                const int32_t n_new = std::min(keep[j], n_old);
++                spec->budget_kept += n_new;
++                spec->budget_cut  += n_old - n_new;
++                if (n_new < n_old) {
++                    dp.result->resize(n_new);
++                    if (dp.result_q && (int32_t) dp.result_q->size() > n_new) {
++                        dp.result_q->resize(n_new);
++                    }
++                    spec->last_len[ids[j]] = n_new;
++                    if (n_new == 0) {
++                        spec->last_impl[ids[j]] = -1;
++                    }
++                }
++            }
++            if (spec->budget_steps % 256 == 0) {
++                SPC_INF("draft budget: %lld steps, %.1f%% of the drafted rows cut (%lld kept, %lld cut)\n", (long long) spec->budget_steps,
++                        100.0*(double) spec->budget_cut/(double) std::max<int64_t>(spec->budget_cut + spec->budget_kept, 1),
++                        (long long) spec->budget_kept, (long long) spec->budget_cut);
++            }
++        }
++    }
+ }
+ 
+ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+@@ -3709,6 +4114,33 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
          impl->n_call_accept++;
      }
  
++    // ngram-suffix: per request, which drafter drafted this step and how much of it was accepted
++    for (auto & im : spec->impls) {
++        if (im->type == COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX) {
++            static_cast<common_speculative_impl_ngram_suffix *>(im.get())->observe(seq_id, impl, spec->last_len[seq_id], n_accepted);
++        }
++    }
++
 +    {
 +        const int32_t ii = spec->last_impl[seq_id];
 +        const int32_t n_drafted = spec->last_len[seq_id];
 +        if (ii >= 0 && n_drafted > 0) {
 +            auto & c = spec->ctl[ii];
 +            c.acc.observe(n_drafted, n_accepted);
-+            if (spec->adaptive == COMMON_SPEC_ADAPTIVE_JOINT) {
++            if (spec->adaptive == COMMON_SPEC_ADAPTIVE_JOINT || spec->adaptive == COMMON_SPEC_ADAPTIVE_BUDGET) {
 +                if ((size_t) seq_id >= c.acc_seq.size()) {
 +                    c.acc_seq.resize(seq_id + 1);
 +                }
@@ -1449,34 +2659,1178 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fa2a2f794accc75f3e9064ef5dbb3b58
      // accept with the rest of the implementations, using is_other == true
      for (auto & impl_other : spec->impls) {
          if (impl_other.get() != impl) {
-@@ -3717,6 +3929,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3717,6 +4149,26 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
      }
  }
  
 +void common_speculative_observe_batch(common_speculative * spec, int32_t n_tokens, int64_t t_us) {
-+    if (spec == nullptr || (spec->adaptive != COMMON_SPEC_ADAPTIVE_COST && spec->adaptive != COMMON_SPEC_ADAPTIVE_JOINT)) {
++    if (spec == nullptr || (spec->adaptive != COMMON_SPEC_ADAPTIVE_COST && spec->adaptive != COMMON_SPEC_ADAPTIVE_JOINT &&
++                            spec->adaptive != COMMON_SPEC_ADAPTIVE_BUDGET)) {
 +        return;
 +    }
 +    spec->cost.observe(n_tokens, (double) t_us);
++}
++
++std::string common_speculative_seq_stats(const common_speculative * spec, llama_seq_id seq_id) {
++    if (spec == nullptr) {
++        return "";
++    }
++    for (const auto & im : spec->impls) {
++        if (im->type == COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX) {
++            return static_cast<const common_speculative_impl_ngram_suffix *>(im.get())->req_stats_str(seq_id);
++        }
++    }
++    return "";
 +}
 +
  // TODO: support the case of more than one speculative implementations having a state
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
      if (spec == nullptr) {
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f356096c5e54352783ad279ed3fba96819..1f4dfc46591a8f5766c01d4be130ceb1c56f3d55 100644
+index 949114f356096c5e54352783ad279ed3fba96819..c61ea44cd2d9ee7bdff2fb75db9302b32078a460 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
-@@ -95,6 +95,9 @@ void common_speculative_draft(common_speculative * spec);
+@@ -95,6 +95,12 @@ void common_speculative_draft(common_speculative * spec);
  // informs the speculative context that n_accepted tokens were accepted by the target model
  void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
  
 +// --spec-adaptive cost: the time of a target decode of a generation batch (sampled tokens + drafts) of n_tokens tokens
 +void common_speculative_observe_batch(common_speculative * spec, int32_t n_tokens, int64_t t_us);
 +
++// ngram-suffix: one log line on the current request of seq_id (suffix vs other drafts and their acceptance), empty = nothing to say
++std::string common_speculative_seq_stats(const common_speculative * spec, llama_seq_id seq_id);
++
  // (optional) get/set internal state
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
  void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+diff --git a/include/llama-hidraft.h b/include/llama-hidraft.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..74441cc918724ff0ee340926378c542a2bdccfa2
+--- /dev/null
++++ b/include/llama-hidraft.h
+@@ -0,0 +1,65 @@
++#pragma once
++
++// HiDraft far pages for a SWA-bounded DFlash draft (--spec-dflash-far-pages, patch 0006).
++//
++// A DFlash draft with sliding-window attention sees the target's features only for its window. With far
++// pages on, the draft K/V of every injected position is also kept in host memory (the "far store", one
++// row per position, filled by the injection graph), and each draft decode attends to its window plus up
++// to n_pages pages of page_size older positions per sequence, picked by the caller before the decode.
++// The far K/V carry the RoPE of their own position, so relative positions stay exact. Only the drafts
++// change; the target verifies them as before, so the output is unchanged.
++//
++// The far store needs flash attention, an unquantized draft K/V cache (f16 / bf16 / f32), one KV stream
++// (--kv-unified) and a draft whose layers are all sliding-window; otherwise the decodes run as before and
++// llama_hidraft_get_stats() counts no far slots.
++//
++// Environment:
++//   LLAMA_HIDRAFT_TYPE=f16|q8_0     type of the far store (default q8_0: 2.7 KB per position for a 5-layer
++//                                   draft with 2 KV heads of 128, f16 5.1 KB)
++//   LLAMA_HIDRAFT_MAX_TOKENS=N      positions kept over all sequences (default: the target's n_ctx)
++//   LLAMA_HIDRAFT_SEL_LAYER=L       draft layer whose keys score the pages (default: the middle one)
++
++#include "llama.h"
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++    // positions per page
++    LLAMA_API int32_t llama_hidraft_page_size(void);
++
++    // turns the far store on for the draft context; n_tokens_max = positions kept over all sequences
++    // (0 = LLAMA_HIDRAFT_MAX_TOKENS or n_ctx of ctx_dft). Call before the first decode of ctx_dft.
++    // Returns false (and leaves it off) when the draft cannot use it.
++    LLAMA_API bool llama_hidraft_init(struct llama_context * ctx_dft, int32_t n_pages, uint32_t n_tokens_max);
++
++    // frees the far store; later decodes of ctx_dft run without far pages
++    LLAMA_API void llama_hidraft_free(struct llama_context * ctx_dft);
++
++    // the pages the next draft decode shows to seq_id (page k = positions [k*page_size, (k+1)*page_size)),
++    // at most n_pages, n = 0 clears; pages inside the window or not fully stored are skipped by the decode
++    LLAMA_API void llama_hidraft_set_pages(struct llama_context * ctx_dft, llama_seq_id seq_id, const int32_t * pages, int32_t n);
++
++    // cosine of each page [0, n_pages)'s mean key (selection layer, all KV heads) and the mean key of
++    // positions [q_beg, q_end) of seq_id; NAN for pages that are not fully stored.
++    // Returns false when no query key is stored.
++    LLAMA_API bool llama_hidraft_score_pages(struct llama_context * ctx_dft, llama_seq_id seq_id,
++            llama_pos q_beg, llama_pos q_end, int32_t n_pages, float * score);
++
++    // the number of fully stored pages of seq_id counted from page 0 (a gap ends the count)
++    LLAMA_API int32_t llama_hidraft_n_pages_stored(struct llama_context * ctx_dft, llama_seq_id seq_id);
++
++    struct llama_hidraft_stats {
++        uint64_t n_decodes;       // draft decodes that showed far slots
++        uint64_t n_slots_visible; // visible far slots summed over those decodes and their sequences
++        uint64_t n_rows_stored;   // positions written into the far store
++        uint64_t bytes;           // size of the far store
++    };
++
++    LLAMA_API struct llama_hidraft_stats llama_hidraft_get_stats(const struct llama_context * ctx_dft);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 426c487411eeead95e75076f936ab4c1e2518e2a..7ffcf3c5142697aeb7de739e95a1d4b7dda1d6a8 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -18,6 +18,7 @@ set(LLAMA_CORE_SOURCES
+     llama-cparams.cpp
+     llama-grammar.cpp
+     llama-graph.cpp
++    llama-hidraft.cpp
+     llama-hparams.cpp
+     llama-impl.cpp
+     llama-io.cpp
+diff --git a/src/llama-hidraft-graph.h b/src/llama-hidraft-graph.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..24aae573d1ab5aa7ff269587dc5c905a422db461
+--- /dev/null
++++ b/src/llama-hidraft-graph.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++// HiDraft far pages (--spec-dflash-far-pages): graph hooks of the DFlash draft, see llama-hidraft.cpp
++// and include/llama-hidraft.h. Every hook is a no-op while llama_hidraft_init() was not called for the model.
++
++#include <cstdint>
++
++struct ggml_tensor;
++struct llama_model;
++struct llm_graph_context;
++class  llm_graph_input_attn_kv_iswa;
++
++// extra graph nodes per model tensor while the far store is on, 0 otherwise
++uint32_t llama_hidraft_extra_nodes_per_tensor(const llama_model * model);
++
++// injection graph, per layer: keep this layer's injected K/V (after RoPE, before any cache rotation) in the far store
++void llama_hidraft_capture(const llm_graph_context & g, ggml_tensor * k_cur, ggml_tensor * v_cur, int il);
++
++// draft (token) graph, per layer: attention over the sliding-window cache plus the far pages picked for the
++// sequences of the ubatch; stores k_cur / v_cur into the cache like build_attn. nullptr = not applicable,
++// the caller runs its own build_attn.
++ggml_tensor * llama_hidraft_attn(
++        const llm_graph_context & g,
++        llm_graph_input_attn_kv_iswa * inp,
++        ggml_tensor * wo,
++        ggml_tensor * wo_b,
++        ggml_tensor * q_cur,
++        ggml_tensor * k_cur,
++        ggml_tensor * v_cur,
++        ggml_tensor * sinks,
++        float         kq_scale,
++        int           il);
+diff --git a/src/llama-hidraft-layout.h b/src/llama-hidraft-layout.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5898bc5d66c7d568ceb3498bbc3a20ec4719f89
+--- /dev/null
++++ b/src/llama-hidraft-layout.h
+@@ -0,0 +1,129 @@
++#pragma once
++
++// HiDraft far pages (--spec-dflash-far-pages): the layout of the far columns of one draft decode,
++// header-only and free of llama internals so tests/test-spec-farpage.cpp can check it on the CPU.
++//
++// A draft ubatch holds the noise blocks of n_seqs sequences. Each sequence gets n_far_seq far slots
++// (a multiple of 256, the flash-attention KV stride): slot j shows position sel[j / page]*page + j % page
++// of that sequence. The far K/V rows are appended after the n_kv cache cells of the draft's attention, in
++// the order of the sequences in the ubatch (seq_id_unq), so far slot j of sequence u is K row
++// n_kv + u*n_far_seq + j.
++//
++// A slot is visible to the tokens of its own sequence only, and only when its position
++//   - was injected into the far store (row >= 0) and
++//   - lies before the window of the sequence's first query (p < p_min - n_swa + 1): a position inside the
++//     window is a cache cell already, showing it twice would count it twice in the softmax.
++// The far positions are older than every query, so causality holds by construction.
++//
++// The mask follows the draft's KQ mask:
++//   - kv_rows (n_slices > 1, one sequence per slice): [n_far_seq, n_tps, 1, n_slices], each slice lists
++//     the slots of the sequence of its tokens and kv_rows names their K rows;
++//   - one slice (no kv_rows, or kv_rows over all sequences): [n_seqs*n_far_seq, n_tps, 1, 1], every token
++//     sees the columns of all sequences and the mask keeps those of its own.
++
++#include <cmath>
++#include <cstdint>
++#include <functional>
++#include <vector>
++
++struct llama_hidraft_layout_seq {
++    int32_t       p_min = 0;     // first position of the sequence in the ubatch
++    const int32_t * sel = nullptr; // pages to show, in slot order
++    int32_t       n_sel = 0;
++};
++
++struct llama_hidraft_layout {
++    std::vector<int32_t> far_idx;   // [n_seqs*n_far_seq]  store row of each slot, 0 (a dummy row) when not visible
++    std::vector<uint8_t> slot_ok;   // [n_seqs*n_far_seq]  the slot is visible to its own sequence
++    std::vector<float>   mask;      // [n_far_cols, n_tps, n_slices]  0 or -INFINITY
++    std::vector<int32_t> rows;      // [n_far_cols, n_slices]  K row of each mask column (kv_rows mode only)
++    int32_t              n_far_cols = 0;
++    int32_t              n_visible  = 0; // visible slots over all sequences
++};
++
++// n_far_seq: far slots per sequence for n_pages pages of page tokens, padded to the FA KV stride
++static inline int32_t llama_hidraft_n_far_seq(int32_t n_pages, int32_t page) {
++    const int32_t n = n_pages*page;
++    return ((n + 255)/256)*256;
++}
++
++// row_of(u, p): store row of position p of sequence u, -1 when not stored
++// tok_u[i]: index in [0, n_seqs) of the sequence of token i of the ubatch, i in [0, n_slices*n_tps)
++static inline bool llama_hidraft_make_layout(
++        llama_hidraft_layout & out,
++        int32_t page, int32_t n_far_seq, int32_t n_swa,
++        const std::vector<llama_hidraft_layout_seq> & seqs,
++        const std::function<int64_t(int32_t u, int32_t p)> & row_of,
++        const std::vector<int32_t> & tok_u,
++        int32_t n_slices, int32_t n_tps, int64_t n_kv, bool rows_mode) {
++    const int32_t n_seqs = (int32_t) seqs.size();
++    if (n_seqs <= 0 || page <= 0 || n_far_seq <= 0 || n_slices <= 0 || n_tps <= 0) {
++        return false;
++    }
++    if (n_slices > 1 && n_slices != n_seqs) {
++        return false;
++    }
++    if ((int64_t) tok_u.size() != (int64_t) n_slices*n_tps) {
++        return false;
++    }
++
++    const int32_t n_far_total = n_seqs*n_far_seq;
++
++    out.far_idx.assign(n_far_total, 0);
++    out.slot_ok.assign(n_far_total, 0);
++    out.n_visible = 0;
++
++    for (int32_t u = 0; u < n_seqs; ++u) {
++        const auto & s = seqs[u];
++        const int64_t window_lo = (int64_t) s.p_min - n_swa + 1;
++        for (int32_t j = 0; j < n_far_seq; ++j) {
++            const int32_t k = j/page;
++            if (k >= s.n_sel || s.sel[k] < 0) {
++                continue;
++            }
++            const int64_t p = (int64_t) s.sel[k]*page + j%page;
++            if (p >= window_lo || p < 0) {
++                continue;
++            }
++            const int64_t row = row_of(u, (int32_t) p);
++            if (row < 0) {
++                continue;
++            }
++            out.far_idx[u*n_far_seq + j] = (int32_t) row;
++            out.slot_ok[u*n_far_seq + j] = 1;
++            out.n_visible++;
++        }
++    }
++
++    out.n_far_cols = n_slices > 1 ? n_far_seq : n_far_total;
++
++    out.mask.assign((size_t) out.n_far_cols*n_tps*n_slices, -INFINITY);
++    for (int32_t s = 0; s < n_slices; ++s) {
++        // with one sequence per slice, the slice lists the slots of the sequence of its first token
++        const int32_t u_slice = tok_u[s*n_tps];
++        for (int32_t t = 0; t < n_tps; ++t) {
++            const int32_t u_tok = tok_u[s*n_tps + t];
++            float * row = out.mask.data() + ((size_t) s*n_tps + t)*out.n_far_cols;
++            for (int32_t c = 0; c < out.n_far_cols; ++c) {
++                const int32_t g = n_slices > 1 ? u_slice*n_far_seq + c : c; // global far slot
++                if (g/n_far_seq == u_tok && out.slot_ok[g]) {
++                    row[c] = 0.0f;
++                }
++            }
++        }
++    }
++
++    out.rows.clear();
++    if (rows_mode) {
++        out.rows.resize((size_t) out.n_far_cols*n_slices);
++        for (int32_t s = 0; s < n_slices; ++s) {
++            const int32_t u_slice = tok_u[s*n_tps];
++            for (int32_t c = 0; c < out.n_far_cols; ++c) {
++                const int32_t g = n_slices > 1 ? u_slice*n_far_seq + c : c;
++                out.rows[(size_t) s*out.n_far_cols + c] = (int32_t) (n_kv + g);
++            }
++        }
++    }
++
++    return true;
++}
+diff --git a/src/llama-hidraft.cpp b/src/llama-hidraft.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..199b6578e0d76bd2e4e921df3cc18b0becbbd4be
+--- /dev/null
++++ b/src/llama-hidraft.cpp
+@@ -0,0 +1,822 @@
++// HiDraft far pages for a SWA-bounded DFlash draft (--spec-dflash-far-pages), patch 0006 "speculative".
++//
++// HiDraft (arXiv 2612.14420): a sliding-window draft loses 37-43 % of its accepted length at 150k context
++// because it no longer sees the distant context. Each step the draft is shown, beside its window, a few
++// 64-token pages of older context. Training-free and output-exact: only the drafts change.
++//
++// What is kept: the draft's own K/V of every injected position (after RoPE, before any cache rotation), the
++// cheapest form here. For the Qwen4-35B-A3B DFlash2 draft (5 layers, 2 KV heads of 128) that is 5 x 2 x 256
++// values = 2.7 KB per position in q8_0 (5.1 KB in f16), against 40 KB of f32 target features (5 taps x 2048)
++// or 4 KB of fused features that would need the K/V projections, norms and RoPE again at every step.
++// 5 slots x 150k positions: 2.0 GB q8_0, 3.8 GB f16 (host memory; no VRAM).
++//
++//   - the far store: one host tensor per layer for K and one for V, rows handed out in pages of 64
++//     positions from a pool (page 0 is a zeroed dummy row block that every invisible slot points at, so
++//     masked columns never read NaN). The buffer is flagged as weights, so the scheduler runs the ops that
++//     read it on the CPU instead of copying the whole store to the device.
++//   - injection graph (embd batch, store_inject_kv): set_rows of each layer's K/V into the store, all at the
++//     end of the graph so the CPU work is a single split.
++//   - draft graph (token batch, build_layers): get_rows of the picked pages from the store (CPU, cast to the
++//     cache type there, so f16 crosses the bus), concatenated after the cache view; the KQ mask and, with
++//     kv_rows, the row lists get the far columns appended (llama-hidraft-layout.h). The query positions are
++//     the true ones and so are the far keys' RoPE, so relative positions are exact.
++//   - the caller (common/spec-farpage.cpp) picks the pages with llama_hidraft_score_pages() and
++//     llama_hidraft_set_pages() before each draft decode.
++
++#include "llama-hidraft-graph.h"
++#include "llama-hidraft-layout.h"
++
++#include "llama-hidraft.h" // include/: the public API
++
++#include "llama-impl.h"
++#include "llama-model.h"
++#include "llama-graph.h"
++#include "llama-batch.h"
++#include "llama-kv-cache.h"
++#include "llama-kv-cache-iswa.h"
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++static constexpr int32_t HIDRAFT_PAGE = 64;
++
++namespace {
++
++struct hidraft_seq {
++    std::vector<int32_t> page_map; // page -> pool page, -1 = none
++    std::vector<uint8_t> valid;    // per position: its row is written
++    std::vector<int32_t> sel;      // pages shown at the next draft decode
++
++    // unit mean key of each complete page at the selection layer
++    std::vector<float>   mean;
++    std::vector<uint8_t> mean_ok;
++
++    int32_t n_complete = 0; // pages [0, n_complete) are fully stored
++};
++
++struct hidraft_state {
++    const llama_model * model = nullptr;
++    llama_context     * ctx   = nullptr;
++
++    uint64_t gen = 0; // tells a reused graph whether it was built for this state
++
++    int32_t  n_pages   = 0;
++    int32_t  n_far_seq = 0;
++    int32_t  n_swa     = 0;
++    int32_t  n_layer   = 0;
++    int32_t  sel_layer = 0;
++    ggml_type type     = GGML_TYPE_Q8_0;
++
++    uint32_t             n_pool = 0; // pool pages, page 0 is the dummy
++    std::vector<int32_t> free_pages;
++
++    ggml_context          * ctx_meta = nullptr;
++    ggml_backend_buffer_t   buf      = nullptr;
++    std::vector<ggml_tensor *> k;
++    std::vector<ggml_tensor *> v;
++
++    std::vector<hidraft_seq> seqs;
++
++    llama_hidraft_stats stats = {};
++
++    bool warned_gate = false;
++
++    ~hidraft_state() {
++        if (buf) {
++            ggml_backend_buffer_free(buf);
++        }
++        if (ctx_meta) {
++            ggml_free(ctx_meta);
++        }
++    }
++
++    hidraft_seq * seq(llama_seq_id s) {
++        return s >= 0 && s < (llama_seq_id) seqs.size() ? &seqs[s] : nullptr;
++    }
++
++    void free_page(hidraft_seq & sq, int32_t pg) {
++        if (pg < (int32_t) sq.page_map.size() && sq.page_map[pg] > 0) {
++            free_pages.push_back(sq.page_map[pg]);
++            sq.page_map[pg] = -1;
++        }
++        if (pg < (int32_t) sq.mean_ok.size()) {
++            sq.mean_ok[pg] = 0;
++        }
++    }
++
++    // positions >= p of the sequence are being rewritten
++    void truncate(hidraft_seq & sq, llama_pos p) {
++        p = std::max<llama_pos>(p, 0);
++        if ((size_t) p >= sq.valid.size()) {
++            return;
++        }
++        const int32_t pg0 = p / HIDRAFT_PAGE;
++        // the page holding p keeps its rows below p, so only its mean is stale
++        if (pg0 < (int32_t) sq.mean_ok.size()) {
++            sq.mean_ok[pg0] = 0;
++        }
++        const int32_t pg_first_free = (p % HIDRAFT_PAGE == 0) ? pg0 : pg0 + 1;
++        for (int32_t pg = pg_first_free; pg < (int32_t) sq.page_map.size(); ++pg) {
++            free_page(sq, pg);
++        }
++        sq.valid.resize(p);
++        sq.n_complete = std::min(sq.n_complete, pg0);
++    }
++
++    // store row of position p, allocating its page; 0 (the dummy) when the pool is full
++    int64_t row_for_write(hidraft_seq & sq, llama_pos p) {
++        const int32_t pg = p / HIDRAFT_PAGE;
++        if (pg >= (int32_t) sq.page_map.size()) {
++            sq.page_map.resize(pg + 1, -1);
++        }
++        if (sq.page_map[pg] <= 0) {
++            if (free_pages.empty()) {
++                return 0;
++            }
++            sq.page_map[pg] = free_pages.back();
++            free_pages.pop_back();
++        }
++        return (int64_t) sq.page_map[pg]*HIDRAFT_PAGE + p % HIDRAFT_PAGE;
++    }
++
++    int64_t row_for_read(const hidraft_seq & sq, llama_pos p) const {
++        if (p < 0 || (size_t) p >= sq.valid.size() || !sq.valid[p]) {
++            return -1;
++        }
++        const int32_t pg = p / HIDRAFT_PAGE;
++        if (pg >= (int32_t) sq.page_map.size() || sq.page_map[pg] <= 0) {
++            return -1;
++        }
++        return (int64_t) sq.page_map[pg]*HIDRAFT_PAGE + p % HIDRAFT_PAGE;
++    }
++
++    bool page_complete(const hidraft_seq & sq, int32_t pg) const {
++        const size_t end = (size_t) (pg + 1)*HIDRAFT_PAGE;
++        if (end > sq.valid.size() || pg >= (int32_t) sq.page_map.size() || sq.page_map[pg] <= 0) {
++            return false;
++        }
++        for (size_t p = (size_t) pg*HIDRAFT_PAGE; p < end; ++p) {
++            if (!sq.valid[p]) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    void update_complete(hidraft_seq & sq) {
++        while (page_complete(sq, sq.n_complete)) {
++            sq.n_complete++;
++        }
++    }
++
++    bool any_selected(const llama_ubatch & ub) const {
++        for (uint32_t u = 0; u < ub.n_seqs_unq; ++u) {
++            const llama_seq_id s = ub.seq_id_unq[u];
++            if (s >= 0 && s < (llama_seq_id) seqs.size() && !seqs[s].sel.empty()) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    // the K row of position p at the selection layer, as floats
++    bool key_row(const hidraft_seq & sq, llama_pos p, float * out) const {
++        const int64_t row = row_for_read(sq, p);
++        ggml_tensor * t = k[sel_layer];
++        if (row < 0 || !t) {
++            return false;
++        }
++        const size_t rs = ggml_row_size(t->type, t->ne[0]);
++        const char * src = (const char *) t->data + (size_t) row*rs;
++        if (t->type == GGML_TYPE_F32) {
++            std::memcpy(out, src, (size_t) t->ne[0]*sizeof(float));
++        } else {
++            ggml_get_type_traits(t->type)->to_float(src, out, t->ne[0]);
++        }
++        return true;
++    }
++};
++
++std::mutex g_mtx;
++std::map<const llama_model *, std::unique_ptr<hidraft_state>> g_states;
++uint64_t g_gen = 0;
++
++hidraft_state * find_state(const llama_model * model) {
++    std::lock_guard<std::mutex> lock(g_mtx);
++    auto it = g_states.find(model);
++    return it == g_states.end() ? nullptr : it->second.get();
++}
++
++bool state_alive(const llama_model * model, const hidraft_state * st, uint64_t gen) {
++    hidraft_state * cur = find_state(model);
++    return cur != nullptr && cur == st && cur->gen == gen;
++}
++
++void set_f16(ggml_tensor * t, const std::vector<float> & src) {
++    std::vector<ggml_fp16_t> tmp(src.size());
++    for (size_t i = 0; i < src.size(); ++i) {
++        tmp[i] = ggml_fp32_to_fp16(src[i]);
++    }
++    ggml_backend_tensor_set(t, tmp.data(), 0, tmp.size()*sizeof(ggml_fp16_t));
++}
++
++// the injection graph's input: the store row of every token
++class hidraft_input_inject : public llm_graph_input_i {
++public:
++    hidraft_input_inject(hidraft_state * st, uint32_t n_tokens) : st(st), gen(st->gen), n_tokens(n_tokens) {}
++
++    void set_input(const llama_ubatch * ub) override {
++        if (!idx || !idx->buffer) {
++            return;
++        }
++        std::vector<int64_t> rows(ub->n_tokens, 0);
++
++        // a sequence's positions from its first one in this ubatch on are being rewritten
++        std::map<llama_seq_id, llama_pos> p_min;
++        for (uint32_t i = 0; i < ub->n_tokens; ++i) {
++            const llama_seq_id s = ub->seq_id[i][0];
++            auto it = p_min.find(s);
++            if (it == p_min.end()) {
++                p_min[s] = ub->pos[i];
++            } else {
++                it->second = std::min(it->second, ub->pos[i]);
++            }
++        }
++        for (const auto & [s, p] : p_min) {
++            if (hidraft_seq * sq = st->seq(s)) {
++                st->truncate(*sq, p);
++            }
++        }
++        for (uint32_t i = 0; i < ub->n_tokens; ++i) {
++            hidraft_seq * sq = st->seq(ub->seq_id[i][0]);
++            const llama_pos p = ub->pos[i];
++            if (!sq || p < 0) {
++                continue;
++            }
++            const int64_t row = st->row_for_write(*sq, p);
++            if (row <= 0) {
++                continue;
++            }
++            rows[i] = row;
++            if ((size_t) p >= sq->valid.size()) {
++                sq->valid.resize(p + 1, 0);
++            }
++            sq->valid[p] = 1;
++            st->stats.n_rows_stored++;
++        }
++        for (const auto & [s, p] : p_min) {
++            if (hidraft_seq * sq = st->seq(s)) {
++                st->update_complete(*sq);
++            }
++        }
++
++        ggml_backend_tensor_set(idx, rows.data(), 0, rows.size()*sizeof(int64_t));
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        return state_alive(params.model, st, gen) && params.ubatch.n_tokens == n_tokens &&
++               (params.ubatch.embd != nullptr || params.ubatch.embd_row != nullptr);
++    }
++
++    hidraft_state * st;
++    uint64_t        gen;
++    uint32_t        n_tokens;
++
++    ggml_tensor * idx = nullptr; // I64 [n_tokens]
++
++    struct pending { ggml_tensor * k; ggml_tensor * v; int il; };
++    std::vector<pending> todo;
++};
++
++// the draft graph's input: far slots, their mask columns and (kv_rows) their K rows
++class hidraft_input_far : public llm_graph_input_i {
++public:
++    hidraft_input_far(hidraft_state * st, const llama_ubatch & ub) :
++        st(st), gen(st->gen), n_tokens(ub.n_tokens), n_seqs(ub.n_seqs_unq) {}
++
++    void set_input(const llama_ubatch * ub) override {
++        if (!active || !far_idx || !far_idx->buffer) {
++            return;
++        }
++
++        std::vector<llama_hidraft_layout_seq> seqs(n_seqs);
++        std::vector<const hidraft_seq *>      sqs (n_seqs, nullptr);
++        std::map<llama_seq_id, int32_t>       u_of;
++        for (uint32_t u = 0; u < n_seqs; ++u) {
++            const llama_seq_id s = ub->seq_id_unq[u];
++            u_of[s] = (int32_t) u;
++            sqs[u]  = st->seq(s);
++            seqs[u].p_min = INT32_MAX;
++            if (sqs[u]) {
++                seqs[u].sel   = sqs[u]->sel.data();
++                seqs[u].n_sel = (int32_t) std::min<size_t>(sqs[u]->sel.size(), (size_t) st->n_pages);
++            }
++        }
++        std::vector<int32_t> tok_u(ub->n_tokens, 0);
++        for (uint32_t i = 0; i < ub->n_tokens; ++i) {
++            const int32_t u = u_of[ub->seq_id[i][0]];
++            tok_u[i] = u;
++            seqs[u].p_min = std::min(seqs[u].p_min, ub->pos[i]);
++        }
++
++        llama_hidraft_layout lay;
++        const auto row_of = [&](int32_t u, int32_t p) -> int64_t {
++            return sqs[u] ? st->row_for_read(*sqs[u], p) : -1;
++        };
++        const int64_t n_kv = mctx ? (int64_t) mctx->get_n_kv() : 0;
++        if (!llama_hidraft_make_layout(lay, HIDRAFT_PAGE, st->n_far_seq, st->n_swa, seqs, row_of, tok_u,
++                    n_slices, n_tps, n_kv, far_rows != nullptr)) {
++            // cannot happen for a graph built by llama_hidraft_attn; keep the far columns invisible
++            lay.far_idx.assign((size_t) n_seqs*st->n_far_seq, 0);
++            lay.mask.assign((size_t) n_far_cols*n_tps*n_slices, -INFINITY);
++            lay.rows.assign((size_t) n_far_cols*n_slices, 0);
++            lay.n_visible = 0;
++        }
++
++        ggml_backend_tensor_set(far_idx, lay.far_idx.data(), 0, lay.far_idx.size()*sizeof(int32_t));
++        if (far_mask && far_mask->buffer) {
++            set_f16(far_mask, lay.mask);
++        }
++        if (far_rows && far_rows->buffer) {
++            ggml_backend_tensor_set(far_rows, lay.rows.data(), 0, lay.rows.size()*sizeof(int32_t));
++        }
++
++        if (lay.n_visible > 0) {
++            st->stats.n_decodes++;
++            st->stats.n_slots_visible += (uint64_t) lay.n_visible;
++        }
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        if (!state_alive(params.model, st, gen)) {
++            return false;
++        }
++        if (params.ubatch.n_tokens != n_tokens || params.ubatch.n_seqs_unq != n_seqs) {
++            return false;
++        }
++        if (active != (gates_ok && st->any_selected(params.ubatch))) {
++            return false;
++        }
++        if (const auto * m = static_cast<const llama_kv_cache_iswa_context *>(params.mctx)) {
++            mctx = m->get_swa();
++        }
++        return true;
++    }
++
++    hidraft_state * st;
++    uint64_t        gen;
++    uint32_t        n_tokens;
++    uint32_t        n_seqs;
++
++    bool gates_ok = false;
++    bool active   = false;
++
++    int32_t n_slices   = 1;
++    int32_t n_tps      = 0;
++    int32_t n_far_cols = 0;
++
++    const llama_kv_cache_context * mctx = nullptr;
++
++    ggml_tensor * far_idx  = nullptr; // I32 [n_seqs*n_far_seq]
++    ggml_tensor * far_mask = nullptr; // F16 [n_far_cols, n_tps, 1, n_slices]
++    ggml_tensor * far_rows = nullptr; // I32 [n_far_cols, n_slices], kv_rows only
++
++    ggml_tensor * mask_all = nullptr; // the draft's KQ mask with the far columns appended
++    ggml_tensor * rows_all = nullptr; // kv_rows with the far rows appended
++
++    std::vector<ggml_tensor *> k_far; // per layer, [n_embd_head_k, n_head_kv, n_seqs*n_far_seq, 1] in the cache type
++    std::vector<ggml_tensor *> v_far;
++};
++
++thread_local hidraft_input_inject * t_inject = nullptr;
++thread_local hidraft_input_far    * t_far    = nullptr;
++
++bool type_ok_for_concat(ggml_type t) {
++    return t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || t == GGML_TYPE_F32;
++}
++
++} // namespace
++
++//
++// graph hooks
++//
++
++uint32_t llama_hidraft_extra_nodes_per_tensor(const llama_model * model) {
++    return find_state(model) ? 2u : 0u;
++}
++
++void llama_hidraft_capture(const llm_graph_context & g, ggml_tensor * k_cur, ggml_tensor * v_cur, int il) {
++    hidraft_state * st = find_state(&g.model);
++    if (!st || !(g.ubatch.embd || g.ubatch.embd_row)) {
++        return;
++    }
++
++    ggml_context * ctx0 = g.ctx0;
++
++    if (il == 0) {
++        auto inp = std::make_unique<hidraft_input_inject>(st, (uint32_t) g.n_tokens);
++        inp->idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, g.n_tokens);
++        ggml_set_input(inp->idx);
++        ggml_set_name(inp->idx, "hidraft_store_idx");
++        t_inject = (hidraft_input_inject *) g.res->add_input(std::move(inp));
++    }
++    if (!t_inject || il < 0 || il >= st->n_layer || !st->k[il] || !st->v[il]) {
++        return;
++    }
++
++    const int64_t n_tokens = g.n_tokens;
++    if (!ggml_is_contiguous(k_cur)) {
++        k_cur = ggml_cont(ctx0, k_cur);
++    }
++    if (!ggml_is_contiguous(v_cur)) {
++        v_cur = ggml_cont(ctx0, v_cur);
++    }
++    ggml_tensor * k2 = ggml_reshape_2d(ctx0, k_cur, st->k[il]->ne[0], n_tokens);
++    ggml_tensor * v2 = ggml_reshape_2d(ctx0, v_cur, st->v[il]->ne[0], n_tokens);
++    t_inject->todo.push_back({ k2, v2, il });
++
++    // all writes at the end of the graph: the CPU set_rows form one split instead of one per layer
++    if (il == st->n_layer - 1) {
++        for (const auto & w : t_inject->todo) {
++            ggml_build_forward_expand(g.gf, ggml_set_rows(ctx0, st->k[w.il], w.k, t_inject->idx));
++            ggml_build_forward_expand(g.gf, ggml_set_rows(ctx0, st->v[w.il], w.v, t_inject->idx));
++        }
++        t_inject->todo.clear();
++        t_inject = nullptr;
++    }
++}
++
++// built once per draft graph, at its first layer
++static hidraft_input_far * hidraft_build_far(const llm_graph_context & g, hidraft_state * st, llm_graph_input_attn_kv_iswa * inp) {
++    ggml_context * ctx0 = g.ctx0;
++    const auto & ub = g.ubatch;
++
++    auto in = std::make_unique<hidraft_input_far>(st, ub);
++    in->mctx = inp->mctx ? inp->mctx->get_swa() : nullptr;
++
++    ggml_tensor * base_mask = inp->self_attn_mask_swa.raw;
++    ggml_tensor * base_rows = inp->self_attn_mask_swa.rows;
++
++    const char * why = nullptr;
++    if (!g.cparams.flash_attn) {
++        why = "flash attention is off";
++    } else if (!base_mask || !in->mctx) {
++        why = "no sliding-window cache";
++    } else if (!base_rows && base_mask->ne[3] != 1) {
++        why = "the draft cache has several streams (use --kv-unified)";
++    } else if (base_rows && base_rows->ne[1] != 1 && base_rows->ne[1] != (int64_t) ub.n_seqs_unq) {
++        why = "kv_rows slices do not map to sequences";
++    }
++    if (why && !st->warned_gate) {
++        st->warned_gate = true;
++        LLAMA_LOG_WARN("%s: far pages off for this draft context: %s\n", __func__, why);
++    }
++
++    in->gates_ok = why == nullptr;
++    in->active   = in->gates_ok && st->any_selected(ub);
++
++    if (in->active) {
++        in->n_slices   = base_rows ? (int32_t) base_rows->ne[1] : 1;
++        in->n_tps      = (int32_t) base_mask->ne[1];
++        const int64_t n_far_total = (int64_t) ub.n_seqs_unq*st->n_far_seq;
++        in->n_far_cols = in->n_slices > 1 ? st->n_far_seq : (int32_t) n_far_total;
++
++        in->far_idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_far_total);
++        ggml_set_input(in->far_idx);
++        ggml_set_name(in->far_idx, "hidraft_far_idx");
++
++        in->far_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, in->n_far_cols, in->n_tps, 1, in->n_slices);
++        ggml_set_input(in->far_mask);
++        ggml_set_name(in->far_mask, "hidraft_far_mask");
++
++        in->mask_all = ggml_concat(ctx0, base_mask, in->far_mask, 0);
++        g.cb(in->mask_all, "hidraft_kq_mask", -1);
++
++        if (base_rows) {
++            in->far_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, in->n_far_cols, in->n_slices);
++            ggml_set_input(in->far_rows);
++            ggml_set_name(in->far_rows, "hidraft_far_rows");
++            in->rows_all = ggml_concat(ctx0, base_rows, in->far_rows, 0);
++        }
++
++        // gather every layer's far K/V up front: one CPU split at the start of the graph, not one per layer
++        in->k_far.assign(st->n_layer, nullptr);
++        in->v_far.assign(st->n_layer, nullptr);
++        const auto * kv = in->mctx;
++        for (int il = 0; il < st->n_layer; ++il) {
++            if (!st->k[il] || !g.hparams.is_swa(il)) {
++                continue;
++            }
++            ggml_tensor * k_view = kv->get_k(ctx0, il);
++            ggml_tensor * v_view = kv->get_v(ctx0, il);
++            const bool v_trans = v_view->nb[1] > v_view->nb[2];
++            if (v_trans || !type_ok_for_concat(k_view->type) || !type_ok_for_concat(v_view->type) ||
++                    kv->get_k_scale(il) || kv->get_v_scale(il) ||
++                    (il < (int) inp->self_k_rot_swa.size() && inp->self_k_rot_swa[il]) ||
++                    (il < (int) inp->self_v_rot_swa.size() && inp->self_v_rot_swa[il])) {
++                if (!st->warned_gate) {
++                    st->warned_gate = true;
++                    LLAMA_LOG_WARN("%s: far pages off for layer %d: needs an unquantized, unrotated, untransposed draft K/V cache\n",
++                            __func__, il);
++                }
++                continue;
++            }
++            const auto gather = [&](ggml_tensor * store, ggml_tensor * view) {
++                ggml_tensor * t = ggml_get_rows(ctx0, store, in->far_idx); // CPU: the store is a host weights buffer
++                if (view->type != GGML_TYPE_F32) {
++                    t = ggml_cast(ctx0, t, view->type);
++                    ggml_backend_sched_set_tensor_backend(g.sched, t, g.backend_cpu);
++                }
++                t = ggml_reshape_4d(ctx0, t, view->ne[0], view->ne[1], n_far_total, 1);
++                ggml_build_forward_expand(g.gf, t);
++                return t;
++            };
++            in->k_far[il] = gather(st->k[il], k_view);
++            in->v_far[il] = gather(st->v[il], v_view);
++        }
++    }
++
++    return (hidraft_input_far *) g.res->add_input(std::move(in));
++}
++
++ggml_tensor * llama_hidraft_attn(
++        const llm_graph_context & g,
++        llm_graph_input_attn_kv_iswa * inp,
++        ggml_tensor * wo,
++        ggml_tensor * wo_b,
++        ggml_tensor * q_cur,
++        ggml_tensor * k_cur,
++        ggml_tensor * v_cur,
++        ggml_tensor * sinks,
++        float         kq_scale,
++        int           il) {
++    hidraft_state * st = find_state(&g.model);
++    if (!st || !inp || g.ubatch.embd || g.ubatch.embd_row) {
++        return nullptr;
++    }
++
++    // the graph always carries the input while the store is on, so a graph built without far pages is not
++    // reused once pages are picked (and the other way round)
++    if (il == 0) {
++        t_far = hidraft_build_far(g, st, inp);
++    }
++    hidraft_input_far * in = t_far;
++    if (!in || !in->active || il >= (int) in->k_far.size() || !in->k_far[il] || !in->v_far[il] || !k_cur || !v_cur) {
++        return nullptr;
++    }
++
++    ggml_context * ctx0 = g.ctx0;
++    const auto   * kv   = inp->mctx->get_swa();
++
++    // as build_attn for an iswa cache (no rotation, no scales: checked when the far K/V were gathered)
++    ggml_build_forward_expand(g.gf, q_cur);
++    ggml_build_forward_expand(g.gf, k_cur);
++    ggml_build_forward_expand(g.gf, v_cur);
++
++    ggml_build_forward_expand(g.gf, kv->cpy_k(ctx0, k_cur, inp->get_k_idxs_swa(), il));
++    ggml_build_forward_expand(g.gf, kv->cpy_v(ctx0, v_cur, inp->get_v_idxs_swa(), il));
++
++    ggml_tensor * k = ggml_concat(ctx0, kv->get_k(ctx0, il), in->k_far[il], 2);
++    ggml_tensor * v = ggml_concat(ctx0, kv->get_v(ctx0, il), in->v_far[il], 2);
++
++    ggml_tensor * cur = g.build_attn_mha(q_cur, k, v, in->mask_all, in->rows_all, nullptr, nullptr, sinks, nullptr,
++            0, kq_scale, il, nullptr, nullptr);
++    g.cb(cur, "kqv_out_far", il);
++
++    if (wo) {
++        cur = g.build_lora_mm(wo, cur);
++    }
++    if (wo_b) {
++        cur = ggml_add(ctx0, cur, wo_b);
++    }
++
++    return cur;
++}
++
++//
++// public API
++//
++
++int32_t llama_hidraft_page_size(void) {
++    return HIDRAFT_PAGE;
++}
++
++bool llama_hidraft_init(llama_context * ctx_dft, int32_t n_pages, uint32_t n_tokens_max) {
++    if (!ctx_dft || n_pages <= 0) {
++        return false;
++    }
++    const llama_model * model = llama_get_model(ctx_dft);
++    const auto & hp = model->hparams;
++
++    const int32_t n_layer = (int32_t) hp.n_layer();
++    bool all_swa = hp.swa_type == LLAMA_SWA_TYPE_STANDARD && hp.n_swa > 0 && n_layer > 0;
++    for (int32_t il = 0; il < n_layer && all_swa; ++il) {
++        all_swa = hp.is_swa(il);
++    }
++    if (!all_swa) {
++        LLAMA_LOG_WARN("%s: far pages need a draft whose layers all use standard sliding-window attention\n", __func__);
++        return false;
++    }
++
++    auto st = std::make_unique<hidraft_state>();
++    st->model     = model;
++    st->ctx       = ctx_dft;
++    st->n_pages   = n_pages;
++    st->n_far_seq = llama_hidraft_n_far_seq(n_pages, HIDRAFT_PAGE);
++    st->n_swa     = (int32_t) hp.n_swa;
++    st->n_layer   = n_layer;
++    st->sel_layer = n_layer / 2;
++    if (const char * e = getenv("LLAMA_HIDRAFT_SEL_LAYER")) {
++        st->sel_layer = std::clamp(atoi(e), 0, n_layer - 1);
++    }
++
++    st->type = GGML_TYPE_Q8_0;
++    if (const char * e = getenv("LLAMA_HIDRAFT_TYPE")) {
++        if (strcmp(e, "f16") == 0) {
++            st->type = GGML_TYPE_F16;
++        } else if (strcmp(e, "q8_0") != 0) {
++            LLAMA_LOG_WARN("%s: LLAMA_HIDRAFT_TYPE=%s is not f16 or q8_0, using q8_0\n", __func__, e);
++        }
++    }
++    for (int32_t il = 0; il < n_layer; ++il) {
++        if (hp.n_embd_k_gqa(il) % ggml_blck_size(st->type) != 0 || hp.n_embd_v_gqa(il) % ggml_blck_size(st->type) != 0) {
++            st->type = GGML_TYPE_F16;
++        }
++    }
++
++    uint64_t n_tok = n_tokens_max;
++    if (n_tok == 0) {
++        const char * e = getenv("LLAMA_HIDRAFT_MAX_TOKENS");
++        n_tok = e ? (uint64_t) atoll(e) : (uint64_t) llama_n_ctx(ctx_dft);
++    }
++    st->n_pool = (uint32_t) ((n_tok + HIDRAFT_PAGE - 1) / HIDRAFT_PAGE + 1);
++    const int64_t n_rows = (int64_t) st->n_pool*HIDRAFT_PAGE;
++
++    ggml_init_params ip = {
++        /*.mem_size   =*/ ggml_tensor_overhead()*(size_t) (2*n_layer + 2),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    st->ctx_meta = ggml_init(ip);
++    if (!st->ctx_meta) {
++        return false;
++    }
++    st->k.assign(n_layer, nullptr);
++    st->v.assign(n_layer, nullptr);
++    for (int32_t il = 0; il < n_layer; ++il) {
++        st->k[il] = ggml_new_tensor_2d(st->ctx_meta, st->type, hp.n_embd_k_gqa(il), n_rows);
++        st->v[il] = ggml_new_tensor_2d(st->ctx_meta, st->type, hp.n_embd_v_gqa(il), n_rows);
++        ggml_format_name(st->k[il], "hidraft_k-%d", il);
++        ggml_format_name(st->v[il], "hidraft_v-%d", il);
++    }
++    st->buf = ggml_backend_alloc_ctx_tensors_from_buft(st->ctx_meta, ggml_backend_cpu_buffer_type());
++    if (!st->buf) {
++        LLAMA_LOG_WARN("%s: could not allocate %.1f MiB of host memory for the far store\n", __func__,
++                (double) ggml_backend_alloc_ctx_tensors_from_buft_size(st->ctx_meta, ggml_backend_cpu_buffer_type())/1024/1024);
++        return false;
++    }
++    // weights: the scheduler keeps the ops reading the store on the CPU and never copies it to a device
++    ggml_backend_buffer_set_usage(st->buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    // the dummy page: finite values, so masked columns cannot turn the softmax into NaN
++    for (int32_t il = 0; il < n_layer; ++il) {
++        std::memset(st->k[il]->data, 0, ggml_row_size(st->type, st->k[il]->ne[0])*HIDRAFT_PAGE);
++        std::memset(st->v[il]->data, 0, ggml_row_size(st->type, st->v[il]->ne[0])*HIDRAFT_PAGE);
++    }
++
++    st->free_pages.reserve(st->n_pool);
++    for (int32_t pg = (int32_t) st->n_pool - 1; pg >= 1; --pg) {
++        st->free_pages.push_back(pg);
++    }
++    st->seqs.resize(llama_n_seq_max(ctx_dft));
++    st->stats.bytes = ggml_backend_buffer_get_size(st->buf);
++
++    LLAMA_LOG_INFO("%s: far pages: %d per sequence (%d slots), store %s for %llu positions = %.1f MiB host, selection layer %d\n",
++            __func__, n_pages, st->n_far_seq, ggml_type_name(st->type), (unsigned long long) (st->n_pool - 1)*HIDRAFT_PAGE,
++            (double) st->stats.bytes/1024/1024, st->sel_layer);
++
++    std::lock_guard<std::mutex> lock(g_mtx);
++    st->gen = ++g_gen;
++    g_states[model] = std::move(st);
++    return true;
++}
++
++void llama_hidraft_free(llama_context * ctx_dft) {
++    if (!ctx_dft) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(g_mtx);
++    g_states.erase(llama_get_model(ctx_dft));
++}
++
++void llama_hidraft_set_pages(llama_context * ctx_dft, llama_seq_id seq_id, const int32_t * pages, int32_t n) {
++    hidraft_state * st = ctx_dft ? find_state(llama_get_model(ctx_dft)) : nullptr;
++    hidraft_seq   * sq = st ? st->seq(seq_id) : nullptr;
++    if (!sq) {
++        return;
++    }
++    n = std::clamp(n, 0, st->n_pages);
++    sq->sel.assign(pages, pages + n);
++}
++
++bool llama_hidraft_score_pages(llama_context * ctx_dft, llama_seq_id seq_id, llama_pos q_beg, llama_pos q_end,
++        int32_t n_pages, float * score) {
++    hidraft_state * st = ctx_dft ? find_state(llama_get_model(ctx_dft)) : nullptr;
++    hidraft_seq   * sq = st ? st->seq(seq_id) : nullptr;
++    if (!sq || n_pages < 0 || !st->k[st->sel_layer]) {
++        return false;
++    }
++
++    // the store is written by the CPU part of the injection graph
++    llama_synchronize(ctx_dft);
++
++    const int64_t dim = st->k[st->sel_layer]->ne[0];
++    std::vector<float> q(dim, 0.0f);
++    std::vector<float> tmp(dim);
++
++    int32_t n_q = 0;
++    for (llama_pos p = std::max<llama_pos>(q_beg, 0); p < q_end; ++p) {
++        if (st->key_row(*sq, p, tmp.data())) {
++            for (int64_t d = 0; d < dim; ++d) {
++                q[d] += tmp[d];
++            }
++            n_q++;
++        }
++    }
++    if (n_q == 0) {
++        return false;
++    }
++    double qn = 0.0;
++    for (float x : q) {
++        qn += (double) x*x;
++    }
++    if (qn <= 0.0) {
++        return false;
++    }
++    const float qs = (float) (1.0/std::sqrt(qn));
++    for (float & x : q) {
++        x *= qs;
++    }
++
++    if ((int32_t) sq->mean_ok.size() < n_pages) {
++        sq->mean_ok.resize(n_pages, 0);
++        sq->mean.resize((size_t) n_pages*dim, 0.0f);
++    }
++
++    for (int32_t pg = 0; pg < n_pages; ++pg) {
++        if (!st->page_complete(*sq, pg)) {
++            score[pg] = NAN;
++            continue;
++        }
++        float * m = sq->mean.data() + (size_t) pg*dim;
++        if (!sq->mean_ok[pg]) {
++            std::fill(m, m + dim, 0.0f);
++            for (int32_t i = 0; i < HIDRAFT_PAGE; ++i) {
++                st->key_row(*sq, pg*HIDRAFT_PAGE + i, tmp.data());
++                for (int64_t d = 0; d < dim; ++d) {
++                    m[d] += tmp[d];
++                }
++            }
++            double mn = 0.0;
++            for (int64_t d = 0; d < dim; ++d) {
++                mn += (double) m[d]*m[d];
++            }
++            const float ms = mn > 0.0 ? (float) (1.0/std::sqrt(mn)) : 0.0f;
++            for (int64_t d = 0; d < dim; ++d) {
++                m[d] *= ms;
++            }
++            sq->mean_ok[pg] = 1;
++        }
++        float dot = 0.0f;
++        for (int64_t d = 0; d < dim; ++d) {
++            dot += q[d]*m[d];
++        }
++        score[pg] = dot;
++    }
++    return true;
++}
++
++int32_t llama_hidraft_n_pages_stored(llama_context * ctx_dft, llama_seq_id seq_id) {
++    hidraft_state * st = ctx_dft ? find_state(llama_get_model(ctx_dft)) : nullptr;
++    hidraft_seq   * sq = st ? st->seq(seq_id) : nullptr;
++    if (!sq) {
++        return 0;
++    }
++    st->update_complete(*sq);
++    return sq->n_complete;
++}
++
++llama_hidraft_stats llama_hidraft_get_stats(const llama_context * ctx_dft) {
++    hidraft_state * st = ctx_dft ? find_state(llama_get_model(ctx_dft)) : nullptr;
++    return st ? st->stats : llama_hidraft_stats{};
++}
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 21400ceb8848c9b3261bdb3aaa3135098158bbca..4a3ea0205a6830d76f1b72faf7230bf026179917 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -3,6 +3,7 @@
+ #include "llama-impl.h"
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
++#include "llama-hidraft-graph.h"
+ 
+ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
+ 
+@@ -139,6 +140,11 @@ uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
+     if (hparams.dsv4_hc_mult > 0) {
+         return 32;
+     }
++    // --spec-dflash-far-pages: the far-page attention adds a few nodes per layer, see llama-hidraft.cpp
++    if (const uint32_t hidraft_extra = llama_hidraft_extra_nodes_per_tensor(this); hidraft_extra > 0) {
++        return hidraft_extra + (hparams.dflash_selector_rank > 0 ? 12u*std::max<uint32_t>(1u, hparams.dflash_block_size/8u)
++                                                                 : llama_model_base::graph_nodes_per_tensor());
++    }
+     if (hparams.dflash_selector_rank > 0) {
+         // DFlash2's convolutions and selector are shape work rather than matmuls,
+         // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft.
+@@ -337,6 +343,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_rope(ggml_tensor * cur, ggml
+ 
+ // write one layer's injected K/V to its (sub-)cache
+ void llama_model_dflash::graph_base::store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il) {
++    llama_hidraft_capture(*this, Kcur, Vcur, il); // --spec-dflash-far-pages: keep this K/V in the far store
+     if (use_iswa) {
+         // route each layer's K/V to its sub-cache: SWA layers -> sliding cache, full -> dense
+         const bool    is_swa = hparams.is_swa(il);
+@@ -534,7 +541,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+         // cache-aware, non-causal attention
+         ggml_tensor * wo   = layer.wqkv_gate ? nullptr : layer.wo;
+         ggml_tensor * wo_b = layer.wqkv_gate ? nullptr : layer.wo_b;
+-        ggml_tensor * cur = use_iswa
++        // --spec-dflash-far-pages: the window plus the far pages picked for this step, nullptr = off
++        ggml_tensor * cur_far = use_iswa
++            ? llama_hidraft_attn(*this, inp_attn_iswa, wo, wo_b, Qcur, Kcur, Vcur, layer.attn_sinks, kq_scale, il) : nullptr;
++        ggml_tensor * cur = cur_far ? cur_far : use_iswa
+             ? build_attn(inp_attn_iswa, wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
+             : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
+         if (layer.wqkv_gate) {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
 index 29950e3ae7bd54c6a16f44547bfdf9ba15f8907b..ed0f1d962b1594aebff1f7c6e04f2729ccbc7b8d 100644
 --- a/src/models/qwen4exp.cpp
@@ -1503,10 +3857,10 @@ index 29950e3ae7bd54c6a16f44547bfdf9ba15f8907b..ed0f1d962b1594aebff1f7c6e04f2729
  
          if (hparams.is_recr(il)) {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 034a53b8780411b0e01c228016ef257ea52d9e67..010239468be5b0c34cd47ddfab1decbf7bac0e88 100644
+index 034a53b8780411b0e01c228016ef257ea52d9e67..dc0a27c3c80a3345ff817c5139563106f175da1b 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -181,6 +181,11 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -181,6 +181,15 @@ set(LLAMA_CONTEXT_TEST_SRC
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
  
@@ -1514,16 +3868,20 @@ index 034a53b8780411b0e01c228016ef257ea52d9e67..010239468be5b0c34cd47ddfab1decbf
 +llama_build_and_test(test-spec-adaptive.cpp     LABEL behavior)
 +# --spec-verify block: exact output distribution, never fewer tokens per step than token rejection (no model)
 +llama_build_and_test(test-spec-block.cpp        LABEL behavior)
++# --spec-suffix-global: one ngram-suffix store shared by all sequences, bounded by eviction (no model)
++llama_build_and_test(test-spec-suffix-global.cpp LABEL behavior)
++# --spec-dflash-far-pages: page pick, n-gram hits and the far slot / mask layout of the draft (no model)
++llama_build_and_test(test-spec-farpage.cpp      LABEL behavior)
 +
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
 diff --git a/tests/test-spec-adaptive.cpp b/tests/test-spec-adaptive.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..800e675cad0f93cd00b06de1966cde8c18aee78e
+index 0000000000000000000000000000000000000000..69e757b4905fbd6828eb8ef2d7016d5ac4b3c103
 --- /dev/null
 +++ b/tests/test-spec-adaptive.cpp
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,216 @@
 +// draft length control (--spec-adaptive) and the ngram-suffix drafter, no model needed
 +
 +#include "spec-adaptive.h"
@@ -1676,6 +4034,58 @@ index 0000000000000000000000000000000000000000..800e675cad0f93cd00b06de1966cde8c
 +    CHECK(d.size() == 1 && d[0] == 7);
 +}
 +
++static void test_budget_lens() {
++    // nothing measured: everything is verified (cap applies)
++    common_spec_cost_table none;
++    {
++        const auto k = common_spec_budget_lens({ { 0.9, 0.8 }, { 0.5, 0.2, 0.1 } }, none, 2, 0, false);
++        CHECK(k.size() == 2 && k[0] == 2 && k[1] == 3);
++        const auto kc = common_spec_budget_lens({ { 0.9, 0.8 }, { 0.5, 0.2, 0.1 } }, none, 2, 1, false);
++        CHECK(kc[0] == 1 && kc[1] == 1);
++    }
++    // T(n) = 1000 + 100 n: a row is worth verifying while its survival beats the step's tokens per us times 100 us
++    common_spec_cost_table lin;
++    for (int n = 1; n <= 64; ++n) {
++        for (int r = 0; r < 20; ++r) {
++            lin.observe(n, 1000.0 + 100.0*n);
++        }
++    }
++    {
++        // a good model draft and a long n-gram draft that dies off: the good rows are kept, the n-gram tail is cut
++        std::vector<double> good = { 0.95, 0.9, 0.85, 0.8 };
++        std::vector<double> tail;
++        double p = 0.6;
++        for (int i = 0; i < 40; ++i) {
++            tail.push_back(p);
++            p *= 0.7;
++        }
++        const auto k = common_spec_budget_lens({ good, tail }, lin, 2, 0, false);
++        CHECK(k[0] == 4);
++        CHECK(k[1] >= 1 && k[1] < 10);
++        // a long n-gram draft that stays right is kept long
++        std::vector<double> copy(40, 0.97);
++        for (size_t i = 1; i < copy.size(); ++i) {
++            copy[i] = copy[i - 1]*0.995;
++        }
++        const auto kk = common_spec_budget_lens({ good, copy }, lin, 2, 0, false);
++        CHECK(kk[1] >= 30);
++        // the cap
++        const auto kcap = common_spec_budget_lens({ good, copy }, lin, 2, 6, false);
++        CHECK(kcap[0] <= 4 && kcap[1] == 6);
++    }
++    // a steep cost (expert union on the CPU): bad drafts are dropped entirely
++    common_spec_cost_table steep;
++    for (int n = 1; n <= 64; ++n) {
++        for (int r = 0; r < 20; ++r) {
++            steep.observe(n, 1000.0 + 2000.0*n);
++        }
++    }
++    {
++        const auto k = common_spec_budget_lens({ { 0.2, 0.05 }, { 0.3 } }, steep, 2, 0, false);
++        CHECK(k[0] == 0 && k[1] == 0);
++    }
++}
++
 +int main() {
 +    test_accept_step();
 +    test_accept_stats();
@@ -1684,6 +4094,7 @@ index 0000000000000000000000000000000000000000..800e675cad0f93cd00b06de1966cde8c
 +    test_suffix_request();
 +    test_suffix_history();
 +    test_suffix_vote();
++    test_budget_lens();
 +    printf("test-spec-adaptive: OK\n");
 +    return 0;
 +}
@@ -1866,11 +4277,422 @@ index 0000000000000000000000000000000000000000..f101e6bd56f966f6191b39e4e355d464
 +    printf("ok\n");
 +    return 0;
 +}
+diff --git a/tests/test-spec-farpage.cpp b/tests/test-spec-farpage.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fb47a2ed08d31a2a4a5d858c143c8a8a14bb987
+--- /dev/null
++++ b/tests/test-spec-farpage.cpp
+@@ -0,0 +1,198 @@
++// --spec-dflash-far-pages (HiDraft far pages): the CPU side, no model
++//   - common_farpage_n_before_window: only pages that end before the draft's window are candidates
++//   - common_farpage_pick: best eligible pages first, NaN and ineligible pages never picked
++//   - common_farpage_ngram_index: n-gram hits per page
++//   - llama_hidraft_make_layout: far slots, KQ mask columns and kv_rows of a draft ubatch
++
++#include "../common/spec-farpage.h"
++#include "../src/llama-hidraft-layout.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++static int n_fail = 0;
++
++#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); n_fail++; } } while (0)
++
++static void test_window() {
++    // window of the first query (pos0 = 10000, n_swa = 2048) starts at 7953: pages 0..123 end at or before 7935
++    CHECK(common_farpage_n_before_window(10000, 2048, 64) == 124);
++    CHECK(common_farpage_n_before_window(2048, 2048, 64) == 0);
++    CHECK(common_farpage_n_before_window(2048 + 64, 2048, 64) == 1);
++    CHECK(common_farpage_n_before_window(100, 2048, 64) == 0);
++    CHECK(common_farpage_n_before_window(10000, 0, 64) == 0);
++}
++
++static void test_pick() {
++    const std::vector<float>   score    = { 0.1f, NAN, 0.9f, 0.5f, 0.9f, 0.3f };
++    const std::vector<uint8_t> eligible = { 1,    1,   1,    0,    1,    1    };
++
++    const auto p3 = common_farpage_pick(score, eligible, 3);
++    CHECK(p3.size() == 3);
++    CHECK(p3.size() == 3 && p3[0] == 4 && p3[1] == 2 && p3[2] == 5); // tie 0.9 -> the later page first
++
++    const auto p9 = common_farpage_pick(score, eligible, 9);
++    CHECK(p9.size() == 4); // NaN (1) and ineligible (3) never picked
++
++    CHECK(common_farpage_pick(score, eligible, 0).empty());
++    CHECK(common_farpage_pick({}, {}, 4).empty());
++}
++
++static void test_ngram() {
++    std::vector<llama_token> toks;
++    for (int i = 0; i < 300; ++i) {
++        toks.push_back(1000 + i);
++    }
++    // a 4-gram at positions 70..73 (page 1, its end 73) and again at the tail
++    const llama_token g[4] = { 7, 8, 9, 10 };
++    for (int i = 0; i < 4; ++i) {
++        toks[70 + i]  = g[i];
++        toks[296 + i] = g[i];
++    }
++
++    common_farpage_ngram_index idx;
++    idx.extend(toks.data(), 128); // pages 0 and 1 only
++    CHECK(idx.n_indexed == 128);
++
++    std::vector<float> hits;
++    idx.hits(toks.data(), (int32_t) toks.size(), 1, 64, 64, 2, hits);
++    CHECK(hits.size() == 2 && hits[0] == 0.0f && hits[1] == 1.0f);
++
++    // the last 4 n-grams: only the one ending at the tail matches, 1/4
++    idx.hits(toks.data(), (int32_t) toks.size(), 4, 64, 64, 2, hits);
++    CHECK(std::fabs(hits[1] - 0.25f) < 1e-6f);
++
++    // too common an n-gram is skipped
++    idx.hits(toks.data(), (int32_t) toks.size(), 1, 0, 64, 2, hits);
++    CHECK(hits[1] == 0.0f);
++
++    // extending further indexes the tail occurrence too (end 299, page 4), counted once per page
++    idx.extend(toks.data(), 300);
++    idx.hits(toks.data(), (int32_t) toks.size(), 1, 64, 64, 5, hits);
++    CHECK(hits[1] == 1.0f && hits[4] == 1.0f && hits[2] == 0.0f);
++
++    idx.clear();
++    CHECK(idx.n_indexed == 0 && idx.ends.empty());
++}
++
++static void test_layout() {
++    const int32_t page      = 64;
++    const int32_t n_swa     = 2048;
++    const int32_t n_far_seq = llama_hidraft_n_far_seq(2, page);
++    CHECK(n_far_seq == 256);
++    CHECK(llama_hidraft_n_far_seq(4, page) == 256);
++    CHECK(llama_hidraft_n_far_seq(5, page) == 512);
++
++    // seq 0: first query at 10000 (window from 7953); page 3 is far, page 200 lies after the window start
++    // seq 1: first query at 3000 (window from 953); page 0 is far but position 5 is not stored
++    const int32_t sel0[2] = { 3, 200 };
++    const int32_t sel1[1] = { 0 };
++    std::vector<llama_hidraft_layout_seq> seqs(2);
++    seqs[0].p_min = 10000; seqs[0].sel = sel0; seqs[0].n_sel = 2;
++    seqs[1].p_min = 3000;  seqs[1].sel = sel1; seqs[1].n_sel = 1;
++
++    const auto row_of = [](int32_t u, int32_t p) -> int64_t {
++        if (u == 1 && p == 5) {
++            return -1;
++        }
++        return 1000*(u + 1) + p;
++    };
++
++    const int32_t n_tps = 8;
++    std::vector<int32_t> tok_u(2*n_tps, 0);
++    for (int i = n_tps; i < 2*n_tps; ++i) {
++        tok_u[i] = 1;
++    }
++
++    // kv_rows: one slice per sequence
++    {
++        llama_hidraft_layout lay;
++        const int64_t n_kv = 4096;
++        CHECK(llama_hidraft_make_layout(lay, page, n_far_seq, n_swa, seqs, row_of, tok_u, 2, n_tps, n_kv, true));
++        CHECK(lay.n_far_cols == n_far_seq);
++        CHECK(lay.n_visible == 64 + 63);
++
++        CHECK(lay.slot_ok[0] && lay.far_idx[0] == 1000 + 3*64);
++        CHECK(lay.slot_ok[63] && lay.far_idx[63] == 1000 + 3*64 + 63);
++        CHECK(!lay.slot_ok[64] && lay.far_idx[64] == 0);   // page 200: inside the window
++        CHECK(!lay.slot_ok[200]);                           // no page
++        CHECK(lay.slot_ok[n_far_seq + 0] && lay.far_idx[n_far_seq + 0] == 2000);
++        CHECK(!lay.slot_ok[n_far_seq + 5] && lay.far_idx[n_far_seq + 5] == 0); // not stored
++
++        // slice 0 (seq 0), every token: columns 0..63 visible
++        for (int t = 0; t < n_tps; ++t) {
++            const float * m = lay.mask.data() + (size_t) t*lay.n_far_cols;
++            CHECK(m[0] == 0.0f && m[63] == 0.0f && std::isinf(m[64]) && std::isinf(m[255]));
++        }
++        // slice 1 (seq 1)
++        {
++            const float * m = lay.mask.data() + (size_t) (n_tps + 3)*lay.n_far_cols;
++            CHECK(m[0] == 0.0f && std::isinf(m[5]) && m[63] == 0.0f && std::isinf(m[64]));
++        }
++        // K rows after the cache: seq u's slots at n_kv + u*n_far_seq
++        CHECK(lay.rows.size() == (size_t) 2*n_far_seq);
++        CHECK(lay.rows[0] == n_kv && lay.rows[255] == n_kv + 255);
++        CHECK(lay.rows[n_far_seq] == n_kv + n_far_seq);
++    }
++
++    // kv_rows slices in the other order: a slice lists the slots of the sequence of its tokens
++    {
++        std::vector<int32_t> tok_r(2*n_tps, 1);
++        for (int i = n_tps; i < 2*n_tps; ++i) {
++            tok_r[i] = 0;
++        }
++        llama_hidraft_layout lay;
++        CHECK(llama_hidraft_make_layout(lay, page, n_far_seq, n_swa, seqs, row_of, tok_r, 2, n_tps, 100, true));
++        CHECK(lay.rows[0] == 100 + n_far_seq);              // slice 0 = seq 1
++        const float * m0 = lay.mask.data();
++        CHECK(std::isinf(m0[5]) && m0[6] == 0.0f);          // seq 1's gap
++        CHECK(lay.rows[n_far_seq] == 100);                  // slice 1 = seq 0
++    }
++
++    // one slice: every token sees all columns, the mask keeps its own sequence's
++    {
++        llama_hidraft_layout lay;
++        CHECK(llama_hidraft_make_layout(lay, page, n_far_seq, n_swa, seqs, row_of, tok_u, 1, 2*n_tps, 0, false));
++        CHECK(lay.n_far_cols == 2*n_far_seq);
++        CHECK(lay.rows.empty());
++        const float * m0 = lay.mask.data();                              // token 0, seq 0
++        const float * m1 = lay.mask.data() + (size_t) n_tps*lay.n_far_cols; // token 8, seq 1
++        CHECK(m0[10] == 0.0f && std::isinf(m0[n_far_seq + 10]));
++        CHECK(std::isinf(m1[10]) && m1[n_far_seq + 10] == 0.0f && std::isinf(m1[n_far_seq + 5]));
++    }
++
++    // a page across the window start shows only its positions before the window
++    {
++        const int32_t sel[1] = { 124 }; // 7936..7999, window of p_min 10000 from 7953
++        std::vector<llama_hidraft_layout_seq> one(1);
++        one[0].p_min = 10000; one[0].sel = sel; one[0].n_sel = 1;
++        std::vector<int32_t> tu(4, 0);
++        llama_hidraft_layout lay;
++        CHECK(llama_hidraft_make_layout(lay, page, n_far_seq, n_swa, one, row_of, tu, 1, 4, 0, false));
++        CHECK(lay.n_visible == 17);
++        CHECK(lay.slot_ok[16] && !lay.slot_ok[17]);
++    }
++
++    // slices that are not one per sequence are refused
++    {
++        llama_hidraft_layout lay;
++        std::vector<int32_t> tu(3*4, 0);
++        CHECK(!llama_hidraft_make_layout(lay, page, n_far_seq, n_swa, seqs, row_of, tu, 3, 4, 0, true));
++    }
++}
++
++int main() {
++    test_window();
++    test_pick();
++    test_ngram();
++    test_layout();
++
++    if (n_fail > 0) {
++        fprintf(stderr, "test-spec-farpage: %d checks failed\n", n_fail);
++        return 1;
++    }
++    printf("test-spec-farpage: all checks passed\n");
++    return 0;
++}
+diff --git a/tests/test-spec-suffix-global.cpp b/tests/test-spec-suffix-global.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e6b33b5a4652a41e8cc06e49891bc901191b10b
+--- /dev/null
++++ b/tests/test-spec-suffix-global.cpp
+@@ -0,0 +1,190 @@
++// ngram-suffix global mode (--spec-suffix-global): one store shared by all sequences, continuations across documents and
++// requests, the draft score, and eviction keeping memory bounded. No model needed.
++
++#include "spec-suffix.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
++
++// the ring alone: lookups across documents, separators, most recent first
++static void test_ring_lookup() {
++    common_spec_suffix_ring ring(3, 1000);
++    const std::vector<llama_token> a = { 1, 2, 3, 4, 5, 6 };
++    const std::vector<llama_token> b = { 9, 1, 2, 3, 7, 8 };
++    const int64_t sa = ring.add_doc(a.data(), a.size());
++    const int64_t sb = ring.add_doc(b.data(), b.size());
++    CHECK(sa == 0);
++    CHECK(sb == (int64_t) a.size() + 1); // one separator between documents
++    CHECK(ring.n_docs() == 2);
++    CHECK(ring.at(sa + (int64_t) a.size()) == LLAMA_TOKEN_NULL);
++
++    const std::vector<llama_token> key = { 1, 2, 3 };
++    std::vector<int64_t> pos;
++    ring.lookup(key.data() + key.size(), 16, pos);
++    CHECK(pos.size() == 2);
++    CHECK(ring.at(pos[0]) == 7); // document b is newer
++    CHECK(ring.at(pos[1]) == 4);
++
++    // a key that spans the separator (5 6 | 9) is not indexed
++    const std::vector<llama_token> span = { 6, 9, 1 };
++    ring.lookup(span.data() + span.size(), 16, pos);
++    CHECK(pos.empty());
++}
++
++// eviction: the ring never holds more than cap tokens, its memory does not grow, the oldest documents go first and whole
++static void test_ring_eviction() {
++    const int64_t cap = 500;
++    common_spec_suffix_ring ring(3, cap);
++    const size_t mem0 = ring.mem_bytes();
++
++    std::vector<llama_token> doc(40);
++    for (int d = 0; d < 200; ++d) {
++        for (size_t i = 0; i < doc.size(); ++i) {
++            doc[i] = 1000*(d + 1) + (llama_token) i; // unique per document
++        }
++        ring.add_doc(doc.data(), doc.size());
++        CHECK(ring.n_tokens() <= cap);
++        CHECK(ring.mem_bytes() <= mem0 + 64*sizeof(int64_t)); // only the small list of document starts varies
++    }
++    CHECK(ring.n_evicted() > 0);
++    CHECK(ring.n_docs() <= (size_t) (cap / (int64_t) doc.size()));
++    CHECK(ring.n_docs() + (size_t) ring.n_evicted() == 200);
++
++    // the newest document is found, the oldest is gone
++    std::vector<int64_t> pos;
++    const llama_token k_new[3] = { 1000*200 + 0, 1000*200 + 1, 1000*200 + 2 };
++    ring.lookup(k_new + 3, 16, pos);
++    CHECK(pos.size() == 1 && ring.at(pos[0]) == 1000*200 + 3);
++    const llama_token k_old[3] = { 1000*1 + 0, 1000*1 + 1, 1000*1 + 2 };
++    ring.lookup(k_old + 3, 16, pos);
++    CHECK(pos.empty());
++
++    // whole documents: the first token in the ring starts a document
++    CHECK(ring.at(ring.pos_begin()) % 1000 == 0);
++
++    // a document longer than the ring keeps its tail
++    std::vector<llama_token> big(2000);
++    for (size_t i = 0; i < big.size(); ++i) {
++        big[i] = 500000 + (llama_token) i;
++    }
++    ring.add_doc(big.data(), big.size());
++    CHECK(ring.n_tokens() <= cap);
++    CHECK(ring.n_docs() == 1);
++    CHECK(ring.at(ring.pos_end() - 1) == 500000 + 1999);
++}
++
++// two sequences: seq 1 drafts the continuation of text that only seq 0's request held
++static void test_global_cross_seq() {
++    common_spec_suffix_params p;
++    p.key_min = 3;
++    p.key_max = 4; // also the overlap kept before a new document: small, so the test can see what is not added twice
++    p.n_min   = 1;
++    p.factor  = 8.0f;
++    p.history = 0;
++    p.global  = 4096;
++    common_spec_suffix sfx(p, 2);
++    CHECK(sfx.global() != nullptr);
++
++    // seq 0's prompt holds "10 11 12 13 14 15 16 17"
++    const std::vector<llama_token> prompt0 = { 1, 2, 10, 11, 12, 13, 14, 15, 16, 17, 3 };
++    sfx.begin(0, prompt0);
++
++    // seq 1 (another conversation) generates "10 11 12": the draft continues from seq 0's prompt
++    const std::vector<llama_token> prompt1 = { 50, 51, 52, 53 };
++    sfx.begin(1, prompt1);
++    std::vector<llama_token> ctx1 = prompt1;
++    ctx1.push_back(10);
++    ctx1.push_back(11);
++    float   score = 0.0f;
++    int32_t src   = 0;
++    const auto d = sfx.draft(1, ctx1, 12, 16, &score, &src);
++    CHECK(d.size() >= 4);
++    CHECK(d[0] == 13 && d[1] == 14 && d[2] == 15 && d[3] == 16);
++    CHECK(src == COMMON_SPEC_SUFFIX_SRC_GLOBAL);
++    // one occurrence, every share 1: score = the draft length
++    CHECK(std::fabs(score - (float) d.size()) < 1e-4f);
++
++    // seq 0's output becomes visible to seq 1 once seq 0's next request begins
++    std::vector<llama_token> ctx0 = prompt0;
++    for (llama_token t : { 60, 61, 62, 63, 64, 65 }) {
++        ctx0.push_back(t);
++    }
++    sfx.draft(0, ctx0, 66, 16); // syncs seq 0's store with its output
++    std::vector<llama_token> next0 = ctx0;
++    next0.push_back(66);
++    next0.push_back(4);
++    sfx.begin(0, next0);
++
++    std::vector<llama_token> ctx1b = ctx1;
++    ctx1b.push_back(12);
++    ctx1b.push_back(99);
++    ctx1b.push_back(60);
++    ctx1b.push_back(61);
++    const auto d2 = sfx.draft(1, ctx1b, 62, 16, &score, &src);
++    CHECK(d2.size() >= 3);
++    CHECK(d2[0] == 63 && d2[1] == 64 && d2[2] == 65);
++    CHECK(src == COMMON_SPEC_SUFFIX_SRC_GLOBAL);
++
++    // the second prompt of seq 0 extends its first one: only the new part (plus the overlap) went into the ring, not all again
++    const auto * g = sfx.global();
++    CHECK(g->n_tokens() < (int64_t) (2*prompt0.size() + 7 + prompt1.size() + next0.size()));
++}
++
++// the request's own store and the global store each vote; the higher score wins
++static void test_global_score_choice() {
++    common_spec_suffix_params p;
++    p.key_min = 2;
++    p.n_min   = 1;
++    p.factor  = 8.0f;
++    p.p_min   = 0.0f;
++    p.global  = 4096;
++    common_spec_suffix sfx(p, 2);
++
++    // seq 0: "5 6" is followed by 7 8 9 three times
++    sfx.begin(0, { 5, 6, 7, 8, 9, 0, 5, 6, 7, 8, 9, 0, 5, 6, 7, 8, 9, 0 });
++
++    // seq 1's own prompt: "5 6" followed by 7 once and by 30 once (share 0.5 each)
++    const std::vector<llama_token> prompt1 = { 5, 6, 7, 31, 0, 5, 6, 30, 32, 0 };
++    sfx.begin(1, prompt1);
++    std::vector<llama_token> ctx1 = prompt1;
++    ctx1.push_back(5);
++    float   score = 0.0f;
++    int32_t src   = 0;
++    const auto d = sfx.draft(1, ctx1, 6, 3, &score, &src);
++    // request: 30 or 7 (0.5 each), score 0.5 + 0.5 + 0.5 = 1.5. global (seq 1's prompt is in the ring too): 7 from 4 of 5 matches,
++    // then 8 from 3 of 4, then 9: score 0.8 + 0.6 + 0.6 = 2.0
++    CHECK(src == COMMON_SPEC_SUFFIX_SRC_GLOBAL);
++    CHECK(!d.empty() && d[0] == 7);
++    CHECK(d.size() == 3 && d[1] == 8 && d[2] == 9);
++    CHECK(std::fabs(score - 2.0f) < 1e-4f);
++}
++
++// global mode off: nothing changes (no ring, the history store is used)
++static void test_global_off() {
++    common_spec_suffix_params p;
++    p.key_min = 3;
++    p.n_min   = 1;
++    common_spec_suffix sfx(p, 1);
++    CHECK(sfx.global() == nullptr);
++    sfx.begin(0, { 1, 2, 3, 4, 5, 6 });
++    float   score = -1.0f;
++    int32_t src   = -1;
++    const auto d = sfx.draft(0, { 1, 2, 3, 4, 5, 6, 1, 2 }, 3, 16, &score, &src);
++    CHECK(!d.empty() && d[0] == 4);
++    CHECK(src == COMMON_SPEC_SUFFIX_SRC_REQUEST);
++    CHECK(score > 0.0f);
++}
++
++int main() {
++    test_ring_lookup();
++    test_ring_eviction();
++    test_global_cross_seq();
++    test_global_score_choice();
++    test_global_off();
++    printf("test-spec-suffix-global: OK\n");
++    return 0;
++}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..dd3ac70b16a7f45bf14f8727a5db7220ac4560fe 100644
+index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..46d415300c5c4aba7f2b3ad083d42a45acc427ee 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1146,6 +1146,8 @@ private:
+@@ -834,6 +834,10 @@ struct server_slot {
+                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
+             SLT_TRC(*this,
+                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
++            const std::string sfx_stats = common_speculative_seq_stats(spec, id);
++            if (!sfx_stats.empty()) {
++                SLT_INF(*this, "%s\n", sfx_stats.c_str());
++            }
+         }
+ 
+         common_speculative_print_stats(spec);
+@@ -1146,6 +1150,8 @@ private:
  
      int n_empty_consecutive = 0;
  
@@ -1879,7 +4701,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..dd3ac70b16a7f45bf14f8727a5db7220
      std::unique_ptr<server_prompt_cache> prompt_cache;
  
      server_metrics metrics;
-@@ -3975,6 +3977,7 @@ private:
+@@ -3975,6 +3981,7 @@ private:
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
          });
@@ -1887,7 +4709,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..dd3ac70b16a7f45bf14f8727a5db7220
  
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
-@@ -4676,11 +4679,18 @@ private:
+@@ -4676,11 +4683,18 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -1906,7 +4728,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..dd3ac70b16a7f45bf14f8727a5db7220
          });
  
          if (ret != 0) {
-@@ -4935,6 +4945,8 @@ private:
+@@ -4935,6 +4949,8 @@ private:
                              synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                  } else if (slot.spec_is_replay) {
                      accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);

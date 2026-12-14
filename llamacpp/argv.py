@@ -137,6 +137,10 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("checkpoint_min_step",        "--checkpoint-min-step",       "value"),
     # patch 0009: also checkpoint while generating, before the reasoning end and the first tool call (agent turns on Qwen3.x)
     ("ctx_checkpoint_tool_call",   "--ctx-checkpoint-tool-call",  "flag"),
+    # patch 0005: checkpoints where the next prompt is likely to resume, evicted by expected tokens saved per byte
+    ("ctx_checkpoint_place",       "--ctx-checkpoint-place",      "flag"),
+    # patch 0005: one JSON line per prompt about where it left the slot cache (diagnostics)
+    ("prefix_log",                 "--prefix-log",                "path"),
     ("slot_save_path",             "--slot-save-path",            "path"),
     ("sleep_idle_seconds",         "--sleep-idle-seconds",        "value_nz"),
 
@@ -434,6 +438,13 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("spec_suffix_factor",              "--spec-suffix-factor",              "value_nz"),
     ("spec_suffix_p_min",               "--spec-suffix-p-min",               "value"),
     ("spec_suffix_history",             "--spec-suffix-history",             "value"),
+    # patch 0006: one suffix store shared by all slots, and the score below which a model drafter takes over
+    ("spec_suffix_global",              "--spec-suffix-global",              "value_nz"),
+    ("spec_suffix_tau",                 "--spec-suffix-tau",                 "value"),
+    # patch 0006: --spec-adaptive budget, at most N draft rows per slot and step
+    ("spec_budget_cap",                 "--spec-budget-cap",                 "value_nz"),
+    # patch 0006: HiDraft, far pages of 64 older positions for a sliding-window DFlash draft
+    ("spec_dflash_far_pages",           "--spec-dflash-far-pages",           "value_nz"),
 
     # RoPE / YaRN (0 = model default; YaRN factors default to -1.00 = auto,
     # so emit only when explicitly set to a non-zero override).
@@ -793,10 +804,11 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         suppressed_model.add("moe_hybrid_fill_spec")
     spec_types = _spec_types(gcfg)
     if not spec_types or str(mcfg.get("spec_adaptive", "") or "").strip().lower() in ("", "none"):
-        suppressed_model.add("spec_adaptive")
+        suppressed_model.update({"spec_adaptive", "spec_budget_cap"})
     if "ngram-suffix" not in spec_types:
         suppressed_model.update({"spec_suffix_n_max", "spec_suffix_n_min", "spec_suffix_key_min", "spec_suffix_factor",
-                                 "spec_suffix_p_min", "spec_suffix_history"})
+                                 "spec_suffix_p_min", "spec_suffix_history",
+                                 "spec_suffix_global", "spec_suffix_tau"})
     # rope_scale and rope_freq_scale are the same lever; the older key wins.
     if cfg.as_float(mcfg.get("rope_freq_scale")) != 0.0:
         suppressed_model.add("rope_scale")
@@ -836,7 +848,8 @@ def moe_hybrid_state_path(model_name: str):
 
 # flags that only a patched llama.cpp (llamacpp/patcher.py) or a recent build has: a binary that does not list them in --help refuses to start
 _PATCHED_PREFIXES = ("--kv-host", "--kv-index-unshared", "--kv-rows-per-token", "--prompt-defer-steps", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
-                     "--ctx-checkpoint-tool-call", "--spec-adaptive", "--spec-suffix-", "--spec-verify")
+                     "--ctx-checkpoint-tool-call", "--spec-adaptive", "--spec-suffix-", "--spec-verify",
+                     "--ctx-checkpoint-place", "--prefix-log", "--spec-budget-cap", "--spec-dflash-far-pages")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}
 
 

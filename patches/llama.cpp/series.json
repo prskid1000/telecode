@@ -21,7 +21,21 @@
     "src/llama-pruning.cpp",
     "src/llama-moe-hybrid-ctx.cpp",
     "ggml/src/ggml-cuda/fattn-kv-host.cu",
-    "ggml/src/ggml-cuda/fattn-kv-host.cuh"
+    "ggml/src/ggml-cuda/fattn-kv-host.cuh",
+    "tools/server/server-prefix-track.cpp",
+    "tools/server/server-prefix-track.h",
+    "common/spec-block.cpp",
+    "common/spec-block.h",
+    "common/spec-farpage.cpp",
+    "common/spec-farpage.h",
+    "include/llama-hidraft.h",
+    "src/llama-hidraft-graph.h",
+    "src/llama-hidraft-layout.h",
+    "src/llama-hidraft.cpp",
+    "tests/test-spec-block.cpp",
+    "tests/test-spec-farpage.cpp",
+    "tests/test-spec-suffix-global.cpp",
+    "ggml/src/ggml-cpu/arch/x86/quants-xn.inc"
   ],
   "patches": [
     {

@@ -6075,6 +6075,13 @@ def _models(window) -> QWidget:
         )
         yield
         _gd.addWidget(
+            _patch_dep(_number_row(f"{p}.spec_dflash_far_pages", "DFlash Far Pages (HiDraft)", 0, 64, 1, 0, "pages",
+                         "--spec-dflash-far-pages (patch 0006): a sliding-window DFlash draft also sees up to N pages of 64 older "
+                         "positions per step, picked by key similarity and n-gram matches. Keeps the draft's K/V of every position "
+                         "in host RAM (about 2.7 KB per position, ~2 GB at 5 x 150k). 0 = off."), "0006-")
+        )
+        yield
+        _gd.addWidget(
             _line_row(f"{p}.spec_draft_cpu_mask", "Draft CPU Mask", "hex -- empty = default",
                        "--spec-draft-cpu-mask: affinity mask for the draft model threads.")
         )
@@ -6175,20 +6182,43 @@ def _models(window) -> QWidget:
                          "60 bytes per token with the index; default 262144). 0 = the request only.")
         )
         yield
+        _gsx.addWidget(
+            _number_row(f"{p}.spec_suffix_global", "Suffix Shared Store", 0, 16777216, 65536, 0, "tok",
+                         "PATCHED BUILD (patch 0006). --spec-suffix-global: one store shared by all slots with every request's prompt "
+                         "and output, at most N tokens (about 20 bytes each, oldest requests evicted first; 1048576 holds five 150k "
+                         "conversations). Replaces Suffix History. 0 = off.")
+        )
+        yield
+        _gsx.addWidget(
+            _number_row(f"{p}.spec_suffix_tau", "Suffix Hand-Over Score", -16.0, 16.0, 0.5, 2, "tok",
+                         "PATCHED BUILD (patch 0006). --spec-suffix-tau: with a model drafter after ngram-suffix, a suffix draft whose "
+                         "expected accepted tokens are below this is dropped and the model drafts instead. Below 0 = auto (the model "
+                         "drafter's running mean, -F until measured); 0 = off.")
+        )
+        yield
 
         # draft length control (patch 0005)
         _sl.addWidget(_dependent(
             _enum_row_strs(f"{p}.spec_adaptive", "Adaptive Draft Length",
                            [("Off", ""), ("accept (MTP +1 / -1)", "accept"), ("cost (measured, expert-aware)", "cost"),
-                            ("joint (cost, rows shared across slots; patch 0011)", "joint")],
+                            ("joint (cost, rows shared across slots; patch 0011)", "joint"),
+                            ("budget (cut drafts by expected accepted tokens per verify time)", "budget")],
                            "PATCHED BUILD. --spec-adaptive. accept: MTP / draft-model drafts go one token longer after a fully "
                            "accepted draft and one shorter after an early miss, up to Draft Max Tokens (set that to 4-5 as the ceiling). "
                            "cost: every drafter, the n-gram ones too, drafts the length with the most expected accepted tokens per second, "
                            "from its acceptance by position and the measured time of verify batches by size; with experts on the CPU a "
                            "long verify batch costs more, so drafts get shorter or are skipped. joint (patch 0011): cost with the "
                            "acceptance of each slot and the draft rows of all slots of a step chosen together, the likeliest rows "
-                           "first (set Draft Max Tokens above 2 so rows can move to the slots that accept them)."),
+                           "first (set Draft Max Tokens above 2 so rows can move to the slots that accept them). budget (patch 0006): "
+                           "joint while drafting, then every slot keeps only the draft rows that raise expected accepted tokens per "
+                           "verify time, from per-position acceptance."),
             [f"{p}.spec_type"], _spec_value_is_active))
+        yield
+        _sl.addWidget(_patch_dep(
+            _number_row(f"{p}.spec_budget_cap", "Budget Max Rows per Slot", 0, 1024, 1, 0, "rows",
+                         "--spec-budget-cap (patch 0006): with Adaptive Draft Length = budget, at most N draft rows per slot and "
+                         "step. 0 = no cap."), "0006-",
+            [f"{p}.spec_adaptive"], lambda v: v == "budget"))
         yield
 
         # Lookup caches only matter for spec_type=ngram-cache.

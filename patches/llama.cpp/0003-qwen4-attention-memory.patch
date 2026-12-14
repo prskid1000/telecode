@@ -1,5 +1,5 @@
 Title: Qwen4 attention memory: K/V cache in host memory, index memory, in-place indexer
-Add-on: For qwen4exp (pooled attention index, attention through K/V row lists, upstream since b13186), all off by default: --kv-host keeps the K/V cache in pinned host memory mapped into the device (flash attention and SET_ROWS bring what they touch into device memory in wide reads, a rows-only q4_0 -> f16 conversion); --kv-index-unshared sizes the index graph by the cache alone; --kv-rows-per-token gives batches up to N tokens a cell list per token; LLAMA_INDEXER_CHUNK scores a prompt in chunks of tokens with a range mask per token; GGML_CUDA_FA_CHUNK_ROWS converts large quantized caches in chunks; LLAMA_KV_INDEX_VRAM=pooled|full keeps the index keys in device memory under --kv-host; LLAMA_INDEXER_INPLACE scores the pooled keys where they lie (ggml_lightning_indexer_rows). GGML_CUDA_KV_HOST_DISTINCT=0|1|2: a prompt batch on a RAM cache copies only the rows its lists name (1, default: where the whole cache is past the 320 MiB copy; 2: always).
+Add-on: For qwen4exp (pooled attention index, attention through K/V row lists, upstream since b13186), all off by default: --kv-host keeps the K/V cache in pinned host memory mapped into the device (flash attention and SET_ROWS bring what they touch into device memory in wide reads, a rows-only q4_0 -> f16 conversion); --kv-index-unshared sizes the index graph by the cache alone; --kv-rows-per-token gives batches up to N tokens a cell list per token; LLAMA_INDEXER_CHUNK scores a prompt in chunks of tokens with a range mask per token; GGML_CUDA_FA_CHUNK_ROWS converts large quantized caches in chunks; LLAMA_KV_INDEX_VRAM=pooled|full keeps the index keys in device memory under --kv-host; LLAMA_INDEXER_INPLACE scores the pooled keys where they lie (ggml_lightning_indexer_rows). GGML_CUDA_KV_HOST_DISTINCT=0|1|2: a prompt batch on a RAM cache copies only the rows its lists name (1, default: where the whole cache is past the 320 MiB copy; 2: always). GGML_CUDA_KV_HOST_OVERLAP=N (measuring, with CUDA graphs off): logs per layer the share of the rows a batch gathers that the previous batch gathered too.
 Base: upstream b13186. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -219,16 +219,18 @@ index 4d8bb792ddbd1d31dc3ffc69484cdd935849dda5..aa40b1054c756834292464dc258f2003
  
 diff --git a/ggml/src/ggml-cuda/fattn-kv-host.cu b/ggml/src/ggml-cuda/fattn-kv-host.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..4616daada7574883faccde5b0508dece480aaf26
+index 0000000000000000000000000000000000000000..6b9ea2fa25dc593a8e61c04fcb695687af085d47
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-kv-host.cu
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,548 @@
 +#include "fattn-kv-host.cuh"
 +#include "fattn-common.cuh"
 +#include "fattn.cuh"
 +
 +#include <algorithm>
 +#include <cstdlib>
++#include <unordered_map>
++#include <vector>
 +
 +#ifndef GGML_CUDA_HAS_MAPPED_BUFT
 +// without 0002 there is no mapped host buffer type (--kv-host gets none through the registry and keeps the cache on the device)
@@ -364,6 +366,52 @@ index 0000000000000000000000000000000000000000..4616daada7574883faccde5b0508dece
 +static int  fattn_distinct_mode();
 +static bool fattn_mapped_distinct(ggml_backend_cuda_context & ctx, ggml_tensor * dst, size_t max_bytes);
 +
++// GGML_CUDA_KV_HOST_OVERLAP=N (measuring only; run with GGML_CUDA_DISABLE_GRAPHS=1, a captured batch is skipped): of the distinct
++// rows a batch gathers from the RAM cache, the share the previous batch of the same layer gathered too, logged every N batches per
++// layer. That share is what a resident row cache in device memory would no longer copy.
++static void fattn_overlap_trace(cudaStream_t stream, const ggml_tensor * K, const ggml_tensor * rows, const int64_t n_ent) {
++    static const int every = [] { const char * e = getenv("GGML_CUDA_KV_HOST_OVERLAP"); return e ? atoi(e) : 0; }();
++    if (every <= 0 || rows == nullptr || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows)) {
++        return;
++    }
++    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) {
++        (void) cudaGetLastError();
++        return;
++    }
++    struct acc {
++        std::vector<int32_t> prev;
++        double hit = 0.0, tot = 0.0, rows = 0.0;
++        int    n   = 0;
++    };
++    static std::unordered_map<const void *, acc> accs;
++
++    std::vector<int32_t> cur((size_t) n_ent);
++    CUDA_CHECK(cudaMemcpyAsync(cur.data(), rows->data, n_ent*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    cur.erase(std::remove_if(cur.begin(), cur.end(), [](int32_t r) { return r < 0; }), cur.end());
++    std::sort(cur.begin(), cur.end());
++    cur.erase(std::unique(cur.begin(), cur.end()), cur.end());
++
++    acc & a = accs[K->data];
++    if (!a.prev.empty()) {
++        size_t i = 0, j = 0, both = 0;
++        while (i < cur.size() && j < a.prev.size()) {
++            if (cur[i] < a.prev[j]) { ++i; } else if (a.prev[j] < cur[i]) { ++j; } else { ++both; ++i; ++j; }
++        }
++        a.hit += (double) both;
++        a.tot += (double) cur.size();
++    }
++    a.rows += (double) cur.size();
++    if (++a.n >= every) {
++        GGML_LOG_INFO("%s: %s: %.0f distinct rows per batch (of %lld entries), %.1f %% of them gathered by the previous batch too\n",
++                __func__, K->name, a.rows/a.n, (long long) n_ent, a.tot > 0.0 ? 100.0*a.hit/a.tot : 0.0);
++        a.hit = a.tot = a.rows = 0.0;
++        a.n = 0;
++    }
++    a.prev.swap(cur);
++}
++
 +// K / V in host memory mapped into the device (a KV cache kept in RAM). The attention kernels and the f16 conversion read a few bytes
 +// at a time, which is slow there, so what the op reads is brought into device memory first with wide reads:
 +//  - a row list much shorter than the cache: only the listed rows, packed, and the kernels get the list 0, 1, 2, ...
@@ -409,6 +457,7 @@ index 0000000000000000000000000000000000000000..4616daada7574883faccde5b0508dece
 +    char * k_data = nullptr;
 +    char * v_data = nullptr;
 +    if (n_ent > 0 && n_ent*2 <= n_kv && n_ent % 256 == 0) {
++        fattn_overlap_trace(stream, K, rows, n_ent);
 +        k_buf.alloc(n_ent*K->nb[1] + 256);
 +        v_buf.alloc(n_ent*V->nb[1] + 256);
 +        r_buf.alloc(n_ent);
@@ -539,6 +588,7 @@ index 0000000000000000000000000000000000000000..4616daada7574883faccde5b0508dece
 +    const int64_t n_kv  = K->ne[1];
 +    const int64_t n_per = rows->ne[0];
 +    const int64_t n_grp = rows->ne[1];
++    fattn_overlap_trace(stream, K, rows, ggml_nelements(rows));
 +    const int64_t n_cap = fattn_chunk_rows(dst, G);
 +
 +    // a K / V in mapped host memory is read once into device memory, as the mapped path does
@@ -656,6 +706,7 @@ index 0000000000000000000000000000000000000000..4616daada7574883faccde5b0508dece
 +    }
 +    const int64_t n_kv  = K->ne[1];
 +    const int64_t n_ent = ggml_nelements(rows);
++    fattn_overlap_trace(stream, K, rows, n_ent);
 +    if (n_ent <= 0 || n_ent > INT32_MAX || n_kv > INT32_MAX) {
 +        return false;
 +    }

@@ -17,7 +17,10 @@ import re
 import sys
 from pathlib import Path
 
-NS = (2, 4)  # token counts generated; the caller covers 3 = 2 + 1, 5..7 = 4 + 2 / 4 + 2 + 1
+NS = (2, 3, 4, 8)  # token counts generated; the caller takes the largest enabled one that fits, e.g. 7 = 4 + 3, 6 = 4 + 2
+# per (type, token count) on/off from measurements: tools/vec_dot_xn_wins.json {"iq3_s_q8_K": [2, 3, 4, 8], ...}; a type missing
+# from the file has every count on. Only counts measured faster than the single-row kernel on every run belong in it.
+WINS = Path(__file__).resolve().parent / "vec_dot_xn_wins.json"
 
 # (function to copy, generated name, ggml type, block type of x or None when the function declares x itself)
 # Every AVX2 single-row kernel of quants.c. For IQ3_S / IQ4_XS group F's leaner row helpers are copied (they are what the single-row
@@ -381,9 +384,39 @@ def main() -> int:
     out.append("        return NULL;")
     out.append("    }")
     out.append("    switch (type) {")
+    import json
+    wins = json.loads(WINS.read_text(encoding="utf-8")) if WINS.exists() else {}
+    wins_k = {k: v for k, v in wins.items() if not k.startswith("_")}
     for name, typ in done:
-        out.append(f"        case {typ}: return " + " : ".join(f"n_tok == {n} ? ggml_vec_dot_{name}_xn{n}" for n in NS) + " : NULL;")
+        on = [n for n in NS if name not in wins_k or n in wins_k[name]]
+        if not on:
+            continue
+        out.append(f"        case {typ}: return " + " : ".join(f"n_tok == {n} ? ggml_vec_dot_{name}_xn{n}" for n in on) + " : NULL;")
     out.append("        default: return NULL;")
+    out.append("    }")
+    out.append("}")
+    out.append("")
+    # upstream's tiled path takes every expert with 8+ tokens; below the measured crossover the kernels above are faster
+    tf = wins.get("_tiled_from", {})
+    out.append("// tokens per expert from which upstream's tiled path (ggml-cpu/tiled) is taken; below it the kernels above run. The crossover")
+    out.append("// per type is measured (tools/vec_dot_xn_wins.json \"_tiled_from\"); 8 = upstream. GGML_CPU_XN_TILED_FROM=N sets N for every type.")
+    out.append("int ggml_cpu_xn_tiled_from(enum ggml_type type) {")
+    out.append("    static int forced = -1;")
+    out.append("    if (forced < 0) {")
+    out.append("        const char * e = getenv(\"GGML_CPU_XN_TILED_FROM\");")
+    out.append("        forced = e != NULL ? atoi(e) : 0;")
+    out.append("    }")
+    out.append("    if (ggml_cpu_get_vec_dot_xn(type, 8) == NULL) {")
+    out.append("        return 8;")
+    out.append("    }")
+    out.append("    if (forced > 0) {")
+    out.append("        return forced;")
+    out.append("    }")
+    out.append("    switch (type) {")
+    for name, typ in done:
+        if name in tf and int(tf[name]) != 8:
+            out.append(f"        case {typ}: return {int(tf[name])};")
+    out.append("        default: return 8;")
     out.append("    }")
     out.append("}")
     out.append("")

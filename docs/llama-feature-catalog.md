@@ -25,6 +25,7 @@ measured, what was tried and dropped, and what is still only an idea. It is an i
 | upstream | upstream llama.cpp has it (ours left the series, or we only set it) |
 | removed (date) | was in the series or the profile, taken out |
 | written, untested | code exists in the scratch repo `D:/q9`, never compiled or measured |
+| built, A/B pending | in the patch series and the installed build (each group builds alone, unit tests pass), off unless set; no model A/B yet |
 
 **Source keys** used in the Details column:
 PS = [llama-patch-series.md](llama-patch-series.md) (dated bold paragraphs, quoted by their opening words),
@@ -229,18 +230,20 @@ Every experiment that was measured and dropped, removed, or kept off by default 
 
 ---
 
-## Written 2026-12-12, not yet compiled or measured
+## Written 2026-12-12, built 2026-12-13, model A/B pending
+
+Round 1 of the 5 x 4k A/B (agent sampling, 140 W, one run each, per-slot tok/s / all slots / prefill): profile B 54.2 / 88.4 / 586, xn kernels off 58.5 / 93.5 / 552, xn on with tiled from 8 42.6 / 89.0 / 557, probabilistic + block 45.3 / 83.9 / 577, budget 27.2 / 83.8 / 561. All inside this test's run-to-run spread; rounds 2-3 and the 5 x 150k runs (data/bench/d1212/n1/run.sh) decide. At 5 slots x 4 draft rows an expert gets about 0.6 tokens per step on average, so the xn kernels have little to do while generating.
 
 | Feature | Group | Flag / setting / env | Status | Measured result | Details |
 |---|---|---|---|---|---|
-| Multi-token CPU MUL_MAT_ID kernels for 25 types (2-7 tokens per expert; upstream ggml-cpu/tiled takes 8+) | F | `tools/gen_vec_dot_xn.py`; `GGML_CPU_VEC_DOT_XN=0` off; `GGML_CPU_MMID_STATS=N` stats | written, untested | not measured | Q9 `g-F` f94a774; generator docstring |
-| Spec budget: cut every drafter's drafts together by calibrated acceptance and measured verify cost | E | `--spec-adaptive budget`, `--spec-budget-cap N` | written, untested | not measured. Risk: cutting n-gram drafts lost before (2026-12-04; max 16 cost prefill) | Q9 `wip-budget` 6e23707 |
-| ngram-suffix store shared across slots, hybrid gating with the model drafter | E | `--spec-suffix-global N`, `--spec-suffix-tau F` | written, untested | not measured | Q9 `wip-suffix` 60dd69d |
-| HiDraft: DFlash drafter attends to far 64-token pages in host RAM (~2 GB at 5 x 150k q8_0) | E | `--spec-dflash-far-pages N` | written, untested | not measured; target QSA pick not wired yet | Q9 `wip-hidraft` e6864e5 |
-| Prefix log: one JSON line per request on prompt-cache mismatch | D | `--prefix-log FILE` | written, untested | not measured | Q9 `wip-prefix` a460472 |
-| Checkpoint placement where the next prompt resumes, value-per-byte eviction | D | `--ctx-checkpoint-place` | written, untested | not measured | Q9 `wip-prefix` a460472 |
-| LMCache restore fix: compare an entry with where the slot can really resume (get_reuse), not the shared token count | D | `--lmcache` | written, untested | the bug re-read 13 requests / 273k tokens / 782 s slot time last night | Q9 `wip-prefix` 6c8f8bc, OWNER |
-| Overlap trace: per layer, share of gathered rows the previous batch gathered too (CUDA graphs off) | B | `GGML_CUDA_KV_HOST_OVERLAP=N` | written, untested (measuring only) | not measured | Q9 `g-B` 8b82a65..d1abb2a; in 0003 header (uncommitted) |
+| Multi-token CPU MUL_MAT_ID kernels for 25 types (2, 3, 4, 8 tokens per expert; 7 = 4 + 3) and a measured per-type crossover to upstream's tiled path | F | `tools/gen_vec_dot_xn.py`, `tools/vec_dot_xn_wins.json`; `GGML_CPU_VEC_DOT_XN=0` off; `GGML_CPU_XN_TILED_FROM=N` (8 = upstream); `GGML_CPU_MMID_STATS=N` stats | kernel-measured, model A/B pending | bit-identical to the single-row path (432 cases). 3 rounds, 8 threads, us/token vs single-row: IQ3_S 0.56 / 0.46 / 0.39 at 2 / 3 / 4 tokens, IQ3_XXS 0.61 / 0.51 / 0.46, Q4_K 0.90 / 0.79 / 0.74; Q2_K never wins (only 8 on), Q8_0 only 2 and 8. At 8 tokens xn is 0.40-0.91 of upstream's tiled time (IQ3_S 0.48, IQ3_XXS 0.61, Q4_K 0.40), so tiled now starts at the crossover: Q4_K / Q2_K 65, Q6_K / Q4_0 33, IQ3_S / IQ4_XS / Q3_K / Q5_K 17, IQ1 / IQ2 / IQ3_XXS 9 (one round at 16 / 32 / 64) | Q9 `g-F` 261ad13; generator docstring |
+| Spec budget: cut every drafter's drafts together by calibrated acceptance and measured verify cost | E | `--spec-adaptive budget`, `--spec-budget-cap N` | built, A/B pending | round 1 at 5 x 4k: 27.2 tok/s per slot vs 54.2 (B), all-slot 83.8 vs 88.4; one run. Risk: cutting n-gram drafts lost before (2026-12-04; max 16 cost prefill) | Q9 `wip-budget` 6e23707 |
+| ngram-suffix store shared across slots, hybrid gating with the model drafter | E | `--spec-suffix-global N`, `--spec-suffix-tau F` | built, A/B pending | unit test tests/test-spec-suffix-global.cpp | Q9 `wip-suffix` 60dd69d |
+| HiDraft: DFlash drafter attends to far 64-token pages in host RAM (~2 GB at 5 x 150k q8_0) | E | `--spec-dflash-far-pages N` | built, A/B pending | target QSA pick not wired yet; +2 GB RAM puts 5 x 150k at about 30.4 GB, over the 30 GB server cap unless dedup covers the lent layers | Q9 `wip-hidraft` e6864e5 |
+| Prefix log: one JSON line per request on prompt-cache mismatch | D | `--prefix-log FILE` | built, A/B pending (diagnostic) | - | Q9 `wip-prefix` a460472 |
+| Checkpoint placement where the next prompt resumes, value-per-byte eviction | D | `--ctx-checkpoint-place` | built, A/B pending | - | Q9 `wip-prefix` a460472 |
+| LMCache restore fix: compare an entry with where the slot can really resume (get_reuse), not the shared token count | D | `--lmcache` | built, A/B pending (on with LMCache) | the bug re-read 13 requests / 273k tokens / 782 s slot time last night | Q9 `wip-prefix` 6c8f8bc, OWNER |
+| Overlap trace: per layer, share of gathered rows the previous batch gathered too (CUDA graphs off) | B | `GGML_CUDA_KV_HOST_OVERLAP=N` | built (measuring only) | not measured; long contexts take the chunked path, the trace is there now | Q9 `g-B` 8b82a65..d1abb2a; 0003 header |
 
 ---
 
