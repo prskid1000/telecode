@@ -69,6 +69,20 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
 
 **Rebased on b13258, 2026-12-14.** The seven group diffs applied to b13258 with `git apply --3way` and no conflict, each the same size as on b13186 (nothing of ours was merged upstream meanwhile); all 127 subsets apply; the series builds with CUDA and the unit tests pass. Upstream changes in files we patch: #34597 (FA mask scan with one mask shared by several sequences: a correctness fix), #34348 (MMVF for small F32 matrices), #34398 (scheduler grows in place), #34461 (Qwen4 hyper-connection norm on the layer's device: matters with a layer split only), #34449 (prompt running hash removed: we do not use it); none does what a patch of ours does. New the same day, all built and unit-tested, model A/B pending: `GGML_CUDA_KV_HOST_ROWCOPY` (0003: a decode / verify batch at depth copies only the K / V rows it claims; the chunked path copied each layer's whole mapped K and V, ~4.3 GB per step at 5 x 150k, which is why a 20-token step took 144 ms there against ~40 ms at 4k), `--prompt-share-min` (0005), the AVX2 Q8_K quantiser and the MUL_MAT_ID unused-row skip (0007).
 
+**2026-12-14 compact pooled keys (patch 0003, `kv_index_vram=pooled`).** The op profile of a 5 x 150k decode step (graphs off,
+`GGML_CUDA_OP_PROFILE=2`) put GET_ROWS first: 53.1 of 255.6 ms GPU, one ~1.0 ms call per slot and QSA layer, the indexer gathering
+every pooled key (q4_0, 72 bytes, rows 576 bytes apart) from mapped RAM at ~2.7 GB/s. The device copy of the pooled keys existed but
+held one row per cache cell while only the last cell of each pool (its rep) is used: 720 MiB at 1M cells, which is why it passed
+11,650 MiB. Now it holds one row per pool slot (cells / kpool + 1/8 slack + 1,024, a zero row last): `pool_cells` and the scatter rows
+carry slots, a slot is given to a rep cell when its pool is (re)pooled and reclaimed when the free list runs dry (every cell that is
+no longer a rep gives its slot back); padded scatter rows take distinct unassigned slots. +190 MiB instead of +704. Measured at
+5 x 150k, 5,952 MiB of slots, agent sampling, ~115 W, two pairs in both orders (`data/bench/d1214/kvc`, `kvc2`): steps at 20 tokens
+126.5 / 118.7 vs 150.6 / 148.4 ms (-18 %), round 2 42.3 / 45.1 vs 41.9 / 40.6 t/s, prefill 1,056 / 1,105 vs 1,084 / 1,085 (the first
+pair's -2.6 % was run order), peak VRAM 11,107 vs 10,911 MiB, CPU 0.35 vs 0.37 s per token, 14.1 vs 14.3 Wh. Greedy output identical
+(1 slot, 60k); agent-sampled output differs from host mode but is the same as with the old full-size copy, so it is the placement,
+not the slot map. 1 slot at 60k: steps 36.1 / 40.5 vs 36.7 / 34.9 ms, ranges overlap. On in the profile. Options not taken: q8_0
+pooled keys (the cache is q4_0 already, so this would double them) and a faster gather kernel from RAM (maybe 3x, moot now).
+
 **Knob batch 2026-12-11 / 12** (b13186, 7 patches, `tools/knob_bench.sh`, 5 slots x 150k, `moe_hybrid_mib` 5952 fixed, Vantage
 quiet on AC, `data/bench/d1211/p5`; `base` first and last: prefill 573.8 / 574.3 t/s, so prefill is repeatable to ~0.1 %. Round 2
 (all slots decoding at depth) is not: 42.7 vs 27.4 t/s aggregate for the two `base` runs, so decode was judged on ms per step and

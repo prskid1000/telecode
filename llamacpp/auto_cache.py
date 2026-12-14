@@ -257,7 +257,7 @@ def _kv_host(model_name: str) -> bool:
 def _calib_key(model_name: str) -> str:
     m = cfg.model_cfg(model_name)
     ub = cfg.as_int(m.get("ubatch_size")) or cfg.as_int(app_config.get_nested("llamacpp.ubatch_size")) or 512
-    return f"{model_name}|ctx={cfg.effective_ctx_size(model_name)}|ub={ub}|np={cfg.as_int(m.get('parallel')) or 1}{_draft_sig(model_name)}{'|lend' if _lend(model_name) else ''}{'|kvhost' if _kv_host(model_name) else ''}{'|kvidx' if m.get('kv_index_unshared') else ''}"
+    return f"{model_name}|ctx={cfg.effective_ctx_size(model_name)}|ub={ub}|np={cfg.as_int(m.get('parallel')) or 1}{_draft_sig(model_name)}{'|lend' if _lend(model_name) else ''}{'|kvhost' if _kv_host(model_name) else ''}{'|kvidx' if m.get('kv_index_unshared') else ''}{'|kvvram=' + str(m.get('kv_index_vram')) if m.get('kv_index_vram') not in (None, '', 'off', '0', 0) else ''}"
 
 
 def _draft_sig(model_name: str) -> str:

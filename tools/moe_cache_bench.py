@@ -401,6 +401,12 @@ def main() -> int:
             "ram_free_mib": ram.available_mib(),
         }))
         return 0
+    except (OSError, ValueError) as e:
+        # the server went away mid-run (the VRAM limit killed it, or it crashed): keep the record, say why
+        over = peak.exceeded
+        _emit({"label": args.label, "error": ("over the VRAM limit: " if over else "server lost: ") + f"{type(e).__name__}: {e}",
+               "peak_vram_mib": peak.peak})
+        return 1
     finally:
         peak.stop()
         if proc is not None and proc.poll() is None:
