@@ -1,5 +1,5 @@
 Title: Qwen4 attention memory: K/V cache in host memory, index memory, in-place indexer
-Add-on: For qwen4exp (pooled attention index, attention through K/V row lists, upstream since b13186), all off by default: --kv-host keeps the K/V cache in pinned host memory mapped into the device (flash attention and SET_ROWS bring what they touch into device memory in wide reads, a rows-only q4_0 -> f16 conversion); --kv-index-unshared sizes the index graph by the cache alone; --kv-rows-per-token gives batches up to N tokens a cell list per token; LLAMA_INDEXER_CHUNK scores a prompt in chunks of tokens with a range mask per token; GGML_CUDA_FA_CHUNK_ROWS converts large quantized caches in chunks; LLAMA_KV_INDEX_VRAM=pooled|full keeps the index keys in device memory under --kv-host (pooled: a compact copy, one row per pool slot, ~190 MiB at 1M cells); LLAMA_INDEXER_INPLACE scores the pooled keys where they lie (ggml_lightning_indexer_rows). GGML_CUDA_KV_HOST_DISTINCT=0|1|2: a prompt batch on a RAM cache copies only the rows its lists name (1, default: where the whole cache is past the 320 MiB copy; 2: always). GGML_CUDA_KV_HOST_OVERLAP=N (measuring, with CUDA graphs off): logs per layer the share of the rows a batch gathers that the previous batch gathered too. GGML_CUDA_KV_HOST_ROWCOPY (default 1): a decode / verify batch at depth on a mapped K / V copies only the rows it claims with wide reads instead of the whole cache (~430 MiB per layer and step at 5 x 150k); 0 = the whole copy.
+Add-on: For qwen4exp (pooled attention index, attention through K/V row lists, upstream since b13186), all off by default: --kv-host keeps the K/V cache in pinned host memory mapped into the device (flash attention and SET_ROWS bring what they touch into device memory in wide reads, a rows-only q4_0 -> f16 conversion); --kv-index-unshared sizes the index graph by the cache alone; --kv-rows-per-token gives batches up to N tokens a cell list per token; LLAMA_INDEXER_CHUNK scores a prompt in chunks of tokens with a range mask per token; GGML_CUDA_FA_CHUNK_ROWS converts large quantized caches in chunks; LLAMA_KV_INDEX_VRAM=pooled|full keeps the index keys in device memory under --kv-host (pooled: a compact copy, one row per pool slot, ~190 MiB at 1M cells); LLAMA_INDEXER_INPLACE scores the pooled keys where they lie (ggml_lightning_indexer_rows). GGML_CUDA_KV_HOST_DISTINCT=0|1|2: a prompt batch on a RAM cache copies only the rows its lists name (1, default: where the whole cache is past the 320 MiB copy; 2: always). GGML_CUDA_KV_HOST_OVERLAP=N (measuring, with CUDA graphs off): logs per layer the share of the rows a batch gathers that the previous batch gathered too. GGML_CUDA_KV_HOST_ROWCOPY (default 1): a decode / verify batch at depth on a mapped K / V copies only the rows it claims with wide reads instead of the whole cache (~430 MiB per layer and step at 5 x 150k); 0 = the whole copy. GGML_CUDA_KV_HOST_DEDUP (default 1): a decode / verify gather copies each distinct row once and names the packed copies (the tokens of a 5-slot batch pick about half the same rows); 0 = one copy per list entry.
 Base: upstream b13258. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -219,10 +219,10 @@ index 935dc1a20f14a0d3df765050987f0a7e23440938..2c90db56685e4c21508ccac0db63358c
  
 diff --git a/ggml/src/ggml-cuda/fattn-kv-host.cu b/ggml/src/ggml-cuda/fattn-kv-host.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..223e54a55fa8f3f4ac63fcfe504d8bc6cc59946d
+index 0000000000000000000000000000000000000000..4bc181f890947fe1748e9502f418f8e4d8d7a50e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-kv-host.cu
-@@ -0,0 +1,595 @@
+@@ -0,0 +1,624 @@
 +#include "fattn-kv-host.cuh"
 +#include "fattn-common.cuh"
 +#include "fattn.cuh"
@@ -364,6 +364,14 @@ index 0000000000000000000000000000000000000000..223e54a55fa8f3f4ac63fcfe504d8bc6
 +}
 +
 +static int  fattn_distinct_mode();
++static bool fattn_dedup_on();
++static __global__ void fattn_rows_claim(const int32_t * __restrict__ rows, const int64_t n, int32_t * __restrict__ pos,
++        int32_t * __restrict__ list, int32_t * __restrict__ count);
++static __global__ void fattn_rows_remap(const int32_t * __restrict__ rows, const int64_t n, const int32_t * __restrict__ pos,
++        int32_t * __restrict__ dst);
++static __global__ void fattn_count_zero(int32_t * count);
++static __global__ void fattn_copy_claimed(const char * __restrict__ src, char * __restrict__ dst, const int32_t * __restrict__ list,
++        const int32_t * __restrict__ count, const int row_words);
 +static bool fattn_mapped_distinct(ggml_backend_cuda_context & ctx, ggml_tensor * dst, size_t max_bytes);
 +
 +// GGML_CUDA_KV_HOST_OVERLAP=N (measuring only; run with GGML_CUDA_DISABLE_GRAPHS=1, a captured batch is skipped): of the distinct
@@ -463,9 +471,25 @@ index 0000000000000000000000000000000000000000..223e54a55fa8f3f4ac63fcfe504d8bc6
 +        r_buf.alloc(n_ent);
 +        const int kw = (int) (K->nb[1]/16);
 +        const int vw = (int) (V->nb[1]/16);
-+        fattn_gather_rows<<<(unsigned int) n_ent, std::min(kw, 256), 0, stream>>>((const char *) K->data, k_buf.get(), (const int32_t *) rows->data, kw);
-+        fattn_gather_rows<<<(unsigned int) n_ent, std::min(vw, 256), 0, stream>>>((const char *) V->data, v_buf.get(), (const int32_t *) rows->data, vw);
-+        fattn_iota<<<(unsigned int) ((n_ent + 255)/256), 256, 0, stream>>>(r_buf.get(), n_ent);
++        if (fattn_dedup_on()) {
++            // GGML_CUDA_KV_HOST_DEDUP (default 1): copy each distinct row once (the tokens of a decode / verify batch pick about half
++            // the same rows), the list then names the packed copies in the same order; all on the device, so the batch stays in a
++            // CUDA graph. 0 = one copy per list entry
++            ggml_cuda_pool_alloc<int32_t> pos(ctx.pool(), n_kv);
++            ggml_cuda_pool_alloc<int32_t> list(ctx.pool(), n_ent);
++            ggml_cuda_pool_alloc<int32_t> count(ctx.pool(), 1);
++            CUDA_CHECK(cudaMemsetAsync(pos.get(), 0xFF, n_kv*sizeof(int32_t), stream));
++            fattn_count_zero<<<1, 1, 0, stream>>>(count.get());
++            const unsigned int nb = (unsigned int) ((n_ent + 255)/256);
++            fattn_rows_claim<<<nb, 256, 0, stream>>>((const int32_t *) rows->data, n_ent, pos.get(), list.get(), count.get());
++            fattn_rows_remap<<<nb, 256, 0, stream>>>((const int32_t *) rows->data, n_ent, pos.get(), r_buf.get());
++            fattn_copy_claimed<<<(unsigned int) n_ent, std::min(kw, 256), 0, stream>>>((const char *) K->data, k_buf.get(), list.get(), count.get(), kw);
++            fattn_copy_claimed<<<(unsigned int) n_ent, std::min(vw, 256), 0, stream>>>((const char *) V->data, v_buf.get(), list.get(), count.get(), vw);
++        } else {
++            fattn_gather_rows<<<(unsigned int) n_ent, std::min(kw, 256), 0, stream>>>((const char *) K->data, k_buf.get(), (const int32_t *) rows->data, kw);
++            fattn_gather_rows<<<(unsigned int) n_ent, std::min(vw, 256), 0, stream>>>((const char *) V->data, v_buf.get(), (const int32_t *) rows->data, vw);
++            fattn_iota<<<(unsigned int) ((n_ent + 255)/256), 256, 0, stream>>>(r_buf.get(), n_ent);
++        }
 +        k_data = k_buf.get();
 +        v_data = v_buf.get();
 +        K2.ne[1] = n_ent;
@@ -733,6 +757,11 @@ index 0000000000000000000000000000000000000000..223e54a55fa8f3f4ac63fcfe504d8bc6
 +// cache past the whole copy (320 MiB) was converted reading host memory a few bytes at a time: at 5 x 150k the MTP draft context's
 +// prompt steps took ~5x longer from the 3rd slot on (2026-12-11). Needs the row count on the host, so not while a graph is captured.
 +// GGML_CUDA_KV_HOST_DISTINCT: 0 off, 1 (default) only where the whole copy does not fit, 2 also instead of the whole copy.
++static bool fattn_dedup_on() {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_KV_HOST_DEDUP"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++}
++
 +static int fattn_distinct_mode() {
 +    static const int mode = [] { const char * e = getenv("GGML_CUDA_KV_HOST_DISTINCT"); return e ? atoi(e) : 1; }();
 +    return mode;

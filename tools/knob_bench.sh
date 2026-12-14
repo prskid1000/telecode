@@ -71,6 +71,8 @@ envs() {
     gstats)   echo "GGML_CUDA_GRAPH_STATS=500" ;;
     nograph)  echo "GGML_CUDA_DISABLE_GRAPHS=1" ;;           # CUDA graphs off (A/B-aware with ggml-ab.h)           # CUDA graph replay / capture / direct (and why) every 500 computes
     nochunk)  echo "GGML_CUDA_MMID_CHUNK=0" ;;              # IQ1_M MUL_MAT_ID above 6 tokens back on the syncing fallback
+    dedup)    echo "GGML_CUDA_KV_HOST_DEDUP=1" ;;           # decode gather copies each distinct K/V row once
+    nodedup)  echo "GGML_CUDA_KV_HOST_DEDUP=0" ;;
   esac
 }
 # "a+b": the --set edits and environment variables of every part

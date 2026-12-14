@@ -363,6 +363,9 @@ def main() -> int:
                     ab[v] = {"wall_tok_s_median": statistics.median(w), "rounds": w}
             _emit(({"label": args.label, "pp_tok_s": round(sum(pp) / len(pp), 1), "tg_tok_s": round(sum(tg) / len(tg), 2),
                               "slot_runs": slot_runs, "rounds": wall, "peak_vram_mib": peak.peak, "ready_s": ready_s,
+                              # several slots decode in batches whose make-up follows timing, so equal hashes are likely only
+                              # with one slot; compare per slot in tc_<label>.json
+                              "outputs_sha256": hashlib.sha256(json.dumps(outs).encode("utf-8")).hexdigest(),
                               "server_ram_mib": ram.process_mib(proc.pid), "ram_free_mib": ram.available_mib(),
                               **({"ab_rounds": ab_rounds, "ab": ab} if args.ab else {})}))
             return 0

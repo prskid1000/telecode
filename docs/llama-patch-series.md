@@ -83,6 +83,16 @@ pair's -2.6 % was run order), peak VRAM 11,107 vs 10,911 MiB, CPU 0.35 vs 0.37 s
 not the slot map. 1 slot at 60k: steps 36.1 / 40.5 vs 36.7 / 34.9 ms, ranges overlap. On in the profile. Options not taken: q8_0
 pooled keys (the cache is q4_0 already, so this would double them) and a faster gather kernel from RAM (maybe 3x, moot now).
 
+**2026-12-14 K/V dedup (patch 0003, `GGML_CUDA_KV_HOST_DEDUP`, default on).** Timing the mapped attention per path
+(`GGML_CUDA_KV_HOST_TIME`, graphs off) at 5 x 150k showed the copy from RAM is ~90 % of it: 2.9 ms copy vs 0.3 ms attention for a
+20 MiB gather (~7 GB/s). The overlap trace (now logged at WARN) showed a 20-token batch names ~17k distinct rows in 36.9k list
+entries (the 4 tokens of a slot pick mostly the same cells), ~60 % of them gathered the step before. The gather now claims each
+distinct row once (`fattn_rows_claim` / `fattn_rows_remap` / `fattn_copy_claimed`, all on the device, so the batch stays in a CUDA
+graph) and the list names the packed copies in the same order. In-server A/B, 5 x 150k, agent sampling: steps 109.7 -> 92.6 ms at
+20 tokens, 303 -> 264 ms at 65; round wall 51.9 -> 53.4 t/s; VRAM, RAM equal. 1-slot greedy at 60k: output hash equal (35eca84d).
+5-slot greedy outputs differ run to run with or without it (batch make-up follows timing), so exactness is checked on one slot.
+Next: keep last step's rows on the device (the other 60 %).
+
 **Knob batch 2026-12-11 / 12** (b13186, 7 patches, `tools/knob_bench.sh`, 5 slots x 150k, `moe_hybrid_mib` 5952 fixed, Vantage
 quiet on AC, `data/bench/d1211/p5`; `base` first and last: prefill 573.8 / 574.3 t/s, so prefill is repeatable to ~0.1 %. Round 2
 (all slots decoding at depth) is not: 42.7 vs 27.4 t/s aggregate for the two `base` runs, so decode was judged on ms per step and
