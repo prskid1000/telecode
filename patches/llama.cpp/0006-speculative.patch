@@ -1,6 +1,6 @@
 Title: Speculative decoding: adaptive draft length, joint rows, ngram-suffix drafter, block verification, Qwen4 DFlash2 tap
 Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-adaptive.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams (LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean). --spec-adaptive budget: after drafting, each sequence keeps the draft rows that raise expected accepted tokens per verify time (TETRIS-style, per-position acceptance priors; --spec-budget-cap N); --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp).
-Base: upstream b13186. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
+Base: upstream b13258. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..6975bab27162255a3568afdbfa7e482b58e00ca1 100644
@@ -22,10 +22,10 @@ index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..6975bab27162255a3568afdbfa7e482b
      subproc.h
      trie.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index bd8b7c4e9db87a1455bfea1279622443a94a5d11..3f9db2944165d8d3538b9bddd6c6a710d711e6ee 100644
+index 84c413878fa306855e5e4dcc774c18443322bb5d..3d71439c5b719b820d24d2a6f6461a0368649bb2 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -4327,6 +4327,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4336,6 +4336,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              }
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
@@ -62,7 +62,7 @@ index bd8b7c4e9db87a1455bfea1279622443a94a5d11..3f9db2944165d8d3538b9bddd6c6a710
      add_opt(common_arg(
          {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
          "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
-@@ -4404,6 +4434,132 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4413,6 +4443,132 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
  
@@ -196,7 +196,7 @@ index bd8b7c4e9db87a1455bfea1279622443a94a5d11..3f9db2944165d8d3538b9bddd6c6a710
          {"--spec-ngram-simple-size-n"}, "N",
          string_format("ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_simple.size_n),
 diff --git a/common/common.h b/common/common.h
-index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..6b95dcc67d9ffc756a61725a95789e86fc803db5 100644
+index 84b507d8d7e4c71c74e80492b8c1f35058dc61d9..70a9b7b10e36c3a832fdd55e373703b1d586b804 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -192,6 +192,7 @@ enum common_speculative_type {
@@ -3788,7 +3788,7 @@ index 0000000000000000000000000000000000000000..199b6578e0d76bd2e4e921df3cc18b0b
 +    return st ? st->stats : llama_hidraft_stats{};
 +}
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index 21400ceb8848c9b3261bdb3aaa3135098158bbca..4a3ea0205a6830d76f1b72faf7230bf026179917 100644
+index e6d662b0a32f727748dd436c543fe2576ad700b6..4bb460afe710a6b3588f48a59b60ed2f7a0620a0 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
 @@ -3,6 +3,7 @@
@@ -3799,7 +3799,7 @@ index 21400ceb8848c9b3261bdb3aaa3135098158bbca..4a3ea0205a6830d76f1b72faf7230bf0
  
  void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
  
-@@ -139,6 +140,11 @@ uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
+@@ -152,6 +153,11 @@ uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
      if (hparams.dsv4_hc_mult > 0) {
          return 32;
      }
@@ -3811,7 +3811,7 @@ index 21400ceb8848c9b3261bdb3aaa3135098158bbca..4a3ea0205a6830d76f1b72faf7230bf0
      if (hparams.dflash_selector_rank > 0) {
          // DFlash2's convolutions and selector are shape work rather than matmuls,
          // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft.
-@@ -337,6 +343,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_rope(ggml_tensor * cur, ggml
+@@ -350,6 +356,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_rope(ggml_tensor * cur, ggml
  
  // write one layer's injected K/V to its (sub-)cache
  void llama_model_dflash::graph_base::store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il) {
@@ -3819,7 +3819,7 @@ index 21400ceb8848c9b3261bdb3aaa3135098158bbca..4a3ea0205a6830d76f1b72faf7230bf0
      if (use_iswa) {
          // route each layer's K/V to its sub-cache: SWA layers -> sliding cache, full -> dense
          const bool    is_swa = hparams.is_swa(il);
-@@ -534,7 +541,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+@@ -547,7 +554,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
          // cache-aware, non-causal attention
          ggml_tensor * wo   = layer.wqkv_gate ? nullptr : layer.wo;
          ggml_tensor * wo_b = layer.wqkv_gate ? nullptr : layer.wo_b;
@@ -3832,10 +3832,10 @@ index 21400ceb8848c9b3261bdb3aaa3135098158bbca..4a3ea0205a6830d76f1b72faf7230bf0
              : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
          if (layer.wqkv_gate) {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 29950e3ae7bd54c6a16f44547bfdf9ba15f8907b..ed0f1d962b1594aebff1f7c6e04f2729ccbc7b8d 100644
+index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..913d0659e56e608ae92048173ed2a7ee4d5c96ba 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -525,6 +525,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -529,6 +529,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  il);
          ggml_tensor * cur = attn_mix.cur;
  
@@ -3857,7 +3857,7 @@ index 29950e3ae7bd54c6a16f44547bfdf9ba15f8907b..ed0f1d962b1594aebff1f7c6e04f2729
  
          if (hparams.is_recr(il)) {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 034a53b8780411b0e01c228016ef257ea52d9e67..dc0a27c3c80a3345ff817c5139563106f175da1b 100644
+index 021e0128ca4c4a8f7d3635b2933b349aa055cc7f..7acfbcf290256b0e993d93c801fee4b852ec279e 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -181,6 +181,15 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -4678,7 +4678,7 @@ index 0000000000000000000000000000000000000000..4e6b33b5a4652a41e8cc06e49891bc90
 +    return 0;
 +}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..46d415300c5c4aba7f2b3ad083d42a45acc427ee 100644
+index 5fddbbf48eae3efc10135ff545a0d01578a783d7..716237233e58e5be4fedaa5d32a43066c1329f85 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -834,6 +834,10 @@ struct server_slot {
@@ -4692,7 +4692,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..46d415300c5c4aba7f2b3ad083d42a45
          }
  
          common_speculative_print_stats(spec);
-@@ -1146,6 +1150,8 @@ private:
+@@ -1150,6 +1154,8 @@ private:
  
      int n_empty_consecutive = 0;
  
@@ -4701,7 +4701,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..46d415300c5c4aba7f2b3ad083d42a45
      std::unique_ptr<server_prompt_cache> prompt_cache;
  
      server_metrics metrics;
-@@ -3975,6 +3981,7 @@ private:
+@@ -3990,6 +3996,7 @@ private:
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
          });
@@ -4709,7 +4709,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..46d415300c5c4aba7f2b3ad083d42a45
  
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
-@@ -4676,11 +4683,18 @@ private:
+@@ -4692,11 +4699,18 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -4728,7 +4728,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..46d415300c5c4aba7f2b3ad083d42a45
          });
  
          if (ret != 0) {
-@@ -4935,6 +4949,8 @@ private:
+@@ -4951,6 +4965,8 @@ private:
                              synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                  } else if (slot.spec_is_replay) {
                      accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);

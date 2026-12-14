@@ -1,12 +1,12 @@
 Title: Server: LMCache, tool-call checkpoints, deferred tools, prompt defer, async decode
-Add-on: llama-server: --lmcache keeps finished conversations in RAM / on disk and restores a prompt that starts with one (tools/server/server-lmcache.*); --ctx-checkpoint-tool-call checkpoints before the reasoning end and the first tool-call token; defer_loading tool definitions (declared to the grammar, left out of the prompt); --prompt-defer-steps lets generation-only steps run between prompt chunks; LLAMA_SERVER_ASYNC_DECODE defers the decode sync; LLAMA_SERVER_STEP_TRACE logs one line per decoded batch. --ctx-checkpoint-place also checkpoints where the next prompt is likely to resume (the generation prompt start, message boundaries earlier prompts left the cache at) and evicts by expected re-processed tokens saved per byte; --prefix-log FILE writes one JSON line per prompt about where it left the slot cache (tools/server/server-prefix-track.*); an LMCache restore is compared with what the slot can really reuse (a recurrent / hybrid slot with no checkpoint there reuses nothing), so a better entry is no longer skipped.
-Base: upstream b13186. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
+Add-on: llama-server: --lmcache keeps finished conversations in RAM / on disk and restores a prompt that starts with one (tools/server/server-lmcache.*); --ctx-checkpoint-tool-call checkpoints before the reasoning end and the first tool-call token; defer_loading tool definitions (declared to the grammar, left out of the prompt); --prompt-defer-steps lets generation-only steps run between prompt chunks; LLAMA_SERVER_ASYNC_DECODE defers the decode sync; LLAMA_SERVER_STEP_TRACE logs one line per decoded batch. --ctx-checkpoint-place also checkpoints where the next prompt is likely to resume (the generation prompt start, message boundaries earlier prompts left the cache at) and evicts by expected re-processed tokens saved per byte; --prefix-log FILE writes one JSON line per prompt about where it left the slot cache (tools/server/server-prefix-track.*); an LMCache restore is compared with what the slot can really reuse (a recurrent / hybrid slot with no checkpoint there reuses nothing), so a better entry is no longer skipped. --prompt-share-min N: a prompt that shares N+ more tokens with a prompt another slot is still reading waits for it and continues from a copy of its state, so a prefix several requests start with at once is read once (tools/server/server-prompt-share.h).
+Base: upstream b13258. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index bd8b7c4e9db87a1455bfea1279622443a94a5d11..ed033d7660814b1dbc7c6e407e7509acd9234d45 100644
+index 84c413878fa306855e5e4dcc774c18443322bb5d..e7b4af9074c5eb4260f7f19ec2c999b1c65daf47 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1703,6 +1703,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1703,6 +1703,43 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.checkpoint_min_step = value;
          }
      ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
@@ -38,10 +38,19 @@ index bd8b7c4e9db87a1455bfea1279622443a94a5d11..ed033d7660814b1dbc7c6e407e7509ac
 +            params.ctx_checkpoint_place = true;
 +        }
 +    ).set_env("LLAMA_ARG_CTX_CHECKPOINT_PLACE").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--prompt-share-min"}, "N",
++        "a prompt that shares at least N more tokens with a prompt another slot is still reading than it has cached waits for that "
++        "slot to reach the end of the shared part and continues from a copy of its state, so a prefix that several requests start "
++        "with at the same time is read once (0 = off, default: 0)",
++        [](common_params & params, int value) {
++            params.prompt_share_min = value;
++        }
++    ).set_env("LLAMA_ARG_PROMPT_SHARE_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
      add_opt(common_arg(
          {"-cram", "--cache-ram"}, "N",
          string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
-@@ -1712,6 +1740,80 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1712,6 +1749,80 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cache_ram_explicit = true;
          }
      ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -122,7 +131,7 @@ index bd8b7c4e9db87a1455bfea1279622443a94a5d11..ed033d7660814b1dbc7c6e407e7509ac
      add_opt(common_arg(
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
-@@ -2561,6 +2663,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2561,6 +2672,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cont_batching = value;
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
@@ -153,10 +162,10 @@ index 289ade8e3c6a60af688f992bc3307880d5d2edb2..9db133f671ba3547ebd0ff0628b5267b
      json                                  json_schema;
      bool                                  parallel_tool_calls = true;
 diff --git a/common/chat.cpp b/common/chat.cpp
-index a315a5260e18210839c6bfd1ed65d61acf964e49..7d9eaa88204f9f1c94f37524a9b2185398a6eb10 100644
+index 6420652ef3b2eca3d99fa830eaf3b1215c553a2d..8ccd5ebb7a90245b4a5f341eee4882ad0865126d 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
-@@ -568,7 +568,8 @@ struct messages_inp_normalizer {
+@@ -569,7 +569,8 @@ struct messages_inp_normalizer {
                              {"text", it.get<std::string>()},
                          }
                      });
@@ -166,7 +175,7 @@ index a315a5260e18210839c6bfd1ed65d61acf964e49..7d9eaa88204f9f1c94f37524a9b21853
                      it = concat_content_parts(it);
                  }
              }
-@@ -577,6 +578,15 @@ struct messages_inp_normalizer {
+@@ -578,6 +579,15 @@ struct messages_inp_normalizer {
          return normalized;
      }
  
@@ -182,7 +191,7 @@ index a315a5260e18210839c6bfd1ed65d61acf964e49..7d9eaa88204f9f1c94f37524a9b21853
      // join parts with newline, do not add newline before or after media markers
      static std::string concat_content_parts(const json & parts) {
          std::string text;
-@@ -669,25 +679,31 @@ json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msg
+@@ -670,25 +680,31 @@ json common_chat_msgs_to_json_oaicompat(const std::vector<common_chat_msg> & msg
      return render_message_to_json(msgs, c);
  }
  
@@ -219,7 +228,7 @@ index a315a5260e18210839c6bfd1ed65d61acf964e49..7d9eaa88204f9f1c94f37524a9b21853
      }
      return result;
  }
-@@ -1251,8 +1267,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
+@@ -1263,8 +1279,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
          {"eos_token", tmpl.eos_token()},
          {"enable_thinking", inputs.enable_thinking},
      };
@@ -232,7 +241,7 @@ index a315a5260e18210839c6bfd1ed65d61acf964e49..7d9eaa88204f9f1c94f37524a9b21853
      }
      if (inputs.extra_context.is_object()) {
          // TODO: do we need to merge, or replacing is fine?
-@@ -1668,6 +1686,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
+@@ -1680,6 +1698,39 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
      return tmpl.params_init(tmpl, params);
  }
  
@@ -272,7 +281,7 @@ index a315a5260e18210839c6bfd1ed65d61acf964e49..7d9eaa88204f9f1c94f37524a9b21853
  static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                              const struct common_chat_templates_inputs & inputs) {
      autoparser::generation_params params;
-@@ -1676,6 +1727,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1688,6 +1739,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
      const auto & src             = tmpl.source();
      const auto & caps            = tmpl.original_caps();
@@ -287,7 +296,7 @@ index a315a5260e18210839c6bfd1ed65d61acf964e49..7d9eaa88204f9f1c94f37524a9b21853
      std::vector<common_chat_msg>        trimmed_messages;
      const std::vector<common_chat_msg> * messages_to_render = &inputs.messages;
      if (src.find("You have access to the following functions in JSONSchema format") != std::string::npos) {
-@@ -1685,6 +1744,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
+@@ -1697,6 +1756,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
          workaround::trim_all_content(trimmed_messages);
          messages_to_render = &trimmed_messages;
      }
@@ -315,7 +324,7 @@ index e4e4aaf546316960143680d29cb8c2cb17540e1f..d9806d97414be9109bdf91ea640010a9
  // The parameters schema of a function tool. A tool without parameters, or with an empty {}, takes zero arguments.
  common_json common_chat_tool_parameters(const common_json & function);
 diff --git a/common/common.h b/common/common.h
-index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..cb2c448f0e4e9731ea8900709684ac731da5ab98 100644
+index 84b507d8d7e4c71c74e80492b8c1f35058dc61d9..121b0b6ea3cb7cf61f9acf98a5ee582ad91bb422 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -396,6 +396,18 @@ struct common_params_speculative_ngram_cache {
@@ -345,13 +354,14 @@ index 8945f2fbd98713d5d52a8b96a8a1f25671f25009..cb2c448f0e4e9731ea8900709684ac73
      bool no_perf           = false; // disable performance metrics
      bool show_timings      = true;  // show timing information on CLI
      bool ctx_shift         = false; // context shift on infinite text generation
-@@ -667,7 +680,11 @@ struct common_params {
+@@ -667,7 +680,12 @@ struct common_params {
      int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
      int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
      int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
 +    bool    ctx_checkpoint_tool_call = false; // also checkpoint while generating, just before the reasoning-end and the first tool-call token
 +    std::string prefix_log;              // --prefix-log: JSON line per prompt on where it leaves the slot's cache ("-" = the log), empty = off
 +    bool    ctx_checkpoint_place = false; // also checkpoint where the next prompt is likely to resume, evict by tokens saved per byte
++    int32_t prompt_share_min = 0;        // --prompt-share-min: a prompt waits for another slot reading a prefix >= N tokens longer than its cache
      int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
 +    common_params_lmcache lmcache;       // --lmcache, see tools/server/server-lmcache.h
      bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
@@ -713,10 +723,10 @@ index ced03a00b55aaabf9a7862db1f38d0622fc88b26..ee6fdab12e6fbebece698c9d7c4d000a
          test_convert_transcriptions_to_chatcmpl();
          test_developer_role_to_system_workaround();
 diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
-index 055dab8800dcb622ec433985c3909f9fd7a30848..f2f6a59817bb71806091e9300794f0b8f0e613c5 100644
+index 055dab8800dcb622ec433985c3909f9fd7a30848..5d91b4b568b51697924c85c8d775f5635e6fd161 100644
 --- a/tools/server/CMakeLists.txt
 +++ b/tools/server/CMakeLists.txt
-@@ -19,6 +19,10 @@ add_library(${TARGET} STATIC
+@@ -19,6 +19,11 @@ add_library(${TARGET} STATIC
      server-context.h
      server-realtime.cpp
      server-realtime.h
@@ -724,14 +734,15 @@ index 055dab8800dcb622ec433985c3909f9fd7a30848..f2f6a59817bb71806091e9300794f0b8
 +    server-lmcache.h
 +    server-prefix-track.cpp
 +    server-prefix-track.h
++    server-prompt-share.h
      server-stream.cpp
      server-stream.h
      server-tools.cpp
 diff --git a/tools/server/README.md b/tools/server/README.md
-index e58e921bc05759d433f89febb8860a5e96f19e63..d654ad920b6721a77f779aaeba8e31f09072ad5f 100644
+index 6bc5328a4631969bd28837acb9b9a5aca55f2750..b16781b2794f53e3b385481cfe2b635b9f3e018b 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
-@@ -1477,6 +1477,24 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
+@@ -1478,6 +1478,24 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type":
  
  `reasoning_control`: Arms realtime reasoning control for this completion so it can be ended early via `/v1/chat/completions/control`. Defaults to `false`.
  
@@ -757,10 +768,10 @@ index e58e921bc05759d433f89febb8860a5e96f19e63..d654ad920b6721a77f779aaeba8e31f0
  
  For multimodal input (typed content, `messages[i].content[j]`):
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index f033ce8d6ef8d6c98b0f76c357634c5dfc8d73cf..82bb91f8596b4d0d7510683749f37c56306e0314 100644
+index 70af684ced49af59ddf39b7c6afeafbc0585d9db..2c66bdf5bca5739fa82935f4503d7dd0802f4450 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
-@@ -716,7 +716,7 @@ void server_tokens::insert(const llama_tokens & inp_tokens) {
+@@ -711,7 +711,7 @@ void server_tokens::insert(const llama_tokens & inp_tokens) {
  }
  
  const llama_tokens & server_tokens::get_tokens() const {
@@ -770,10 +781,10 @@ index f033ce8d6ef8d6c98b0f76c357634c5dfc8d73cf..82bb91f8596b4d0d7510683749f37c56
  }
  
 diff --git a/tools/server/server-common.h b/tools/server/server-common.h
-index f75796024883420581c526d6915e27d1e5e8a3d7..743b3897397b33e8215da320e8e511d87ba43b5e 100644
+index d3b61dcd516ca0f8574a5294b6ee77bd64d79b34..38ce7a389c210ba58b788ca66de62fb22fc7437e 100644
 --- a/tools/server/server-common.h
 +++ b/tools/server/server-common.h
-@@ -251,6 +251,9 @@ public:
+@@ -242,6 +242,9 @@ public:
      // for compatibility with speculative decoding, ctx shift
      const llama_tokens & get_tokens() const;
  
@@ -784,19 +795,20 @@ index f75796024883420581c526d6915e27d1e5e8a3d7..743b3897397b33e8215da320e8e511d8
  
      std::vector<char> serialize() const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b440f643b 100644
+index 5fddbbf48eae3efc10135ff545a0d01578a783d7..d81af562b026dfced4bad69464881e66026e6f75 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -6,6 +6,8 @@
+@@ -6,6 +6,9 @@
  #include "server-common.h"
  #include "server-decision.h"
  #include "server-http.h"
 +#include "server-lmcache.h"
 +#include "server-prefix-track.h"
++#include "server-prompt-share.h"
  #include "server-task.h"
  #include "server-queue.h"
  #include "server-realtime.h"
-@@ -26,6 +28,7 @@
+@@ -26,6 +29,7 @@
  #include "base64.hpp"
  
  #include <algorithm>
@@ -804,7 +816,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
  #include <cstddef>
  #include <cinttypes>
  #include <deque>
-@@ -274,6 +277,8 @@ struct server_slot {
+@@ -274,6 +278,8 @@ struct server_slot {
      llama_context * ctx_tgt = nullptr;
      llama_context * ctx_dft = nullptr;
  
@@ -813,7 +825,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
      common_memory mem;
  
      // multimodal
-@@ -311,6 +316,9 @@ struct server_slot {
+@@ -311,6 +317,9 @@ struct server_slot {
      llama_tokens spec_prompt;
      std::vector<int32_t> spec_i_batch;
      common_prompt_checkpoint spec_ckpt;
@@ -823,7 +835,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
      bool spec_is_replay = false;
      std::mt19937 spec_synth_rng;
  
-@@ -689,6 +697,16 @@ struct server_slot {
+@@ -689,6 +698,16 @@ struct server_slot {
  
              SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
  
@@ -840,7 +852,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
              t_last_used = ggml_time_us();
  
              state = SLOT_STATE_IDLE;
-@@ -1146,7 +1164,14 @@ private:
+@@ -1150,7 +1169,15 @@ private:
  
      int n_empty_consecutive = 0;
  
@@ -852,10 +864,11 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
      std::unique_ptr<server_prompt_cache> prompt_cache;
 +    std::unique_ptr<server_lmcache>      lmcache;
 +    std::unique_ptr<server_prefix_track> prefix_track; // --prefix-log, --ctx-checkpoint-place
++    std::unique_ptr<server_prompt_share> prompt_share; // --prompt-share-min
  
      server_metrics metrics;
  
-@@ -1647,6 +1672,23 @@ private:
+@@ -1658,6 +1685,26 @@ private:
          }
          SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
  
@@ -871,6 +884,9 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
 +            }
 +        }
 +
++        if (params_base.prompt_share_min > 0) {
++            prompt_share = std::make_unique<server_prompt_share>(params_base.prompt_share_min);
++        }
 +        if (!params_base.prefix_log.empty() || params_base.ctx_checkpoint_place) {
 +            prefix_track = std::make_unique<server_prefix_track>(params_base.prefix_log, params_base.ctx_checkpoint_place,
 +                    params_base.n_ctx_checkpoints);
@@ -879,7 +895,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
          if (params_base.n_ctx_checkpoints > 0) {
              SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                      params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
-@@ -2708,6 +2750,30 @@ private:
+@@ -2723,6 +2770,30 @@ private:
          return true;
      }
  
@@ -910,7 +926,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
      // n_tokens_cur: the number of tokens added to the batch for the current slot
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
-@@ -2724,6 +2790,7 @@ private:
+@@ -2739,6 +2810,7 @@ private:
  
                  const bool keep =
                      cur.id_task == id_task ||
@@ -918,7 +934,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
                      it == slot.prompt.checkpoints.begin() ||
                      cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
                      cur.n_tokens + params_base.checkpoint_min_step <= next;
-@@ -2740,6 +2807,11 @@ private:
+@@ -2755,6 +2827,11 @@ private:
              }
          }
  
@@ -930,7 +946,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
          while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
              // make room for the new checkpoint, if needed
              const auto & cur = *slot.prompt.checkpoints.front();
-@@ -3635,6 +3707,12 @@ private:
+@@ -3650,6 +3727,12 @@ private:
              llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
          }
  
@@ -943,7 +959,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
          int32_t off_next = 0;
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
-@@ -3918,9 +3996,11 @@ private:
+@@ -3933,9 +4016,11 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -955,7 +971,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
          }
  
          // make checkpoints if needed
-@@ -3971,10 +4051,43 @@ private:
+@@ -3986,10 +4071,43 @@ private:
              }
          });
  
@@ -999,7 +1015,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
  
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
-@@ -3984,7 +4097,21 @@ private:
+@@ -3999,7 +4117,24 @@ private:
          auto & alora_disabled_id = batch.alora_disabled_id;
  
          // next, batch any pending prompts without exceeding n_batch
@@ -1018,12 +1034,23 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
 +            }
 +            prompt_deferred = n_prompt_left == 0 || (int64_t) defer_n_gen + n_prompt_left > 64;
 +        }
++        if (prompt_share) {
++            prompt_share->tick(slots, SLOT_STATE_PROCESSING_PROMPT, SLOT_STATE_WAIT_OTHER, SLOT_STATE_STARTED);
++        }
 +        if (!prompt_deferred && (params_base.cont_batching || batch.size() == 0)) {
              bool add_ok = true; // false means the batch is full, skip remaining slots
  
              iterate(slots, [&](server_slot & slot) {
-@@ -4112,6 +4239,59 @@ private:
-                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+@@ -4030,6 +4165,7 @@ private:
+ 
+                 // this slot still has a prompt to be processed
+                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
++                    const bool share_new = slot.state == SLOT_STATE_STARTED; // --prompt-share-min: decided once per prompt start
+                     const auto & input_tokens = slot.task->tokens;
+ 
+                     // used to determine the number of tokens added to the batch for the current slot
+@@ -4128,6 +4264,59 @@ private:
+                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                  // reuse any previously computed tokens that are common with the new prompt
                                  n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 +                                if (prefix_track) {
@@ -1082,7 +1109,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
  
                                  // the children start from the shared prefix, do not go past it
                                  if (slot.task->n_tokens_shared > 0) {
-@@ -4197,6 +4377,9 @@ private:
+@@ -4213,6 +4402,9 @@ private:
  
                              // number of cached tokens shared with the new prompt, before any checkpoint is restored
                              const int n_prefix = n_past;
@@ -1092,7 +1119,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
  
                              // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                              const bool has_new_tokens = (n_past < slot.task->n_tokens());
-@@ -4270,6 +4453,9 @@ private:
+@@ -4286,6 +4478,9 @@ private:
                                          common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
  
                                          SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
@@ -1102,7 +1129,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
                                      }
                                  }
  
-@@ -4307,6 +4493,9 @@ private:
+@@ -4323,6 +4518,9 @@ private:
                          slot.stats.n_prompt_processed = 0;
  
                          metrics.add_prompt_cached(n_past);
@@ -1112,7 +1139,29 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
  
                          slot.prompt.tokens.keep_first(n_past);
  
-@@ -4388,6 +4577,8 @@ private:
+@@ -4338,6 +4536,11 @@ private:
+                         }
+                     } // end of SLOT_STATE_STARTED
+ 
++                    // --prompt-share-min: wait for another slot that is reading the same prefix
++                    if (share_new && prompt_share && prompt_share->follow(slot, slots, SLOT_STATE_PROCESSING_PROMPT, SLOT_STATE_WAIT_OTHER)) {
++                        return;
++                    }
++
+                     if (!slot.can_split()) {
+                         // cannot fit the prompt in the current batch - will try next iter
+                         // with non-causal attention the whole batch must fit in one ubatch, see llama_decode
+@@ -4357,6 +4560,9 @@ private:
+                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
+ 
+                     slot.mem.seq_rm(slot.id, p0, -1);
++                    if (prompt_share) {
++                        prompt_share->release(slot, slots, SLOT_STATE_STARTED);
++                    }
+ 
+                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
+                     bool wait_shared = false;
+@@ -4404,6 +4610,8 @@ private:
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                              n_swa > 0);
@@ -1121,7 +1170,17 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
  
                      // TODO: do the same for all models, then remove process_mtmd_chunk()
                      if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
-@@ -4493,6 +4684,11 @@ private:
+@@ -4471,6 +4679,9 @@ private:
+                         }
+ 
+                         // stop at the end of the shared prefix, the children are started from this state
++                        if (prompt_share && prompt_share->stop(slot)) {
++                            break;
++                        }
+                         if (wait_shared && slot.prompt.n_tokens() == slot.task->n_tokens_shared) {
+                             break;
+                         }
+@@ -4509,6 +4720,11 @@ private:
                              }
                          }
  
@@ -1133,7 +1192,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
                          // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                          // create checkpoints that many tokens before the end of the prompt:
                          //  - 4 + n_ubatch
-@@ -4568,6 +4764,11 @@ private:
+@@ -4584,6 +4800,11 @@ private:
                              slot.prompt.checkpoints.empty() ||
                              is_last_user_message || near_prompt_end ||
                              n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
@@ -1145,7 +1204,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
                      SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
  
                      // note: we create the checkpoint before calling llama_decode(), so the current batch is not
-@@ -4676,10 +4877,26 @@ private:
+@@ -4692,10 +4913,26 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -1173,7 +1232,7 @@ index 65a1077ad64e4e2d937e196d2b5c245de29a8cb5..98730ba92361798e0bbaa4d0038e632b
              }
          });
  
-@@ -4739,11 +4956,25 @@ private:
+@@ -4755,11 +4992,25 @@ private:
          // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
          //       for now, always re-evaluate for simplicity
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
@@ -2566,4 +2625,141 @@ index 0000000000000000000000000000000000000000..d02cf005722724a59b195aa28ee0ff68
 +    void learn(slot_data & sd, const pending & p);
 +    void plan(slot_data & sd, int64_t n_past, int64_t n_prompt);
 +    void write_line(const std::string & line);
++};
+diff --git a/tools/server/server-prompt-share.h b/tools/server/server-prompt-share.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ad2e7fbc75fb119783475a50abd71b5222a9c83
+--- /dev/null
++++ b/tools/server/server-prompt-share.h
+@@ -0,0 +1,131 @@
++#pragma once
++
++#include "log.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++// Shared prompt prefixes across requests (llama-server, group D), --prompt-share-min N.
++//
++// Several requests that start with the same long prefix while none of them is cached yet (an agent team starting its runs, the same
++// system prompt and tool list in every run) each read the whole prefix: five 20k prompts that arrive together read 100k tokens. The
++// server already does this right for the children of one request (n_cmpl / n_tokens_shared): the parent stops its prompt at the end
++// of the shared prefix, its state is copied to the children (seq_cp of the target and draft memory, the recurrent state included,
++// so the copy must happen exactly at that position) and they continue with their own tokens. This does the same across requests:
++//
++//   - a slot that starts a prompt (after cache reuse, LMCache, checkpoints are decided) looks for another slot still processing a
++//     prompt that shares at least N tokens more with it than it already has, and that has not passed the end of the shared part;
++//     it waits (SLOT_STATE_WAIT_OTHER, the state children wait in);
++//   - the leader stops its batch at the end of the shared part, and on its next turn its state is copied to the waiting slots,
++//     which start again (their cache now covers the shared part, the normal reuse path picks it up);
++//   - a link whose leader went away, was cancelled or passed the point, or whose follower was cancelled, is dropped; a dropped
++//     follower simply starts on its own.
++//
++// Header only: the calls are templates on the server's slot type (defined in server-context.cpp), the slot states are passed in.
++// All calls come from the server's main loop.
++struct server_prompt_share {
++    explicit server_prompt_share(int32_t n_min) : n_min(n_min) {}
++
++    struct link {
++        int     leader      = -1;
++        int     follower    = -1;
++        int     task_leader = -1;
++        int     task_follow = -1;
++        int32_t n           = 0; // tokens shared: the leader stops here and the copy is taken here
++    };
++
++    int32_t           n_min = 0;
++    std::vector<link> links;
++    int64_t           n_saved = 0; // tokens not read again, for the log
++
++    template <class Slot>
++    static Slot * by_id(std::vector<Slot> & slots, int id) {
++        for (auto & s : slots) {
++            if (s.id == id) {
++                return &s;
++            }
++        }
++        return nullptr;
++    }
++
++    // s has just decided its cache reuse (s.prompt.n_tokens() tokens kept); true = s waits for a leader
++    template <class Slot, class State>
++    bool follow(Slot & s, std::vector<Slot> & slots, State st_processing, State st_wait) {
++        if (n_min <= 0 || !s.task || s.task->is_child() || s.task->n_tokens_shared > 0 || s.task->tokens.has_media()) {
++            return false;
++        }
++        const int32_t n_have = (int32_t) s.prompt.n_tokens();
++        Slot *  best   = nullptr;
++        int32_t best_n = 0;
++        for (auto & o : slots) {
++            if (o.id == s.id || o.state != st_processing || !o.task || o.task->is_child() || o.task->tokens.has_media()) {
++                continue;
++            }
++            int32_t n = (int32_t) o.task->tokens.get_common_prefix(s.task->tokens);
++            // both still evaluate at least their last token themselves
++            n = std::min({ n, (int32_t) o.task->n_tokens() - 1, (int32_t) s.task->n_tokens() - 1 });
++            if ((int32_t) o.prompt.n_tokens() > n || n - n_have < n_min || n <= best_n) {
++                continue;
++            }
++            best   = &o;
++            best_n = n;
++        }
++        if (best == nullptr) {
++            return false;
++        }
++        links.push_back({ best->id, s.id, best->task->id, s.task->id, best_n });
++        s.state = st_wait;
++        LOG_INF("prompt-share: slot %d waits for slot %d to reach %d shared tokens (has %d, leader at %d)\n",
++                s.id, best->id, best_n, n_have, (int) best->prompt.n_tokens());
++        return true;
++    }
++
++    // the leader must not add the token at its current position to the batch: a follower is copied from exactly here
++    template <class Slot>
++    bool stop(const Slot & leader) const {
++        const int32_t pos = (int32_t) leader.prompt.n_tokens();
++        return std::any_of(links.begin(), links.end(), [&](const link & l) { return l.leader == leader.id && l.n == pos; });
++    }
++
++    // the leader's memory holds exactly its prompt tokens: copy it to the followers waiting for this position
++    template <class Slot, class State>
++    void release(Slot & leader, std::vector<Slot> & slots, State st_started) {
++        const int32_t pos = (int32_t) leader.prompt.n_tokens();
++        for (auto it = links.begin(); it != links.end();) {
++            if (it->leader != leader.id || it->n != pos) {
++                ++it;
++                continue;
++            }
++            if (Slot * f = by_id(slots, it->follower)) {
++                leader.copy_prompt_to(*f);
++                f->state = st_started;
++                n_saved += pos;
++                LOG_INF("prompt-share: slot %d copied %d tokens to slot %d (%lld tokens not read again so far)\n",
++                        leader.id, pos, f->id, (long long) n_saved);
++            }
++            it = links.erase(it);
++        }
++    }
++
++    // once per batch, before the slots add tokens: drop the links that cannot complete any more
++    template <class Slot, class State>
++    void tick(std::vector<Slot> & slots, State st_processing, State st_wait, State st_started) {
++        for (auto it = links.begin(); it != links.end();) {
++            Slot * f = by_id(slots, it->follower);
++            Slot * l = by_id(slots, it->leader);
++            const bool f_ok = f && f->state == st_wait && f->task && f->task->id == it->task_follow;
++            const bool l_ok = l && l->state == st_processing && l->task && l->task->id == it->task_leader &&
++                              (int32_t) l->prompt.n_tokens() <= it->n;
++            if (f_ok && l_ok) {
++                ++it;
++                continue;
++            }
++            if (f_ok) {
++                f->state = st_started; // reads its prompt on its own
++                LOG_INF("prompt-share: slot %d stops waiting for slot %d\n", f->id, it->leader);
++            }
++            it = links.erase(it);
++        }
++    }
 +};

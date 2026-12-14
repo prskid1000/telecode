@@ -230,7 +230,7 @@ Every experiment that was measured and dropped, removed, or kept off by default 
 
 ---
 
-## Written 2026-12-12, built 2026-12-13, model A/B pending
+## Written 2026-12-12..14, built on b13258 (rebased 2026-12-14, no conflicts), model A/B pending
 
 Round 1 of the 5 x 4k A/B (agent sampling, 140 W, one run each, per-slot tok/s / all slots / prefill): profile B 54.2 / 88.4 / 586, xn kernels off 58.5 / 93.5 / 552, xn on with tiled from 8 42.6 / 89.0 / 557, probabilistic + block 45.3 / 83.9 / 577, budget 27.2 / 83.8 / 561. All inside this test's run-to-run spread; rounds 2-3 and the 5 x 150k runs (data/bench/d1212/n1/run.sh) decide. At 5 slots x 4 draft rows an expert gets about 0.6 tokens per step on average, so the xn kernels have little to do while generating.
 
@@ -244,6 +244,10 @@ Round 1 of the 5 x 4k A/B (agent sampling, 140 W, one run each, per-slot tok/s /
 | Checkpoint placement where the next prompt resumes, value-per-byte eviction | D | `--ctx-checkpoint-place` | built, A/B pending | - | Q9 `wip-prefix` a460472 |
 | LMCache restore fix: compare an entry with where the slot can really resume (get_reuse), not the shared token count | D | `--lmcache` | built, A/B pending (on with LMCache) | the bug re-read 13 requests / 273k tokens / 782 s slot time last night | Q9 `wip-prefix` 6c8f8bc, OWNER |
 | Overlap trace: per layer, share of gathered rows the previous batch gathered too (CUDA graphs off) | B | `GGML_CUDA_KV_HOST_OVERLAP=N` | built (measuring only) | not measured; long contexts take the chunked path, the trace is there now | Q9 `g-B` 8b82a65..d1abb2a; 0003 header |
+| Decode / verify at depth: copy only the claimed K / V rows from RAM, not the whole cache | B | `GGML_CUDA_KV_HOST_ROWCOPY` (default 1; 0 = whole copy) | built, A/B pending | the chunked path copied a layer's whole mapped K and V (under 320 MiB each, so always at 5 x 150k: ~430 MiB per layer, ~4.3 GB per step) to read ~12 MiB of rows; 5 x 150k steps took 144 ms at 20 tokens vs ~40 ms at 4k (d150_D logs, 2026-12-12) | Q9 `g-B` e07d2e8 |
+| Shared prompt prefix read once across requests (upstream's n_cmpl parent / child copy, for independent requests) | D | `--prompt-share-min N` / `prompt_share_min` | built, A/B pending | target: 5 identical ~20k prompts read concurrently at run starts (2026-12-11 night log: 13 run-start re-reads, part of 1,213 s) | Q9 `g-D` 1ecea8d; tools/server/server-prompt-share.h |
+| AVX2 Q8_K activation quantiser (same bytes as the reference) | F | `GGML_CPU_Q8K_AVX2=0` off | built, A/B pending | 6.6 -> 2.2 ms per 2048 x 2048 floats, one thread; 1,990 blocks identical (tests/test-quantize-q8k.cpp) | Q9 `g-F` |
+| MUL_MAT_ID skips activation rows no CPU expert reads (ids -1, experts on the GPU) | F | `GGML_CPU_MMID_SKIP_UNUSED=0` off | built, A/B pending | about 58 % of the down-projection rows at prefill; 60 MUL_MAT_ID cases identical | Q9 `g-F` |
 
 ---
 
@@ -253,10 +257,10 @@ Round 1 of the 5 x 4k A/B (agent sampling, 140 W, one run each, per-slot tok/s /
 |---|---|---|
 | Grouped expert kernel (one read per expert per step) | PS "`0011`" | second read of an expert in one step mostly hits L2 |
 | GPU reads of missed experts straight from RAM | PS "`0011`" | would pin ~16 GB of host memory |
-| Decode at depth (5 x 3-token step at 5 x 150k takes ~210-330 ms) | PS "Knob batch" | open problem; no candidate measured yet |
+| Decode at depth (5 x 3-token step at 5 x 150k takes ~210-330 ms) | PS "Knob batch" | candidate built 2026-12-14: `GGML_CUDA_KV_HOST_ROWCOPY` (above) |
 | IQ2_S CPU row kernel (13 gate/up layers of the IQ3_XXS file) | PS "2026-12-08 IQ3_S CPU row kernel" | next candidate; IQ3_S kernel not yet run in a model |
 | test-backend-ops case for `ggml_lightning_indexer_rows` | PS "`LLAMA_INDEXER_INPLACE` never ran" | needed before the in-place indexer can be turned on |
-| Fix the DFlash device-buffer path (`LLAMA_DFLASH_DEV`) | PS "DFlash2 acceptance" | crashes at 7 drafted, 1 slot; host copies used meanwhile |
+| Fix the DFlash device-buffer path (`LLAMA_DFLASH_DEV`) | PS "DFlash2 acceptance" | crashes at 7 drafted, 1 slot; host copies used meanwhile. Gain is small: the host copies are ~40 KB per token, draft ctx 0.3 ms per step |
 | Five fork commits (mmvf reduce, mmq-few clusters, wide Q8_0, copy kernel, PDL) + swiglu q8_1 write | PS "`0010` (2026-12-10)" | depend on fork changes in other groups' files |
 | Fork's QSA speed commits on upstream's QSA code | PS "`0010` (2026-12-10)" | wait for the rebase after upstream's QSA merge |
 | Layer-major prompt reading (PolyStrata) | PS "2026-12-07 session results", PS "`0010`-`0013`" | profile says ~10 % at most; a decode-loop rewrite |
@@ -268,13 +272,13 @@ Round 1 of the 5 x 4k A/B (agent sampling, 140 W, one run each, per-slot tok/s /
 | Cache-conditional routing recipe; residency-aware verify expert limit | RX 4 | lossy; quality check needed |
 | Multi-signal replacement score (frequency + average + router score + age) | RX 4 | gain unknown, noisy per the literature |
 | Calibrated skip of missed experts (ACE); Expert Deferral (KTransformers) | RX 4, RM 4 | lossy; offline tables or graph changes |
-| Draft-vocab subset head for the drafter (FR-Spec) | [RD ranked list](research-dense-offload.md#ranked-list-detail-in-section-8), SDB | model-specific vocab file needed |
+| Draft-vocab subset head for the drafter (FR-Spec) | [RD ranked list](research-dense-offload.md#ranked-list-detail-in-section-8), SDB | the mechanism exists: `--spec-draft-head-subset[-ids]` (0001) applies to any draft context's head, DFlash2 included; needs a token-frequency ids file. Drafting is ~3 of ~43 ms per step, so low value |
 | Async next-layer weight prefetch (PR #21067) for dense offload | RD ranked list | dense offload only; 0 on decode |
 | Lazy KV (`--kv-grow`), VRAM-elastic cache (CUDA VMM segments) | [SPAR still not built](strata-parity.md#still-not-built) | L effort; low value on one 12 GB GPU |
 | Hot-expert pinning by need, WDDM pin cap, large pages | SPAR, [SDB](strata-default-behaviours.md#prioritised-what-to-add-next) | experts are already pinned whole |
 | CPU share of prefill batches (< 1,024 tokens) with an A/B gate | SPAR, SDB | designed for the old MoE cache; not ported to the hybrid |
 | Prefill head alias (output head VRAM lent to prompts) | SDB | low value on 12 GB |
 | MTP sliding window (draft layer attends last 32k) | SDB | not built |
-| AVX2 Q8_K activation quantiser; skip quantising rows with no CPU work | SDB | small, upstreamable; not started |
+| AVX2 Q8_K activation quantiser; skip quantising rows with no CPU work | SDB | built 2026-12-14 (see above) |
 | Wave-partitioned prefill (each expert loaded once per ubatch) | [RM 4](research-moe-engines.md#4-techniques-strata-lacks-that-others-have-and-porting-into-llamacpp) | medium; prefill is device bound |
 | SSD tier for experts | RM 4, SPAR | only for models larger than RAM |

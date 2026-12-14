@@ -656,6 +656,10 @@ CACHE_ROWS: list[_Row] = [
          "boundaries where earlier prompts of the slot left the cache, and when the checkpoints are full evict the one "
          "that saves the fewest re-processed tokens per byte instead of the oldest. Recurrent / hybrid / SWA models; "
          "needs Ctx Checkpoints above 0."),
+    _Row("prompt_share_min", "Shared Prompt Read Once", "int",
+         "--prompt-share-min (patch 0005): a prompt that shares at least this many more tokens with a prompt another slot "
+         "is still reading than it has cached waits for that slot and continues from a copy of its state, so a prefix "
+         "several requests start with at once (an agent team's runs) is read once. 0 = off.", 0, 1048576, 512, 0),
 ]
 
 # llama-server's own defaults (common.h), shown while llamacpp.<k> is absent
@@ -663,7 +667,7 @@ CACHE_DEFAULTS = {"cache_ram": 8192, "cache_idle_slots": True, "ctx_checkpoints"
                   "swa_full": False, "lmcache": False, "lmcache_ram_mb": 8192,
                   "lmcache_chunk_size": 256, "lmcache_checkpoints": 4, "lmcache_disk": False,
                   "lmcache_disk_max_mb": 65536, "lmcache_disk_idle_sec": 30, "ctx_checkpoint_tool_call": False,
-                  "ctx_checkpoint_place": False}
+                  "ctx_checkpoint_place": False, "prompt_share_min": 0}
 
 
 def build_cache_matrix() -> SamplingMatrix:

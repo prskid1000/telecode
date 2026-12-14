@@ -35,7 +35,10 @@
     "tests/test-spec-block.cpp",
     "tests/test-spec-farpage.cpp",
     "tests/test-spec-suffix-global.cpp",
-    "ggml/src/ggml-cpu/arch/x86/quants-xn.inc"
+    "ggml/src/ggml-cpu/arch/x86/quants-xn.inc",
+    "tools/server/server-prompt-share.h",
+    "ggml/src/ggml-cpu/arch/x86/quants-q8k.inc",
+    "tests/test-quantize-q8k.cpp"
   ],
   "patches": [
     {
@@ -81,6 +84,6 @@
       "description": "Fast model load and CPU MUL_MAT_ID kernels"
     }
   ],
-  "tag": "b13186",
+  "tag": "b13258",
   "apply": "git apply --3way with the telecode-union merge driver (llamacpp/patch_union.py); any subset applies"
 }

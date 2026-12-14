@@ -141,6 +141,8 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("ctx_checkpoint_place",       "--ctx-checkpoint-place",      "flag"),
     # patch 0005: one JSON line per prompt about where it left the slot cache (diagnostics)
     ("prefix_log",                 "--prefix-log",                "path"),
+    # patch 0005: a prompt waits for another slot reading the same prefix and continues from a copy of its state
+    ("prompt_share_min",           "--prompt-share-min",          "value_nz"),
     ("slot_save_path",             "--slot-save-path",            "path"),
     ("sleep_idle_seconds",         "--sleep-idle-seconds",        "value_nz"),
 
@@ -849,7 +851,7 @@ def moe_hybrid_state_path(model_name: str):
 # flags that only a patched llama.cpp (llamacpp/patcher.py) or a recent build has: a binary that does not list them in --help refuses to start
 _PATCHED_PREFIXES = ("--kv-host", "--kv-index-unshared", "--kv-rows-per-token", "--prompt-defer-steps", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
                      "--ctx-checkpoint-tool-call", "--spec-adaptive", "--spec-suffix-", "--spec-verify",
-                     "--ctx-checkpoint-place", "--prefix-log", "--spec-budget-cap", "--spec-dflash-far-pages")
+                     "--ctx-checkpoint-place", "--prefix-log", "--prompt-share-min", "--spec-budget-cap", "--spec-dflash-far-pages")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}
 
 

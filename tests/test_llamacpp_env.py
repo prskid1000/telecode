@@ -341,6 +341,7 @@ def test_spec_budget_suffix_hidraft_prefix_argv(monkeypatch):
             "ctx_checkpoints": 8,
             "ctx_checkpoint_place": True,
             "prefix_log": "data/logs/prefix.jsonl",
+            "prompt_share_min": 2048,
             "models": {
                 "spec": {
                     "path": "models/m.gguf",
@@ -365,6 +366,8 @@ def test_spec_budget_suffix_hidraft_prefix_argv(monkeypatch):
         else default
     ))
     monkeypatch.setattr(lcfg, "binary", lambda: "llama-server")
+    import llamacpp.argv as largv
+    monkeypatch.setattr(largv, "_binary_flags", lambda binary: None)  # not the --help of whatever llama-server is installed
 
     a = build_argv("spec")
     def val(flag):
@@ -375,6 +378,7 @@ def test_spec_budget_suffix_hidraft_prefix_argv(monkeypatch):
     assert float(val("--spec-suffix-tau")) == -1.5
     assert val("--spec-dflash-far-pages") == "4"
     assert "--ctx-checkpoint-place" in a
+    assert val("--prompt-share-min") == "2048"
     assert val("--prefix-log").replace("\\", "/").endswith("data/logs/prefix.jsonl")
 
     # no drafter / no suffix drafter: the knobs that only mean something with one are left out

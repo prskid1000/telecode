@@ -1,7 +1,103 @@
 Title: Fast model load and CPU MUL_MAT_ID kernels
-Add-on: LLAMA_FAST_READ: parallel unbuffered GGUF reads straight into the tensors (src/llama-fast-read.cpp, LLAMA_FAST_READ_THREADS / _CHUNK_MB); GGML_CUDA_HOST_REGISTER_ALLOC; CPU MUL_MAT_ID kernels for the experts the MoE hybrid leaves on the CPU: leaner IQ4_XS and IQ3_S row kernels and generated four-row Q4_0 / Q4_1 / Q5_0 kernels (arch/x86/quants-x4.inc), bit-identical to the single-row ones (tests/test-vec-dot-x4.cpp; GGML_CPU_VEC_DOT_X4=0 turns them off). Generated multi-token kernels (arch/x86/quants-xn.inc, tools/gen_vec_dot_xn.py) for 2, 3, 4 and 8 tokens of one expert on every x86 quant type, IQ and K and legacy: the weight block is decoded once and dotted with each token; the largest fitting kernel per token group, bit-identical (GGML_CPU_VEC_DOT_XN=0 turns them off; GGML_CPU_MMID_STATS=N prints tokens per expert); per type the count up to which they keep an expert from upstream's tiled path is measured (ggml_cpu_xn_tiled_from: e.g. Q4_K up to 64, IQ3_S 16, IQ3_XXS 8; GGML_CPU_XN_TILED_FROM=N for every type, 8 = upstream).
-Base: upstream b13186. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
+Add-on: LLAMA_FAST_READ: parallel unbuffered GGUF reads straight into the tensors (src/llama-fast-read.cpp, LLAMA_FAST_READ_THREADS / _CHUNK_MB); GGML_CUDA_HOST_REGISTER_ALLOC; CPU MUL_MAT_ID kernels for the experts the MoE hybrid leaves on the CPU: leaner IQ4_XS and IQ3_S row kernels and generated four-row Q4_0 / Q4_1 / Q5_0 kernels (arch/x86/quants-x4.inc), bit-identical to the single-row ones (tests/test-vec-dot-x4.cpp; GGML_CPU_VEC_DOT_X4=0 turns them off). Generated multi-token kernels (arch/x86/quants-xn.inc, tools/gen_vec_dot_xn.py) for 2, 3, 4 and 8 tokens of one expert on every x86 quant type, IQ and K and legacy: the weight block is decoded once and dotted with each token; the largest fitting kernel per token group, bit-identical (GGML_CPU_VEC_DOT_XN=0 turns them off; GGML_CPU_MMID_STATS=N prints tokens per expert); per type the count up to which they keep an expert from upstream's tiled path is measured (ggml_cpu_xn_tiled_from: e.g. Q4_K up to 64, IQ3_S 16, IQ3_XXS 8; GGML_CPU_XN_TILED_FROM=N for every type, 8 = upstream). AVX2 Q8_K activation quantiser (arch/x86/quants-q8k.inc, ~3x the scalar reference, same bytes; GGML_CPU_Q8K_AVX2=0 off) and MUL_MAT_ID skips activation rows no CPU expert reads (ids -1: experts the MoE hybrid runs on the GPU; GGML_CPU_MMID_SKIP_UNUSED=0 off); tests/test-quantize-q8k.cpp.
+Base: upstream b13258. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
+diff --git a/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc b/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f3a16b98f0609e94de6e0a293896a260c26f93b
+--- /dev/null
++++ b/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc
+@@ -0,0 +1,90 @@
++// AVX2 Q8_K activation quantiser (group F), included by arch/x86/quants.c before quantize_row_q8_K.
++//
++// Upstream's x86 quantize_row_q8_K is the scalar reference; every K and IQ weight type dots against Q8_K activations, so on the CPU
++// experts of a MoE (IQ2 / IQ3 / IQ4_XS files) every MUL_MAT_ID quantises all its activation rows with scalar code first. This does
++// the same operations on 8 floats at a time and gives the same bytes:
++//   - max = the FIRST element with the largest |x| (the reference keeps the first on ties, its sign matters);
++//   - q = nearest_int(iscale*x) with the same magic-number rounding, then MIN(127, q);
++//   - bsums are exact integer sums, d = 1/iscale.
++// GGML_CPU_Q8K_AVX2=0 turns it off (tests/test-quantize-q8k.cpp compares both).
++
++#if defined(__AVX2__)
++
++static int ggml_q8k_avx2_enabled(void) {
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char * e = getenv("GGML_CPU_Q8K_AVX2");
++        enabled = (e != NULL && e[0] == '0') ? 0 : 1;
++    }
++    return enabled;
++}
++
++static bool ggml_quantize_row_q8_K_avx2(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
++    if (!ggml_q8k_avx2_enabled()) {
++        return false;
++    }
++    assert(k % QK_K == 0);
++    block_q8_K * GGML_RESTRICT y = (block_q8_K *) vy;
++    const int64_t nb = k / QK_K;
++
++    const __m256  sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
++    const __m256  magic     = _mm256_set1_ps(12582912.f);
++    const __m256i mant_mask = _mm256_set1_epi32(0x007fffff);
++    const __m256i bias      = _mm256_set1_epi32(0x00400000);
++    const __m256i q_max     = _mm256_set1_epi32(127);
++    const __m256i perm      = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
++
++    for (int64_t i = 0; i < nb; i++, x += QK_K) {
++        // largest |x|
++        __m256 vmax = _mm256_setzero_ps();
++        for (int j = 0; j < QK_K; j += 8) {
++            // operand order: a NaN element is skipped, as in the reference (its |x| > amax is false)
++            vmax = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), sign_mask), vmax);
++        }
++        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
++        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
++        m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
++        const float amax = _mm_cvtss_f32(m4);
++        if (!(amax > 0.0f)) {
++            // all zero (the reference also lands here for a block of NaN / -0 only: amax stays 0)
++            y[i].d = 0;
++            memset(y[i].qs, 0, QK_K);
++            // bsums are left as they are, as the reference does (d = 0 makes them unused)
++            continue;
++        }
++        // the first element with |x| == amax gives the sign
++        float max = 0.0f;
++        const __m256 vam = _mm256_set1_ps(amax);
++        for (int j = 0; j < QK_K; j += 8) {
++            const int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(_mm256_loadu_ps(x + j), sign_mask), vam, _CMP_EQ_OQ));
++            if (m) {
++                max = x[j + (int) _tzcnt_u32((unsigned) m)];
++                break;
++            }
++        }
++        const float  iscale = -127.f/max;
++        const __m256 vs     = _mm256_set1_ps(iscale);
++
++        for (int j = 0; j < QK_K; j += 32) {
++            __m256i v[4];
++            for (int t = 0; t < 4; ++t) {
++                const __m256 f = _mm256_add_ps(_mm256_mul_ps(vs, _mm256_loadu_ps(x + j + 8*t)), magic);
++                v[t] = _mm256_min_epi32(_mm256_sub_epi32(_mm256_and_si256(_mm256_castps_si256(f), mant_mask), bias), q_max);
++            }
++            // two groups of 16 per 32 values
++            __m256i s = _mm256_hadd_epi32(_mm256_add_epi32(v[0], v[1]), _mm256_add_epi32(v[2], v[3]));
++            s = _mm256_hadd_epi32(s, s);
++            const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
++            y[i].bsums[j/16 + 0] = (int16_t) _mm_cvtsi128_si32(s4);
++            y[i].bsums[j/16 + 1] = (int16_t) _mm_extract_epi32(s4, 1);
++
++            __m256i p = _mm256_packs_epi16(_mm256_packs_epi32(v[0], v[1]), _mm256_packs_epi32(v[2], v[3]));
++            p = _mm256_permutevar8x32_epi32(p, perm);
++            _mm256_storeu_si256((__m256i *)(y[i].qs + j), p);
++        }
++        y[i].d = 1/iscale;
++    }
++    return true;
++}
++
++#endif // __AVX2__
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants-x4.inc b/ggml/src/ggml-cpu/arch/x86/quants-x4.inc
 new file mode 100644
 index 0000000000000000000000000000000000000000..98d0974b0e030d7d1f1a9043e204945398d6dc74
@@ -13992,10 +14088,26 @@ index 0000000000000000000000000000000000000000..8cf1132a3c6ddd0eb480961a66c6e0dc
 +
 +#endif // __AVX2__
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
-index 72a75191f21e4dbc6c9ccdf1f4b471193621930e..4dd8c1c368e67d96e3a0a2f0045d3f34c3aad5b0 100644
+index 72a75191f21e4dbc6c9ccdf1f4b471193621930e..607752ee9de088b2c80dae04e1a24730ebbc716c 100644
 --- a/ggml/src/ggml-cpu/arch/x86/quants.c
 +++ b/ggml/src/ggml-cpu/arch/x86/quants.c
-@@ -3510,6 +3510,77 @@ void ggml_vec_dot_iq3_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const
+@@ -501,8 +501,15 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
+ #endif
+ }
+ 
++#include "quants-q8k.inc" // group F: AVX2 Q8_K quantiser
++
+ // placeholder implementation for Apple targets
+ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
++#if defined(__AVX2__)
++    if (ggml_quantize_row_q8_K_avx2(x, y, k)) {
++        return;
++    }
++#endif
+     quantize_row_q8_K_ref(x, y, k);
+ }
+ 
+@@ -3510,6 +3517,77 @@ void ggml_vec_dot_iq3_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const
  #endif
  }
  
@@ -14073,7 +14185,7 @@ index 72a75191f21e4dbc6c9ccdf1f4b471193621930e..4dd8c1c368e67d96e3a0a2f0045d3f34
  void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      assert(n % QK_K == 0);
      assert(nrc == 1);
-@@ -4130,6 +4201,83 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
+@@ -4130,6 +4208,83 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
      *s = sumf;
  }
  
@@ -14157,7 +14269,7 @@ index 72a75191f21e4dbc6c9ccdf1f4b471193621930e..4dd8c1c368e67d96e3a0a2f0045d3f34
  void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      assert(nrc == 1);
      UNUSED(nrc);
-@@ -4235,3 +4383,9 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
+@@ -4235,3 +4390,9 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
      ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
  #endif
  }
@@ -14168,7 +14280,7 @@ index 72a75191f21e4dbc6c9ccdf1f4b471193621930e..4dd8c1c368e67d96e3a0a2f0045d3f34
 +// multi-token kernels (one weight row, several activation vectors) for every type with an AVX2 single-row kernel, and their dispatch
 +#include "quants-xn.inc"
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..a68ebec60297800de63541f77046433a5091f4b1 100644
+index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313d84ada30 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1572,6 +1572,154 @@ struct mmid_row_mapping {
@@ -14363,7 +14475,44 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..a68ebec60297800de63541f77046433a
                      vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                  }
  
-@@ -1817,6 +1984,10 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1690,6 +1857,26 @@ static void ggml_compute_forward_mul_mat_id_scale(
+     }
+ }
+ 
++// group F: an activation row of MUL_MAT_ID that no expert on this backend reads (every id routed to it is -1: the MoE hybrid runs
++// those experts on the GPU) is not quantised. Row (i11, i12) is read for each id with ids[id, i12] != -1 and id % ne11 == i11.
++// GGML_CPU_MMID_SKIP_UNUSED=0 quantises every row (the rows skipped are never read, the result is the same).
++static bool ggml_mmid_row_unused(const struct ggml_tensor * ids, int64_t i11, int64_t i12, int64_t ne11) {
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char * e = getenv("GGML_CPU_MMID_SKIP_UNUSED");
++        enabled = (e != NULL && e[0] == '0') ? 0 : 1;
++    }
++    if (!enabled) {
++        return false;
++    }
++    for (int64_t id = i11; id < ids->ne[0]; id += ne11) {
++        if (*(const int32_t *) ((const char *) ids->data + i12*ids->nb[1] + id*ids->nb[0]) != -1) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ static void ggml_compute_forward_mul_mat_id(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1773,6 +1960,9 @@ static void ggml_compute_forward_mul_mat_id(
+         for (int64_t i13 = 0; i13 < ne13; ++i13) {
+             for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                 for (int64_t i11 = 0; i11 < ne11; ++i11) {
++                    if (ggml_mmid_row_unused(ids, i11, i12, ne11)) {
++                        continue;
++                    }
+                     size_t bs = ggml_blck_size(vec_dot_type);
+                     int64_t ne10_block_start = (ith * ne10/bs) / nth;
+                     int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
+@@ -1817,6 +2007,10 @@ static void ggml_compute_forward_mul_mat_id(
          *current_chunk_ctr = nth;
      }
  
@@ -14374,7 +14523,7 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..a68ebec60297800de63541f77046433a
      ggml_barrier(params->threadpool);
  
      for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-@@ -1827,6 +1998,10 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1827,6 +2021,10 @@ static void ggml_compute_forward_mul_mat_id(
          }
  
          // tiled takes over if profitable for this expert (see tiled.h)
@@ -14413,7 +14562,7 @@ index 2459b768d76e22f66d734a36fc0ee4a8ebda1a3e..fdf1214aed2523bc7745569b3973dbba
  void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index eeb6d076f7d92dda6aa60681a3d28c1bb372ea22..00f5246085f2fdfb7695025931ecf0e95cf91fbc 100644
+index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..d84c9038f2bf62919bda4f704d5eeeecb17965f0 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -93,7 +93,12 @@
@@ -15145,10 +15294,10 @@ index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..9b3e8d09df475cf4f67ed46ee4f2245a
      llama_fver  fver;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index ea1f6546c846885ff3c5148f04f8f9a53cc050d5..a9ce310552a229aab4160e467acee2b67c6603eb 100644
+index 57d3a0316997e4948eea50ebc1abc8a6e4a4aeed..cf576941bdf1e1de47699d658e6922afdd149f9f 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2108,6 +2108,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2110,6 +2110,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      }
                  }
                  for (ggml_backend_buffer_t lock_buf : lock_bufs) {
@@ -15165,21 +15314,217 @@ index ea1f6546c846885ff3c5148f04f8f9a53cc050d5..a9ce310552a229aab4160e467acee2b6
                      auto & mlock_buf = pimpl->mlock_bufs.back();
                      mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 034a53b8780411b0e01c228016ef257ea52d9e67..f65dc9e25f85f592e2d90f7c88458cf805954517 100644
+index 021e0128ca4c4a8f7d3635b2933b349aa055cc7f..0bd174613b3ba5364233842a77ecaa41829c3297 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -181,6 +181,11 @@ set(LLAMA_CONTEXT_TEST_SRC
+@@ -181,6 +181,12 @@ set(LLAMA_CONTEXT_TEST_SRC
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
  
 +# the four-row CPU dot products against the single-row kernels (CPU only, no model)
 +if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
 +    llama_build_and_test(test-vec-dot-x4.cpp        LABEL behavior  LINK ggml ggml-cpu)
++    llama_build_and_test(test-quantize-q8k.cpp       LABEL behavior  LINK ggml ggml-cpu)
 +endif()
 +
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+diff --git a/tests/test-quantize-q8k.cpp b/tests/test-quantize-q8k.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..45adecaf9df088b77d819f466a1437a23f315e85
+--- /dev/null
++++ b/tests/test-quantize-q8k.cpp
+@@ -0,0 +1,189 @@
++// group F (ggml-cpu): the AVX2 Q8_K activation quantiser (arch/x86/quants-q8k.inc) and MUL_MAT_ID skipping activation rows that no
++// expert on the CPU reads (ids == -1, GGML_CPU_MMID_SKIP_UNUSED). CPU only, no model.
++//   1. the CPU's quantize_row_q8_K (from_float of the CPU type traits) against the reference (quantize_row_q8_K_ref): the bytes of qs and d,
++//      and bsums for every block that is not all zero, must be equal; random rows, ties of +a / -a, zero blocks, tiny and huge values;
++//   2. MUL_MAT_ID with some ids -1 (all of a token's, part of a token's): the output bytes with GGML_CPU_MMID_SKIP_UNUSED=0 and =1,
++//      in two child processes (the switch is read once), must be equal;
++//   --bench [threads]: quantisation us per 2048 x 2048 floats, CPU path vs reference.
++
++#include "ggml.h"
++#include "ggml-cpu.h"
++
++#include <chrono>
++#include <cinttypes>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++#ifdef _WIN32
++#define popen  _popen
++#define pclose _pclose
++#endif
++
++// exported by ggml-base (ggml-quants.h is not a public header); block_q8_K * on the C side
++extern "C" void quantize_row_q8_K_ref(const float * x, void * y, int64_t k);
++
++static const int QK = 256;
++// block_q8_K: float d, int8 qs[256], int16 bsums[16]
++static const size_t BLOCK = 4 + QK + 16*2;
++
++static uint64_t fnv1a(const void * data, size_t n) {
++    const uint8_t * p = (const uint8_t *) data;
++    uint64_t h = 1469598103934665603ull;
++    for (size_t i = 0; i < n; ++i) {
++        h = (h ^ p[i])*1099511628211ull;
++    }
++    return h;
++}
++
++static int check_quantiser() {
++    const auto * cpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
++    std::mt19937 rng(42);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    int n_bad = 0, n_cases = 0;
++    for (int c = 0; c < 400; ++c) {
++        const int nb = 1 + c % 9;
++        std::vector<float> x(nb*QK);
++        const float scale = c % 5 == 0 ? 1e-30f : c % 5 == 1 ? 1e20f : c % 5 == 2 ? 1e-3f : 1.0f;
++        for (float & v : x) {
++            v = nd(rng)*scale;
++        }
++        if (c % 7 == 0) { // a zero block
++            std::fill(x.begin(), x.begin() + QK, 0.0f);
++        }
++        if (c % 3 == 0) { // ties of the largest |x|, the first one decides the sign
++            const int b = c % nb;
++            float m = 0;
++            for (int j = 0; j < QK; ++j) m = std::max(m, std::fabs(x[b*QK + j]));
++            x[b*QK + (c*13) % QK] = (c & 8) ? m*2 : -m*2;
++            x[b*QK + (c*29 + 7) % QK] = (c & 8) ? -m*2 : m*2;
++        }
++        if (c % 11 == 0) { // values that round at .5
++            for (int j = 0; j < QK; ++j) x[j] = (float) ((j % 255) - 127) * 0.5f;
++        }
++        std::vector<uint8_t> a(nb*BLOCK, 0xAB), b(nb*BLOCK, 0xAB);
++        cpu->from_float(x.data(), a.data(), nb*QK);
++        quantize_row_q8_K_ref(x.data(), b.data(), nb*QK);
++        for (int i = 0; i < nb; ++i) {
++            float d;
++            memcpy(&d, b.data() + i*BLOCK, 4);
++            const size_t n_cmp = d == 0.0f ? 4 + QK : BLOCK; // bsums of a zero block are left as they were
++            ++n_cases;
++            if (memcmp(a.data() + i*BLOCK, b.data() + i*BLOCK, n_cmp) != 0) {
++                if (n_bad++ < 5) {
++                    printf("DIFFERENT  case %d block %d (scale %g)\n", c, i, scale);
++                }
++            }
++        }
++    }
++    printf("quantiser: %d blocks, %d different\n", n_cases, n_bad);
++    return n_bad;
++}
++
++// MUL_MAT_ID with -1 ids; one line per (type, threads) with the hash of the output
++static int hash_mmid() {
++    const ggml_type types[] = { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_Q4_K, GGML_TYPE_Q4_0 };
++    const int64_t n_in = 512, n_out = 37, n_expert = 6, n_used = 4;
++    for (ggml_type type : types) {
++        for (int64_t ne11 : { 1, 4 }) { // gate / up (one row per token) and down (one row per used expert)
++            for (int n_tok : { 1, 5, 40 }) {
++                for (int n_threads : { 1, 4 }) {
++                    ggml_init_params ip = { 64ull*1024*1024, nullptr, false };
++                    ggml_context * ctx = ggml_init(ip);
++                    std::mt19937 rng(99 + (unsigned) type);
++                    std::normal_distribution<float> nd(0.0f, 0.05f);
++                    ggml_tensor * w = ggml_new_tensor_3d(ctx, type, n_in, n_out, n_expert);
++                    {
++                        std::vector<float> f(n_in*n_out*n_expert), im(n_in);
++                        for (float & v : f) v = nd(rng);
++                        for (float & v : im) v = 0.5f + std::fabs(nd(rng))*10.0f;
++                        ggml_quantize_chunk(type, f.data(), w->data, 0, n_out*n_expert, n_in, im.data());
++                    }
++                    ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_in, ne11, n_tok);
++                    for (int64_t i = 0; i < n_in*ne11*n_tok; ++i) ((float *) x->data)[i] = nd(rng)*20.0f;
++                    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
++                    for (int64_t t = 0; t < n_tok; ++t) {
++                        for (int64_t u = 0; u < n_used; ++u) {
++                            int32_t e = (int32_t) ((t*5 + u*3 + 1) % n_expert);
++                            if (t % 3 == 0 || (t % 3 == 1 && u % 2 == 0)) e = -1; // all of a token's on the GPU, or half
++                            ((int32_t *) ids->data)[t*n_used + u] = e;
++                        }
++                    }
++                    ggml_tensor * out = ggml_mul_mat_id(ctx, w, x, ids);
++                    ggml_cgraph * gf = ggml_new_graph(ctx);
++                    ggml_build_forward_expand(gf, out);
++                    ggml_graph_compute_with_ctx(ctx, gf, n_threads);
++                    printf("%s ne11=%" PRId64 " tok%d t%d %016" PRIx64 "\n", ggml_type_name(type), ne11, n_tok, n_threads,
++                           fnv1a(out->data, ggml_nbytes(out)));
++                    ggml_free(ctx);
++                }
++            }
++        }
++    }
++    return 0;
++}
++
++static bool run_child(const char * self, const char * skip, std::vector<std::string> & lines) {
++#ifdef _WIN32
++    _putenv_s("GGML_CPU_MMID_SKIP_UNUSED", skip);
++    const std::string cmd = std::string("\"\"") + self + "\" --hash\"";
++#else
++    setenv("GGML_CPU_MMID_SKIP_UNUSED", skip, 1);
++    const std::string cmd = std::string("\"") + self + "\" --hash";
++#endif
++    FILE * f = popen(cmd.c_str(), "r");
++    if (f == nullptr) {
++        return false;
++    }
++    char buf[256];
++    while (fgets(buf, sizeof(buf), f) != nullptr) {
++        lines.emplace_back(buf);
++    }
++    return pclose(f) == 0;
++}
++
++int main(int argc, char ** argv) {
++    ggml_cpu_init();
++    if (argc > 1 && strcmp(argv[1], "--hash") == 0) {
++        return hash_mmid();
++    }
++    if (argc > 1 && strcmp(argv[1], "--bench") == 0) {
++        const auto * cpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
++            const int64_t n = 2048*2048;
++        std::vector<float> x(n);
++        std::mt19937 rng(1);
++        std::normal_distribution<float> nd(0.0f, 1.0f);
++        for (float & v : x) v = nd(rng);
++        std::vector<uint8_t> y(n/QK*BLOCK);
++        for (int pass = 0; pass < 2; ++pass) {
++            const auto t0 = std::chrono::steady_clock::now();
++            for (int r = 0; r < 5; ++r) {
++                if (pass == 0) cpu->from_float(x.data(), y.data(), n); else quantize_row_q8_K_ref(x.data(), y.data(), n);
++            }
++            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()/5;
++            printf("%s %.0f us per 2048 x 2048 floats (one thread)\n", pass == 0 ? "cpu" : "ref", us);
++        }
++        return 0;
++    }
++
++    int bad = check_quantiser();
++
++    std::vector<std::string> a, b;
++    if (!run_child(argv[0], "1", a) || !run_child(argv[0], "0", b) || a.size() != b.size() || a.empty()) {
++        printf("child runs failed (%zu / %zu lines)\n", a.size(), b.size());
++        return 1;
++    }
++    int n_diff = 0;
++    for (size_t i = 0; i < a.size(); ++i) {
++        if (a[i] != b[i]) {
++            ++n_diff;
++            printf("DIFFERENT  skip: %s           all:  %s", a[i].c_str(), b[i].c_str());
++        }
++    }
++    printf("mul_mat_id with -1 ids: %zu cases, %d different\n", a.size(), n_diff);
++    return bad + n_diff == 0 ? 0 : 1;
++}
 diff --git a/tests/test-vec-dot-x4.cpp b/tests/test-vec-dot-x4.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..5b43ea71ede7650b2fb020597a8d0519536fe880
@@ -15385,7 +15730,7 @@ index 0000000000000000000000000000000000000000..5b43ea71ede7650b2fb020597a8d0519
 +    return bad == 0 ? 0 : 1;
 +}
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
-index 8ab89ce2122c2864854116242eba3c59be9eadd8..e186e8c1b4127c4ae15bc94e6ced8e1461f219e5 100644
+index 8712daca4c9d36be09d58010b7d3dddc7be8e787..c998695b558b42a2f30aea5b94452e48f06451fe 100644
 --- a/tools/mtmd/mtmd-model.cpp
 +++ b/tools/mtmd/mtmd-model.cpp
 @@ -7,6 +7,7 @@
@@ -15396,7 +15741,7 @@ index 8ab89ce2122c2864854116242eba3c59be9eadd8..e186e8c1b4127c4ae15bc94e6ced8e14
  
  #include <algorithm>
  #include <cassert>
-@@ -4486,7 +4487,57 @@ struct mtmd_model_loader {
+@@ -4556,7 +4557,57 @@ struct mtmd_model_loader {
              model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
              ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
              // read the weight from file
@@ -15455,7 +15800,7 @@ index 8ab89ce2122c2864854116242eba3c59be9eadd8..e186e8c1b4127c4ae15bc94e6ced8e14
                  size_t data_loaded = 0;
                  for (auto & t : tensors_to_load) {
                      ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
-@@ -4517,7 +4568,7 @@ struct mtmd_model_loader {
+@@ -4587,7 +4638,7 @@ struct mtmd_model_loader {
                      }
                  }
                  LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
