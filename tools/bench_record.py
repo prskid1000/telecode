@@ -289,6 +289,14 @@ class Recorder:
             cfg["env"] = env_overrides(cfg["env"])
         self.rec["config"] = cfg
 
+    def check_repeats(self, root: str = "data/bench") -> list[str]:
+        """Earlier runs with this run's fingerprint, also kept in meta.repeats. Call after set_build and set_config."""
+        fp = fingerprint(self.rec.get("config") or {}, self.rec.get("build"))
+        own = os.path.normcase(os.path.normpath(self.out_dir)) + " "
+        hits = [h for h in find_repeats(fp, root) if not os.path.normcase(h).startswith(own)]
+        self.rec["meta"]["repeats"] = hits
+        return hits
+
     def start_samples(self, pid: int) -> None:
         self.sampler = _Sampler(pid)
         self.sampler.start()
@@ -315,6 +323,20 @@ class Recorder:
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(self.rec, fh, indent=1)
         return path
+
+
+def find_repeats(fp: str, root: str = "data/bench") -> list[str]:
+    """Run folders under root whose run.json has this fingerprint: the same build, argv, env and workload measured before."""
+    hits = []
+    for dirpath, _dirs, files in os.walk(root):
+        if "run.json" in files:
+            try:
+                meta = json.load(open(os.path.join(dirpath, "run.json"), encoding="utf-8")).get("meta") or {}
+            except (OSError, ValueError):
+                continue
+            if meta.get("fingerprint") == fp:
+                hits.append(f"{os.path.normpath(dirpath)} ({meta.get('time', '?')})")
+    return sorted(hits)
 
 
 def load(run_dir: str) -> dict | None:

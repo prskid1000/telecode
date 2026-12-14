@@ -179,6 +179,8 @@ def main() -> int:
                          "answer are both generated; the output kept is the reasoning plus the content")
     ap.add_argument("--pad", type=int, default=0, help="prepend this many filler sentences (about 12 tokens each) so prompts reach the prompt-batch paths")
     ap.add_argument("--prompts", type=int, default=len(PROMPTS), help="how many prompts to run (cycles the 4 built-in)")
+    ap.add_argument("--no-repeat", action="store_true",
+                    help="exit (code 3) when a run.json under data/bench already has this run's fingerprint")
     ap.add_argument("--ab", type=int, default=0, metavar="N",
                     help="with --slots > 1: after the --prompts rounds, N pairs of rounds in one loaded server, A B B A ..., every request of a "
                          "round sending \"ab\": 0 / 1 (variant B = the environment in GGML_AB, ggml-ab.h of the patched build). The prefix "
@@ -235,6 +237,15 @@ def main() -> int:
                    argv=cmd, env=child_env if child_env is not None else dict(os.environ), slots=args.slots,
                    depth=args.pad_tokens or None, prompts=args.prompts, n_predict=args.n_predict, sampling=args.sampling,
                    sets=args.set, extra=args.extra, ab_pairs=getattr(args, "ab", 0))
+    # the same build, argv, env and workload measured before: say so (a deliberate repeat, e.g. base A base, is fine),
+    # and stop when --no-repeat asks for it
+    repeats = rec.check_repeats()
+    if repeats:
+        print(f"note: this configuration was measured before: {'; '.join(repeats[:3])}" + (" ..." if len(repeats) > 3 else ""),
+              file=sys.stderr)
+        if args.no_repeat:
+            print("--no-repeat: not running it again", file=sys.stderr)
+            sys.exit(3)
 
     def _emit(summary: dict) -> None:
         print(json.dumps(summary))
