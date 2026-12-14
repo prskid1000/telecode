@@ -119,6 +119,32 @@ def build_info(exe: str) -> dict:
     return b
 
 
+_VOLATILE = {"--port", "--host", "--moe-hybrid-state", "--slot-save-path", "--prefix-log", "--log-file"}
+
+
+def fingerprint(cfg: dict, build: dict | None) -> str:
+    """What decides a result, hashed: the model file, the llama-server arguments without ports and per-run temp paths, the environment
+    overrides, slots, depth, prompts, n_predict, sampling, A/B pairs, and the build (commit + dirty, else the DLL hashes). Two runs
+    with the same fingerprint measured the same thing; tools/bench_index.py finds earlier ones before a run repeats them."""
+    argv = list(cfg.get("argv") or [])[1:]
+    keep, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+            continue
+        if a in _VOLATILE:
+            skip = True
+            continue
+        keep.append(a)
+    b = build or {}
+    ident = {"model_file": os.path.basename(str(cfg.get("model_file") or "")), "argv": keep,
+             "env": {k: v for k, v in (cfg.get("env") or {}).items() if k not in ("GGML_AB_PTR",)},
+             **{k: cfg.get(k) for k in ("slots", "depth", "prompts", "n_predict", "sampling", "ab_pairs", "tasks")},
+             "build": [b.get("commit"), b.get("dirty")] if b.get("commit") else
+                      sorted((k, v.get("sha256_12")) for k, v in (b.get("files") or {}).items())}
+    return hashlib.sha256(json.dumps(ident, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
 def env_overrides(env: dict | None = None) -> dict:
     e = env if env is not None else dict(os.environ)
     return {k: v for k, v in sorted(e.items()) if k.startswith(ENV_PREFIXES) and not k.startswith("CUDA_PATH")}
@@ -283,6 +309,7 @@ class Recorder:
         self.rec["results"] = results
         self.rec.update(parse_log(log_path))
         self.rec["meta"]["end"] = _dt.datetime.now().isoformat(timespec="seconds")
+        self.rec["meta"]["fingerprint"] = fingerprint(self.rec.get("config") or {}, self.rec.get("build"))
         os.makedirs(self.out_dir, exist_ok=True)
         path = os.path.join(self.out_dir, "run.json")
         with open(path, "w", encoding="utf-8", newline="\n") as fh:

@@ -116,11 +116,17 @@ def main() -> int:
     ap.add_argument("--score-only", action="store_true", help="score the files already in --out")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+    import bench_record  # the standard run record (docs/dev/bench-record.md): <out>/run.json
+    rec = bench_record.Recorder("vec_dot_xn_bench", sys.argv[1:], a.out, "vec_dot_xn")
     if not a.score_only:
         if not a.exe or not os.path.exists(a.exe):
             ap.error("--exe test-vec-dot-x4 binary is required")
+        rec.set_build(a.exe)
+        rec.set_config(threads=a.threads, rounds=a.rounds, env=dict(os.environ))
         run(a)
     out = score(a)
+    if not a.score_only:
+        rec.finish({"wins": out})
     print(json.dumps(out))
     if a.write:
         open(a.write, "w", encoding="utf-8", newline="\n").write(json.dumps(out, indent=1) + "\n")

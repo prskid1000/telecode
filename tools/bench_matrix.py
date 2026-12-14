@@ -83,7 +83,7 @@ def main() -> int:
 
     spec = json.loads(Path(a.cases).read_text(encoding="utf-8"))
     defaults = {**DEFAULTS, **spec.get("defaults", {})}
-    out_dir = Path(a.out) if a.out else ROOT / "data" / "logs" / "bench_matrix" / time.strftime("%Y%m%d-%H%M%S")
+    out_dir = Path(a.out) if a.out else ROOT / "data" / "bench" / "matrix" / time.strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
     results_path = out_dir / "results.jsonl"
     baseline = load_results(Path(a.baseline)) if a.baseline else {}
@@ -112,7 +112,7 @@ def main() -> int:
             cmd += ["--set", s]
         if case.get("extra"):
             cmd += ["--extra", case["extra"]]
-        env = dict(os.environ, **{k: str(v) for k, v in case.get("env", {}).items()})
+        env = dict(os.environ, BENCH_VARIANT=label, **{k: str(v) for k, v in case.get("env", {}).items()})  # each case: <out>/<label>/run.json
         print(f"== {label}", flush=True)
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=str(ROOT))
         kill_servers()

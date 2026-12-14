@@ -51,6 +51,19 @@ def summarize(run_dir, ab=None):
         except Exception:
             pass
     res["_acc"] = acc
+    # the standard record (run.json, docs/dev/bench-record.md): power / CPU from its own samples, no samples.csv needed
+    rj = os.path.join(run_dir, "run.json")
+    if os.path.exists(rj):
+        try:
+            rows = json.load(open(rj, encoding="utf-8")).get("samples") or []
+            if len(rows) >= 2:
+                res["_energy"] = {"w": st.mean(r.get("power_w", 0) for r in rows),
+                                  "wh": sum(r.get("power_w", 0) for r in rows) * 2 / 3600,
+                                  "util": st.mean(r.get("gpu_util", 0) for r in rows),
+                                  "temp": max(r.get("temp_c", 0) for r in rows),
+                                  "cpu_s": max(r.get("srv_cpu_s", 0) for r in rows)}
+        except (ValueError, OSError):
+            pass
     return by_n, res
 
 
@@ -98,8 +111,8 @@ def main():
             rows.append((name, *summarize(r)))
     groups = load_samples()
     print("power / CPU (run 1 is partly covered: the sampler started during it)")
-    for (name, _, res), g in zip(rows, groups):
-        e = energy(g)
+    for i, (name, _, res) in enumerate(rows):
+        e = res.get("_energy") or energy(groups[i] if i < len(groups) else None)
         if e:
             tok = sum(r.get("tokens", 0) for r in res.get("rounds", [])) or 1
             print(f"  {name:12} {e['w']:5.1f} W avg  {e['wh']:5.2f} Wh  gpu {e['util']:4.0f}%  max {e['temp']:3.0f} C  "

@@ -1,7 +1,7 @@
 # tools/knob_bench.sh: one run per variant (default 5 slots x ~150k, 2 prompts per slot: round 2 = all slots decoding at depth), step trace on.
 # usage: OUT=data/bench/<dir> [VARIANTS="base pd pd+rowcopy0 ... base"] [NPRED=768] [SAMPLING=greedy|agent] [SLOTS=5] [PAD=150000]
 #        [PROMPTS=2] [EXE=llama/llama-server.exe] [EXTRA="--set k=v ..."] [QUIET=1] [AB=N ABV=<env variant>] bash tools/knob_bench.sh
-#        (run tools/bench_sampler.ps1 <dir> alongside)
+#        (each run writes run.json with its own GPU / CPU samples; tools/bench_sampler.ps1 is only for older runs)
 # AB=N ABV=v: each listed variant is A, and N pairs of extra rounds (A B B A ...) run in the same loaded server with v's environment
 # variables as variant B (GGML_AB, needs a build with ggml-ab.h and a knob that reads it). Rounds after the first prefill only the
 # new suffix, so a pair costs two decode rounds. step_times.py splits the steps of such a run into A and B.

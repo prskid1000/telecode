@@ -9,7 +9,8 @@ VRAM watchdog kills it above --vram-kill, and four chat tasks run:
   edit    return a ~1.2k-token source file with one rename (most of the output copies the prompt: n-gram / suffix drafting territory)
   deep    a question over ~24k tokens of mixed source files (decode speed with a long context, and prefill speed)
 
-Prints one JSON line per configuration and appends it to --out. Run with telecode's venv python (llamacpp imports need its deps).
+Prints one JSON line per configuration and appends it to --out; each configuration also gets a folder next to it
+(<out without .jsonl>/<label>/) with the server log and the standard run.json (docs/dev/bench-record.md). Run with telecode's venv python (llamacpp imports need its deps).
 
 usage: telecode-venv/Scripts/python.exe tools/spec_bench.py --config CASES.json [--out data/bench/spec.jsonl] [--only LABEL,...]
 CASES.json: [{"label": "27b-mtp2", "model": "qwen3.8-27b", "set": {"draft_n": 2}}, ...]
@@ -112,7 +113,7 @@ def _argv(model: str, overrides: dict) -> list[str]:
     return a
 
 
-def run_case(case: dict, vram_max: int, vram_kill: int, tasks: list[dict]) -> dict:
+def run_case(case: dict, vram_max: int, vram_kill: int, tasks: list[dict], run_dir: Path | None = None) -> dict:
     model, label = case["model"], case["label"]
     res: dict = {"label": label, "model": model, "set": case.get("set", {}), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
     argv = _argv(model, case.get("set", {}))
@@ -136,8 +137,18 @@ def run_case(case: dict, vram_max: int, vram_kill: int, tasks: list[dict]) -> di
     if need > vram_max:
         res["error"] = f"skipped: plans {need} MiB > {vram_max}"
         return res
-    log = open(ROOT / "data" / "logs" / f"spec_bench_{label}.log", "w", encoding="utf-8")
+    # the run folder: server log + run.json (tools/bench_record.py, docs/dev/bench-record.md)
+    run_dir = run_dir or (ROOT / "data" / "bench" / "spec" / label)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    import bench_record
+    rec = bench_record.Recorder("spec_bench", sys.argv[1:], str(run_dir), label, variant=label)
+    rec.set_build(argv[0])
+    rec.set_config(model=model, argv=argv, env=env, sets=case.get("set", {}), extra=case.get("extra", []),
+                   sampling="temperature 0.6 / top_p 0.95 / top_k 20", tasks=[t["name"] for t in tasks], slots=1)
+    log_path = run_dir / f"tc_{label}.log"
+    log = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, creationflags=CREATE_NO_WINDOW)
+    rec.start_samples(proc.pid)
     wd = Watchdog(proc.pid, vram_kill)
     wd.start()
     try:
@@ -183,6 +194,10 @@ def run_case(case: dict, vram_max: int, vram_kill: int, tasks: list[dict]) -> di
             pass
         log.close()
         res["peak_vram_mib"] = wd.peak
+        try:
+            rec.finish(res, str(log_path))
+        except Exception as e:  # the record must never cost the run its result line
+            print(f"(run.json not written: {e})", file=sys.stderr)
         time.sleep(3)
     return res
 
@@ -202,7 +217,7 @@ def main() -> int:
     for c in cases:
         if only and c["label"] not in only:
             continue
-        r = run_case(c, a.vram_max, a.vram_kill, tasks)
+        r = run_case(c, a.vram_max, a.vram_kill, tasks, Path(a.out).with_suffix("") / c["label"])
         line = json.dumps(r)
         print(line, flush=True)
         with open(a.out, "a", encoding="utf-8") as f:

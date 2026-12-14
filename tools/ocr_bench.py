@@ -269,18 +269,35 @@ def main() -> int:
     peak = B._VramPeak(a.vram_limit)
     proc = None
     rows: list[dict] = []
+    # the standard run record (tools/bench_record.py, docs/dev/bench-record.md) in <out>/<label>/run.json
+    import bench_record
+    rec = bench_record.Recorder("ocr_bench", sys.argv[1:], os.path.join(a.out, a.label), a.label)
+    rec.set_build(cmd[0])
+    child_env = lcfg.spawn_env(a.model)
+    rec.set_config(model=a.model, argv=cmd, env=child_env if child_env is not None else dict(os.environ), sets=a.set, extra=a.extra,
+                   thinking=a.thinking, images=len(items), slots=1)
+
+    def _emit(summary: dict) -> None:
+        print(json.dumps(summary))
+        try:
+            log.flush()
+            rec.finish(summary, log.name)
+        except Exception as e:  # the record must never cost the run its result line
+            print(f"(run.json not written: {e})", file=sys.stderr)
+
     try:
-        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=lcfg.spawn_env(a.model),
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=child_env,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        rec.start_samples(proc.pid)
         peak.kill = lambda: kill_process_tree(proc.pid)
         peak.start()
         t0 = time.time()
         while True:
             if proc.poll() is not None:
-                print(json.dumps({"label": a.label, "error": f"server exited ({proc.returncode}); see {log.name}"}))
+                _emit({"label": a.label, "error": f"server exited ({proc.returncode}); see {log.name}"})
                 return 1
             if time.time() - t0 > 600:
-                print(json.dumps({"label": a.label, "error": "NOT READY"}))
+                _emit({"label": a.label, "error": "NOT READY"})
                 return 1
             try:
                 if json.load(urllib.request.urlopen(f"http://{B.BENCH_HOST}:{a.port}/health", timeout=2)).get("status") == "ok":
@@ -299,7 +316,7 @@ def main() -> int:
                 print(json.dumps({k: row[k] for k in ("id", "exact", "cer", "sec")}), flush=True)
         json.dump(rows, open(os.path.join(a.out, f"ocr_{a.label}.json"), "w", encoding="utf-8"), indent=1)
         per = {lv: summarize([x for x in rows if x["level"] == lv]) for lv in LEVELS if any(x["level"] == lv for x in rows)}
-        print(json.dumps({"label": a.label, "overall": summarize(rows), "levels": per, "peak_vram_mib": peak.peak}))
+        _emit({"label": a.label, "overall": summarize(rows), "levels": per, "peak_vram_mib": peak.peak})
         return 0
     finally:
         peak.stop()
