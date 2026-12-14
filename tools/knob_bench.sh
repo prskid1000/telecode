@@ -73,9 +73,6 @@ envs() {
     nochunk)  echo "GGML_CUDA_MMID_CHUNK=0" ;;              # IQ1_M MUL_MAT_ID above 6 tokens back on the syncing fallback
     dedup)    echo "GGML_CUDA_KV_HOST_DEDUP=1" ;;           # decode gather copies each distinct K/V row once
     nodedup)  echo "GGML_CUDA_KV_HOST_DEDUP=0" ;;
-    rescache) echo "GGML_CUDA_KV_HOST_DEDUP=1 GGML_CUDA_KV_HOST_RESCACHE=1" ;;
-    gvar)     echo "GGML_CUDA_GRAPH_VARIANTS=512" ;;        # CUDA graphs cached per node fingerprint (busy-slot sets replay)
-    gvar0)    echo "GGML_CUDA_GRAPH_VARIANTS=0" ;;          # variants off (B of a reversed A/B: A = gvar)
   esac
 }
 # "a+b": the --set edits and environment variables of every part
