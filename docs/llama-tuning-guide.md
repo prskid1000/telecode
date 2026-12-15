@@ -1,7 +1,7 @@
 # Tuning a model on the patched llama.cpp
 
 A playbook for the next model on this laptop, or a similar one. It reuses what the Qwen4-35B-A3B work of 2026-11-24 ..
-2026-12-14 found, so the same experiments are not run twice. It is not a history. Per-feature numbers live in the
+2026-12-15 found, so the same experiments are not run twice. It is not a history. Per-feature numbers live in the
 [feature catalogue](llama-feature-catalog.md); the full records in [llama-patch-series.md](llama-patch-series.md) (PS below).
 Rows are linked, not copied.
 
@@ -74,7 +74,7 @@ keeps the same number of expert slots in VRAM (`--moe-hybrid-mib`); the CPU comp
 - Slot count per layer = slot MiB / bytes of one expert across every layer, minus one spare. Below `n_expert_used - 1` slots the
   patch refuses (MH 2.1). A cache with fewer slots than experts per token thrashes (GLM-5.3-Flash 15.1 -> 3.6 tok/s, RM).
 - Scale: 5,952 MiB of slots = ~110 of 256 experts per layer on the 35B IQ3_XXS file (PS 2026-12-08).
-- Auto Slot Memory (`moe_hybrid_auto`): the configured `moe_hybrid_mib` is a ceiling (6,600 in the profile), the gate picks the
+- Auto Slot Memory (`moe_hybrid_auto`): the configured `moe_hybrid_mib` is a ceiling (6,144 in the profile; 6,600 passed 11,650 MiB when unscaled in `d1215/live`), the gate picks the
   size. Trust order: the peak this exact setup reached before (`data/moe-auto-calib.json`), then llama-server's dry-run plan +
   overhead + 256 MiB for a draft context, then the GGUF estimate (DEV "Expert-slot auto size"). The gate picks 6,144 MiB on an
   empty GPU. A changed `ctx_size` has no peak yet: the 200k profile raised to 500k grew the slots to the ceiling and did not load
@@ -259,12 +259,11 @@ judging its acceptance. A local 106 MB `dflash2/` file was not the 411 MiB Radix
 (2026-12-12). DFlash2 + ngram: 4 gave 26.7 t/s (+2 %), the rest about the same; 3 kept. ngram-mod lengths 16 / 48 / 24: max 16
 made the big steps faster (377-491 vs 600+ ms) but prefill fell to 510 and agent-sampling decode 41.1 vs 42.4.
 
-**Block verification / probabilistic drafts** (owner, 2026-12-12, 140 W):
+**Block verification / probabilistic drafts** (owner, 2026-12-12, 140 W; enabled in profile 2026-12-15):
 - `--spec-verify block` with `spec_draft_sampling=probabilistic`: exact. 5 x 150k 26.1 -> 32.3 tok/s per slot (acceptance 64.8 %);
-  1 slot T=1 97.9 -> 102.0; 5 x 4k 57.3 -> 42.2. Off by default.
+  1 slot T=1 97.9 -> 102.0; 5 x 4k 57.3 -> 42.2.
 - Probabilistic alone: 1 slot 95.0 vs 97.9; 5 x 4k 50.6 vs 57.3.
-- Probabilistic + block re-run at the 2026-12-14 step times: round 2 54.5 vs 49.1 t/s, in-server rounds 44.0 vs 49.3, acceptance
-  58 vs 56 %, CPU 0.63 vs 0.60 s per token. Within the spread, not shipped; one more pair is pending.
+- 2026-12-14 low-power re-run (`d1214/chunk2`) was within noise, so a clean full-power `base pd base` A/B ran on 2026-12-15 (`data/bench/d1215/pd`, ~116 W): round 2 **94.5 vs 78.5 / 79.5 t/s** (+18.9%), med slot **34.6 vs 27.0 / 29.5**, acceptance **69.8% (len 7.29) vs 53.5% / 55.8%**, CPU **1,085 vs 1,199 / 1,249 s**, energy **14.58 vs 15.19 / 15.22 Wh** at equal prefill (1,111 vs 993 / 1,103) and VRAM/RAM (`11,259 / 28,497`). Switched on in the profile.
 - The 5 x 4k test spreads ~35 % run to run (58.5 and 38.2 for one config in one session): needs ABABAB medians before it decides.
   The round-1 A/B of 2026-12-12..14 is in CAT [Written 2026-12-12..14](llama-feature-catalog.md#written-2026-12-1214-built-on-b13258-rebased-2026-12-14-no-conflicts-model-ab-pending).
 
