@@ -480,12 +480,27 @@ PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     ("kv_host_distinct",      "GGML_CUDA_KV_HOST_DISTINCT",    "int0"),
     ("cpu_vec_dot_x4",        "GGML_CPU_VEC_DOT_X4",           "off"),
     ("host_register_alloc",   "GGML_CUDA_HOST_REGISTER_ALLOC", "off"),
+    ("kv_host_dedup",         "GGML_CUDA_KV_HOST_DEDUP",       "off"),
+    ("kv_host_rowcopy",       "GGML_CUDA_KV_HOST_ROWCOPY",     "off"),
+    ("mmid_chunk",            "GGML_CUDA_MMID_CHUNK",          "off"),
+    ("cpu_vec_dot_xn",        "GGML_CPU_VEC_DOT_XN",           "off"),
+    ("cpu_xn_tiled_from",     "GGML_CPU_XN_TILED_FROM",        "int"),
+    ("cpu_mmid_skip_unused",  "GGML_CPU_MMID_SKIP_UNUSED",     "off"),
+    ("cpu_q8k_avx2",          "GGML_CPU_Q8K_AVX2",             "off"),
+    # speculative: the Qwen4 DFlash2 tap and the HiDraft far-page store (with --spec-dflash-far-pages)
+    ("dflash_tap",            "LLAMA_QWEN4_DFLASH_TAP",        "str"),
+    ("hidraft_type",          "LLAMA_HIDRAFT_TYPE",            "str"),
+    ("hidraft_sel_layer",     "LLAMA_HIDRAFT_SEL_LAYER",       "int"),
+    ("hidraft_max_tokens",    "LLAMA_HIDRAFT_MAX_TOKENS",      "int"),
     # diagnostics (logs only)
     ("trace_steps",           "LLAMA_SERVER_STEP_TRACE",       "on"),
     ("trace_cuda_pool",       "GGML_CUDA_POOL_TRACE",          "on"),
     ("trace_lend",            "LLAMA_MOE_HYBRID_LEND_TRACE",   "on"),
     ("trace_op_profile",      "GGML_CUDA_OP_PROFILE",          "on"),
     ("moe_hybrid_dump",       "LLAMA_MOE_HYBRID_DUMP",         "str"),
+    ("trace_sched_prof",      "GGML_SCHED_PROF",               "int"),
+    ("trace_kv_overlap",      "GGML_CUDA_KV_HOST_OVERLAP",     "int"),
+    ("trace_mmid_stats",      "GGML_CPU_MMID_STATS",           "int"),
 ]
 
 

@@ -3407,6 +3407,12 @@ def _llama(window) -> QWidget:
                                     "./data/slots",
                                     "--slot-save-path: directory for /slots/save & /slots/restore."))
     yield
+    sdef.addWidget(_patch_dep(
+        _line_row("llamacpp.prefix_log", "Log: Prompt Prefix Reuse", "",
+                  "--prefix-log (patch 0005): one JSON line per prompt to this file, saying where the prompt left the slot "
+                  "cache (reused tokens, checkpoint, recompute). Empty = off. Diagnostics only."),
+        "0005-"))
+    yield
     from tray.qt_sampling_matrix import build_cache_matrix
     cache_body.addWidget(build_cache_matrix())
     yield
@@ -5522,6 +5528,79 @@ def _models(window) -> QWidget:
                         "per pass (bit-identical results). On by default; off only to compare.", default=True),
             "0007-"), [f"{p}.path"], lambda pth: _is_moe_model(str(pth or ""), key)))
         yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _toggle_row(f"{p}.kv_host_dedup", "RAM Cache: Copy Each Row Once",
+                        "GGML_CUDA_KV_HOST_DEDUP (patch 0003, with KV Cache in RAM): a generated or verified batch copies each "
+                        "distinct cache row from RAM once (the tokens of a step pick about half the same rows). Exact. On by "
+                        "default; off only to compare.", default=True),
+            "0003-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _toggle_row(f"{p}.kv_host_rowcopy", "RAM Cache: Copy Claimed Rows Only",
+                        "GGML_CUDA_KV_HOST_ROWCOPY (patch 0003, with KV Cache in RAM and an attention conversion chunk cap): "
+                        "the chunked conversion copies only the rows it reads instead of the whole cache. On by default; off "
+                        "only to compare.", default=True),
+            "0003-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _toggle_row(f"{p}.mmid_chunk", "IQ1_M Experts in GPU Chunks",
+                        "GGML_CUDA_MMID_CHUNK (patch 0004): IQ1_M expert matmuls above the small-batch size run as chunks of the "
+                        "small-batch kernel, with no stream sync, so the step stays in a CUDA graph. Exact. On by default; "
+                        "off only to compare.", default=True),
+            "0004-"), [f"{p}.path"], lambda pth: _is_moe_model(str(pth or ""), key)))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _toggle_row(f"{p}.cpu_vec_dot_xn", "Multi-Token CPU Expert Kernels",
+                        "GGML_CPU_VEC_DOT_XN (patch 0007): a CPU expert that gets 2-8 tokens in a step computes them in one "
+                        "pass over its weights (25 weight types, bit-identical). Measured 2026-12-15 at 5 x 150k: 79.5 / 86.4 "
+                        "t/s on vs 76.3 off. On by default; off only to compare.", default=True),
+            "0007-"), [f"{p}.path"], lambda pth: _is_moe_model(str(pth or ""), key)))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _number_row(f"{p}.cpu_xn_tiled_from", "CPU Experts: Tiled Kernel from", 0, 512, 1, 0, "tok",
+                        "GGML_CPU_XN_TILED_FROM (patch 0007): tokens per expert from which the CPU uses upstream's tiled "
+                        "kernel instead of the multi-token ones. 0 = the measured crossover per weight type; 8 = upstream.",
+                        default=0),
+            "0007-"), [f"{p}.path"], lambda pth: _is_moe_model(str(pth or ""), key)))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _toggle_row(f"{p}.cpu_mmid_skip_unused", "CPU Experts: Skip Unused Rows",
+                        "GGML_CPU_MMID_SKIP_UNUSED (patch 0007): CPU expert matmuls skip the activation rows no CPU expert "
+                        "reads (tokens whose experts are all on the GPU). On by default; off only to compare.", default=True),
+            "0007-"), [f"{p}.path"], lambda pth: _is_moe_model(str(pth or ""), key)))
+        yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.cpu_q8k_avx2", "AVX2 Activation Quantizer",
+                        "GGML_CPU_Q8K_AVX2 (patch 0007): the CPU quantizes activations for K / IQ weights with AVX2 (same bytes "
+                        "as the reference, about 3x faster). On by default; off only to compare.", default=True),
+            "0007-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _enum_row_strs(f"{p}.dflash_tap", "DFlash2 Feature Tap",
+                           [("Gated attention input (default)", ""), ("Mean (old)", "mean")],
+                           "LLAMA_QWEN4_DFLASH_TAP (patch 0006, Qwen4 with a DFlash2 drafter): which target hidden state the "
+                           "drafter reads. The gated stream at the attention input gave +33-37 % at 5 x 150k over the mean."),
+            "0006-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _enum_row_strs(f"{p}.hidraft_type", "HiDraft Page Type",
+                           [("q8_0 (default)", ""), ("f16", "f16")],
+                           "LLAMA_HIDRAFT_TYPE (patch 0006, with DFlash far pages): the type of the far pages kept in RAM for "
+                           "the drafter. f16 doubles their RAM."),
+            "0006-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _number_row(f"{p}.hidraft_sel_layer", "HiDraft Selection Layer", 0, 200, 1, 0, "",
+                        "LLAMA_HIDRAFT_SEL_LAYER (patch 0006, with DFlash far pages): the drafter layer whose attention picks "
+                        "the far pages. 0 = the build's choice.", default=0),
+            "0006-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _number_row(f"{p}.hidraft_max_tokens", "HiDraft Pages up to", 0, 4194304, 1024, 0, "tok",
+                        "LLAMA_HIDRAFT_MAX_TOKENS (patch 0006, with DFlash far pages): the far-page store holds up to this many "
+                        "tokens. 0 = the draft context size.", default=0),
+            "0006-"))
+        yield
         _sl.addWidget(_patch_dep(
             _toggle_row(f"{p}.host_register_alloc", "Fast Pinned Allocation",
                         "GGML_CUDA_HOST_REGISTER_ALLOC (patch 0007, Windows): large pinned buffers are allocated, touched from "
@@ -5540,6 +5619,24 @@ def _models(window) -> QWidget:
                         "GGML_CUDA_OP_PROFILE (patch 0004): time of every GPU op in llama.log. Turns CUDA graphs off and "
                         "synchronizes after every op, so everything runs slower while it is on. Diagnostics only.", default=False),
             "0004-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _number_row(f"{p}.trace_sched_prof", "Log: Scheduler Timing every", 0, 10000, 1, 0, "steps",
+                        "GGML_SCHED_PROF (patch 0002): every N graph computes, llama.log gets where the time went (CPU compute, "
+                        "waits, device launch, input copies). 0 = off. Diagnostics only.", default=0),
+            "0002-"))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _number_row(f"{p}.trace_kv_overlap", "Log: RAM Cache Row Reuse every", 0, 10000, 1, 0, "steps",
+                        "GGML_CUDA_KV_HOST_OVERLAP (patch 0003, with KV Cache in RAM): every N decode gathers, llama.log gets "
+                        "how many rows repeat between steps and slots. 0 = off. Diagnostics only.", default=0),
+            "0003-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _number_row(f"{p}.trace_mmid_stats", "Log: CPU Expert Batch Sizes every", 0, 100000, 1, 0, "calls",
+                        "GGML_CPU_MMID_STATS (patch 0007): every N CPU expert matmuls, llama.log gets how many tokens each "
+                        "expert got and which kernel ran. 0 = off. Diagnostics only.", default=0),
+            "0007-"), [f"{p}.path"], lambda pth: _is_moe_model(str(pth or ""), key)))
         yield
         _sl.addWidget(_patch_dep(
             _toggle_row(f"{p}.trace_cuda_pool", "Log: CUDA Pool",
