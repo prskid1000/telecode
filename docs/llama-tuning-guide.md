@@ -426,6 +426,7 @@ shape, new hardware, new upstream code).
 - mmap weights for a lookup-table model (2026-12-04): prompts 3.3x slower.
 - `cache_idle_slots` on a shared unified cache (2026-12-08): lost four conversations.
 - `KV_HOST_DISTINCT=2` (2026-12-11/12): 537 vs 574 t/s.
+- Chunked K/V copy + attention overlap (2026-12-15): exact (`35eca84d...` at 1 slot 60k), but at 5 x 150k (`pd` on, ~120 W) `steps <= 24` were slower (`99.2` at 2 chunks / `95.5` at 4 chunks vs `93.5 ms` base) because 10-layer attention (~3 ms total) is smaller than the split launch and stream-event overhead.
 
 **Expert placement**
 - Router lookahead (2026-11-26, again 2026-12-09): residency up to 88 %, decode 3-8 % slower; no gain on b13043.
