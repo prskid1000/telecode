@@ -407,6 +407,8 @@ building or retrying anything (CLAUDE.md rule).
 
 ---
 
+- **Device buffers kept outside the ggml allocator must not move under a CUDA graph.** ggml replays a graph whose ggml tensors did not change without capturing it again, so a static buffer that grows and frees its old copy (the kv-host stage copy did, crash fixed 2026-12-15) leaves earlier graphs pointing at freed memory: an illegal memory access a step later, gone with `GGML_CUDA_DISABLE_GRAPHS=1` or `CUDA_LAUNCH_BLOCKING=1`. Either never move such a buffer, or make the graph check notice (`ggml_cuda_fattn_stage_moved`). Bisect a crash like this with the feature switches one run each; compute-sanitizer is too slow to reach a step deep in a 5-slot run.
+
 ## 6. Rejected and why
 
 From CAT [Tried and rejected](llama-feature-catalog.md#tried-and-rejected). Retry one only with a stated difference (new model

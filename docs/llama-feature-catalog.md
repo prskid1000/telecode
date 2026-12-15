@@ -91,7 +91,7 @@ branches `g-A` .. `g-G`. Rules for writing a group patch and for measuring: PS
 
 | Feature | Flag / setting / env | Status | Measured result (with date) | Details |
 |---|---|---|---|---|
-| K/V cache in pinned host memory mapped into the device | `--kv-host` / `kv_host` | on (profile) | 500k loads (96 tok/s, 25.8 GB RAM); decode ~20 % slower at ~100k vs VRAM (2026-12-05) | PS "2026-12-05 (`0007` slot lending" |
+| K/V cache in pinned host memory mapped into the device | `--kv-host` / `kv_host` | on (profile) | 500k loads (96 tok/s, 25.8 GB RAM); decode ~20 % slower at ~100k vs VRAM (2026-12-05) | PS "2026-12-05 (`0007` slot lending"; crash fix: PS "2026-12-15 kv-host stage buffer vs CUDA graphs" |
 | Rows-only q4_0 -> f16 conversion, wide staged reads, SET_ROWS via scratch | part of `--kv-host` | on (default) | not measured alone | PS "2026-12-05" |
 | Distinct-rows copy for prompt batches on a RAM cache | `GGML_CUDA_KV_HOST_DISTINCT=0/1/2` (default 1) / `kv_host_distinct` | on (default) | whole run 574 vs 481 t/s off (+19 %); mode 2: 537 (2026-12-11/12) | [PS: Knob batch 2026-12-11 / 12](llama-patch-series.md) |
 | Index graph sized by the cache alone | `--kv-index-unshared` / `kv_index_unshared` | on (profile) | plan at 600k, 3 slots 10,395 -> 9,436 MiB (2026-12-07) | PS "2026-12-07 (`0008`" |
@@ -169,6 +169,7 @@ the 5 x 4k block-verify and probabilistic results above are weak evidence.
 | Generated four-row Q4_0 / Q4_1 / Q5_0 kernels (bit-identical) | same; `tools/gen_vec_dot_x4.py` | on (default) | speed not given; bit-identity test passes | PS "b12973 was rebased" |
 | IQ3_S row kernel (bit-identical) | same | on (default) | 1 P-core 1,132-1,140 -> 757-762 us; 8 threads ~103.5 -> ~100 us; no model run (2026-12-08) | PS "2026-12-08 IQ3_S CPU row kernel" |
 | Four-row Q4_K / Q5_K kernels | none | removed (2026-12-04) | 13-29 % slower than single-row | PS "b12973 was rebased" |
+| Four-row IQ2_S kernel (hand-written, bit-identical) | none | rejected (2026-12-15) | 1 thread 621-645 vs 542 us (slower both rounds); 8 threads mixed | PS "2026-12-15 kv-host stage buffer vs CUDA graphs" |
 
 ## Outside the patches (telecode settings that shape the profile)
 
@@ -186,6 +187,7 @@ Every experiment that was measured and dropped, removed, or kept off by default 
 
 | Experiment | Patch / area | Date | Number that decided it | Details |
 |---|---|---|---|---|
+| Four-row IQ2_S CPU kernel (`ggml_vec_dot_iq2_s_q8_K_x4`, diff kept in `data/bench/d1215/iq2s/`) | 0007 area | 2026-12-15 | bit-identical (432 cases); `test-vec-dot-x4 --bench 1 1`: 645 / 621 vs 542 / 542 us (on / off, two rounds), 8 threads 72 / 76 vs 82 / 66 us: not faster on both runs | PS "2026-12-15 kv-host stage buffer vs CUDA graphs" |
 | Chunked K/V copy + attention overlap (`GGML_CUDA_KV_HOST_COPY_OVERLAP=2/4`, reverted) | 0003 area | 2026-12-15 | exact (`35eca84d...` at 1 slot 60k); 5 x 150k `base kvov2 kvov4 base` (~120 W, `pd` on): `steps <= 24` **99.2 / 95.5 vs 93.5 ms** (slower), `n=65` 248.5 / 262.1 vs 252.4 ms, `round2` 84.6 / 79.5 vs 83.4 / 83.1 t/s; attention across 10 layers (~3 ms total) is smaller than the 2–4x split launch/event overhead | PS "2026-12-15" |
 | CUDA graph variants: one graph per fingerprint of every node (`GGML_CUDA_GRAPH_VARIANTS=N`, scratch) | 0004 area | 2026-12-14 | exact; re-captures mostly became replays, 20-token steps -7 %, but 65-token steps slower and whole-round wall t/s lower in a forward and a reversed in-server A/B (91.6 -> 90.0, 32.9 -> 29.5) | PS "2026-12-14 CUDA graph variants, rejected" |
 | K/V row cache: last decode gather's rows kept on the device (`GGML_CUDA_KV_HOST_RESCACHE`, scratch; re-try of the pool below after dedup) | 0003 area | 2026-12-14 | exact after five fixes; 5 x 150k in-server A/B: 20-token steps -5 %, 65-token steps +11 % (all three runs), ~150-300 MiB VRAM the profile can only take from expert slots | PS "2026-12-14 K/V row cache, rejected" |
