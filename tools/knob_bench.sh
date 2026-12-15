@@ -46,6 +46,8 @@ sets() {
     dflr4)  echo "--set spec_type=draft-dflash2 --set draft_model=D:/.models/qwen4-35B/dflash2-radixark/dflash2-Qwen4-35B-A3B-Q8_0.gguf --set draft_n=4" ;;
     dfli4)  echo "--set spec_type=draft-dflash2 --set draft_model=D:/.models/qwen4-35B/dflash2-incoai/incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf --set draft_n=4" ;;
     dfli4ng) echo "--set spec_type=draft-dflash2,ngram-mod --set draft_model=D:/.models/qwen4-35B/dflash2-incoai/incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf --set draft_n=4" ;;
+    dn4)    echo "--set draft_n=4" ;;                     # the live drafter (DFlash2 + ngram-mod), 4 draft tokens
+    dn5)    echo "--set draft_n=5" ;;
     dfli3ng) echo "--set spec_type=draft-dflash2,ngram-mod --set draft_model=D:/.models/qwen4-35B/dflash2-incoai/incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf --set draft_n=3" ;;
     dfli7)  echo "--set spec_type=draft-dflash2 --set draft_model=D:/.models/qwen4-35B/dflash2-incoai/incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf --set draft_n=7" ;;
     kvpool56) echo "--set kv_index_vram=pooled --set moe_hybrid_mib=5600" ;;
