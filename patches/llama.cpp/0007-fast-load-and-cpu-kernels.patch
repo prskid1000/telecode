@@ -1,6 +1,6 @@
 Title: Fast model load and CPU MUL_MAT_ID kernels
 Add-on: LLAMA_FAST_READ: parallel unbuffered GGUF reads straight into the tensors (src/llama-fast-read.cpp, LLAMA_FAST_READ_THREADS / _CHUNK_MB); GGML_CUDA_HOST_REGISTER_ALLOC; CPU MUL_MAT_ID kernels for the experts the MoE hybrid leaves on the CPU: leaner IQ4_XS and IQ3_S row kernels and generated four-row Q4_0 / Q4_1 / Q5_0 kernels (arch/x86/quants-x4.inc), bit-identical to the single-row ones (tests/test-vec-dot-x4.cpp; GGML_CPU_VEC_DOT_X4=0 turns them off). Generated multi-token kernels (arch/x86/quants-xn.inc, tools/gen_vec_dot_xn.py) for 2, 3, 4 and 8 tokens of one expert on every x86 quant type, IQ and K and legacy: the weight block is decoded once and dotted with each token; the largest fitting kernel per token group, bit-identical (GGML_CPU_VEC_DOT_XN=0 turns them off; GGML_CPU_MMID_STATS=N prints tokens per expert); per type the count up to which they keep an expert from upstream's tiled path is measured (ggml_cpu_xn_tiled_from: e.g. Q4_K up to 64, IQ3_S 16, IQ3_XXS 8; GGML_CPU_XN_TILED_FROM=N for every type, 8 = upstream). AVX2 Q8_K activation quantiser (arch/x86/quants-q8k.inc, ~3x the scalar reference, same bytes; GGML_CPU_Q8K_AVX2=0 off) and MUL_MAT_ID skips activation rows no CPU expert reads (ids -1: experts the MoE hybrid runs on the GPU; GGML_CPU_MMID_SKIP_UNUSED=0 off); tests/test-quantize-q8k.cpp.
-Base: upstream b13258. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
+Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc b/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc
 new file mode 100644
@@ -14280,10 +14280,10 @@ index 72a75191f21e4dbc6c9ccdf1f4b471193621930e..607752ee9de088b2c80dae04e1a24730
 +// multi-token kernels (one weight row, several activation vectors) for every type with an AVX2 single-row kernel, and their dispatch
 +#include "quants-xn.inc"
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313d84ada30 100644
+index 0f919217b35667e834ba04038e682b4cb41032f2..4e18b08509267bad5294229c266d3c3e4d1fffc6 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -1572,6 +1572,154 @@ struct mmid_row_mapping {
+@@ -1602,6 +1602,156 @@ struct mmid_row_mapping {
      int32_t i2;
  };
  
@@ -14326,6 +14326,8 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
 +
 +    ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
 +    enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
++    // stores the result like ggml_compute_forward_mul_mat_id_one_chunk: F32 is copied, BF16 is rounded
++    ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
 +#ifdef GGML_CPU_HAVE_VEC_DOT_Q4_K_X4
 +    ggml_vec_dot_x4_t const vec_dot_x4 = ggml_cpu_get_vec_dot_x4(type);
 +#endif
@@ -14346,7 +14348,7 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
 +                }
 +            }
 +            const void * cols[8];
-+            float * dst_cols[8];
++            char * dst_cols[8];
 +            for (int t = 0; t < nt; ++t) {
 +                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1 + t);
 +                const int     id  = row_mapping.i1;
@@ -14356,7 +14358,7 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
 +                    (src1_cont || src1->type != vec_dot_type
 +                    ? (i11      + i12*ne11)*row_size
 +                    : (i11*nb11 + i12*nb12));
-+                dst_cols[t] = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
++                dst_cols[t] = (char *) dst->data + (id*nb1 + i12*nb2);
 +            }
 +            if (nt == 1) {
 +                int64_t ir0 = iir0;
@@ -14381,7 +14383,7 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
 +                }
 +            }
 +            for (int t = 0; t < nt; ++t) {
-+                memcpy(&dst_cols[t][iir0], tmp[t], (r_end - iir0)*sizeof(float));
++                from_float_dst(tmp[t], dst_cols[t] + iir0*nb0, r_end - iir0);
 +            }
 +            ir1 += nt;
 +        }
@@ -14438,7 +14440,7 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
  static void ggml_compute_forward_mul_mat_id_one_chunk(
      struct ggml_tensor * dst,
      const struct ggml_tensor * src0,
-@@ -1593,8 +1741,18 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+@@ -1623,10 +1773,20 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
      const enum ggml_type type = src0->type;
  
      ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
@@ -14449,6 +14451,8 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
 +    }
 +#endif
      enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+     // stores the result: F32 is copied, BF16 is rounded
+     ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
  
 +#ifdef GGML_CPU_HAVE_VEC_DOT_Q4_K_X4
 +    ggml_vec_dot_x4_t const vec_dot_x4 = ggml_cpu_get_vec_dot_x4(type);
@@ -14457,9 +14461,9 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
      const int64_t blck_0 = 16;
      const int64_t blck_1 = 16;
  
-@@ -1625,7 +1783,16 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+@@ -1657,7 +1817,16 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
  
-                 float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
+                 char * dst_col = (char *) dst->data + (i1*nb1 + i2*nb2);
  
 -                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
 +                int64_t ir0 = iir0;
@@ -14475,7 +14479,7 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
                      vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                  }
  
-@@ -1690,6 +1857,26 @@ static void ggml_compute_forward_mul_mat_id_scale(
+@@ -1730,6 +1899,26 @@ static void ggml_compute_forward_mul_mat_id_scale(
      }
  }
  
@@ -14502,7 +14506,7 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
  static void ggml_compute_forward_mul_mat_id(
          const struct ggml_compute_params * params,
                struct ggml_tensor * dst) {
-@@ -1773,6 +1960,9 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1814,6 +2003,9 @@ static void ggml_compute_forward_mul_mat_id(
          for (int64_t i13 = 0; i13 < ne13; ++i13) {
              for (int64_t i12 = 0; i12 < ne12; ++i12) {
                  for (int64_t i11 = 0; i11 < ne11; ++i11) {
@@ -14512,7 +14516,7 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
                      size_t bs = ggml_blck_size(vec_dot_type);
                      int64_t ne10_block_start = (ith * ne10/bs) / nth;
                      int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-@@ -1817,6 +2007,10 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1858,6 +2050,10 @@ static void ggml_compute_forward_mul_mat_id(
          *current_chunk_ctr = nth;
      }
  
@@ -14523,7 +14527,7 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
      ggml_barrier(params->threadpool);
  
      for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-@@ -1827,6 +2021,10 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1868,6 +2064,10 @@ static void ggml_compute_forward_mul_mat_id(
          }
  
          // tiled takes over if profitable for this expert (see tiled.h)
@@ -14535,10 +14539,10 @@ index 2dcb345ae7ac9bb1ba68a41dd44c5b6b9d7afdb0..92ef4cdcbdcb2abcd0a04ef33b032313
              continue;
          }
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
-index 2459b768d76e22f66d734a36fc0ee4a8ebda1a3e..fdf1214aed2523bc7745569b3973dbbaabd8a71d 100644
+index a3059af2acb0cb58064d28de95240514f107bdbe..f8618b04a2cdbbbfb1d411540ae78becc7cf2fa4 100644
 --- a/ggml/src/ggml-cpu/quants.h
 +++ b/ggml/src/ggml-cpu/quants.h
-@@ -53,6 +53,22 @@ void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
+@@ -54,6 +54,22 @@ void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
  
  void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
@@ -14562,10 +14566,10 @@ index 2459b768d76e22f66d734a36fc0ee4a8ebda1a3e..fdf1214aed2523bc7745569b3973dbba
  void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..d84c9038f2bf62919bda4f704d5eeeecb17965f0 100644
+index 37b4133803967a314d49336091f915097d578960..1ed4b81e04b123482fea19fbac8c660666292804 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -93,7 +93,12 @@
+@@ -91,7 +91,12 @@
  #include <cstdio>
  #include <cstdlib>
  #include <string>
@@ -14578,7 +14582,27 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..d84c9038f2bf62919bda4f704d5eeeec
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  #include "ggml-backend-dl.h"
-@@ -1776,8 +1781,82 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+@@ -168,12 +173,19 @@ static bool ggml_cuda_pinned_memory_disabled() {
+     return disabled;
+ }
+ 
++static void * ggml_cuda_host_malloc_registered(size_t size); // fast pinned alloc (Windows), defined with the host buffer type
++
+ static void * ggml_cuda_host_malloc(size_t size) {
+     if (ggml_cuda_pinned_memory_disabled()) {
+         return nullptr;
+     }
+ 
+     void * ptr = nullptr;
++    ptr = ggml_cuda_host_malloc_registered(size);
++    if (ptr != nullptr) {
++        return ptr;
++    }
++
+     cudaError_t err = cudaMallocHost((void **) &ptr, size);
+     if (err != cudaSuccess) {
+         // clear the error
+@@ -1908,8 +1920,82 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
      return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  }
  
@@ -14661,20 +14685,7 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..d84c9038f2bf62919bda4f704d5eeeec
 +    ggml_cuda_host_free(buffer->context);
  }
  
- static void * ggml_cuda_host_malloc(size_t size) {
-@@ -1785,7 +1864,11 @@ static void * ggml_cuda_host_malloc(size_t size) {
-         return nullptr;
-     }
- 
--    void * ptr = nullptr;
-+    void * ptr = ggml_cuda_host_malloc_registered(size);
-+    if (ptr != nullptr) {
-+        return ptr;
-+    }
-+
-     cudaError_t err = cudaMallocHost((void **) &ptr, size);
-     if (err != cudaSuccess) {
-         // clear the error
+ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
 diff --git a/include/llama-fast-read.h b/include/llama-fast-read.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..331228b6bb827348a5b5e8bd7d61ee3d9db896d7
@@ -15155,7 +15166,7 @@ index 0000000000000000000000000000000000000000..84b6249a8d5108115a0ef328cfcd8180
 +
 +#endif
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index ca75d5830c3c51d3a2145ea0ace9770abb5e698a..a26d4b2dec9a5cab960c7ad5a7a2708cb413c9cb 100644
+index d076412eb98b49cb848f9ceb1562092a871eff2b..16383a9e9aee7e87a3cfe67fbd207ff7e9b87f03 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -5,6 +5,7 @@
@@ -15166,7 +15177,7 @@ index ca75d5830c3c51d3a2145ea0ace9770abb5e698a..a26d4b2dec9a5cab960c7ad5a7a2708c
  
  #include <algorithm>
  #include <array>
-@@ -582,6 +583,7 @@ llama_model_loader::llama_model_loader(
+@@ -583,6 +584,7 @@ llama_model_loader::llama_model_loader(
          llm_kv = LLM_KV(llm_arch_from_string(arch_name));
  
          files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
@@ -15174,7 +15185,7 @@ index ca75d5830c3c51d3a2145ea0ace9770abb5e698a..a26d4b2dec9a5cab960c7ad5a7a2708c
          contexts.emplace_back(ctx);
  
          // Save tensors data offset of the main file.
-@@ -712,6 +714,7 @@ llama_model_loader::llama_model_loader(
+@@ -713,6 +715,7 @@ llama_model_loader::llama_model_loader(
              }
  
              files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
@@ -15182,7 +15193,7 @@ index ca75d5830c3c51d3a2145ea0ace9770abb5e698a..a26d4b2dec9a5cab960c7ad5a7a2708c
              contexts.emplace_back(std::move(ctx_ptr));
              if (idx < n_backbone) {
                  n_backbone_files = files.size();
-@@ -783,6 +786,7 @@ llama_model_loader::llama_model_loader(
+@@ -784,6 +787,7 @@ llama_model_loader::llama_model_loader(
          llm_kv = LLM_KV(llm_arch_from_string(arch_name));
  
          files.emplace_back(new llama_file(file));
@@ -15190,7 +15201,7 @@ index ca75d5830c3c51d3a2145ea0ace9770abb5e698a..a26d4b2dec9a5cab960c7ad5a7a2708c
          contexts.emplace_back(ctx);
  
          // Save tensors data offset info of the main file.
-@@ -1861,10 +1865,90 @@ bool llama_model_loader::load_all_data(
+@@ -1863,10 +1867,90 @@ bool llama_model_loader::load_all_data(
          });
      }
  
@@ -15294,10 +15305,10 @@ index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..9b3e8d09df475cf4f67ed46ee4f2245a
      llama_fver  fver;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 57d3a0316997e4948eea50ebc1abc8a6e4a4aeed..cf576941bdf1e1de47699d658e6922afdd149f9f 100644
+index 0cc4421fe51c9390df2a7b7e7a27d1691124209b..fa11397f8a8522f25f838ce9c17c28e2c52f5723 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2110,6 +2110,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2112,6 +2112,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      }
                  }
                  for (ggml_backend_buffer_t lock_buf : lock_bufs) {
@@ -15314,7 +15325,7 @@ index 57d3a0316997e4948eea50ebc1abc8a6e4a4aeed..cf576941bdf1e1de47699d658e6922af
                      auto & mlock_buf = pimpl->mlock_bufs.back();
                      mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 021e0128ca4c4a8f7d3635b2933b349aa055cc7f..0bd174613b3ba5364233842a77ecaa41829c3297 100644
+index 263e20b62d2c977d83f17c0024a28f1140bf5d60..882c5322dd212be1be8a4072248e9b502afbe72b 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -181,6 +181,12 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -15329,7 +15340,7 @@ index 021e0128ca4c4a8f7d3635b2933b349aa055cc7f..0bd174613b3ba5364233842a77ecaa41
 +
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
 diff --git a/tests/test-quantize-q8k.cpp b/tests/test-quantize-q8k.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..45adecaf9df088b77d819f466a1437a23f315e85
@@ -15730,7 +15741,7 @@ index 0000000000000000000000000000000000000000..5b43ea71ede7650b2fb020597a8d0519
 +    return bad == 0 ? 0 : 1;
 +}
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
-index 8712daca4c9d36be09d58010b7d3dddc7be8e787..c998695b558b42a2f30aea5b94452e48f06451fe 100644
+index d1594d5cd31de282ab67ef6ba64b35e398b5b555..ddf3a4d4d2d32b4fc4df6e08b6753e6f54edb0c3 100644
 --- a/tools/mtmd/mtmd-model.cpp
 +++ b/tools/mtmd/mtmd-model.cpp
 @@ -7,6 +7,7 @@
@@ -15741,7 +15752,7 @@ index 8712daca4c9d36be09d58010b7d3dddc7be8e787..c998695b558b42a2f30aea5b94452e48
  
  #include <algorithm>
  #include <cassert>
-@@ -4556,7 +4557,57 @@ struct mtmd_model_loader {
+@@ -4725,7 +4726,57 @@ struct mtmd_model_loader {
              model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
              ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
              // read the weight from file
@@ -15800,7 +15811,7 @@ index 8712daca4c9d36be09d58010b7d3dddc7be8e787..c998695b558b42a2f30aea5b94452e48
                  size_t data_loaded = 0;
                  for (auto & t : tensors_to_load) {
                      ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
-@@ -4587,7 +4638,7 @@ struct mtmd_model_loader {
+@@ -4756,7 +4807,7 @@ struct mtmd_model_loader {
                      }
                  }
                  LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());

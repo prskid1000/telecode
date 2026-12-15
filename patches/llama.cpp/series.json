@@ -96,6 +96,6 @@
       "description": "Fast model load and CPU MUL_MAT_ID kernels"
     }
   ],
-  "tag": "b13258",
+  "tag": "f8b2ea0be",
   "apply": "git apply --3way with the telecode-union merge driver (llamacpp/patch_union.py); any subset applies"
 }

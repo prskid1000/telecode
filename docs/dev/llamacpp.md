@@ -31,7 +31,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    **The series and its measurement history live in [docs/llama-patch-series.md](llama-patch-series.md)**: what each
    patch does, every rebase, every option tried (kept or removed, with numbers). Read it before touching a patch or a
    Qwen4 profile setting. In short:
-   - **Base upstream b13258** (since 2026-12-14) (`llamacpp.custom_build.tag`), seven **independent** patches (`patches/llama.cpp/series.json`; any
+   - **Base upstream master f8b2ea0be** (after b13338, since 2026-12-15; series.json `tag`, `llamacpp.custom_build.tag` empty = that), seven **independent** patches (`patches/llama.cpp/series.json`; any
      subset applies, each builds alone): `0001` pruning (head subset, layer prune, MoE threshold), `0002` MoE hybrid (slots,
      lending, doorbell, rebalance), `0003` Qwen4 attention memory (`--kv-host`, index memory, in-place indexer), `0004` CUDA graphs
      + kernels (incl. the fork kernels), `0005` server (LMCache, tool checkpoints, defer_loading, prompt defer, async decode),

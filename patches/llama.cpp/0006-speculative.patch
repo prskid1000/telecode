@@ -1,6 +1,6 @@
 Title: Speculative decoding: adaptive draft length, joint rows, ngram-suffix drafter, block verification, Qwen4 DFlash2 tap
 Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-adaptive.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams (LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean). --spec-adaptive budget: after drafting, each sequence keeps the draft rows that raise expected accepted tokens per verify time (TETRIS-style, per-position acceptance priors; --spec-budget-cap N); --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp). The DFlash tap writes each tapped layer input into the target-feature buffer at the tap (src/llama-spec-tap.cpp), not at the end of the graph, so tapped activations no longer stay alive through all later layers.
-Base: upstream b13258. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
+Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..6975bab27162255a3568afdbfa7e482b58e00ca1 100644
@@ -2000,7 +2000,7 @@ index 0000000000000000000000000000000000000000..011d3b48a4e11e4cf6cc3f5b808fdf9d
 +    void commit_global(llama_seq_id seq, const std::vector<llama_token> & prompt);
 +};
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b036517163a555fcd 100644
+index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd751c0e031b 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -9,6 +9,9 @@
@@ -2114,7 +2114,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
      }
  };
  
-@@ -1724,6 +1757,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1736,6 +1769,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
          }
  
          // decode all sequence's noise block in a single batch
@@ -2122,7 +2122,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
          int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
          if (ret != 0) {
              LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
-@@ -2385,7 +2419,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2397,7 +2431,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  
@@ -2131,7 +2131,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2907,6 +2941,160 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2919,6 +2953,160 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
@@ -2292,7 +2292,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
  struct common_speculative {
      common_speculative_draft_params_vec dparams;
  
-@@ -2917,8 +3105,59 @@ struct common_speculative {
+@@ -2929,8 +3117,59 @@ struct common_speculative {
      std::vector<common_speculative_impl *> impl_last;
  
      std::vector<double> synth_probs;
@@ -2352,7 +2352,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
  static common_ngram_map get_common_ngram_map(
          common_speculative_type type,
          const common_params_speculative_ngram_map & config) {
-@@ -2977,6 +3216,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+@@ -2989,6 +3228,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
          case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
@@ -2360,7 +2360,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
          default:                                     return "unknown";
      }
  }
-@@ -3080,6 +3320,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+@@ -3092,6 +3332,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                  n_max = std::max(n_max, (int32_t) 8);
                  break;
@@ -2370,7 +2370,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
              case COMMON_SPECULATIVE_TYPE_NONE:
              case COMMON_SPECULATIVE_TYPE_COUNT:
                  break;
-@@ -3368,10 +3611,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3380,10 +3623,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
@@ -2383,7 +2383,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
-@@ -3483,6 +3727,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3495,6 +3739,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  impls.push_back(create_state_ngram_cache(config, n_seq));
                  break;
              }
@@ -2394,7 +2394,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
              default:
                  break;
          }
-@@ -3502,6 +3750,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3514,6 +3762,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
              case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
              case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
@@ -2402,7 +2402,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
                  return false;
              default:
                  return true;
-@@ -3520,6 +3769,43 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3532,6 +3781,43 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          /* .synth_probs = */ {},
      });
  
@@ -2446,7 +2446,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
      const int32_t n_max_configured = common_speculative_n_max(&params);
      const int32_t n_max_effective  = common_speculative_n_max(result.get());
      const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
-@@ -3598,28 +3884,75 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3610,28 +3896,75 @@ void common_speculative_draft(common_speculative * spec) {
  
      auto & dparams = spec->dparams;
  
@@ -2532,7 +2532,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
  
          int n_drafting = 0;
  
-@@ -3658,6 +3991,10 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3670,6 +4003,10 @@ void common_speculative_draft(common_speculative * spec) {
  
                      impl->n_gen_drafts++;
                      impl->n_gen_tokens += result.size();
@@ -2543,7 +2543,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
                  }
              }
  
-@@ -3666,6 +4003,21 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3678,6 +4015,21 @@ void common_speculative_draft(common_speculative * spec) {
              }
          }
  
@@ -2565,7 +2565,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
          if (n_drafting == 0) {
              break;
          }
-@@ -3679,6 +4031,59 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3691,6 +4043,59 @@ void common_speculative_draft(common_speculative * spec) {
              dp.drafting = false;
          }
      }
@@ -2625,7 +2625,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
  }
  
  void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
-@@ -3709,6 +4114,33 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3721,6 +4126,33 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
          impl->n_call_accept++;
      }
  
@@ -2659,7 +2659,7 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..9797f5d0ffdecb88c873aa6b03651716
      // accept with the rest of the implementations, using is_other == true
      for (auto & impl_other : spec->impls) {
          if (impl_other.get() != impl) {
-@@ -3717,6 +4149,26 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3729,6 +4161,26 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
      }
  }
  
@@ -2788,10 +2788,10 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..e3d99c671db51c92a836e5da39d1a2a9
      llama-impl.cpp
      llama-io.cpp
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 1db3be83e4744132c1f9c7f4ad20cf47865b0c09..5ea5b9b262d6b90ca3524c4df0abdb1f0c21e2f6 100644
+index cb3c929603d98be512a3dd8405fa75fc0070d2ea..2d3f34c70581b6c5760768c5cf3007771a189498 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4725,6 +4725,10 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4738,6 +4738,10 @@ void llm_graph_context::build_layer_inp_dev() const {
      if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
          return;
      }
@@ -2802,7 +2802,7 @@ index 1db3be83e4744132c1f9c7f4ad20cf47865b0c09..5ea5b9b262d6b90ca3524c4df0abdb1f
  
      auto inp = std::make_unique<llm_graph_input_batch_idxs>();
  
-@@ -4737,6 +4741,11 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4750,6 +4754,11 @@ void llm_graph_context::build_layer_inp_dev() const {
          if (!cparams.embeddings_layer_inp[il]) {
              continue;
          }
@@ -2815,10 +2815,10 @@ index 1db3be83e4744132c1f9c7f4ad20cf47865b0c09..5ea5b9b262d6b90ca3524c4df0abdb1f
          ggml_tensor * src = res->t_layer_inp[il];
          GGML_ASSERT(src != nullptr && "layer input tensor is null");
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index ce376878e1e070aa1ce96bc7ee4d00968bb84cbb..58107bcf6396ad3281603a63eb9f9d3c5f230ac0 100644
+index af382cc3e315edbbcf10a7b35afd59d857b296de..f5f47227afdc7b28be48bc2e0c50d4df997195cb 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -1622,6 +1622,13 @@ struct llm_graph_context {
+@@ -1625,6 +1625,13 @@ struct llm_graph_context {
      // write enabled layer inputs into layer_inp_dev at their batch rows
      void build_layer_inp_dev() const;
  
@@ -3897,7 +3897,7 @@ index 0000000000000000000000000000000000000000..86847f10a2537b307d6cadf5722eb939
 +    return false;
 +}
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index e6d662b0a32f727748dd436c543fe2576ad700b6..4bb460afe710a6b3588f48a59b60ed2f7a0620a0 100644
+index 547640ff38b822360e532df2ddc2d7dc579b5f82..b73a074b309879233885374502d0f6c040233bd3 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
 @@ -3,6 +3,7 @@
@@ -3908,7 +3908,7 @@ index e6d662b0a32f727748dd436c543fe2576ad700b6..4bb460afe710a6b3588f48a59b60ed2f
  
  void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
  
-@@ -152,6 +153,11 @@ uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
+@@ -154,6 +155,11 @@ uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
      if (hparams.dsv4_hc_mult > 0) {
          return 32;
      }
@@ -3920,7 +3920,7 @@ index e6d662b0a32f727748dd436c543fe2576ad700b6..4bb460afe710a6b3588f48a59b60ed2f
      if (hparams.dflash_selector_rank > 0) {
          // DFlash2's convolutions and selector are shape work rather than matmuls,
          // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft.
-@@ -350,6 +356,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_rope(ggml_tensor * cur, ggml
+@@ -352,6 +358,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_rope(ggml_tensor * cur, ggml
  
  // write one layer's injected K/V to its (sub-)cache
  void llama_model_dflash::graph_base::store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il) {
@@ -3928,7 +3928,7 @@ index e6d662b0a32f727748dd436c543fe2576ad700b6..4bb460afe710a6b3588f48a59b60ed2f
      if (use_iswa) {
          // route each layer's K/V to its sub-cache: SWA layers -> sliding cache, full -> dense
          const bool    is_swa = hparams.is_swa(il);
-@@ -547,7 +554,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+@@ -549,7 +556,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
          // cache-aware, non-causal attention
          ggml_tensor * wo   = layer.wqkv_gate ? nullptr : layer.wo;
          ggml_tensor * wo_b = layer.wqkv_gate ? nullptr : layer.wo_b;
@@ -3941,10 +3941,10 @@ index e6d662b0a32f727748dd436c543fe2576ad700b6..4bb460afe710a6b3588f48a59b60ed2f
              : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
          if (layer.wqkv_gate) {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..9bb1ecba9e15ca84abb2d8eac44ed016a39492c4 100644
+index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..135f491c4a8f0258660b9b4dc88b981667defbfc 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -529,6 +529,22 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -531,6 +531,22 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  il);
          ggml_tensor * cur = attn_mix.cur;
  
@@ -3968,7 +3968,7 @@ index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..9bb1ecba9e15ca84abb2d8eac44ed016
  
          if (hparams.is_recr(il)) {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 021e0128ca4c4a8f7d3635b2933b349aa055cc7f..7acfbcf290256b0e993d93c801fee4b852ec279e 100644
+index 263e20b62d2c977d83f17c0024a28f1140bf5d60..540acfc2cb7560ce104db94249139b1dd2828de3 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -181,6 +181,15 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -3986,7 +3986,7 @@ index 021e0128ca4c4a8f7d3635b2933b349aa055cc7f..7acfbcf290256b0e993d93c801fee4b8
 +
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
 diff --git a/tests/test-spec-adaptive.cpp b/tests/test-spec-adaptive.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..69e757b4905fbd6828eb8ef2d7016d5ac4b3c103

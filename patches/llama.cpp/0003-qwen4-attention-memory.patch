@@ -1,6 +1,6 @@
 Title: Qwen4 attention memory: K/V cache in host memory, index memory, in-place indexer
 Add-on: For qwen4exp (pooled attention index, attention through K/V row lists, upstream since b13186), all off by default: --kv-host keeps the K/V cache in pinned host memory mapped into the device (flash attention and SET_ROWS bring what they touch into device memory in wide reads, a rows-only q4_0 -> f16 conversion); --kv-index-unshared sizes the index graph by the cache alone; --kv-rows-per-token gives batches up to N tokens a cell list per token; LLAMA_INDEXER_CHUNK scores a prompt in chunks of tokens with a range mask per token; GGML_CUDA_FA_CHUNK_ROWS converts large quantized caches in chunks; LLAMA_KV_INDEX_VRAM=pooled|full keeps the index keys in device memory under --kv-host (pooled: a compact copy, one row per pool slot, ~190 MiB at 1M cells); LLAMA_INDEXER_INPLACE scores the pooled keys where they lie (ggml_lightning_indexer_rows). GGML_CUDA_KV_HOST_DISTINCT=0|1|2: a prompt batch on a RAM cache copies only the rows its lists name (1, default: where the whole cache is past the 320 MiB copy; 2: always). GGML_CUDA_KV_HOST_OVERLAP=N (measuring, with CUDA graphs off): logs per layer the share of the rows a batch gathers that the previous batch gathered too. GGML_CUDA_KV_HOST_ROWCOPY (default 1): a decode / verify batch at depth on a mapped K / V copies only the rows it claims with wide reads instead of the whole cache (~430 MiB per layer and step at 5 x 150k); 0 = the whole copy. GGML_CUDA_KV_HOST_DEDUP (default 1): a decode / verify gather copies each distinct row once and names the packed copies (the tokens of a 5-slot batch pick about half the same rows); 0 = one copy per list entry. GGML_CUDA_FA_QLOAD=0|1|2 (default 0, fattn-qload.*): the MMA flash attention kernel reads a q4_0 / q8_0 K / V of head size 256 in place instead of converting it to f16 first (the f16 scratch, ~1.95 GB of the prompt compute buffer, is no longer reserved); 2 = run both and check the in-place result bit for bit against the converted one.
-Base: upstream b13258. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
+Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 84c413878fa306855e5e4dcc774c18443322bb5d..811fb5310983b15409c23b4dc3c10c060d75562a 100644
@@ -72,10 +72,10 @@ index 84b507d8d7e4c71c74e80492b8c1f35058dc61d9..8fe38f4d9ab56ae49ed93b796abeb0b4
  
      // multimodal models (see tools/mtmd)
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index f1a3b11b1f4308673759b60b57185b8d0c669993..9ef6d2ca0b8561988bfcff46aa24d1d785da7827 100644
+index 85b13dfa19c722cf747496dbad3f70c289e0bbb4..c449275c543e3f3ef9233f1e8e562526166c27b7 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -2522,6 +2522,8 @@ extern "C" {
+@@ -2540,6 +2540,8 @@ extern "C" {
      // broadcast:
      //   ne3 % ne33 == 0
      //
@@ -84,7 +84,7 @@ index f1a3b11b1f4308673759b60b57185b8d0c669993..9ef6d2ca0b8561988bfcff46aa24d1d7
      GGML_API struct ggml_tensor * ggml_lightning_indexer(
              struct ggml_context * ctx,
              struct ggml_tensor  * q,
-@@ -2529,6 +2531,17 @@ extern "C" {
+@@ -2547,6 +2549,17 @@ extern "C" {
              struct ggml_tensor  * weights,
              struct ggml_tensor  * mask);
  
@@ -103,10 +103,10 @@ index f1a3b11b1f4308673759b60b57185b8d0c669993..9ef6d2ca0b8561988bfcff46aa24d1d7
      // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
      // using a richer representation through streams.
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 001c977cbc43fa9eb5a2b06975068f80c47c71fe..6b4c8d05856e52148a9cdb82a5bce5737290653c 100644
+index 47a65b528ba23baed5ca6828300ca8bce68b4410..439a8bf8ef67d27c72810670f484fa9468d1005f 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -12918,7 +12918,8 @@ void ggml_compute_forward_lightning_indexer(
+@@ -12948,7 +12948,8 @@ void ggml_compute_forward_lightning_indexer(
      GGML_ASSERT(dst->type  == GGML_TYPE_F32);
      GGML_ASSERT(   q->type == GGML_TYPE_F32);
      GGML_ASSERT(   w->type == GGML_TYPE_F32);
@@ -116,7 +116,7 @@ index 001c977cbc43fa9eb5a2b06975068f80c47c71fe..6b4c8d05856e52148a9cdb82a5bce573
  
      GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
      GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
-@@ -12941,7 +12942,11 @@ void ggml_compute_forward_lightning_indexer(
+@@ -12971,7 +12972,11 @@ void ggml_compute_forward_lightning_indexer(
      const int n_head    = q->ne[1];
      const int n_tokens  = q->ne[2];
      const int n_stream  = q->ne[3];
@@ -129,7 +129,7 @@ index 001c977cbc43fa9eb5a2b06975068f80c47c71fe..6b4c8d05856e52148a9cdb82a5bce573
  
      ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
      GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
-@@ -12964,9 +12969,10 @@ void ggml_compute_forward_lightning_indexer(
+@@ -12994,9 +12999,10 @@ void ggml_compute_forward_lightning_indexer(
          for (int t = 0; t < n_tokens; ++t) {
              const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
              const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
@@ -141,7 +141,7 @@ index 001c977cbc43fa9eb5a2b06975068f80c47c71fe..6b4c8d05856e52148a9cdb82a5bce573
                  if (k_to_float) {
                      k_to_float(k_row, k_row_f32, n_embd);
                  } else {
-@@ -12982,7 +12988,8 @@ void ggml_compute_forward_lightning_indexer(
+@@ -13012,7 +13018,8 @@ void ggml_compute_forward_lightning_indexer(
                      score += MAX(qk, 0.0f) * w_row[h];
                  }
                  // apply mask
@@ -152,10 +152,10 @@ index 001c977cbc43fa9eb5a2b06975068f80c47c71fe..6b4c8d05856e52148a9cdb82a5bce573
          }
      }
 diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
-index 935dc1a20f14a0d3df765050987f0a7e23440938..2c90db56685e4c21508ccac0db63358c626287a0 100644
+index 1c047d03ebd4cfbbc1fbf3fa1e4d511ea609e778..418f0b77498f96ae4775101ab5bfd3db35f98a80 100644
 --- a/ggml/src/ggml-cuda/convert.cu
 +++ b/ggml/src/ggml-cuda/convert.cu
-@@ -326,6 +326,51 @@ static void dequantize_row_q4_0_cuda(const void * vx, dst_t * y, const int64_t k
+@@ -331,6 +331,51 @@ static void dequantize_row_q4_0_cuda(const void * vx, dst_t * y, const int64_t k
      dequantize_block_q4_0<<<nb, 32, 0, stream>>>(vx, y, nb32);
  }
  
@@ -207,7 +207,7 @@ index 935dc1a20f14a0d3df765050987f0a7e23440938..2c90db56685e4c21508ccac0db63358c
  template<typename dst_t>
  static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
      const int nb32 = k / 32;
-@@ -709,6 +754,9 @@ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
+@@ -714,6 +759,9 @@ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
      if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
          return dequantize_block_q8_0_f16_rows_cuda;
      }
@@ -218,25 +218,18 @@ index 935dc1a20f14a0d3df765050987f0a7e23440938..2c90db56685e4c21508ccac0db63358c
  }
  
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index a25363b34114946cfc50b6e3e56f004666c9e86c..57607c3032a6fdefce997032adace716f823a00d 100644
+index 0e9a6acd4d8d65c1c52007961846f074b99cfd62..be54481412a7f2daf8a92563b1831df026957d41 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
-@@ -936,11 +936,15 @@ static __device__ __forceinline__ void flash_attn_load_tile(
-         KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
+@@ -526,6 +526,8 @@ static __device__ __forceinline__ void flash_attn_load_tile(
+         KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, j_0);
  }
  
-+#include "fattn-qload.cuh" // q4_0 / q8_0 tile loaders (GGML_CUDA_FA_QLOAD)
++#include "fattn-qload.cuh" // q4_0 / q8_0 tile loaders for the MMA kernel (GGML_CUDA_FA_QLOAD)
 +
  // Helper function to get a C++ type for calculating pointer offsets from a ggml type:
  template <ggml_type type>
  static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
-     if constexpr (type == GGML_TYPE_F16) {
-         return half2{};
-+    } else if constexpr (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0) {
-+        return fattn_qload_kv_dtype<type>(); // fattn-qload.cuh
-     } else {
-         static_assert(type == -1, "bad type");
-     }
 diff --git a/ggml/src/ggml-cuda/fattn-kv-host.cu b/ggml/src/ggml-cuda/fattn-kv-host.cu
 new file mode 100644
 index 0000000000000000000000000000000000000000..da024d6a5e3dadf2d7a1054d9a9d3f5cf4ea062a
@@ -890,7 +883,7 @@ index 0000000000000000000000000000000000000000..da024d6a5e3dadf2d7a1054d9a9d3f5c
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-kv-host.cuh b/ggml/src/ggml-cuda/fattn-kv-host.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..706a519b200ac19626d1169f40a1346533399d29
+index 0000000000000000000000000000000000000000..2a576a210a135d49406bb72a801db29193c70aed
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-kv-host.cuh
 @@ -0,0 +1,22 @@
@@ -899,7 +892,7 @@ index 0000000000000000000000000000000000000000..706a519b200ac19626d1169f40a13465
 +// KV cache in host memory and chunked f16 conversion for flash attention (telecode patch series, Qwen4 attention memory).
 +// fattn.cu calls these first; each returns false / 0 when it does not apply, and the normal kernels run.
 +
-+#include "common.cuh"
++#include "common-context.cuh"
 +
 +bool ggml_cuda_tensor_is_mapped(const ggml_tensor * t); // ggml-cuda.cu
 +
@@ -917,10 +910,10 @@ index 0000000000000000000000000000000000000000..706a519b200ac19626d1169f40a13465
 +// true once per CUDA graph after a stage buffer moved: the graph must be captured again (called by ggml-cuda.cu's update check)
 +bool ggml_cuda_fattn_stage_moved(const void * graph);
 diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-index 5e001b67b9d5d597a5df21cbe16ae07e9b19b0a4..754dfd88f09fbcd4bb1d4dedcb3677ac7baa1fc5 100644
+index 76afe70d0526d7da39fb44bd6b1204e0f34925db..c33280113a549c6fdb7b5a47e08892ddb5d49d14 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-@@ -1899,6 +1899,12 @@ static __global__ void flash_attn_ext_f16(
+@@ -1904,6 +1904,12 @@ static __global__ void flash_attn_ext_f16(
          NO_DEVICE_CODE;
          return;
      }
@@ -933,7 +926,7 @@ index 5e001b67b9d5d597a5df21cbe16ae07e9b19b0a4..754dfd88f09fbcd4bb1d4dedcb3677ac
  #ifdef VOLTA_MMA_AVAILABLE
      if (ncols1*ncols2 < 32) {
          NO_DEVICE_CODE;
-@@ -2175,6 +2181,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+@@ -2180,6 +2186,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
      }
  
      const bool async_kv_preload = nstages == 2 && !use_sparse;
@@ -1076,10 +1069,10 @@ index 0000000000000000000000000000000000000000..f25e18ffbb12749c62166fb7e0d897b6
 +GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE, 8, GGML_TYPE_Q8_0)
 diff --git a/ggml/src/ggml-cuda/fattn-qload.cu b/ggml/src/ggml-cuda/fattn-qload.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a0991e069fdbd75a4ec5074d741cf7c92f06e5a
+index 0000000000000000000000000000000000000000..6abc72d66be9ae60e4565ce8c2b635f589af4851
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-qload.cu
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,100 @@
 +// Host side of the MMA kernel reading q4_0 / q8_0 K and V in place (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
 +
 +#include "fattn-mma-f16.cuh"
@@ -1123,12 +1116,13 @@ index 0000000000000000000000000000000000000000..3a0991e069fdbd75a4ec5074d741cf7c
 +            return false;
 +        }
 +    }
-+    // blocks start at 2 byte boundaries (the loader reads the scale as half and the quants 2 bytes at a time). Shapes, strides and
++    // blocks start at 2 byte boundaries (the loader reads the scale as half and the quants 2 bytes at a time) and the kernel counts
++    // strides in whole blocks (T_K / T_V = block_q4_0 / block_q8_0, launch_fattn asserts nb % sizeof(T) == 0). Shapes, strides and
 +    // view offsets only, never data pointers: get_alloc_size (no f16 scratch) and the launch must decide alike for every graph, and
 +    // the mapped K / V path launches on device copies of the same shape. Buffers are at least 32 byte aligned.
 +    for (const ggml_tensor * t : {K, V}) {
-+        if (t->nb[0] != ggml_type_size(t->type) || t->view_offs % 2 != 0 ||
-+                t->nb[1] % 2 != 0 || t->nb[2] % 2 != 0 || t->nb[3] % 2 != 0) {
++        const size_t ts = ggml_type_size(t->type);
++        if (t->nb[0] != ts || t->view_offs % 2 != 0 || t->nb[1] % ts != 0 || t->nb[2] % ts != 0 || t->nb[3] % ts != 0) {
 +            return false;
 +        }
 +    }
@@ -1181,10 +1175,10 @@ index 0000000000000000000000000000000000000000..3a0991e069fdbd75a4ec5074d741cf7c
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-qload.cuh b/ggml/src/ggml-cuda/fattn-qload.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..f29a2f924937130cc23f064ad0981410747bcaec
+index 0000000000000000000000000000000000000000..d6b86b1db01fab6efe63c2f160b3206bba752d5a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-qload.cuh
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,172 @@
 +#pragma once
 +
 +// Flash attention MMA kernel reading q4_0 / q8_0 K and V in place (telecode patch series, GGML_CUDA_FA_QLOAD).
@@ -1194,24 +1188,17 @@ index 0000000000000000000000000000000000000000..f29a2f924937130cc23f064ad0981410
 +//   q4_0: __float2half(d*q + dm), d = f32(block d), dm = -8*d, as dequantize_block_q4_0 / dequantize_block_q4_0_f16_rows;
 +//   q8_0: __hmul2(make_half2(q0, q1), __half2half2(d)), as dequantize_block_q8_0_f16.
 +
-+// One byte units: the kernel's K / V pointers and strides of quantized data count bytes. A tile load starts at a row start, so the
-+// kernel instances with tiles narrower than a row (nbatch_K2 < DKQ/2 or nbatch_V2 < DV/2) are not used (fattn-mma-f16.cuh).
-+struct fattn_qload_q4_0 { uint8_t b; };
-+struct fattn_qload_q8_0 { uint8_t b; };
-+
-+template <ggml_type type>
-+static __host__ __device__ auto fattn_qload_kv_dtype() {
-+    if constexpr (type == GGML_TYPE_Q4_0) {
-+        return fattn_qload_q4_0{};
-+    } else {
-+        static_assert(type == GGML_TYPE_Q8_0, "q4_0 or q8_0");
-+        return fattn_qload_q8_0{};
-+    }
-+}
++// Units: the kernel's T_K / T_V come from ggml_cuda_fattn_kv_dtype (fattn-common.cuh), which upstream maps q4_0 / q8_0 to block_q4_0 /
++// block_q8_0 for its tile kernel, so pointers and strides count blocks. A tile load starts at a row start, so the kernel instances with
++// tiles narrower than a row (nbatch_K2 < DKQ/2 or nbatch_V2 < DV/2) are not used (fattn-mma-f16.cuh).
++// Upstream's dequantizing loader (flash_attn_load_tile_dequant) specializes <use_cp_async, use_sparse, use_swizzle> = false for these
++// block types; being the more specialized one it serves that combination for the MMA kernel too (same values: one rounding of
++// d*(q-8) resp. d*q to half, except that a q4_0 zero takes the sign of d there), this loader all others (cp.async staging, sparse
++// lists, swizzled tiles).
 +
 +// values e0 .. e0+7 of a row (e0 a multiple of 8) as 4 half2
-+static __device__ __forceinline__ void fattn_qload_dequant8(const fattn_qload_q4_0 * row, const int e0, half2 * dst) {
-+    const block_q4_0 * b = (const block_q4_0 *) row + e0/QK4_0;
++static __device__ __forceinline__ void fattn_qload_dequant8(const block_q4_0 * row, const int e0, half2 * dst) {
++    const block_q4_0 * b = row + e0/QK4_0;
 +    const int o = e0 % QK4_0; // values 0..15 are the low nibbles of qs[0..15], 16..31 the high nibbles
 +
 +    alignas(2) uint8_t q[8];
@@ -1238,9 +1225,9 @@ index 0000000000000000000000000000000000000000..f29a2f924937130cc23f064ad0981410
 +    }
 +}
 +
-+static __device__ __forceinline__ void fattn_qload_dequant8(const fattn_qload_q8_0 * row, const int e0, half2 * dst) {
++static __device__ __forceinline__ void fattn_qload_dequant8(const block_q8_0 * row, const int e0, half2 * dst) {
 +#ifdef FP16_AVAILABLE
-+    const block_q8_0 * b = (const block_q8_0 *) row + e0/QK8_0;
++    const block_q8_0 * b = row + e0/QK8_0;
 +    const half d = b->d;
 +
 +    struct alignas(2) i8x2 { int8_t x, y; };
@@ -1346,12 +1333,12 @@ index 0000000000000000000000000000000000000000..f29a2f924937130cc23f064ad0981410
 +};
 +
 +template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
-+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, fattn_qload_q4_0, half2>
-+    : fattn_qload_tile<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, fattn_qload_q4_0> {};
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q4_0, half2>
++    : fattn_qload_tile<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q4_0> {};
 +
 +template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
-+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, fattn_qload_q8_0, half2>
-+    : fattn_qload_tile<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, fattn_qload_q8_0> {};
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0, half2>
++    : fattn_qload_tile<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0> {};
 +
 +// host side, fattn-qload.cu
 +// GGML_CUDA_FA_QLOAD: 0 (default) off; 1 on; 2 verify: run the f16 conversion path, then the in-place path into a scratch, and write
@@ -1365,19 +1352,19 @@ index 0000000000000000000000000000000000000000..f29a2f924937130cc23f064ad0981410
 +typedef void (*ggml_cuda_fattn_qload_fn_t)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +bool ggml_cuda_fattn_qload_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_fattn_qload_fn_t run_q, ggml_cuda_fattn_qload_fn_t run_f16);
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 9515082e7e97202b10fe6aea9573fe7815b7f6bd..0dff88c3541f01eb1c03e9552deb76228d85c038 100644
+index 718f40b921fc72a0ddfb54bfad6b74c8065e773f..3c636fa886c15af20c8b9667631d329e9f977350 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -4,6 +4,8 @@
+@@ -8,6 +8,8 @@
  #include "fattn-tile.cuh"
  #include "fattn-vec.cuh"
  #include "fattn.cuh"
 +#include "fattn-kv-host.cuh"
 +#include "fattn-qload-mma.cuh"
  
- #if !defined(GGML_USE_MUSA)
- 
-@@ -487,10 +489,28 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+ template <int ncols1>
+ __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
+@@ -644,10 +646,28 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
      }
  }
  
@@ -1406,7 +1393,7 @@ index 9515082e7e97202b10fe6aea9573fe7815b7f6bd..0dff88c3541f01eb1c03e9552deb7622
      if constexpr (GGML_CUDA_FA_F16_F16) {
          if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
              ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
-@@ -889,6 +909,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1051,6 +1071,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
  size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
      GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
  
@@ -1417,7 +1404,7 @@ index 9515082e7e97202b10fe6aea9573fe7815b7f6bd..0dff88c3541f01eb1c03e9552deb7622
      const ggml_tensor * Q = dst->src[0];
      const ggml_tensor * K = dst->src[1];
      const ggml_tensor * V = dst->src[2];
-@@ -915,6 +939,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1080,6 +1104,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
          case BEST_FATTN_KERNEL_NONE:
              break;
      }
@@ -1429,7 +1416,7 @@ index 9515082e7e97202b10fe6aea9573fe7815b7f6bd..0dff88c3541f01eb1c03e9552deb7622
  
      const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
          ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V);
-@@ -922,8 +951,22 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1087,8 +1116,26 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
      return f16_extra.end - (uintptr_t) dst->data;
  }
  
@@ -1440,7 +1427,11 @@ index 9515082e7e97202b10fe6aea9573fe7815b7f6bd..0dff88c3541f01eb1c03e9552deb7622
 +
 +bool ggml_cuda_fattn_kernel_reads_f16_rows(const int device, const ggml_tensor * dst) {
 +    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
-+    return kernel == BEST_FATTN_KERNEL_MMA_F16 || kernel == BEST_FATTN_KERNEL_TILE;
++    if (kernel == BEST_FATTN_KERNEL_TILE) {
++        // the tile kernel reads q4_0 / q8_0 K and V in place where it can (upstream since b13338), no f16 rows to bound
++        return !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
++    }
++    return kernel == BEST_FATTN_KERNEL_MMA_F16;
 +}
 +
  void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1453,10 +1444,10 @@ index 9515082e7e97202b10fe6aea9573fe7815b7f6bd..0dff88c3541f01eb1c03e9552deb7622
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..4c4ae4a6b1ef1411f0d9531b7390bca4eee2770c 100644
+index 37b4133803967a314d49336091f915097d578960..eceaac8f8f4a1508ca0fbf3f743b99b28de02b89 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -78,6 +78,15 @@
+@@ -75,6 +75,15 @@
  #include <algorithm>
  #include <array>
  #include <atomic>
@@ -1471,9 +1462,9 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..4c4ae4a6b1ef1411f0d9531b7390bca4
 +#endif
  #include <charconv>
  #include <cinttypes>
- #include <condition_variable>
-@@ -1798,6 +1807,69 @@ static void * ggml_cuda_host_malloc(size_t size) {
-     return ptr;
+ #include <climits>
+@@ -1912,6 +1921,69 @@ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buff
+     CUDA_CHECK(cudaFreeHost(buffer->context));
  }
  
 +// give the pages of n ranges [offs[i], offs[i] + lens[i]) of a pinned host buffer back to the OS (each range shrunk to whole pages);
@@ -1542,7 +1533,7 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..4c4ae4a6b1ef1411f0d9531b7390bca4
  static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
      void * ptr = ggml_cuda_host_malloc(size);
  
-@@ -3156,12 +3228,15 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+@@ -2500,12 +2572,15 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
      return cgraph->nodes[0];
  }
  
@@ -1558,7 +1549,7 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..4c4ae4a6b1ef1411f0d9531b7390bca4
      if (cgraph->uid != 0 &&
          cgraph->uid == graph->uid) {
          if (ggml_cuda_graph_debug_enabled()) {
-@@ -4908,6 +4983,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -4281,6 +4356,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }
@@ -1569,10 +1560,10 @@ index 42e2d77879a2f11019eeab65e8bb9e8292a3bdf9..4c4ae4a6b1ef1411f0d9531b7390bca4
          return (void *)ggml_backend_cuda_unregister_host_buffer;
      }
 diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
-index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812bf739db0 100644
+index cedc08c87b39222c8ff1a11a5a3bf264b3980446..69e0e310334c5f68b104949bbc02275134b991d6 100644
 --- a/ggml/src/ggml-cuda/lightning-indexer.cu
 +++ b/ggml/src/ggml-cuda/lightning-indexer.cu
-@@ -16,6 +16,15 @@
+@@ -19,6 +19,15 @@
  #endif
  
  
@@ -1588,7 +1579,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
  template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
  static __global__ void lightning_indexer_kernel_mma(
          const float * Q, const char * K, const float * W, const half * M, float * dst,
-@@ -25,7 +34,7 @@ static __global__ void lightning_indexer_kernel_mma(
+@@ -28,7 +37,7 @@ static __global__ void lightning_indexer_kernel_mma(
          size_t nbk1, size_t nbk2, size_t nbk3,
          size_t nbw1, size_t nbw2, size_t nbw3,
          size_t nbm1, size_t nbm2, size_t nbm3,
@@ -1597,7 +1588,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
      ) {
      constexpr int MMA_DIM = 16;
      constexpr int WAVE_SIZE = ggml_cuda_get_physical_warp_size();
-@@ -78,7 +87,7 @@ static __global__ void lightning_indexer_kernel_mma(
+@@ -81,7 +90,7 @@ static __global__ void lightning_indexer_kernel_mma(
              const int i_embd4 = i % (N_EMBD / 4);
              const int i_kv    = start_kv + i_k_vec;
              if (i_kv < n_kv) {
@@ -1606,7 +1597,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
                  *(int2 *) &k_shared[i_k_vec][i_embd4*4] = k_ptr[i_embd4];
              } else {
                  *(int2 *) &k_shared[i_k_vec][i_embd4*4] = make_int2(0, 0);
-@@ -91,7 +100,7 @@ static __global__ void lightning_indexer_kernel_mma(
+@@ -94,7 +103,7 @@ static __global__ void lightning_indexer_kernel_mma(
              const int i_embd4 = i % (N_EMBD / 4);
              const int i_kv    = start_kv + i_k_vec;
              if (i_kv < n_kv) {
@@ -1615,7 +1606,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
                  dequantize_k(k_ptr, &k_shared[i_k_vec][i_embd4*4], i_embd4*4);
              } else {
                  *(int2 *) &k_shared[i_k_vec][i_embd4*4] = make_int2(0, 0);
-@@ -177,7 +186,7 @@ static __global__ void lightning_indexer_kernel_mma(
+@@ -180,7 +189,7 @@ static __global__ void lightning_indexer_kernel_mma(
          if (i_kv < n_kv) {
              const half  * m_base   = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
              float       * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
@@ -1624,7 +1615,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
          }
      }
  }
-@@ -195,7 +204,7 @@ static __global__ void lightning_indexer_kernel_vec(
+@@ -198,7 +207,7 @@ static __global__ void lightning_indexer_kernel_vec(
          size_t nbk1, size_t nbk2, size_t nbk3,
          size_t nbw1, size_t nbw2, size_t nbw3,
          size_t nbm1, size_t nbm2, size_t nbm3,
@@ -1633,7 +1624,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
      ) {
  
      constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
-@@ -224,7 +233,7 @@ static __global__ void lightning_indexer_kernel_vec(
+@@ -227,7 +236,7 @@ static __global__ void lightning_indexer_kernel_vec(
          for (int k = 0; k < K_VECS_PER_WARP; ++k) {
              int i_kv = start_kv + k;
              if (i_kv < n_kv) {
@@ -1642,7 +1633,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
                  k_reg_f[k] = k_base[i_lane];
              } else {
                  k_reg_f[k] = make_float4(0, 0, 0, 0);
-@@ -237,7 +246,7 @@ static __global__ void lightning_indexer_kernel_vec(
+@@ -240,7 +249,7 @@ static __global__ void lightning_indexer_kernel_vec(
          for (int k = 0; k < K_VECS_PER_WARP; ++k) {
              int i_kv = start_kv + k;
              if (i_kv < n_kv) {
@@ -1651,7 +1642,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
                  dequantize_k(k_base, &k_reg_f[k], i_lane * 4);
              } else {
                  k_reg_f[k] = make_float4(0, 0, 0, 0);
-@@ -323,7 +332,7 @@ static __global__ void lightning_indexer_kernel_vec(
+@@ -326,7 +335,7 @@ static __global__ void lightning_indexer_kernel_vec(
          if (i_kv < n_kv) {
              const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
              float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
@@ -1660,7 +1651,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
          }
      }
  }
-@@ -341,7 +350,7 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -344,7 +353,7 @@ static __global__ void lightning_indexer_kernel_tile(
          size_t nbk1, size_t nbk2, size_t nbk3,
          size_t nbw1, size_t nbw2, size_t nbw3,
          size_t nbm1, size_t nbm2, size_t nbm3,
@@ -1669,7 +1660,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
      ) {
  
      constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
-@@ -375,7 +384,7 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -378,7 +387,7 @@ static __global__ void lightning_indexer_kernel_tile(
          half2 lo = make_half2(0.0f, 0.0f);
          half2 hi = lo;
          if (start_kv + r < n_kv) {
@@ -1678,7 +1669,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
              if constexpr (TYPE_K == GGML_TYPE_F16) {
                  lo = ((const half2 *) k_row)[2*c4 + 0];
                  hi = ((const half2 *) k_row)[2*c4 + 1];
-@@ -481,7 +490,7 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -484,7 +493,7 @@ static __global__ void lightning_indexer_kernel_tile(
      for (int j = 0; j < KEYS_PER_THREAD; ++j) {
          const int i_kv = start_kv + kl + j*KEY_LANES;
          if (i_kv < n_kv) {
@@ -1687,7 +1678,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
          }
      }
  }
-@@ -497,7 +506,7 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -500,7 +509,7 @@ static __global__ void lightning_indexer_kernel_tile(
              nbk1, nbk2, nbk3,                                                               \
              nbw1, nbw2, nbw3,                                                               \
              nbm1, nbm2, nbm3,                                                               \
@@ -1696,7 +1687,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
          );                                                                                  \
      } else
  
-@@ -510,7 +519,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -513,7 +522,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
      GGML_ASSERT(dst->type == GGML_TYPE_F32);
      GGML_ASSERT(  q->type == GGML_TYPE_F32);
      GGML_ASSERT(  w->type == GGML_TYPE_F32);
@@ -1706,7 +1697,7 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
  
      GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
      GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
-@@ -539,7 +549,11 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -542,7 +552,11 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
      const int n_head   = q->ne[1];
      const int n_batch  = q->ne[2];
      const int n_stream = q->ne[3];
@@ -1720,13 +1711,15 @@ index adff1e0afafa5b38beaf381ccbd843faff9803c5..51e2e80dd15f91c6b67b9999ff172812
      const float *   q_d = (const float *)   q->data;
      const char  *   k_d = (const char  *)   k->data;
 diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
-index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..d00dee3dbbd34394b5053e03ada18263fe92f0f5 100644
+index cc8ddf4ac2a7e4cc632b78aaf8ba8518d161f9e8..4aaaaae0e8ab0d44e105ea382fe390f85d08b630 100644
 --- a/ggml/src/ggml-cuda/set-rows.cu
 +++ b/ggml/src/ggml-cuda/set-rows.cu
-@@ -392,10 +392,81 @@ void set_rows_cuda<half, int64_t>(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -395,10 +395,83 @@ void set_rows_cuda<half, int64_t>(ggml_backend_cuda_context & ctx, const ggml_te
      }
  }
  
++#include <algorithm> // std::min (common.cuh no longer brings it since #34725)
++
 +bool ggml_cuda_tensor_is_mapped(const ggml_tensor * t);
 +
 +template <typename idx_t>
@@ -1806,10 +1799,10 @@ index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..d00dee3dbbd34394b5053e03ada18263
      GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 466f8cc387648429fafba674223c6c92f9f02e5e..13aac46677169988ee670019fd498a0f9a8d5863 100644
+index 2fb0da7c804ed4908fd811bbdec05d80614a44b9..f546b78005604e5aae91f33c37173b2026e578ab 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -6655,9 +6655,10 @@ struct ggml_tensor * ggml_lightning_indexer(
+@@ -6690,9 +6690,10 @@ struct ggml_tensor * ggml_lightning_indexer(
  
      GGML_ASSERT(       q->type == GGML_TYPE_F32);
      GGML_ASSERT( weights->type == GGML_TYPE_F32);
@@ -1822,7 +1815,7 @@ index 466f8cc387648429fafba674223c6c92f9f02e5e..13aac46677169988ee670019fd498a0f
      GGML_ASSERT(      q->ne[1] == weights->ne[0]);
      GGML_ASSERT(      k->ne[1] == 1);
      GGML_ASSERT(   mask->ne[1] == q->ne[2]);
-@@ -6680,6 +6681,44 @@ struct ggml_tensor * ggml_lightning_indexer(
+@@ -6715,6 +6716,44 @@ struct ggml_tensor * ggml_lightning_indexer(
      return result;
  }
  
@@ -1868,10 +1861,10 @@ index 466f8cc387648429fafba674223c6c92f9f02e5e..13aac46677169988ee670019fd498a0f
  
  struct ggml_tensor * ggml_dsv4_hc_comb(
 diff --git a/include/llama.h b/include/llama.h
-index b4a6ee628e7ced63793a28911ad9ea01cb47c234..848a147b5149353f26ad419ae82858b0f759fc75 100644
+index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..93dc6851d92955d6888a33124bacd5d71c49ea59 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -409,6 +409,9 @@ extern "C" {
+@@ -410,6 +410,9 @@ extern "C" {
          size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
          float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
  
@@ -1882,7 +1875,7 @@ index b4a6ee628e7ced63793a28911ad9ea01cb47c234..848a147b5149353f26ad419ae82858b0
          // if it returns true, execution of llama_decode() will be aborted
          // currently works only with CPU execution
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 77c9d4b75e0a4d5d5345acc487cc847bb1afadc8..0f93611d188fee5cbd1575d46959358effdf3762 100644
+index c556c7f4c19e8f271f7771b117e8ffa50c9b8d10..419f84abdf9d8f2edc59c47f12ffcf96f29dd556 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -7,6 +7,7 @@
@@ -1893,7 +1886,7 @@ index 77c9d4b75e0a4d5d5345acc487cc847bb1afadc8..0f93611d188fee5cbd1575d46959358e
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -396,6 +397,9 @@ llama_context::llama_context(
+@@ -399,6 +400,9 @@ llama_context::llama_context(
  
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
@@ -1903,7 +1896,7 @@ index 77c9d4b75e0a4d5d5345acc487cc847bb1afadc8..0f93611d188fee5cbd1575d46959358e
  
      // resolved after flash attention, see resolve_fused_ops()
      {
-@@ -4538,6 +4542,9 @@ llama_context_params llama_context_default_params() {
+@@ -4710,6 +4714,9 @@ llama_context_params llama_context_default_params() {
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,
@@ -2403,10 +2396,10 @@ index ebd082ab5685215db13b334aef318e03b921e9d2..3e3c6109c0b8228758717a9bf33e1a1b
          ggml_context * ctx;
          ggml_tensor  * key_gate;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 57d3a0316997e4948eea50ebc1abc8a6e4a4aeed..6357df75fa98eeee49da31760d7b732ae76c0f8d 100644
+index 0cc4421fe51c9390df2a7b7e7a27d1691124209b..f07e4fb762fed51fb7dff2e2626937e2230ae37d 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3061,6 +3061,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3064,6 +3064,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
  
  llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
      llama_memory_i * res;
@@ -2414,7 +2407,7 @@ index 57d3a0316997e4948eea50ebc1abc8a6e4a4aeed..6357df75fa98eeee49da31760d7b732a
  
      // the non-causal LFM2 and LFM3 decision graphs read the whole prompt in one batch, nothing is kept
      if (arch == LLM_ARCH_LFM2 && !hparams.causal_attn && hparams.n_layer_decision > 0) {
-@@ -3240,6 +3241,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3244,6 +3245,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                      /* filter_attn       */ std::move(filter_attn),
                      /* filter_recr       */ std::move(filter_recr),
                      /* filter_idx        */ std::move(filter_idx));
@@ -2422,7 +2415,7 @@ index 57d3a0316997e4948eea50ebc1abc8a6e4a4aeed..6357df75fa98eeee49da31760d7b732a
              } break;
          case LLM_ARCH_MOSHI:
              {
-@@ -3550,6 +3552,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3554,6 +3556,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* filter_attn       */ std::move(filter_attn),
                              /* filter_recr       */ std::move(filter_recr),
                              /* filter_idx        */ std::move(filter_idx));
@@ -2430,11 +2423,25 @@ index 57d3a0316997e4948eea50ebc1abc8a6e4a4aeed..6357df75fa98eeee49da31760d7b732a
                      } else {
                          res = new llama_memory_hybrid(
                              /* model             */ *this,
+diff --git a/src/models/models.h b/src/models/models.h
+index 4c05b7d784e854fb6e6ed9903a7a985b98874477..3d02a74159fdb3102c287193e2778d732ef46e1e 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3244,6 +3244,9 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor ** sel_rows,
+                             int   il);
+ 
++        // LLAMA_INDEXER_INPLACE: the pool cells build_qsa_sel hands build_qsa_mask (nullptr = gathered keys)
++        ggml_tensor * qsa_inplace_cells = nullptr;
++
+         ggml_tensor * build_layer_attn_linear(
+              llm_graph_input_rs * inp,
+                     ggml_tensor * cur,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..3d74fb9e3dafc49b95ce8fa0db556a99f80c1152 100644
+index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..aa85ee67cc34135798ab3d66c63bfb8551663606 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -783,13 +783,17 @@ public:
+@@ -844,13 +844,17 @@ public:
          if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
              return 0;
          }
@@ -2453,7 +2460,7 @@ index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..3d74fb9e3dafc49b95ce8fa0db556a99
      ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
      ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
      ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
-@@ -816,7 +820,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+@@ -877,7 +881,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
      inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
      inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
      inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
@@ -2464,7 +2471,7 @@ index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..3d74fb9e3dafc49b95ce8fa0db556a99
      inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
      ggml_set_input(inp->pool_cells);
      ggml_set_input(inp->pool_idxs);
-@@ -945,9 +951,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+@@ -1028,9 +1034,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
      // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
      // the older pools come from the rows earlier ubatches wrote
      ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
@@ -2485,14 +2492,28 @@ index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..3d74fb9e3dafc49b95ce8fa0db556a99
 +        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
 +        cb(pooled, "indexer_k", il);
 +    }
++    // build_qsa_mask() scores the pooled keys where they lie when this is set
++    qsa_inplace_cells = inplace ? inp_kpool->pool_cells : nullptr;
+ 
+     return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il);
+ }
+@@ -1082,7 +1101,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+     const int64_t idx_dim = hparams.indexer_head_size;
+     const int64_t n_idx_h = hparams.indexer_n_head;
+     const int64_t kpool   = inp_kpool->kpool;
+-    const int64_t n_pool  = pooled->ne[2];
++    // LLAMA_INDEXER_INPLACE (build_qsa_sel): pooled = the cache rows themselves, scored at the pool cells
++    ggml_tensor * inplace_cells = qsa_inplace_cells;
++    qsa_inplace_cells = nullptr;
++    const int64_t n_pool  = inplace_cells ? inplace_cells->ne[0] : pooled->ne[2];
 +    auto score_keys = [&](ggml_tensor * qq, ggml_tensor * ww, ggml_tensor * mm) {
-+        return inplace ? ggml_lightning_indexer_rows(ctx0, qq, pooled, ww, mm, inp_kpool->pool_cells)
-+                       : ggml_lightning_indexer(ctx0, qq, pooled, ww, mm);
++        return inplace_cells ? ggml_lightning_indexer_rows(ctx0, qq, pooled, ww, mm, inplace_cells)
++                             : ggml_lightning_indexer(ctx0, qq, pooled, ww, mm);
 +    };
  
      ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
      q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
-@@ -958,7 +979,56 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+@@ -1093,7 +1119,56 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
      // which is the lightning indexer with every head weight set to that scale
      ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
@@ -2551,10 +2572,10 @@ index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..3d74fb9e3dafc49b95ce8fa0db556a99
  
      const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 8e2a3972c9c502a0bfce5425ac3a6b2083b6ec04..2a8098bdd3b79b37ee8b06743052b908f1e66bec 100644
+index 83973eb1939d1b6ee41c67effd715a4b53ada784..dfe6e6179669af1c517de38bd1ee1073af36900d 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12069,6 +12069,74 @@ struct test_lightning_indexer : public test_case {
+@@ -12230,6 +12230,74 @@ struct test_lightning_indexer : public test_case {
      }
  };
  
@@ -2629,7 +2650,7 @@ index 8e2a3972c9c502a0bfce5425ac3a6b2083b6ec04..2a8098bdd3b79b37ee8b06743052b908
  // GGML_OP_TOP_K_MASK
  struct test_top_k_mask : public test_case {
      const ggml_type type;
-@@ -16304,6 +16372,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16575,6 +16643,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F8_E4M3, true, true));
      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F8_E4M3, true, true));
      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2, 2, 1000, 256, 64, 2, GGML_TYPE_F8_E4M3));
@@ -2644,8 +2665,8 @@ index 8e2a3972c9c502a0bfce5425ac3a6b2083b6ec04..2a8098bdd3b79b37ee8b06743052b908
      for (int64_t nb : {1, 3, 8, 64, 512}) {
          for (int64_t n_slices : {1, 4}) {
              test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, n_slices));
-@@ -16330,6 +16406,36 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, nb*2304, nb, 4, type_KV));
+@@ -16617,6 +16693,36 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 3000, 2304, nb, 16, type_KV));
          }
      }
 +    // q4_0 / q8_0 K/V of head size 256 at prompt sizes: with GGML_CUDA_FA_QLOAD=1 the CUDA MMA kernel reads them in place instead of
@@ -2681,7 +2702,7 @@ index 8e2a3972c9c502a0bfce5425ac3a6b2083b6ec04..2a8098bdd3b79b37ee8b06743052b908
  
      // flash attention with an indexed bias (Inkling 2 relative-position bias)
      for (bool kv_rows : {false, true}) {
-@@ -16995,6 +17101,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17318,6 +17424,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
  

@@ -110,6 +110,34 @@ the same hash (35eca84d) and the same acceptance (492/494), at 10,541 vs 8,741 M
 
 **DFlash2 acceptance, 2026-12-12 (patch 0006):** DFlash2 alone accepted 26-30 % on text the n-gram drafter cannot copy (MTP 44-72 % on the same slots), and greedy at 4k code gave 3.0-3.25 tokens per step with 7 drafted, no more than MTP with 3. Cause: qwen4exp handed the draft the plain mean of the 4 hyper-connection streams; the Qwen4 DFlash2 drafts were trained on the gated stream each tapped layer's attention reads (`attn_mix.cur`; vLLM measured 3.26 against 2.36 tokens per step for the two taps). The tap is now that stream (`LLAMA_QWEN4_DFLASH_TAP=mean` keeps the old one); the layer ids were right (file `[20, 24, ...]` = HF `[19, 23, ...]` + 1, captured as the input of layer 20). New `--spec-verify block` (`spec_verify`, tray Draft Verification): block verification (Sun et al. 2025, Algorithm 2) for a sampled draft (`spec_draft_sampling=probabilistic`), exact; tests/test-spec-block.cpp on a Markov target: 3.24 vs 3.13 tokens per step at 3 drafted, 5.36 vs 4.69 at 7, transitions within 0.2 %, equal to token rejection for a greedy draft. Open: the device-buffer feature path (`LLAMA_DFLASH_DEV`, upstream) crashed with an illegal memory access at 7 drafted, 1 slot; host copies (`LLAMA_DFLASH_DEV=0`) ran. Measured on the model 2026-12-12 (140 W, `SAMPLING=agent` unless noted; A = old tap, B = new tap, C = B + probabilistic, D = B + `--spec-verify block`), tok/s per slot: 1 slot 4k greedy A 198.6, B 271.5 (C, D equal to B: greedy); 1 slot 4k agent A 75.5, B 97.9, C 95.0, D 102.0; 5 x 4k A 42.9, B 57.3, C 50.6, D 42.2; 5 x 150k A 19.5 (acceptance 37.5 %), B 26.1 (52.3 %), D 32.3 (64.8 %, median accepted length 11.8). The 5 x 4k test spreads ~35 % run to run (B 58.5 and 38.2 in one session), so it needs ABABAB medians. Existing `--spec-adaptive cost` / `joint` on 5 x 4k: 38.3 / 26.2 (joint prefill 460 vs 556).
 
+**Rebased on upstream master f8b2ea0be (after b13338), 2026-12-15.** 95 upstream commits. 0001 / 0005 / 0006 applied with
+`git apply --3way` and no conflict; 0002 / 0003 / 0004 / 0007 needed hand merges and adaptations:
+- 0002: upstream (#34202) now shares a target's compute buffers with its draft contexts (MTP / DFlash / draft model). With lend
+  that buffer is the lent expert-slot memory, so a draft graph would compute over resident experts: a lending context no longer
+  shares (`moe_hybrid_lends_compute()`, insert in `sched_shared_parent()`), the allocator pool generation is bumped when the
+  external buffer changes, and `set_external_buffer` refuses a shared pool. Found on the way (already in b13258): `share_arena`
+  only flagged a reserve, so the draft never really computed in the lent memory while `lend()` still evicted slots per draft
+  graph; it now sets the external buffer on the existing scheduler. Upstream's MoE cache (#33473, #34635) is off by default and
+  already excluded by hybrid mode. `moe-doorbell.cuh` includes `common-context.cuh` (common.cuh split, #34725).
+- 0003: upstream's q4_0 / q8_0 tile kernel (#31234) owns `ggml_cuda_fattn_kv_dtype` now (block types); the QLOAD loaders use
+  those block types (strides in blocks). That tile kernel is picked only on RDNA3/4, so on NVIDIA the MMA path still reserves the
+  f16 scratch and QLOAD still matters. Upstream moved the Qwen4 index scoring into a shared `build_qsa_mask` (#34533): the
+  in-place indexer hands its cell list over through `qsa_inplace_cells` (models.h). Include fixes for the header split.
+- 0004: our graph key moved to `common-context.cuh`; the MMID chunk hunks to `mm.cu` (#34513); the scale-view-silu fusion is
+  called from `fusion.cu` after upstream's inkling2 dispatch; mmvf small-k only for f32 output (BF16 outputs, #33024); the chunk
+  loop clears `src1->extra` (pre-quantized RMS_NORM q8_1 rows, #34122, cover all tokens); the stable-layout reserve calls the
+  realloc callback when the buffers grow. Upstream's wider Blackwell MoE MMQ tiles (#34769) are kept (mmq-few is still tried first
+  up to 24 tokens).
+- 0007: `ggml_cuda_host_malloc` moved upstream (HIP staged uploads); the multi-token MUL_MAT_ID kernel stores through
+  `from_float` so a BF16 dst is right.
+All 127 subsets apply. Checks (low power, so no speed numbers): test-backend-ops FLASH_ATTN_EXT 4911/4911 with QLOAD 0 / 1 / 2,
+MUL_MAT_ID 1576/1576, MUL_MAT 2932/2932, lightning indexer 332/332, test-moe-hybrid-fused, test-vec-dot-x4 (432, 0 different),
+test-quantize-q8k, test-spec-adaptive all pass. Real model (1 slot, 60k, greedy, drafter on, back to back): installed b13258 build
+and the new build give the same hash for base (79d7991e, acceptance 61 %, 189 steps) and for the in-place indexer (1d6bdf6d);
+QLOAD=2 = base. Note: the in-place indexer is NOT bit-exact against base on this pad (acceptance 43 %, 232 steps) on either build;
+on 12-15 it matched with another pad, so it can flip near-tied top-k picks. The 5 x 150k speed A/B old vs new waits for full power
+before the new build is installed.
+
 **Rebased on b13258, 2026-12-14.** The seven group diffs applied to b13258 with `git apply --3way` and no conflict, each the same size as on b13186 (nothing of ours was merged upstream meanwhile); all 127 subsets apply; the series builds with CUDA and the unit tests pass. Upstream changes in files we patch: #34597 (FA mask scan with one mask shared by several sequences: a correctness fix), #34348 (MMVF for small F32 matrices), #34398 (scheduler grows in place), #34461 (Qwen4 hyper-connection norm on the layer's device: matters with a layer split only), #34449 (prompt running hash removed: we do not use it); none does what a patch of ours does. New the same day, all built and unit-tested, model A/B pending: `GGML_CUDA_KV_HOST_ROWCOPY` (0003: a decode / verify batch at depth copies only the K / V rows it claims; the chunked path copied each layer's whole mapped K and V, ~4.3 GB per step at 5 x 150k, which is why a 20-token step took 144 ms there against ~40 ms at 4k), `--prompt-share-min` (0005), the AVX2 Q8_K quantiser and the MUL_MAT_ID unused-row skip (0007).
 
 **2026-12-14 compact pooled keys (patch 0003, `kv_index_vram=pooled`).** The op profile of a 5 x 150k decode step (graphs off,

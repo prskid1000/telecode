@@ -1,6 +1,6 @@
 Title: Pruning: output-head subset, layer prune, MoE routing threshold, SWA truncation
 Add-on: Memory savers that drop work or weights, each off by default. --head-subset N keeps N rows of the output head in device memory (dense models and MTP / draft steps, --spec-draft-head-subset); LLAMA_PRUNE_LAYERS / LLAMA_KEEP_RATIO skip layers at run time (never the per-layer-embedding layers or the last one); GGML_CUDA_MOE_THRESHOLD lets the fused routing kernel drop low-weight experts (ids -1, GGML_TENSOR_FLAG_MOE_MAY_SKIP marks where every consumer accepts it); --no-swa-full truncates SWA layers to the window.
-Base: upstream b13258. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
+Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 84c413878fa306855e5e4dcc774c18443322bb5d..a4fe93d8e533da6b4546da940db2a2384c280d46 100644
@@ -96,10 +96,10 @@ index 84b507d8d7e4c71c74e80492b8c1f35058dc61d9..c21e89bb1da681b6d6420af32d6ecc29
  
      // multimodal models (see tools/mtmd)
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fdb28bb7a4c487e2be91d037213d1929cda32bbf 100644
+index 6c3536279086c754786af717a98d83a2ce1ca1ff..93465cd4d71127aaa26db0b0e17b9c56d1d540fa 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -3192,6 +3192,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
+@@ -3204,6 +3204,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
  
      result.embedding    = false;
      result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
@@ -109,10 +109,10 @@ index 93513c95ce63df0b22fb4d3fef31b1ab3041c2d2..fdb28bb7a4c487e2be91d037213d1929
      if (has_draft) {
          // default to global devices value
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index f1a3b11b1f4308673759b60b57185b8d0c669993..00fa78c5c8b3af582f7fe06c9d05e552e49661aa 100644
+index 85b13dfa19c722cf747496dbad3f70c289e0bbb4..16eaf46a9edd42f29086fcfd032b96ce019d4fca 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -499,6 +499,7 @@ extern "C" {
+@@ -501,6 +501,7 @@ extern "C" {
          GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
          GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
          GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
@@ -121,10 +121,10 @@ index f1a3b11b1f4308673759b60b57185b8d0c669993..00fa78c5c8b3af582f7fe06c9d05e552
  
      enum ggml_tri_type {
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
-index 99e78e140ce9198d180237f35c001cab9313aa04..24038b7913d62329f04ce1fa4aac6db3947a758a 100644
+index 79c3e5944bb874cffce94d5725a0a9ac8f6373f3..7ab69d6021e0059c297892d4cbfa843d303cd7f2 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu
 +++ b/ggml/src/ggml-cuda/topk-moe.cu
-@@ -14,6 +14,7 @@ struct topk_moe_config {
+@@ -16,6 +16,7 @@ struct topk_moe_config {
      int   n_groups;
      int   n_group_used;
      float norm_bias;
@@ -132,7 +132,7 @@ index 99e78e140ce9198d180237f35c001cab9313aa04..24038b7913d62329f04ce1fa4aac6db3
  };
  
  // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
-@@ -347,6 +348,34 @@ __global__ void topk_moe_cuda(const float *         logits,
+@@ -349,6 +350,34 @@ __global__ void topk_moe_cuda(const float *         logits,
          softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x);
      }
  
@@ -167,7 +167,7 @@ index 99e78e140ce9198d180237f35c001cab9313aa04..24038b7913d62329f04ce1fa4aac6db3
  #pragma unroll
      for (int i = 0; i < experts_per_thread; i++) {
          const int idx = i * warp_size + threadIdx.x;
-@@ -480,6 +509,14 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
+@@ -482,6 +511,14 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
      config.n_groups          = args.n_groups;
      config.n_group_used      = args.n_group_used;
      config.norm_bias         = norm_bias;
@@ -183,10 +183,10 @@ index 99e78e140ce9198d180237f35c001cab9313aa04..24038b7913d62329f04ce1fa4aac6db3
      if (bias) {
          launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
 diff --git a/include/llama.h b/include/llama.h
-index b4a6ee628e7ced63793a28911ad9ea01cb47c234..959b39e09599a7cb0ea30b0d10ac2c1e4a4c639a 100644
+index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..96f667b24270467297a8b1070260e5de34ed6ed8 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -409,6 +409,9 @@ extern "C" {
+@@ -410,6 +410,9 @@ extern "C" {
          size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
          float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
  
@@ -209,7 +209,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..6279b02d1aa4a6839a358c2a3828bfc7
      llama-sampler.cpp
      llama-vocab.cpp
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 77c9d4b75e0a4d5d5345acc487cc847bb1afadc8..bfef51d1ed53519d7bf02ea33f3149cb51e7afb4 100644
+index c556c7f4c19e8f271f7771b117e8ffa50c9b8d10..b8540c7875fe1e06f5c47444dc810f006567bf3e 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -10,6 +10,7 @@
@@ -220,7 +220,7 @@ index 77c9d4b75e0a4d5d5345acc487cc847bb1afadc8..bfef51d1ed53519d7bf02ea33f3149cb
  #include "llama-ext.h"
  #include "llama-sampler.h"
  #include "llama.h"
-@@ -396,6 +397,8 @@ llama_context::llama_context(
+@@ -399,6 +400,8 @@ llama_context::llama_context(
  
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
@@ -229,8 +229,8 @@ index 77c9d4b75e0a4d5d5345acc487cc847bb1afadc8..bfef51d1ed53519d7bf02ea33f3149cb
  
      // resolved after flash attention, see resolve_fused_ops()
      {
-@@ -640,6 +643,23 @@ llama_context::llama_context(
-             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+@@ -645,6 +648,23 @@ llama_context::llama_context(
+             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
          }
  
 +        if (cparams.head_subset > 0) {
@@ -253,7 +253,7 @@ index 77c9d4b75e0a4d5d5345acc487cc847bb1afadc8..bfef51d1ed53519d7bf02ea33f3149cb
          sched_reserve();
  
          if (!cparams.flash_attn) {
-@@ -3172,6 +3192,7 @@ llm_graph_params llama_context::graph_params(
+@@ -3339,6 +3359,7 @@ llm_graph_params llama_context::graph_params(
          /*.mctx        =*/ mctx,
          /*.cross       =*/ &cross,
          /*.moe_cache   =*/ moe_cache.get(),
@@ -261,7 +261,7 @@ index 77c9d4b75e0a4d5d5345acc487cc847bb1afadc8..bfef51d1ed53519d7bf02ea33f3149cb
          /*.layer_inp_dev =*/ layer_inp_dev,
          /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
          /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
-@@ -4251,6 +4272,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -4418,6 +4439,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
              ret[buft].context += size;
          }
      }
@@ -271,7 +271,7 @@ index 77c9d4b75e0a4d5d5345acc487cc847bb1afadc8..bfef51d1ed53519d7bf02ea33f3149cb
      if (model.no_alloc()) {
          for (size_t i = 0; i < backends.size(); ++i) {
              ggml_backend_t             backend = backends[i].get();
-@@ -4538,6 +4562,8 @@ llama_context_params llama_context_default_params() {
+@@ -4710,6 +4734,8 @@ llama_context_params llama_context_default_params() {
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,
@@ -281,10 +281,10 @@ index 77c9d4b75e0a4d5d5345acc487cc847bb1afadc8..bfef51d1ed53519d7bf02ea33f3149cb
          /*.abort_callback_data         =*/ nullptr,
          /*.embeddings                  =*/ false,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index b036d460ee16572ed4f974ea6ccb04c4cd673cf7..d5b12728fc3fb88f3850e6d7e98a8bbb5644af42 100644
+index 2fe0db37774666788da70dbeece2da6ac2cf1b5a..ff807e259086e6d627923437d965ec97760a1f72 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -348,6 +348,10 @@ private:
+@@ -359,6 +359,10 @@ private:
  
      llama_memory_ptr memory;
      llama_moe_cache_ptr moe_cache;
@@ -318,7 +318,7 @@ index 096c3d887caac8273ebf87337e3c21f794e0bcd4..c84557e3eb20fb7d1ec374be09ef5b2f
      bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
      bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 1db3be83e4744132c1f9c7f4ad20cf47865b0c09..71db3336e563d433daefef0232850704dacb8a85 100644
+index cb3c929603d98be512a3dd8405fa75fc0070d2ea..339ed9b8e6c5f0becc5244385a86db65ba6de67e 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -16,6 +16,7 @@
@@ -337,7 +337,7 @@ index 1db3be83e4744132c1f9c7f4ad20cf47865b0c09..71db3336e563d433daefef0232850704
      hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
      layer_inp_dev    (params.layer_inp_dev),
      layer_inp_src    (params.layer_inp_src),
-@@ -1917,6 +1919,12 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
+@@ -1922,6 +1924,12 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
  ggml_tensor * llm_graph_context::build_lora_mm(
            ggml_tensor * w,
            ggml_tensor * cur) const {
@@ -350,7 +350,7 @@ index 1db3be83e4744132c1f9c7f4ad20cf47865b0c09..71db3336e563d433daefef0232850704
      // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
      ggml_tensor * cur_mm = build_hadamard_input(w, cur);
      ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
-@@ -2607,6 +2615,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2620,6 +2628,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
          moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
  
@@ -366,7 +366,7 @@ index 1db3be83e4744132c1f9c7f4ad20cf47865b0c09..71db3336e563d433daefef0232850704
  
      if (weight_before_ffn) {
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index ce376878e1e070aa1ce96bc7ee4d00968bb84cbb..d7be6cf3258b28c7e6a012ead74f45a2b631b58b 100644
+index af382cc3e315edbbcf10a7b35afd59d857b296de..ac037589def6bdb086ec9a044790c46785484c4d 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -25,6 +25,8 @@ struct llama_hadamard;
@@ -395,10 +395,10 @@ index ce376878e1e070aa1ce96bc7ee4d00968bb84cbb..d7be6cf3258b28c7e6a012ead74f45a2
      const llama_hadamard * hdmd;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 57d3a0316997e4948eea50ebc1abc8a6e4a4aeed..4aa1ba8d68785e7311fed4c6bb41a5325d932de6 100644
+index 0cc4421fe51c9390df2a7b7e7a27d1691124209b..b6fdd7a6674f54bf57bfe853d7c0f5d7a6d16db4 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3675,6 +3675,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3679,6 +3679,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
  }
  
  ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
@@ -722,7 +722,7 @@ index abb2f5a8c510c5ad14a2a7e109b70684c10b8f32..d124d0d90f5ecd88eba3005d32b0ca60
  
          // norm
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index 86fbc7ee2e6193047653d80ffb1a33485adef9db..dab3b812ccef1c86db8474f4f05188fc3d6766a9 100644
+index 42c863821f2717bae26f3846624e5ba9df4ecf47..509b953e35d1c1bcb55e563bba87dd6769cf8c2a 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
 @@ -183,6 +183,9 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
@@ -736,10 +736,10 @@ index 86fbc7ee2e6193047653d80ffb1a33485adef9db..dab3b812ccef1c86db8474f4f05188fc
          ggml_tensor * inpSA = inpL;
  
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..e7c9caed62c93a6ba8230b410b38b536f9c97c1a 100644
+index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..6dfdce5315414a1cd9d59cfdca36ee78c23202c6 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -516,6 +516,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -518,6 +518,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
              ggml_build_forward_expand(gf, res->t_layer_inp[il]);
          }
  
