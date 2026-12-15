@@ -235,7 +235,7 @@ class _Sampler(threading.Thread):
                     try:
                         row.update(power_w=float(q[0]), gpu_util=float(q[1]), temp_c=float(q[2]), sm_mhz=float(q[3]), vram_mib=float(q[4]))
                         # the clock held back by heat (hardware or driver) / by the power limit at this sample
-                        row.update(gpu_thermal=int("Active" in q[5] or "Active" in q[6]), gpu_power_cap=int("Active" in q[7]))
+                        row.update(gpu_thermal=int(q[5].strip() == "Active" or q[6].strip() == "Active"), gpu_power_cap=int(q[7].strip() == "Active"))  # the others read "Not Active"
                     except ValueError:
                         pass
             row.update(self.cpu.latest)

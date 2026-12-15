@@ -211,6 +211,7 @@ Every experiment that was measured and dropped, removed, or kept off by default 
 | q8_0 MTP draft cache | profile | 2026-12-08 | +1,350 MiB VRAM, decode 14 % slower | PS "2026-12-08 generation hint" |
 | MTP 3 / MTP alone / DFlash2 RadixArk (agent sampling) | profile | 2026-12-12 | 36.2 / 33.1 / 19.0 t/s vs 42.4 for MTP 2 + ngram-mod | PS "Agent sampling, 5 x 150k" |
 | `draft_n 4` with DFlash2 + ngram | profile | 2026-12-12 | 26.7 t/s (+2 %), the rest about the same; kept 3 | PS "Winner" |
+| `draft_n 4` / `5` re-tested with probabilistic drafts + block verify | profile | 2026-12-15 | 5 x 150k (agent, 768 tok, `data/bench/d1215/dn`, `base dn4 dn5 base`): round2 77.4 / 76.3 vs base 88.7 / 77.9 t/s, acceptance 48 % / 44 % vs 60 %, mean accepted run 5.3 / 5.1 vs 5.8, CPU and energy equal: the extra draft tokens are mostly rejected; kept 3 | this row |
 | Local 106 MB `dflash2/` file | profile | 2026-12-12 | not the 411 MiB RadixArk Q8_0 (stripped or incomplete): not used | PS "Agent sampling" |
 | `spec_draft_n_ubatch 1024` | profile | 2026-12-07 | read prompts no faster, +400 MiB | PS "2026-12-07 session results" |
 | Fill on Miss 8; swap 2/64 and 4/96 | 0002 | 2026-12-05 | worse hit rates than 4/48 (fill 8 "much worse") | PS "Same day, second pass" |
