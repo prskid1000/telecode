@@ -38,7 +38,19 @@
     "ggml/src/ggml-cpu/arch/x86/quants-xn.inc",
     "tools/server/server-prompt-share.h",
     "ggml/src/ggml-cpu/arch/x86/quants-q8k.inc",
-    "tests/test-quantize-q8k.cpp"
+    "tests/test-quantize-q8k.cpp",
+    "ggml/src/ggml-cuda/fattn-qload.cu",
+    "ggml/src/ggml-cuda/fattn-qload.cuh",
+    "ggml/src/ggml-cuda/fattn-qload-mma.cuh",
+    "ggml/src/ggml-cuda/fattn-qload-q4_0-ncols2_1.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q4_0-ncols2_2.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q4_0-ncols2_4.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q4_0-ncols2_8.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q8_0-ncols2_1.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q8_0-ncols2_2.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q8_0-ncols2_4.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q8_0-ncols2_8.cu",
+    "src/llama-spec-tap.cpp"
   ],
   "patches": [
     {

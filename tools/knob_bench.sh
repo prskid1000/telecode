@@ -75,6 +75,8 @@ envs() {
     nochunk)  echo "GGML_CUDA_MMID_CHUNK=0" ;;              # IQ1_M MUL_MAT_ID above 6 tokens back on the syncing fallback
     dedup)    echo "GGML_CUDA_KV_HOST_DEDUP=1" ;;           # decode gather copies each distinct K/V row once
     nodedup)  echo "GGML_CUDA_KV_HOST_DEDUP=0" ;;
+    qload)    echo "GGML_CUDA_FA_QLOAD=1" ;;                 # prompt attention reads q4_0 / q8_0 K/V in place (no f16 copy)
+    qload2)   echo "GGML_CUDA_FA_QLOAD=2" ;;                 # verify mode: both paths, NaN where they differ
   esac
 }
 # "a+b": the --set edits and environment variables of every part

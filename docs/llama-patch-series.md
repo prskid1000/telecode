@@ -65,6 +65,20 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
 | `0006-speculative` | old `0005`, joint rows (`0011`) |
 | `0007-fast-load-and-cpu-kernels` | old `0004` |
 
+**2026-12-15 in-place quantized K / V in the MMA attention kernel (patch 0003, `GGML_CUDA_FA_QLOAD`, default 0) and the DFlash
+tap fix (patch 0006).** The prompt compute buffer is 2,629 MiB, about 1.95 GB of it the f16 copy of the q4_0 K / V that flash
+attention converts before the MMA kernel runs (reserved behind dst by `get_alloc_size`). `fattn-qload.*` gives the MMA kernel q4_0 /
+q8_0 tile loaders (head size 256, same K and V type, Turing+; anything else falls back to the conversion), so nothing is reserved.
+`GGML_CUDA_FA_QLOAD=2` runs both and checks every call bit for bit. Checks: test-backend-ops FLASH_ATTN_EXT 4851/4851 with 0 / 1 / 2;
+real model (1 slot, 60k, greedy) QLOAD=2 bit-exact on every call. Turning it on first overflowed the lent buffer ("layout of
+1087598720 bytes does not fit the external buffer of 1033117696 bytes", fallback buffer, peak 11,595 MiB): the DFlash taps kept up
+to 5 layer activations alive to the end of the graph, after the lend planner had measured, hidden until now by the f16 margin. Fix
+(0006, `src/llama-spec-tap.cpp`): each tapped layer input is written into the target-feature buffer at the tap. Exact (greedy hash
+45107d8e, acceptance 312/595 unchanged, VRAM 10,567). With the fix QLOAD=1 fits (VRAM 10,571). With lending on, QLOAD=1 changes the
+greedy hash (124065b9) because the smaller graph changes which layers are lent; with `moe_hybrid_lend=false` base and QLOAD=1 give
+the same hash (35eca84d) and the same acceptance (492/494), at 10,541 vs 8,741 MiB, i.e. about 1.8 GB freed. Speed A/B (and ubatch
+4096 on the freed memory) waits for full power; kept off until then.
+
 **2026-12-15 post-fix 5 x 150k profile, live ceiling check, and `pd` A/B (`b13258`, installed 7-patch build).**
 - **Fresh op + scheduler profile (`data/bench/d1215/opprof`, `d1215/sprof`, `SAMPLING=agent`, `PROMPTS=2`, `5,952 MiB` slots):**
   - Op profile (`GGML_CUDA_OP_PROFILE=2 GGML_CUDA_DISABLE_GRAPHS=1`, `slots=5, ntok=20`, `n=29`): GPU op sum dropped from **255.6 → 120.6 ms** (`target_med = 188.9 ms`). Top ops: `FLASH_ATTN_EXT[256,16,1,20]` **17.10 ms** (down from 52.5; includes the ~14 ms K/V host copy + attention), `LIGHTNING_INDEXER[187584,20,1,1]` **7.95 ms**, `GET_ROWS[128,187584,1,1]` **5.60 ms** (down from 53.1 via compact pooled keys), `MUL_MAT:q8_0[8192,20,1,1]` **5.50 ms**, GPU MoE `MUL_MAT_ID` (`iq3_s` + `iq2_s`) **10.50 ms** (`iq1_m` no longer appears in decode).

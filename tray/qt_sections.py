@@ -5514,6 +5514,14 @@ def _models(window) -> QWidget:
                         "a quantized cache (smaller scratch buffer, more chunks). 0 = the build's own size.", default=0),
             "0003-"))
         yield
+        _sl.addWidget(_patch_dep(
+            _number_row(f"{p}.fa_qload", "Attention Reads Quantized Cache in Place", 0, 2, 1, 0, "",
+                        "GGML_CUDA_FA_QLOAD (patch 0003): prompt flash attention reads a q4_0 / q8_0 cache (head size 256) "
+                        "where it lies instead of converting it to f16 first, so the f16 scratch (about 1.95 GB of the "
+                        "prompt compute buffer) is not reserved. Same output. 0 = convert (as before), 1 = in place, "
+                        "2 = both, checked bit for bit (slow, for testing).", default=0),
+            "0003-"))
+        yield
         _sl.addWidget(_shown_when(_patch_dep(
             _number_row(f"{p}.kv_host_distinct", "RAM Cache: Copy Only Used Rows", 0, 2, 1, 0, "",
                         "GGML_CUDA_KV_HOST_DISTINCT (patch 0003, with KV Cache in RAM): a prompt batch copies only the cache rows "

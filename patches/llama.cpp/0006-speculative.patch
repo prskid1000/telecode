@@ -1,5 +1,5 @@
 Title: Speculative decoding: adaptive draft length, joint rows, ngram-suffix drafter, block verification, Qwen4 DFlash2 tap
-Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-adaptive.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams (LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean). --spec-adaptive budget: after drafting, each sequence keeps the draft rows that raise expected accepted tokens per verify time (TETRIS-style, per-position acceptance priors; --spec-budget-cap N); --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp).
+Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-adaptive.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams (LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean). --spec-adaptive budget: after drafting, each sequence keeps the draft rows that raise expected accepted tokens per verify time (TETRIS-style, per-position acceptance priors; --spec-budget-cap N); --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp). The DFlash tap writes each tapped layer input into the target-feature buffer at the tap (src/llama-spec-tap.cpp), not at the end of the graph, so tapped activations no longer stay alive through all later layers.
 Base: upstream b13258. Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
@@ -2775,17 +2775,63 @@ index 0000000000000000000000000000000000000000..74441cc918724ff0ee340926378c542a
 +}
 +#endif
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..7ffcf3c5142697aeb7de739e95a1d4b7dda1d6a8 100644
+index 426c487411eeead95e75076f936ab4c1e2518e2a..e3d99c671db51c92a836e5da39d1a2a993a65cbd 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -18,6 +18,7 @@ set(LLAMA_CORE_SOURCES
+@@ -18,6 +18,8 @@ set(LLAMA_CORE_SOURCES
      llama-cparams.cpp
      llama-grammar.cpp
      llama-graph.cpp
 +    llama-hidraft.cpp
++    llama-spec-tap.cpp
      llama-hparams.cpp
      llama-impl.cpp
      llama-io.cpp
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 1db3be83e4744132c1f9c7f4ad20cf47865b0c09..5ea5b9b262d6b90ca3524c4df0abdb1f0c21e2f6 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4725,6 +4725,10 @@ void llm_graph_context::build_layer_inp_dev() const {
+     if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
+         return;
+     }
++    // llama-spec-tap.cpp: every enabled layer was written at its tap
++    if (!layer_inp_dev_tap_left()) {
++        return;
++    }
+ 
+     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+ 
+@@ -4737,6 +4741,11 @@ void llm_graph_context::build_layer_inp_dev() const {
+         if (!cparams.embeddings_layer_inp[il]) {
+             continue;
+         }
++        // llama-spec-tap.cpp: written at the tap
++        if (layer_inp_dev_tapped(il)) {
++            col++;
++            continue;
++        }
+ 
+         ggml_tensor * src = res->t_layer_inp[il];
+         GGML_ASSERT(src != nullptr && "layer input tensor is null");
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index ce376878e1e070aa1ce96bc7ee4d00968bb84cbb..58107bcf6396ad3281603a63eb9f9d3c5f230ac0 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1622,6 +1622,13 @@ struct llm_graph_context {
+     // write enabled layer inputs into layer_inp_dev at their batch rows
+     void build_layer_inp_dev() const;
+ 
++    // llama-spec-tap.cpp (DFlash): write tapped layer il's input into layer_inp_dev at the tap, build_layer_inp_dev() skips it
++    void build_layer_inp_dev_tap(int il) const;
++    bool layer_inp_dev_tapped(size_t il) const;
++    bool layer_inp_dev_tap_left() const;
++    mutable std::vector<bool> layer_inp_dev_tap_done;
++    mutable ggml_tensor *     layer_inp_dev_tap_idxs = nullptr;
++
+     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
+     void build_h_nextn_dev() const;
+ 
 diff --git a/src/llama-hidraft-graph.h b/src/llama-hidraft-graph.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..24aae573d1ab5aa7ff269587dc5c905a422db461
@@ -3787,6 +3833,69 @@ index 0000000000000000000000000000000000000000..199b6578e0d76bd2e4e921df3cc18b0b
 +    hidraft_state * st = ctx_dft ? find_state(llama_get_model(ctx_dft)) : nullptr;
 +    return st ? st->stats : llama_hidraft_stats{};
 +}
+diff --git a/src/llama-spec-tap.cpp b/src/llama-spec-tap.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..86847f10a2537b307d6cadf5722eb939689f5d69
+--- /dev/null
++++ b/src/llama-spec-tap.cpp
+@@ -0,0 +1,57 @@
++// DFlash target features written at the tap (telecode patch series, 0006 speculative).
++// build_layer_inp_dev() writes every tapped layer input into layer_inp_dev at the end of the graph, so each tapped activation
++// (n_embd x n_tokens f32) stays alive through all later layers and the prompt graph grows by up to one per tapped layer. A model
++// that calls build_layer_inp_dev_tap(il) right after setting res->t_layer_inp[il] writes it there instead: the same tensor into
++// the same rows of the same buffer with the same batch indices, only scheduled earlier. build_layer_inp_dev() then skips it.
++
++#include "llama-graph.h"
++
++#include "llama-cparams.h"
++
++void llm_graph_context::build_layer_inp_dev_tap(int il) const {
++    if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
++        return;
++    }
++    if (il < 0 || (size_t) il >= cparams.embeddings_layer_inp.size() || !cparams.embeddings_layer_inp[il]) {
++        return;
++    }
++    ggml_tensor * src = res->t_layer_inp[il];
++    GGML_ASSERT(src != nullptr && "layer input tensor is null");
++    GGML_ASSERT(src->ne[0] == n_embd);
++
++    // the column build_layer_inp_dev() gives layer il: enabled layers in ascending layer id order
++    int64_t col = 0;
++    for (int j = 0; j < il; ++j) {
++        col += cparams.embeddings_layer_inp[j] ? 1 : 0;
++    }
++
++    // one batch index input for all taps of the graph
++    if (layer_inp_dev_tap_idxs == nullptr) {
++        auto inp = std::make_unique<llm_graph_input_batch_idxs>();
++        inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
++        ggml_set_input(inp->idxs);
++        layer_inp_dev_tap_idxs = inp->idxs;
++        res->add_input(std::move(inp));
++    }
++
++    ggml_tensor * dst = ggml_view_2d(ctx0, layer_inp_dev, n_embd, layer_inp_dev->ne[1], layer_inp_dev->nb[1], col*n_embd*ggml_element_size(layer_inp_dev));
++    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, src, n_embd, n_tokens), layer_inp_dev_tap_idxs));
++
++    if (layer_inp_dev_tap_done.size() < cparams.embeddings_layer_inp.size()) {
++        layer_inp_dev_tap_done.resize(cparams.embeddings_layer_inp.size(), false);
++    }
++    layer_inp_dev_tap_done[il] = true;
++}
++
++bool llm_graph_context::layer_inp_dev_tapped(size_t il) const {
++    return il < layer_inp_dev_tap_done.size() && layer_inp_dev_tap_done[il];
++}
++
++bool llm_graph_context::layer_inp_dev_tap_left() const {
++    for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
++        if (cparams.embeddings_layer_inp[il] && !layer_inp_dev_tapped(il)) {
++            return true;
++        }
++    }
++    return false;
++}
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
 index e6d662b0a32f727748dd436c543fe2576ad700b6..4bb460afe710a6b3588f48a59b60ed2f7a0620a0 100644
 --- a/src/models/dflash.cpp
@@ -3832,10 +3941,10 @@ index e6d662b0a32f727748dd436c543fe2576ad700b6..4bb460afe710a6b3588f48a59b60ed2f
              : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
          if (layer.wqkv_gate) {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..913d0659e56e608ae92048173ed2a7ee4d5c96ba 100644
+index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..9bb1ecba9e15ca84abb2d8eac44ed016a39492c4 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -529,6 +529,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -529,6 +529,22 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  il);
          ggml_tensor * cur = attn_mix.cur;
  
@@ -3850,6 +3959,8 @@ index 1c21d3060a0c4dd885cd2e28d24b4eecd9490f57..913d0659e56e608ae92048173ed2a7ee
 +            if (!tap_mean) {
 +                res->t_layer_inp[il] = cur;
 +                cb(res->t_layer_inp[il], "layer_inp", il);
++                // written into layer_inp_dev here, not at the end of the graph: the tapped stream is not kept alive past this layer
++                build_layer_inp_dev_tap(il);
 +            }
 +        }
 +
