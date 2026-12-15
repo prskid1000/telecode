@@ -62,6 +62,15 @@ def summarize(run_dir, ab=None):
                                   "util": st.mean(r.get("gpu_util", 0) for r in rows),
                                   "temp": max(r.get("temp_c", 0) for r in rows),
                                   "cpu_s": max(r.get("srv_cpu_s", 0) for r in rows)}
+                busy = [r for r in rows if r.get("gpu_util", 0) > 50 and "sm_mhz" in r]
+                if busy:
+                    res["_energy"]["sm"] = st.mean(r["sm_mhz"] for r in busy)
+                    res["_energy"]["thermal"] = 100 * st.mean(r.get("gpu_thermal", 0) for r in busy)
+                cpu = [r for r in rows if "cpu_pkg_w" in r]
+                if cpu:
+                    res["_energy"]["cpu_w"] = st.mean(r["cpu_pkg_w"] for r in cpu)
+                    res["_energy"]["cpu_wh"] = sum(r["cpu_pkg_w"] for r in cpu) * 2 / 3600
+                    res["_energy"]["cpu_util"] = st.mean(r.get("cpu_util_pct", 0) for r in cpu)
         except (ValueError, OSError):
             pass
     return by_n, res
@@ -116,7 +125,9 @@ def main():
         if e:
             tok = sum(r.get("tokens", 0) for r in res.get("rounds", [])) or 1
             print(f"  {name:12} {e['w']:5.1f} W avg  {e['wh']:5.2f} Wh  gpu {e['util']:4.0f}%  max {e['temp']:3.0f} C  "
-                  f"server CPU {e['cpu_s']:7.0f} s ({e['cpu_s'] / tok:5.2f} s per generated token)")
+                  f"server CPU {e['cpu_s']:7.0f} s ({e['cpu_s'] / tok:5.2f} s per generated token)"
+                  + (f"  sm {e['sm']:5.0f} MHz thermal {e.get('thermal', 0):3.0f}%" if "sm" in e else "")
+                  + (f"  CPU pkg {e['cpu_w']:5.1f} W {e['cpu_wh']:5.2f} Wh load {e['cpu_util']:3.0f}%" if "cpu_w" in e else ""))
     # the batch sizes every run has enough of: compare at those
     common = None
     for _, by_n, _ in rows:

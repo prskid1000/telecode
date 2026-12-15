@@ -171,25 +171,74 @@ def _cpu_seconds(pid: int) -> float | None:
         k32.CloseHandle(h)
 
 
+# Windows performance counters read by one long-lived typeperf (no admin needed): Intel RAPL package / core power in mW, system-wide CPU
+# load and the clock relative to base (% Processor Performance, 100 = base clock). DRAM reads 0 on this laptop, so it is not recorded.
+_CPU_COUNTERS = (("cpu_pkg_w", r"\Energy Meter(RAPL_Package0_PKG)\Power", 1e-3),
+                 ("cpu_cores_w", r"\Energy Meter(RAPL_Package0_PP0)\Power", 1e-3),
+                 ("cpu_util_pct", r"\Processor Information(_Total)\% Processor Utility", 1.0),
+                 ("cpu_perf_pct", r"\Processor Information(_Total)\% Processor Performance", 1.0))
+
+
+class _CpuMeter(threading.Thread):
+    """The latest CPU power / load sample, from `typeperf -si 1` running for the whole run; empty where it cannot run."""
+
+    def __init__(self) -> None:
+        super().__init__(daemon=True)
+        self.latest: dict = {}
+        self.proc = None
+        exe = shutil.which("typeperf") if sys.platform == "win32" else None
+        if exe:
+            try:
+                self.proc = subprocess.Popen([exe, *[c for _, c, _ in _CPU_COUNTERS], "-si", "1"], stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL, text=True, creationflags=0x08000000)  # CREATE_NO_WINDOW
+            except OSError:
+                self.proc = None
+
+    def run(self) -> None:
+        if self.proc is None or self.proc.stdout is None:
+            return
+        for line in self.proc.stdout:
+            f = [x.strip('"') for x in line.strip().split('","')]
+            if len(f) != len(_CPU_COUNTERS) + 1 or not f[0][:1].isdigit():
+                continue   # the header, or a line typeperf could not fill
+            try:
+                self.latest = {k: round(float(v) * scale, 1) for (k, _, scale), v in zip(_CPU_COUNTERS, f[1:])}
+            except ValueError:
+                pass
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+
+
 class _Sampler(threading.Thread):
     def __init__(self, pid: int, every: float = 2.0) -> None:
         super().__init__(daemon=True)
         self.pid, self.every, self.rows = pid, every, []
         self._stop = threading.Event()
         self.smi = shutil.which("nvidia-smi")
+        self.cpu = _CpuMeter()
+        self.cpu.start()
 
     def run(self) -> None:
         t0 = time.time()
         while not self._stop.is_set():
             row = {"t": round(time.time() - t0, 1)}
             if self.smi:
-                q = _run([self.smi, "--query-gpu=power.draw,utilization.gpu,temperature.gpu,clocks.sm,memory.used",
+                q = _run([self.smi, "--query-gpu=power.draw,utilization.gpu,temperature.gpu,clocks.sm,memory.used,"
+                          "clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.sw_power_cap",
                           "--format=csv,noheader,nounits"], 5).strip().split(",")
-                if len(q) == 5:
+                if len(q) == 8:
                     try:
                         row.update(power_w=float(q[0]), gpu_util=float(q[1]), temp_c=float(q[2]), sm_mhz=float(q[3]), vram_mib=float(q[4]))
+                        # the clock held back by heat (hardware or driver) / by the power limit at this sample
+                        row.update(gpu_thermal=int("Active" in q[5] or "Active" in q[6]), gpu_power_cap=int("Active" in q[7]))
                     except ValueError:
                         pass
+            row.update(self.cpu.latest)
             cs = _cpu_seconds(self.pid)
             if cs is not None:
                 row["srv_cpu_s"] = round(cs, 2)
@@ -198,6 +247,7 @@ class _Sampler(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
+        self.cpu.stop()
 
 
 def parse_log(path: str) -> dict:
@@ -311,6 +361,20 @@ class Recorder:
                 self.rec["conditions"]["gpu_power_avg_w"] = round(st.mean(pw), 1)
                 self.rec["conditions"]["gpu_util_avg_pct"] = round(st.mean(r.get("gpu_util", 0) for r in rows), 1)
                 self.rec["conditions"]["gpu_temp_max_c"] = max(r.get("temp_c", 0) for r in rows)
+                # while the GPU works (util > 50 %): the average SM clock and the share of samples held back by heat / the power limit
+                busy = [r for r in rows if r.get("gpu_util", 0) > 50 and "sm_mhz" in r]
+                if busy:
+                    self.rec["conditions"]["gpu_sm_avg_mhz"] = round(st.mean(r["sm_mhz"] for r in busy))
+                    self.rec["conditions"]["gpu_thermal_pct"] = round(100 * st.mean(r.get("gpu_thermal", 0) for r in busy), 1)
+                    self.rec["conditions"]["gpu_power_cap_pct"] = round(100 * st.mean(r.get("gpu_power_cap", 0) for r in busy), 1)
+            cpw = [r["cpu_pkg_w"] for r in rows if "cpu_pkg_w" in r]
+            if cpw:
+                # samples are 2 s apart, as the GPU energy in step_times.py
+                self.rec["conditions"]["cpu_pkg_avg_w"] = round(st.mean(cpw), 1)
+                self.rec["conditions"]["cpu_pkg_wh"] = round(sum(cpw) * self.sampler.every / 3600, 2)
+                self.rec["conditions"]["cpu_cores_avg_w"] = round(st.mean(r.get("cpu_cores_w", 0) for r in rows if "cpu_pkg_w" in r), 1)
+                self.rec["conditions"]["cpu_util_avg_pct"] = round(st.mean(r.get("cpu_util_pct", 0) for r in rows if "cpu_pkg_w" in r), 1)
+                self.rec["conditions"]["cpu_perf_avg_pct"] = round(st.mean(r.get("cpu_perf_pct", 0) for r in rows if "cpu_pkg_w" in r), 1)
             cs = [r["srv_cpu_s"] for r in rows if "srv_cpu_s" in r]
             if cs:
                 self.rec["conditions"]["server_cpu_s"] = cs[-1]
