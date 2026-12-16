@@ -206,7 +206,7 @@ class Plan:
         sys_m = {"role": "system", "content": self.system}
 
         # continue: history to --history-tokens, ending on a user message
-        hist = [sys_m]
+        hist = [] if a.no_system else [sys_m]  # --no-system: the first user message starts right after the template header
         while True:
             hist.append(user_msg(src.take(a.turn_tokens)))
             if len(srv.tokens(srv.render(hist))) >= a.history_tokens - a.turn_tokens // 2:
@@ -300,7 +300,7 @@ class Runner:
         /v1/chat/completions with the messages themselves, so the server gets message spans (its checkpoints at user-message
         starts, as for real proxy traffic); `prompt` (the same messages through /apply-template) is bookkeeping only. Plain
         text (--no-template, or no /apply-template): /completion with the rendered prompt."""
-        common = {"temperature": 0, "top_k": 1, "seed": self.a.seed, "cache_prompt": True, "stream": False}
+        common = {"temperature": 0, "top_k": 1, "seed": self.a.seed, "cache_prompt": not self.a.no_cache, "stream": False}
         if self.srv.template:
             r = self.srv.post("/v1/chat/completions", {"messages": messages, "max_tokens": self.a.n_predict, **common,
                                                        "logprobs": True, "top_logprobs": self.a.n_probs})
@@ -705,6 +705,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--n-predict", type=int, default=32)
     ap.add_argument("--n-probs", type=int, default=5, help="top-N probabilities per generated token")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--no-system", action="store_true",
+                    help="continue: no system message, so the first user message starts where the warm-up's does (exactness test of a checkpoint restore)")
+    ap.add_argument("--no-cache", action="store_true",
+                    help="cache_prompt false on every request: each prompt is read in full, the reference for --compare (exactness)")
     ap.add_argument("--answers", choices=("generated", "fixed"), default="generated",
                     help="assistant turns appended to a conversation: the model's own answer (as an agent does) or a fixed text "
                          "(prompts then never depend on the outputs)")
@@ -781,7 +785,7 @@ def _run(args: argparse.Namespace) -> int:
     child_env = lcfg.spawn_env(args.model)
     workload = {k: getattr(args, k) for k in ("scenarios", "system_tokens", "tool_tokens", "history_tokens", "turns", "turn_tokens",
                                               "summary_tokens", "rotate_convs", "rotate_tokens", "rotate_rounds", "parallel_n",
-                                              "parallel_tokens", "n_probs", "seed", "answers", "no_template")}
+                                              "parallel_tokens", "n_probs", "seed", "answers", "no_template", "no_cache", "no_system")}
     rec.set_config(model=args.model, model_file=next((cmd[i + 1] for i, x in enumerate(cmd[:-1]) if x in ("--model", "-m")), ""),
                    argv=cmd, env=child_env if child_env is not None else dict(os.environ), slots=args.slots,
                    depth=args.system_tokens, prompts=None, n_predict=args.n_predict, sampling="greedy", sets=args.set,
