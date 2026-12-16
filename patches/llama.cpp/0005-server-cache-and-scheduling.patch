@@ -1,5 +1,5 @@
 Title: Server: LMCache, tool-call checkpoints, deferred tools, prompt defer, async decode
-Add-on: llama-server: --lmcache keeps finished conversations in RAM / on disk and restores a prompt that starts with one (tools/server/server-lmcache.*); --ctx-checkpoint-tool-call checkpoints before the reasoning end and the first tool-call token; defer_loading tool definitions (declared to the grammar, left out of the prompt); --prompt-defer-steps lets generation-only steps run between prompt chunks; --lmcache-lazy saves a conversation only when its slot is about to drop it (an idle slot lends its state to the slot that needs it with shared cells, no copy; with the disk tier the slots' conversations are saved when the server goes idle and at shutdown, and their RAM copy goes once on disk); --lmcache-no-previous keeps one entry per conversation; LMCache entries share their checkpoints with the slot instead of copying them; LLAMA_SERVER_ASYNC_DECODE defers the decode sync; LLAMA_SERVER_STEP_TRACE logs one line per decoded batch. --ctx-checkpoint-place also checkpoints where the next prompt is likely to resume (the generation prompt start, message boundaries earlier prompts left the cache at) and evicts by expected re-processed tokens saved per byte; --prefix-log FILE writes one JSON line per prompt about where it left the slot cache (tools/server/server-prefix-track.*); an LMCache restore is compared with what the slot can really reuse (a recurrent / hybrid slot with no checkpoint there reuses nothing), so a better entry is no longer skipped. --prompt-share-min N: a prompt that shares N+ more tokens with a prompt another slot is still reading waits for it and continues from a copy of its state, so a prefix several requests start with at once is read once (tools/server/server-prompt-share.h).
+Add-on: llama-server: --lmcache keeps finished conversations in RAM / on disk and restores a prompt that starts with one (tools/server/server-lmcache.*); --ctx-checkpoint-tool-call checkpoints before the reasoning end and the first tool-call token; defer_loading tool definitions (declared to the grammar, left out of the prompt); --prompt-defer-steps lets generation-only steps run between prompt chunks; --lmcache-lazy saves a conversation only when its slot is about to drop it (an idle slot lends its state to the slot that needs it with shared cells, no copy; with the disk tier the slots' conversations are saved when the server goes idle and at shutdown, and their RAM copy goes once on disk); --lmcache-no-previous keeps one entry per conversation; LMCache entries share their checkpoints with the slot instead of copying them; LLAMA_SERVER_ASYNC_DECODE defers the decode sync; LLAMA_SERVER_STEP_TRACE logs one line per decoded batch. --ctx-checkpoint-place also checkpoints where the next prompt is likely to resume (the generation prompt start, message boundaries earlier prompts left the cache at) and evicts by expected re-processed tokens saved per byte (the first user message counts as a fixed resume point: the shared system prompt and tools a new session or a compaction reuses); --prefix-log FILE writes one JSON line per prompt about where it left the slot cache (tools/server/server-prefix-track.*); an LMCache restore is compared with what the slot can really reuse (a recurrent / hybrid slot with no checkpoint there reuses nothing), so a better entry is no longer skipped. --prompt-share-min N: a prompt that shares N+ more tokens with a prompt another slot is still reading waits for it and continues from a copy of its state, so a prefix several requests start with at once is read once (tools/server/server-prompt-share.h).
 Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -2166,7 +2166,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..2acec5af4c2090d2060c832a9775d4fc186d2f5c
 --- /dev/null
 +++ b/tools/server/server-prefix-track.cpp
-@@ -0,0 +1,509 @@
+@@ -0,0 +1,518 @@
 +#include "server-prefix-track.h"
 +
 +#include "log.h"
@@ -2189,6 +2189,9 @@ index 0000000000000000000000000000000000000000..2acec5af4c2090d2060c832a9775d4fc
 +// eviction: weight of "the next prompt goes past everything cached" and of the generation-prompt start
 +static constexpr double EV_W_HEAD = 1.0;
 +static constexpr double EV_W_GEN  = 0.5;
++// eviction: weight of the first user message, where another conversation with the same system prompt and tools resumes (a new
++// session, a compaction); no slot learns it from its own prompts, so it is a fixed point
++static constexpr double EV_W_FIRST_USER = 1.0;
 +// eviction: weight of a learned point per unit of score
 +static constexpr double EV_W_LEARNED = 0.5;
 +// eviction: weight of a mismatch anywhere (uniform prior), so that with nothing learned the checkpoint covering the least goes first
@@ -2607,6 +2610,12 @@ index 0000000000000000000000000000000000000000..2acec5af4c2090d2060c832a9775d4fc
 +    pts.push_back({ n_tokens_new, EV_W_HEAD });
 +    if (sd.gen_start > 0) {
 +        pts.push_back({ sd.gen_start, EV_W_GEN });
++    }
++    for (const auto & sp : sd.spans) {
++        if (sp.role == COMMON_CHAT_ROLE_USER) {
++            pts.push_back({ (int64_t) sp.pos, EV_W_FIRST_USER });
++            break;
++        }
 +    }
 +    for (const auto & [pos, score] : sd.points) {
 +        pts.push_back({ pos, EV_W_LEARNED * score });
