@@ -29,10 +29,10 @@ def test_normalize_tool_choice_anthropic_named_tool():
         {"type": "function", "function": {"name": "web_search"}},
         {"type": "function", "function": {"name": "bash"}},
     ]
-    tc, filtered = _normalize_tool_choice({"type": "tool", "name": "web_search"}, tools)
-    assert tc == "required"
-    assert len(filtered) == 1
-    assert filtered[0]["function"]["name"] == "web_search"
+    tc, kept = _normalize_tool_choice({"type": "tool", "name": "web_search"}, tools)
+    # named form for llama-server's grammar; every tool stays declared (the tool list starts the prompt)
+    assert tc == {"type": "function", "function": {"name": "web_search"}}
+    assert kept is tools
 
 
 def test_normalize_tool_choice_openai_named_tool():
@@ -40,12 +40,11 @@ def test_normalize_tool_choice_openai_named_tool():
         {"type": "function", "function": {"name": "web_search"}},
         {"type": "function", "function": {"name": "bash"}},
     ]
-    tc, filtered = _normalize_tool_choice(
+    tc, kept = _normalize_tool_choice(
         {"type": "function", "function": {"name": "web_search"}}, tools
     )
-    assert tc == "required"
-    assert len(filtered) == 1
-    assert filtered[0]["function"]["name"] == "web_search"
+    assert tc == {"type": "function", "function": {"name": "web_search"}}
+    assert len(kept) == 2
 
 
 def test_anthropic_request_to_internal_named_tool_choice():
@@ -67,11 +66,8 @@ def test_anthropic_request_to_internal_named_tool_choice():
         "tool_choice": {"type": "tool", "name": "web_search"},
     }
     internal = anthropic_request_to_internal(req)
-    # Must be string "required" for llama-server
-    assert internal["tool_choice"] == "required"
-    # Tools must be filtered to only the named tool
-    assert len(internal["tools"]) == 1
-    assert internal["tools"][0]["function"]["name"] == "web_search"
+    assert internal["tool_choice"] == {"type": "function", "function": {"name": "web_search"}}
+    assert [t["function"]["name"] for t in internal["tools"]] == ["web_search", "bash"]
 
 
 def test_openai_request_to_internal_named_tool_choice():
@@ -91,14 +87,12 @@ def test_openai_request_to_internal_named_tool_choice():
         "tool_choice": {"type": "function", "function": {"name": "web_search"}},
     }
     internal = openai_request_to_internal(req)
-    # Must be string "required" for llama-server
-    assert internal["tool_choice"] == "required"
-    # Tools must be filtered to only the named tool
-    assert len(internal["tools"]) == 1
-    assert internal["tools"][0]["function"]["name"] == "web_search"
+    assert internal["tool_choice"] == {"type": "function", "function": {"name": "web_search"}}
+    assert len(internal["tools"]) == 2
 
 
 def test_anthropic_tool_choice_to_openai_standalone():
+    # no tool list to check the name against: falls back to "required"
     assert _anthropic_tool_choice_to_openai({"type": "tool", "name": "foo"}) == "required"
     assert _anthropic_tool_choice_to_openai("auto") == "auto"
     assert _anthropic_tool_choice_to_openai("any") == "required"

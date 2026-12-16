@@ -112,13 +112,14 @@ def _normalize_system_messages(
     computed identically every turn, so the prefix stays append-only.
 
     `mode` selects what happens to those mid-conversation system messages —
-    "demote" (above, the default), "strip", "merge_top" (the legacy
-    cache-pinning hoist) or "keep" (no-op). None reads `proxy.mid_system_messages`.
+    "demote" (above; the proxy always uses it, there is no setting), "strip"
+    or "keep" (no-op), the last two for callers and tests only. The old
+    "merge_top" hoist is gone (it pinned the prefix cache) and reads as
+    "demote".
     See proxy/config.py::mid_system_messages for the full trade-offs.
     """
-    if mode is None:
-        from proxy.config import mid_system_messages
-        mode = mid_system_messages()
+    if mode is None or mode == "merge_top":   # merge_top was removed: it appended to the front block every turn
+        mode = "demote"
     if mode == "keep":
         return [m for m in messages if isinstance(m, dict)]
 
@@ -147,11 +148,6 @@ def _normalize_system_messages(
         if not text:
             continue
         if mode == "strip":
-            continue
-        if mode == "merge_top":
-            # Legacy hoist. Kept only as an escape hatch — see the docstring
-            # for why this destroys the prefix cache.
-            lead.append(text)
             continue
         demoted = {"role": "user", "content": text}
         in_tool_run = bool(rest) and bool(
@@ -361,9 +357,10 @@ def _decompose_anthropic_message(
     tool_result + text into a single user message. OpenAI requires separate
     messages: assistant(content + tool_calls) vs tool(one per tool_use_id).
 
-    If `drop_prior_thinking=False`, prior-turn thinking blocks are reinjected
-    as `<think>...</think>` text at the head of the assistant message so
-    trained-adaptive models retain their reasoning context across turns.
+    If `drop_prior_thinking=False`, prior-turn thinking blocks are carried as
+    the assistant message's `reasoning_content`, which the chat template renders
+    in the model's own form, so trained-adaptive models retain their reasoning
+    context across turns. (think_start / think_end are no longer used.)
     """
     role = msg.get("role", "user")
     content = msg.get("content", "")
@@ -391,7 +388,7 @@ def _decompose_anthropic_message(
                     continue
                 raw = block.get("thinking", "") or ""
                 if raw:
-                    thinking_text.append(f"{think_start}{raw}{think_end}")
+                    thinking_text.append(raw)
             elif btype == "tool_use":
                 args = block.get("input", {})
                 tool_calls.append({
@@ -402,13 +399,13 @@ def _decompose_anthropic_message(
                         "arguments": json.dumps(args),
                     },
                 })
-        if thinking_text:
-            prefix = "".join(thinking_text)
-            if text_parts:
-                text_parts[0]["text"] = prefix + text_parts[0].get("text", "")
-            else:
-                text_parts.append({"type": "text", "text": prefix})
         out_msg: dict[str, Any] = {"role": "assistant"}
+        if thinking_text:
+            # As reasoning_content, which llama-server hands to the chat template: the template then renders
+            # it the way the model generated it (Qwen: `<think>` + reasoning + `</think>` + content). Inlined
+            # into content as `<think>...</think>` the template added its own empty pair in front, a turn the
+            # model never produced.
+            out_msg["reasoning_content"] = "\n\n".join(thinking_text)
         # Flatten single-text content to string (llama.cpp prefers it)
         if len(text_parts) == 1:
             out_msg["content"] = text_parts[0]["text"]
@@ -725,18 +722,42 @@ def _anthropic_tools_to_openai(tools: list[dict[str, Any]]) -> list[dict[str, An
     return out
 
 
+def _named_tool_choice(name: str) -> dict[str, Any]:
+    """OpenAI's named tool_choice, which llama-server takes as is (common_chat_tool_choice_parse_oaicompat)."""
+    return {"type": "function", "function": {"name": name}}
+
+
+def _allowed_tools_choice(names: list[str], mode: str = "required") -> dict[str, Any]:
+    """OpenAI's allowed_tools tool_choice: the grammar allows only these names, every tool stays declared."""
+    return {"type": "allowed_tools", "allowed_tools": {
+        "mode": mode, "tools": [{"type": "function", "function": {"name": n}} for n in names]}}
+
+
+def tool_choice_names(tc: Any) -> list[str]:
+    """The tool names a normalized tool_choice forces (empty for the string forms)."""
+    if not isinstance(tc, dict):
+        return []
+    if tc.get("type") == "function":
+        fn = tc.get("function") or {}
+        return [fn.get("name", "")] if isinstance(fn, dict) and fn.get("name") else []
+    if tc.get("type") == "allowed_tools":
+        return [((t.get("function") or {}).get("name") or "")
+                for t in ((tc.get("allowed_tools") or {}).get("tools") or []) if isinstance(t, dict)]
+    return []
+
+
 def _normalize_tool_choice(
     tc: Any, tools: list[dict[str, Any]] | None
-) -> tuple[str | None, list[dict[str, Any]] | None]:
-    """Normalize tool_choice and optionally filter tools for llama-server.
+) -> tuple[str | dict[str, Any] | None, list[dict[str, Any]] | None]:
+    """Normalize tool_choice for llama-server.
 
-    llama-server expects tool_choice strictly as a string ('auto', 'none', 'required').
-    When a client specifies a named tool choice (Anthropic: {"type": "tool", "name": "X"}
-    or OpenAI: {"type": "function", "function": {"name": "X"}}):
-      1. tool_choice is mapped to "required".
-      2. If tools are present, they are filtered to only the named tool so the
-         sampling grammar forces that specific tool and llama.cpp doesn't throw
-         a type_error expecting a string.
+    The string forms map to 'auto' / 'none' / 'required'. A named tool choice
+    (Anthropic {"type": "tool", "name": "X"} or OpenAI {"type": "function",
+    "function": {"name": "X"}}) becomes OpenAI's named form, which llama-server
+    honours in the grammar. The tool list is never filtered: tools render at the
+    very start of the prompt, so dropping the others for one request would move
+    the whole prefix (a full re-prefill now and again on the next request). A
+    name that is not among the tools falls back to "required".
     """
     if not tc:
         return None, tools
@@ -770,15 +791,10 @@ def _normalize_tool_choice(
             target_name = tc["function"].get("name", "")
 
         if target_name:
-            if tools:
-                filtered = [
-                    t for t in tools
-                    if (t.get("function", {}).get("name")
-                        if isinstance(t.get("function"), dict)
-                        else t.get("name")) == target_name
-                ]
-                if filtered:
-                    tools = filtered
+            if tools and any((t.get("function", {}).get("name")
+                              if isinstance(t.get("function"), dict)
+                              else t.get("name")) == target_name for t in tools):
+                return _named_tool_choice(target_name), tools
             return "required", tools
 
         return "auto", tools
@@ -790,6 +806,25 @@ def _anthropic_tool_choice_to_openai(tc: Any) -> Any:
     """Anthropic tool_choice → OpenAI tool_choice for llama-server."""
     choice, _ = _normalize_tool_choice(tc, None)
     return choice
+
+
+def _add_system_nudge(messages: list[dict[str, Any]], nudge: str) -> list[dict[str, Any]]:
+    """Append an effort entry's system_nudge to the END of the leading system message.
+
+    At the tail, not the head: the nudge depends on the request's effort, and
+    anything that changes early in the prompt costs a re-prefill of all of it.
+    """
+    if not nudge:
+        return messages
+    if messages and messages[0].get("role") == "system":
+        existing = messages[0].get("content", "")
+        if isinstance(existing, list):
+            existing = "\n".join(p.get("text", "") for p in existing
+                                 if isinstance(p, dict) and p.get("type") == "text")
+        elif not isinstance(existing, str):
+            existing = ""
+        return [{**messages[0], "content": f"{existing}\n\n{nudge}" if existing else nudge}, *messages[1:]]
+    return [{"role": "system", "content": nudge}, *messages]
 
 
 def anthropic_request_to_internal(
@@ -909,15 +944,7 @@ def anthropic_request_to_internal(
     if direct_budget is not None:
         out["thinking_budget_tokens"] = direct_budget
     if nudge:
-        # Prepend nudge to leading system message (or create one)
-        if out["messages"] and out["messages"][0].get("role") == "system":
-            existing = out["messages"][0].get("content", "")
-            out["messages"][0] = {
-                **out["messages"][0],
-                "content": f"{nudge}\n\n{existing}" if existing else nudge,
-            }
-        else:
-            out["messages"] = [{"role": "system", "content": nudge}, *out["messages"]]
+        out["messages"] = _add_system_nudge(out["messages"], nudge)
 
     # Inference params — body wins over defaults
     def _pick(key: str, fallback_key: str | None = None) -> Any:
@@ -1039,14 +1066,7 @@ def openai_request_to_internal(
     _normalize_media_parts(body.get("messages") or [])
 
     messages = _normalize_system_messages(body.get("messages") or [], system_mode)
-    if sys_nudge:
-        if messages and messages[0].get("role") == "system":
-            existing = messages[0].get("content", "")
-            if isinstance(existing, str):
-                messages[0] = {**messages[0], "content": f"{sys_nudge}\n\n{existing}" if existing else sys_nudge}
-        else:
-            messages = [{"role": "system", "content": sys_nudge}, *messages]
-    body["messages"] = messages
+    body["messages"] = _add_system_nudge(messages, sys_nudge)
 
     def _fill(key: str, val: Any) -> None:
         if key not in body and val is not None:
@@ -1886,6 +1906,15 @@ def _gemini_contents_to_openai(
     """
     messages: list[dict[str, Any]] = []
     open_calls: list[tuple[str, str]] = []   # (id, name) awaiting a response
+    # A call or response without an id gets one from its position, not a random one: the same history must
+    # translate to the same messages on every request (a template that renders ids would otherwise see the
+    # whole history change, and so would any later prefix comparison).
+    n_gen = 0
+
+    def _pos_id() -> str:
+        nonlocal n_gen
+        n_gen += 1
+        return f"call_g{n_gen}"
 
     for content in contents or []:
         if not isinstance(content, dict):
@@ -1911,7 +1940,7 @@ def _gemini_contents_to_openai(
                         del open_calls[i]
                         break
                 else:
-                    cid = _gen_id("call")
+                    cid = _pos_id()
             text, lifted = _gemini_function_response_text(fr)
             messages.append({"role": "tool", "tool_call_id": cid, "content": text})
             lifted_all.extend(lifted)
@@ -1929,7 +1958,7 @@ def _gemini_contents_to_openai(
             for p in rest:
                 if isinstance(p.get("functionCall"), dict):
                     fc = p["functionCall"]
-                    cid = fc.get("id") or _gen_id("call")
+                    cid = fc.get("id") or _pos_id()
                     open_calls.append((cid, fc.get("name", "")))
                     tool_calls.append({
                         "id": cid,
@@ -1940,16 +1969,20 @@ def _gemini_contents_to_openai(
                 elif isinstance(p.get("text"), str):
                     if p.get("thought"):
                         if not drop_prior_thinking and p["text"]:
-                            thinking.append(f"{think_start}{p['text']}{think_end}")
+                            thinking.append(p["text"])
                     else:
                         text_parts.append(p["text"])
                 elif isinstance(p.get("executableCode"), dict):
                     ec = p["executableCode"]
                     text_parts.append(f"```{(ec.get('language') or '').lower()}\n{ec.get('code', '')}\n```")
-            text = "".join(thinking) + "".join(text_parts)
-            if text or tool_calls:
+            text = "".join(text_parts)
+            if text or tool_calls or thinking:
                 msg: dict[str, Any] = {"role": "assistant",
-                                       "content": text if text else None}
+                                       "content": text if text else (None if tool_calls else "")}
+                if thinking:
+                    # reasoning_content: the chat template renders it as the model generated it (see
+                    # _decompose_anthropic_message)
+                    msg["reasoning_content"] = "\n\n".join(thinking)
                 if tool_calls:
                     msg["tool_calls"] = tool_calls
                 messages.append(msg)
@@ -2002,13 +2035,13 @@ def _gemini_tool_config_to_openai(
     if mode == "NONE":
         return "none", tools
     if mode == "ANY":
-        if len(allowed) == 1:
-            tc, filtered = _normalize_tool_choice(
-                {"type": "function", "function": {"name": allowed[0]}}, tools)
-            return tc, (filtered or tools)
-        if allowed:
-            filtered = [t for t in tools if t["function"]["name"] in allowed]
-            return "required", (filtered or tools)
+        # every tool stays declared (the tool list is the start of the prompt); the grammar narrows the choice
+        known = {t["function"]["name"] for t in tools}
+        names = [n for n in allowed if n in known]
+        if len(names) == 1:
+            return _named_tool_choice(names[0]), tools
+        if names:
+            return _allowed_tools_choice(names), tools
         return "required", tools
     if mode in ("AUTO", "VALIDATED"):
         return "auto", tools
@@ -2100,12 +2133,7 @@ def gemini_request_to_internal(
     if direct_budget is not None and budget_on:
         out["thinking_budget_tokens"] = max(1, direct_budget)
     if nudge:
-        if out["messages"] and out["messages"][0].get("role") == "system":
-            existing = out["messages"][0].get("content", "")
-            out["messages"][0] = {**out["messages"][0],
-                                  "content": f"{nudge}\n\n{existing}" if existing else nudge}
-        else:
-            out["messages"] = [{"role": "system", "content": nudge}, *out["messages"]]
+        out["messages"] = _add_system_nudge(out["messages"], nudge)
 
     def _pick(gkey: str, dkey: str) -> Any:
         if gen.get(gkey) is not None:

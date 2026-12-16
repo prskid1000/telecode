@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from config import get_nested as _settings_get
-from proxy.config import core_tools, strip_reminders
+from proxy.config import core_tools
 
 # ── ToolSearch meta-tool definition ──────────────────────────────────────────
 
@@ -105,10 +105,20 @@ _IF_TAG_RE = re.compile(
 )
 
 
-def _preprocess_conditionals(text: str) -> str:
+def _preprocess_conditionals(text: str, profile: dict | None = None) -> str:
+    """profile: the matched client profile; a `proxy.<key>` path reads the profile's own value first (as the
+    request itself resolves that setting), then the global one. `proxy.drop_client_context.<id>` is "true" when
+    the drop list that applies to the request has <id>."""
     def repl(m: re.Match[str]) -> str:
         path, expected, content = m.group(1), m.group(2), m.group(3)
-        actual = _settings_get(path, None)
+        key = path[len("proxy."):] if path.startswith("proxy.") else ""
+        if key.startswith("drop_client_context."):
+            from proxy.config import drop_for
+            actual = key.split(".", 1)[1] in drop_for(profile)
+        elif profile and key and key in profile:
+            actual = profile[key]
+        else:
+            actual = _settings_get(path, None)
         if isinstance(actual, bool):
             actual_str = "true" if actual else "false"
         elif actual is None:
@@ -127,7 +137,7 @@ _FALLBACK_INSTRUCTION = (
 )
 
 
-def proxy_system_instruction(filename: str = "system.md") -> str:
+def proxy_system_instruction(filename: str = "system.md", profile: dict | None = None) -> str:
     """Load a proxy system instruction markdown file and resolve `<if>` conditionals.
 
     Re-read each call so settings hot-reload and doc edits both take effect.
@@ -138,30 +148,11 @@ def proxy_system_instruction(filename: str = "system.md") -> str:
         text = md_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return _FALLBACK_INSTRUCTION
-    return _preprocess_conditionals(text).strip()
-
-
-def build_deferred_listing(deferred: list[dict[str, Any]]) -> str:
-    """Build an unloaded tool name list for injection into messages."""
-    names = [t["name"] for t in deferred]
-    lines = [
-        "<system-reminder>",
-        "Unloaded tools (call ToolSearch to load schema before use):",
-    ]
-    for name in names:
-        lines.append(name)
-    lines.append("</system-reminder>")
-    return "\n".join(lines)
+    return _preprocess_conditionals(text, profile).strip()
 
 
 # ── Message rewriting ──────────────────────────────────────────────────────
 
-_DEFERRED_LISTING_RE = re.compile(
-    r"<system-reminder>\s*\n?"
-    r"The following deferred tools are now available via ToolSearch:.*?"
-    r"</system-reminder>",
-    re.DOTALL,
-)
 
 _ALL_REMINDERS_RE = re.compile(
     r"<system-reminder>.*?</system-reminder>",
@@ -328,11 +319,34 @@ _CLIENT_DEFERRED_RE = re.compile(r"^The following deferred tools are now availab
 _CLIENT_NO_TOOLSEARCH_RE = re.compile(r"^ToolSearch is no longer available\.[^\n]*(?:\n|$)", re.M)
 
 
+def _cut_env_block(text: str, start_re: "re.Pattern[str]") -> str:
+    """Remove each `start_re` match through to the next top-level heading or per-turn block boundary,
+    whichever comes first (a later message packs the environment next to other listings)."""
+    out = text
+    for _ in range(8):
+        m = start_re.search(out)
+        if not m:
+            break
+        ends = [x.start() for x in (_TOP_HEADING_RE.search(out, m.end()), _TURN_BOUNDARY_RE.search(out, m.end())) if x]
+        end = min(ends) if ends else len(out)
+        head, tail = out[:m.start()], out[end:]
+        if head.strip() and tail.strip():
+            out = head.rstrip() + "\n\n" + tail.lstrip()
+        else:
+            out = (head + tail).strip()
+    return out
+
+
 def strip_turn_context(text: str, *, agents: bool = True, skills: bool = False,
                        mcp: bool = False, client_tool_search: bool = False) -> str:
     """Remove the toggled-on listings (agent-type roster on by default).
     client_tool_search: also remove the client's own deferred-tool list and its "ToolSearch is no longer
-    available" note (the proxy's tool search replaces both)."""
+    available" note (the proxy's tool search replaces both).
+    Always: Claude Code's `# Environment` and `gitStatus:` blocks. Newer builds send them in a
+    mid-conversation system message (messages[1]) instead of the leading system block; they are the same
+    noise strip_client_system_noise removes there (anchored on Claude Code's exact wording)."""
+    text = _cut_env_block(text, _ENV_BLOCK_RE)
+    text = _cut_env_block(text, _GIT_STATUS_RE)
     if client_tool_search:
         text = _cut_to_boundary(text, _CLIENT_DEFERRED_RE)
         text = _CLIENT_NO_TOOLSEARCH_RE.sub("", text)
@@ -590,37 +604,3 @@ def limit_claude_md(messages: list[dict[str, Any]],
         messages,
         lambda t: limit_claude_md_text(t, keep, keep_memory, keep_rules).strip()
     )
-
-
-def rewrite_messages(
-    messages: list[dict[str, Any]],
-    deferred: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Replace deferred-tool listings with ours. Inject if none found."""
-    replacement = build_deferred_listing(deferred) if deferred else ""
-    found = False
-
-    def _rewrite(text: str) -> str:
-        nonlocal found
-        if strip_reminders():
-            text = _strip_reminders_except_preserved(text)
-        elif _DEFERRED_LISTING_RE.search(text):
-            found = True
-            text = _DEFERRED_LISTING_RE.sub(replacement, text)
-        return text.strip()
-
-    cleaned = _apply_to_messages(messages, _rewrite)
-
-    # Inject into first user message if no existing listing was replaced
-    if not found and replacement:
-        for msg in cleaned:
-            if msg.get("role") != "user":
-                continue
-            content = msg.get("content")
-            if isinstance(content, str):
-                msg["content"] = f"{replacement}\n{content}"
-            elif isinstance(content, list):
-                content.insert(0, {"type": "text", "text": replacement})
-            break
-
-    return cleaned

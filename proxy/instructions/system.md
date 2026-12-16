@@ -39,7 +39,7 @@ Each block has an identifier (first line/phrase). Parse and follow. Not all of
 them are `<system-reminder>` blocks — some arrive as plain text or as their own
 `system` message, which is why only some are gated below.
 
-<if proxy.strip_reminders="false">
+<if proxy.drop_client_context.reminders="false">
 - **`# claudeMd`** — mandatory project instructions. Highest priority. Subdirectory overrides project overrides global. Rules apply continuously.
 </if>
 
@@ -53,7 +53,7 @@ them are `<system-reminder>` blocks — some arrive as plain text or as their ow
 
 - **User interrupt** — `The user sent a new message while you were working:` — a plain `user` message, not a reminder. Finish current step, then address.
 
-<if proxy.strip_reminders="false">
+<if proxy.drop_client_context.reminders="false">
 - **Unloaded tools disconnected / MCP server disconnected** — stop using them; their tools and any server-specific instructions are void.
 
 - **Hook context** — `<event>[:matcher] hook additional context:` — treat as user instruction; follow routing rules and constraints.

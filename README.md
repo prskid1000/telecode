@@ -564,20 +564,19 @@ Sits between Claude Code (or any Anthropic-API client) and LM Studio / Ollama / 
 | `host` | Listen address (default `127.0.0.1`; use `0.0.0.0` for Tailscale Funnel) |
 | `port` | Listen port (default `1235`) |
 | `upstream_url` | Backend URL (default `http://localhost:1234` — LM Studio) |
-| `debug` | Dump every request body to `data/logs/proxy_full_*.json` |
+| `debug` | Dump every request (`data/logs/requests/req_*.json`) and the exact body sent upstream per round (`up_<rid>_r<n>.json`), cleared on startup |
 | `ping_interval` | Seconds between `event: ping` heartbeats sent to the client during long streams (default `10`). `: keepalive` SSE comments still go out every 2s. |
 | `max_roundtrips` | Max intercept round-trips per request before giving up (default `15`). Each ToolSearch / managed tool / auto-load / unloaded-guard consumes one. |
 | `tool_search` | Split incoming tools into core (always forwarded) + deferred (searchable via ToolSearch) |
-| `sort_tools` | Sort `body.tools` alphabetically before forwarding — stabilises the prompt prefix for cache-friendliness |
-| `strip_reminders` | Drop `<system-reminder>` blocks and per-turn `<total_tokens>` budget lines from messages |
-| `mid_system_messages` | What to do with a `system` message arriving mid-conversation: `demote` (default — keep position, re-role to `user`), `strip`, `merge_top` (legacy hoist, pins the prompt cache) or `keep` |
-| `auto_load_tools` | Auto-load a deferred tool's schema the first time the model calls it blindly |
+| `drop_client_context` | What to remove from what the client sent, a list of ids: `client_system_prompt`, `reminders`, `agent_types`, `skills`, `mcp_instructions`, `claude_md`, `rules`, `memory` (default `["agent_types"]`). A profile list replaces it (an empty profile list drops nothing) |
 | `lift_tool_result_images` | Lift images out of array-form `tool_result` content — LM Studio workaround |
-| `location` | User location for the date/location system-reminder (empty = auto-detect via IP) |
+| `location` | User location for the date line (empty = auto-detect via IP) |
 | `core_tools` | Default list of tool names that stay core when splitting (profiles can override) |
 | `cors_origins` | CORS allowed origins |
 | `model_mapping` | Rewrite model IDs: `{"claude-opus-4-6": "qwen3.5-35b-a3b"}` — applied to `/v1/messages` and `/v1/models` |
 | `client_profiles` | Per-client behavior routing — see below |
+
+**Always on, no setting** (they only keep the prompt prefix stable or never hurt a client): tools sorted by name; a `system` message arriving mid-conversation is kept in place and re-roled to `user`; the date + location line at the tail of the system block, frozen per conversation (a later day is told once on the newest message); a blind call to a deferred tool gets its schema whenever `tool_search` is on; the template's reasoning effort, each tool description and the unloaded-tool list frozen per conversation; earlier thinking sent as `reasoning_content`; small helper calls (titles, quota probes) pinned to the last llama slot when there are 3 or more. `proxy.log` gets one `prefix ...` line per upstream round: where the request stopped matching the previous one of its conversation, and how many tokens llama.cpp took from its cache. Settings files with the old keys (`sort_tools`, `strip_*`, `keep_*`, `mid_system_messages`, `inject_date_location`, `auto_load_tools`) are converted once on load.
 
 Point `ANTHROPIC_BASE_URL=http://localhost:1235` at the proxy. Also runs standalone: `python -m proxy`.
 
@@ -625,7 +624,7 @@ Match requests by header substring and apply per-client transforms. First match 
   "match": {"header": "Referer", "contains": "pivot.claude.ai"},
   "system_instruction": "office.md",
   "tool_search": false,
-  "inject_date_location": false,
+  "drop_client_context": ["agent_types", "skills", "mcp_instructions", "memory"],
   "inject_managed": ["code_execution", "web_search"]
 }
 ```
@@ -639,25 +638,21 @@ Match requests by header substring and apply per-client transforms. First match 
 | `match.contains` | Substring that must appear in the header value |
 | `system_instruction` | Markdown file in `proxy/instructions/` — prepended to the client's system prompt |
 | `tool_search` | Split tools into core + deferred, inject ToolSearch, intercept its calls. Self-contained feature |
-| `inject_date_location` | Add the date/location `<system-reminder>` |
-| `strip_reminders` | Strip `<system-reminder>` blocks and per-turn `<total_tokens>` budget lines from messages |
-| `mid_system_messages` | What to do with a `system` message arriving mid-conversation: `demote` (default — keep position, re-role to `user`), `strip`, `merge_top` (legacy hoist, pins the prompt cache) or `keep` |
+| `drop_client_context` | The profile's own drop list (see `proxy.drop_client_context`); absent = the global list |
 | `lift_tool_result_images` | Lift image blocks out of array-form tool_results (LM Studio workaround) |
-| `auto_load_tools` | When `tool_search` defers tools: if `true`, auto-load a deferred tool's schema on first blind call; if `false`, deferred tools must be loaded via ToolSearch first |
 | `core_tools` | Tool names that stay core when splitting. Falls back to `proxy.core_tools` |
 | `inject_managed` | List of managed-tool names to inject (e.g. `["web_search", "speak", "code_execution"]`). Strips client's same-name versions and replaces them. Default = all registered managed tools |
-| `strip_tool_names` | Drop tools by exact name. For Anthropic server-side tools, the name is stable across versions (`web_search`, `code_execution`) so one entry catches every version |
+| `strip_tool_names` | Hidden tools: drop tools by exact name (`prefix*` by prefix). For Anthropic server-side tools, the name is stable across versions (`web_search`, `code_execution`) so one entry catches every version |
 | `strip_cache_control` | Remove `cache_control` keys (defaults to `true` — LM Studio rejects the field) |
 
 The **office** profile unlocks Claude for Excel/PowerPoint/Word against a local model — Office add-ins silently retry unless every turn returns a `tool_use` block, so this profile preserves their tools, strips Anthropic-hosted ones (`web_search_20250305`, `code_execution_20250825`), and swaps in an Office-aware system prompt.
 
-**Intercepts** — five active branches, each produces a `tool_result` for the model plus a live status line for the user:
+**Intercepts** — four active branches, each produces a `tool_result` for the model plus a live status line for the user:
 
 1. **`ToolSearch`** — BM25 over deferred tools (`select:Name,Name` / `+prefix rest` / keyword search). Returns matching `<functions>` block.
 2. **Managed tools** — `web_search`, `code_execution`, `speak`, `transcribe`, plus any `mcp_server/tools/*.py` drop-in (auto-bridged via `managed_tools.py`). Runs `pre_llm → handler → post_llm`.
-3. **Auto-load** (`auto_load_tools: true`) — first blind call to a deferred tool injects its schema and asks the model to retry; the second call passes through to CC for execution.
-4. **Unloaded-tool guard** (`auto_load_tools: false`) — if the model calls a deferred tool directly by name, blocks it and instructs `ToolSearch(select:<tool>)` first.
-5. **Hallucination guard** (always on) — any tool_use name outside the known set (core visible ∪ deferred ∪ managed ∪ ToolSearch) triggers BM25 over core+deferred with the bogus name as query; top 5 matches are returned as suggestions in the tool_result (no schemas injected — that would bloat context). Model picks the right name, retries, and auto-load handles the single matched schema.
+3. **Auto-load** (always, with `tool_search`) — first blind call to a deferred tool injects its schema and asks the model to retry; the second call passes through to CC for execution.
+4. **Hallucination guard** (always on) — any tool_use name outside the known set (core visible ∪ deferred ∪ managed ∪ ToolSearch) triggers BM25 over core+deferred with the bogus name as query; top 5 matches are returned as suggestions in the tool_result (no schemas injected — that would bloat context). Model picks the right name, retries, and auto-load handles the single matched schema.
 
 **Streaming behaviour** — the intercept loop branches on the first `content_block_start`. Intercepted tool names → buffer + handle + retry. Anything else (text, non-intercepted tool_use) → flush live to the client with zero added latency. Large final tool_use payloads (e.g. `execute_office_js` story drafts) stream through as they arrive — no end-of-response timeout.
 
@@ -856,8 +851,7 @@ _handle_streaming (intercept loop, up to proxy.max_roundtrips rounds)
     │     ├─► WebSearch        → Brave scraper (web_search.py)
     │     ├─► code_execution   → Python sandbox (managed_tools.py)
     │     ├─► speak/transcribe → MCP-style handlers (managed_tools.py)
-    │     ├─► auto_load_tools  → inject schema, request retry
-    │     └─► unloaded guard   → block, instruct ToolSearch first
+    │     └─► auto-load        → inject schema, request retry
     │
     ├─► _emit_live_status(status_line) → writes `● Tool(arg)` + `└ summary`
     │     synthetic text block to the wire NOW (user sees it immediately),

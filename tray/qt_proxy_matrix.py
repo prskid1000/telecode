@@ -82,18 +82,6 @@ _COPY: dict[str, tuple[str, str, str]] = {
         "Core tools stay loaded, the rest load on demand",
         "Split the client's tools into a core set that stays loaded and a "
         "deferred set the model retrieves on demand through ToolSearch."),
-    "auto_load_tools": (
-        "Auto-Load Tool Schemas",
-        "Blind call to a deferred tool injects its schema",
-        "A blind first call to a deferred tool injects that tool's schema "
-        "automatically instead of failing. Only meaningful with Tool Search on "
-        "(deferred tools exist only then)."),
-    "sort_tools": (
-        "Sort Tools Alphabetically",
-        "Stable tool order keeps the prompt cache warm",
-        "Sort body.tools by name before forwarding. Stabilises the prompt "
-        "prefix when a client reorders its tool list (cache-friendly), at the "
-        "cost of overriding any deliberate primacy ordering."),
     "core_tools": (
         "Core Tools",
         "Client tools that stay loaded under Tool Search",
@@ -103,7 +91,7 @@ _COPY: dict[str, tuple[str, str, str]] = {
         "it if the client never sent it. On a profile an EMPTY list inherits "
         "the Global list (that is how the proxy reads it)."),
     "strip_tool_names": (
-        "Strip Tool Names",
+        "Hidden Tools",
         "Client tools the model never sees",
         "Client tools the model never sees: each listed name is dropped from every "
         "request's tool list before anything else happens. `prefix*` = by prefix "
@@ -123,89 +111,29 @@ _COPY: dict[str, tuple[str, str, str]] = {
         "Instruction File",
         "Markdown prepended to the system block",
         "Markdown file from proxy/instructions/ prepended to the system block. "
-        "Matters most with Strip Client System Prompt on, where the request "
+        "Matters most when Drop Client Context has Client system prompt, where the request "
         "would otherwise reach the model with no system prompt. On a profile, "
         "'(none)' is an explicit override meaning no instruction."),
-    "inject_date_location": (
-        "Inject Date/Location",
-        "Date + location line at the tail of the system block",
-        "Append today's date and the configured location to the tail of the "
-        "system block (the tail, so the daily date change only re-prefills the "
-        "conversation after it)."),
     "location": (
         "Location",
         "Used by the date line; empty = auto-detect",
-        "Where the model is told it is running, for Inject Date/Location. "
-        "Empty = auto via ip-api.com. Global only — every profile that injects "
-        "the date line uses this value."),
-    "mid_system_messages": (
-        "Mid-Session System Messages",
-        "What to do with a system message after turn 1",
-        "What to do with a `system` message that arrives after the conversation "
-        "has started. Chat templates like Qwen's refuse a system message that is "
-        "not first. Demote (re-role to user, keep position) is the only option "
-        "that is both template-safe and cache-safe; Merge into top makes the "
-        "front block grow every turn, which pins llama.cpp's prefix cache and "
-        "re-prefills the whole history on every request; Keep may 500 on strict "
-        "templates."),
-    "strip_reminders": (
-        "Strip Client Bookkeeping",
-        "Drop <system-reminder> and token-budget lines",
-        "Remove <system-reminder> blocks and per-turn <total_tokens> budget "
-        "lines from the message history before forwarding. Skills listings, "
-        "the deferred-tool listing and our own date/location injection are "
-        "kept. The Keep counts below decide what survives of the CLAUDE.md "
-        "block inside the reminder."),
-    "strip_client_system_prompt": (
-        "Strip Client System Prompt",
-        "Replace the client's system prompt with the Instruction File",
-        "Drop the client's own system prompt and let the Instruction File "
-        "stand in its place. Applies to EVERY matching request — including "
-        "Claude Code's session-title call, whose whole instruction lives in "
-        "that block. With no Instruction File set, the model gets no system "
-        "prompt at all."),
-    "strip_agent_types": (
-        "Strip Agent Roster",
-        "Drop the Agent tool's subagent list",
-        "Drop `Available agent types for the Agent tool:`. Same carrier as the "
-        "skills catalogue. Turn off for clients that use the Agent / Workflow "
-        "tools — without it the model guesses subagent_type names."),
-    "strip_skills": (
-        "Strip Skills Listing",
-        "Drop the skills catalogue (~8.5KB)",
-        "Drop the `The following skills are available…` catalogue (~8.5KB). "
-        "It arrives in a per-turn system message, so Strip Client Bookkeeping "
-        "never reaches it. The model can no longer pick a skill by name."),
-    "strip_mcp_instructions": (
-        "Strip MCP Instructions",
-        "Drop the MCP servers' own guidance",
-        "Drop `# MCP Server Instructions`. Same carrier as the skills "
-        "catalogue. This one is guidance your MCP servers supplied — "
-        "stripping it makes the model use those tools blind."),
-    "keep_claude_md": (
-        "Keep CLAUDE.md Files",
-        "CLAUDE.md documents to keep (All / None / first N)",
-        "How many CLAUDE.md documents to keep, in load order — managed policy, "
-        "then each directory's CLAUDE.md and CLAUDE.local.md from ~/.claude "
-        "down to the project. Rules and auto-memory are NOT counted here; each "
-        "has its own count. Also the exclusion from Strip Client Bookkeeping: "
-        "the block rides inside the <system-reminder>, so anything but 'All' is "
-        "honoured either way."),
-    "keep_rules": (
-        "Keep Rules Files",
-        ".claude/rules documents to keep",
-        "How many .claude/rules/**.md documents to keep. Counted apart from "
-        "CLAUDE.md because rules are many and small where CLAUDE.md files are "
-        "few and large — a shared limit of 2 would keep the two big files and "
-        "drop every rule. Path-scoped rules never appear here; they arrive "
-        "later, when Claude reads a matching file."),
-    "keep_memory": (
-        "Keep Auto-Memory",
-        "Auto-memory index documents to keep",
-        "How many auto-memory documents to keep — the MEMORY.md index Claude "
-        "Code loads at session start. Counted separately from CLAUDE.md because "
-        "memory loads LAST and is the smallest document, so one shared count "
-        "would drop it first."),
+        "Where the model is told it is running, on the date line the proxy "
+        "always adds at the tail of the system block (frozen per conversation). "
+        "Empty = auto via ip-api.com. Global only."),
+    "drop_client_context": (
+        "Drop Client Context",
+        "What the proxy removes from what the client sent",
+        "Each checked item is removed from every matching request. Client system "
+        "prompt: the client's own system prompt (the Instruction File stands in; "
+        "Claude Code's title call loses its instruction). Reminders: every "
+        "<system-reminder> block and token-budget line. Agent roster: the Agent "
+        "tool's subagent list (uncheck for clients that use Agent / Workflow). "
+        "Skills listing (~8.5 KB). MCP instructions (guidance your MCP servers "
+        "supplied). CLAUDE.md files, rules files and auto-memory: those documents, "
+        "whether or not reminders go. A profile list replaces the Global list; an "
+        "empty profile list drops nothing. Always on, no setting: tools sorted, "
+        "mid-session system messages demoted to user, the date line, and "
+        "auto-loading a deferred tool's schema whenever Tool Search is on."),
     "context_overflow": (
         "Context Overflow",
         "Trim a prompt that is longer than the context",
@@ -217,11 +145,16 @@ _COPY: dict[str, tuple[str, str, str]] = {
         "a profile value wins over it."),
 }
 
-_MID_SYS_OPTIONS = [
-    ("Demote to user", "demote"),
-    ("Strip", "strip"),
-    ("Merge into top ⚠ cache", "merge_top"),
-    ("Keep as is ⚠", "keep"),
+# drop_client_context ids (proxy/config.py DROP_IDS), in display order
+_DROP_OPTIONS = [
+    ("Client system prompt", "client_system_prompt"),
+    ("Reminders", "reminders"),
+    ("Agent roster", "agent_types"),
+    ("Skills listing", "skills"),
+    ("MCP instructions", "mcp_instructions"),
+    ("CLAUDE.md files", "claude_md"),
+    ("Rules files", "rules"),
+    ("Auto-memory", "memory"),
 ]
 _OVERFLOW_OPTIONS = [
     ("Truncate middle", "truncate_middle"),
@@ -251,7 +184,7 @@ def _instruction_options(current: str = "") -> list[tuple[str, str]]:
 @dataclass
 class _Row:
     key: str
-    kind: str                       # bool | enum | count | instruction | line | managed | core | strip
+    kind: str                       # bool | enum | instruction | line | managed | core | strip | drop
     default: Any = None
     scope: str = "both"             # both | global | profile
     options: list[tuple[str, Any]] = field(default_factory=list)
@@ -267,25 +200,14 @@ class _Group:
 _ROWS: list[_Row | _Group] = [
     _Group("Tools", "which tools the model sees and how they load"),
     _Row("tool_search", "bool", False),
-    _Row("auto_load_tools", "bool", False, needs_tool_search=True),
     _Row("core_tools", "core", [], needs_tool_search=True),
-    _Row("sort_tools", "bool", False),
     _Row("strip_tool_names", "strip", []),
     _Row("inject_managed", "managed", None),
     _Group("System prompt", "what the proxy adds to the system block"),
     _Row("system_instruction", "instruction", ""),
-    _Row("inject_date_location", "bool", True),
     _Row("location", "line", "", scope="global"),
-    _Row("mid_system_messages", "enum", "demote", options=_MID_SYS_OPTIONS),
     _Group("Client context", "what the proxy drops from what the client sent"),
-    _Row("strip_client_system_prompt", "bool", False),
-    _Row("strip_reminders", "bool", False),
-    _Row("strip_agent_types", "bool", True),
-    _Row("strip_skills", "bool", False),
-    _Row("strip_mcp_instructions", "bool", False),
-    _Row("keep_claude_md", "count", -1),
-    _Row("keep_rules", "count", -1),
-    _Row("keep_memory", "count", -1),
+    _Row("drop_client_context", "drop", ["agent_types"], options=_DROP_OPTIONS),
     _Group("Context window"),
     _Row("context_overflow", "enum", None, scope="profile", options=_OVERFLOW_OPTIONS),
 ]
@@ -395,64 +317,6 @@ def _no_wheel(w: QWidget) -> QWidget:
     w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
     w.installEventFilter(_NO_WHEEL)
     return w
-
-
-def _keep_text(v: int) -> str:
-    return "All" if v < 0 else ("None" if v == 0 else f"First {v}")
-
-
-class _KeepStepper(QWidget):
-    """-1 All · 0 None · N first N, stepped with − / +. A spin box would do
-    the same, but the theme's QSpinBox styling drops its arrow glyphs.
-    `changed` fires only on a click, never on setValue()."""
-
-    changed = Signal(int)
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._v = -1
-        h = QHBoxLayout(self)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(0)
-        btn_css = (f"QToolButton {{ color: {FG_DIM}; background: {BG_ROW}; border: 1px solid {BORDER};"
-                   f" font-size: 12px; padding: 0; }}"
-                   f" QToolButton:hover {{ color: {FG}; border-color: {ACCENT}; }}"
-                   f" QToolButton:disabled {{ color: {FG_MUTE}; }}")
-        self.minus = QToolButton()
-        self.minus.setText("−")
-        self.plus = QToolButton()
-        self.plus.setText("+")
-        for b, rad in ((self.minus, "border-top-left-radius: 4px; border-bottom-left-radius: 4px;"),
-                       (self.plus, "border-top-right-radius: 4px; border-bottom-right-radius: 4px;")):
-            b.setFixedSize(22, 26)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(btn_css.replace("padding: 0;", "padding: 0; " + rad))
-        self.lbl = QLabel()
-        self.lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl.setFixedSize(62, 26)
-        self.lbl.setStyleSheet(f"color: {FG}; background: #0f110f; border: 1px solid {BORDER};"
-                               f" border-left: none; border-right: none; font-size: 12px;")
-        h.addWidget(self.minus)
-        h.addWidget(self.lbl)
-        h.addWidget(self.plus)
-        self.minus.clicked.connect(lambda: self._step(-1))
-        self.plus.clicked.connect(lambda: self._step(+1))
-        self.setFixedWidth(106)
-        self.setToolTip("All = keep every document · None = drop them · First N = keep the first N")
-        self.setValue(-1)
-
-    def value(self) -> int:
-        return self._v
-
-    def setValue(self, v: int) -> None:  # noqa: N802
-        self._v = max(-1, min(99, int(v)))
-        self.lbl.setText(_keep_text(self._v))
-        self.minus.setEnabled(self._v > -1)
-        self.plus.setEnabled(self._v < 99)
-
-    def _step(self, d: int) -> None:
-        self.setValue(self._v + d)
-        self.changed.emit(self._v)
 
 
 def _label(text: str, *, size: float = 12, color: str = FG, mono: bool = False,
@@ -654,9 +518,66 @@ class _ManagedDialog(QDialog):
         return "set", names
 
 
+class _DropDialog(QDialog):
+    """drop_client_context editor: a checkbox per id. On a profile, "Inherit Global" leaves the key unset; any
+    checked set (even none) is an override."""
+
+    def __init__(self, parent: QWidget, title: str, is_profile: bool, current: list[str],
+                 overridden: bool, inherited_text: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumSize(420, 380)
+        _dialog_style(self)
+        v = QVBoxLayout(self)
+        v.setSpacing(8)
+        self.mode_inherit: QRadioButton | None = None
+        self.mode_own: QRadioButton | None = None
+        if is_profile:
+            self.mode_inherit = QRadioButton(f"Inherit Global  ({inherited_text})")
+            self.mode_own = QRadioButton("This profile drops exactly:")
+            grp = QButtonGroup(self)
+            for b in (self.mode_inherit, self.mode_own):
+                grp.addButton(b)
+                v.addWidget(b)
+        self.lst = QListWidget()
+        self.lst.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        for disp, val in _DROP_OPTIONS:
+            it = QListWidgetItem(disp)
+            it.setData(Qt.ItemDataRole.UserRole, val)
+            it.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            it.setCheckState(Qt.CheckState.Checked if val in current else Qt.CheckState.Unchecked)
+            self.lst.addItem(it)
+        v.addWidget(self.lst, 1)
+        if is_profile:
+            (self.mode_own if overridden else self.mode_inherit).setChecked(True)
+            self.lst.setEnabled(overridden)
+            self.mode_own.toggled.connect(self.lst.setEnabled)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+
+    @property
+    def inherit(self) -> bool:
+        return bool(self.mode_inherit and self.mode_inherit.isChecked())
+
+    def ids(self) -> list[str]:
+        return [self.lst.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.lst.count())
+                if self.lst.item(i).checkState() == Qt.CheckState.Checked]
+
+
+def _fmt_drop(v: list[str] | None) -> str:
+    v = [x for x in (v or [])]
+    if not v:
+        return "nothing"
+    if len(v) == 1:
+        return next((d for d, x in _DROP_OPTIONS if x == v[0]), v[0])
+    return f"{len(v)} items"
+
+
 def _known_client_tool_names(snap: dict) -> list[str]:
     """Client tool names this install already knows about, for suggestions:
-    every Core Tools / Strip Tool Names entry, globally and in any profile.
+    every Core Tools / Hidden Tools entry, globally and in any profile.
     The proxy keeps no record of the tools clients send, so settings are the
     only source that needs nothing running."""
     names: set[str] = set()
@@ -888,17 +809,13 @@ class _Cell(QFrame):
             cb.view().setMinimumWidth(220)
             cb.activated.connect(lambda i, w=cb: self._commit(w.itemData(i)))
             self.ctl = cb
-        elif r.kind == "count":
-            sp = _KeepStepper()
-            sp.changed.connect(lambda v: self._commit(int(v)))
-            self.ctl = sp
         elif r.kind == "line":
             le = QLineEdit()
             le.setPlaceholderText("auto (ip-api.com)")
             le.setFixedWidth(COL_W - 30)
             le.editingFinished.connect(lambda w=le: self._commit(w.text().strip()))
             self.ctl = le
-        elif r.kind in ("managed", "core", "strip"):
+        elif r.kind in ("managed", "core", "strip", "drop"):
             b = QPushButton()
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setFixedWidth(104)
@@ -954,6 +871,15 @@ class _Cell(QFrame):
                 _unset(self.col, self.row)
             else:
                 _write(self.col, self.row, names)
+        elif self.row.kind == "drop":
+            d = _DropDialog(self, f"{label} - {scope_name}", is_profile, list(val or []), ovr,
+                            _fmt_drop(g))
+            if d.exec() != QDialog.DialogCode.Accepted:
+                return
+            if d.inherit:
+                _unset(self.col, self.row)
+            else:
+                _write(self.col, self.row, d.ids())
         elif self.row.kind == "strip":
             d = _StripNamesDialog(self, f"{label} — {scope_name}", is_profile,
                                   list(val or []), list(g or []),
@@ -1019,11 +945,6 @@ class _Cell(QFrame):
                         c.removeItem(j)
                         i = c.findData(shown)
                 c.setCurrentIndex(max(0, i))
-            elif r.kind == "count":
-                try:
-                    c.setValue(int(val))
-                except (TypeError, ValueError):
-                    c.setValue(-1)
             elif r.kind == "line":
                 if not c.hasFocus():
                     c.setText(str(val or ""))
@@ -1033,7 +954,10 @@ class _Cell(QFrame):
                              ("Every registered managed tool" if val is None else "Nothing injected"))
             elif r.kind == "strip":
                 c.setText(_fmt_strip(val))
-                c.setToolTip("\n".join(val or []) or "Nothing stripped")
+                c.setToolTip("\n".join(val or []) or "Nothing hidden")
+            elif r.kind == "drop":
+                c.setText(_fmt_drop(val))
+                c.setToolTip("\n".join(d for d, x in _DROP_OPTIONS if x in (val or [])) or "Nothing dropped")
             elif r.kind == "core":
                 c.setText(_fmt_core(val))
                 c.setToolTip("\n".join(val or []) or "No core tools")
@@ -1057,25 +981,20 @@ class _Cell(QFrame):
                        "override for this profile; right-click to pin the current value.")
             self.setToolTip(tip)
 
-        # Per-column dependency: auto-load / core tools only act under Tool Search.
+        # Per-column dependency: core tools only act under Tool Search.
         if r.needs_tool_search:
             ts_row = _ROW_BY_KEY["tool_search"]
             ts, _ = _effective(snap, self.col, ts_row)
             c.setEnabled(bool(ts))
             if not ts:
                 c.setToolTip("Tool Search is off in this column, so this has no effect.")
-        if r.key == "location":
-            # Global-only, read whenever ANY scope injects the date line.
-            any_on = any(_effective(snap, cc, _ROW_BY_KEY["inject_date_location"])[0]
-                         for cc in range(-1, len(_profiles(snap))))
-            c.setEnabled(bool(any_on))
 
     def _fmt(self, v: Any) -> str:
         k = self.row.kind
         if k == "bool":
             return _fmt_bool(v)
-        if k == "count":
-            return _keep_text(int(v if v is not None else -1))
+        if k == "drop":
+            return _fmt_drop(v)
         if k == "managed":
             return _fmt_managed(v)
         if k == "core":

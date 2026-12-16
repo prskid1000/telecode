@@ -235,8 +235,69 @@ def _migrate_slot_keys(data: dict[str, Any]) -> bool:
     return changed
 
 
+# Proxy client-profile keys folded into proxy.drop_client_context (one list of ids), and keys whose behaviour is
+# now always on (no setting). See proxy/config.py DROP_IDS.
+_OLD_DROP_BOOLS = {"strip_client_system_prompt": ("client_system_prompt", False), "strip_reminders": ("reminders", False),
+                   "strip_agent_types": ("agent_types", True), "strip_skills": ("skills", False),
+                   "strip_mcp_instructions": ("mcp_instructions", False)}
+_OLD_KEEP_COUNTS = {"keep_claude_md": "claude_md", "keep_rules": "rules", "keep_memory": "memory"}
+_REMOVED_PROXY_KEYS = ("sort_tools", "mid_system_messages", "inject_date_location", "auto_load_tools")
+_DROP_ORDER = ("client_system_prompt", "reminders", "agent_types", "skills", "mcp_instructions", "claude_md", "rules",
+               "memory")
+
+
+def _old_drop_list(scope: dict[str, Any], base: dict[str, Any]) -> list[str]:
+    """The drop list the old keys describe: a key in `scope` wins over `base` (the global keys), else its default.
+    A keep count drops its documents only at 0; -1 and N >= 1 keep them (N was never used)."""
+    def val(k: str, default: Any) -> Any:
+        return scope[k] if k in scope else base.get(k, default)
+    out = {i for k, (i, d) in _OLD_DROP_BOOLS.items() if bool(val(k, d))}
+    for k, i in _OLD_KEEP_COUNTS.items():
+        try:
+            if int(val(k, -1)) == 0:
+                out.add(i)
+        except (TypeError, ValueError):
+            pass
+    return [i for i in _DROP_ORDER if i in out]
+
+
+def _migrate_proxy_profile_keys(data: dict[str, Any]) -> bool:
+    """Convert the old per-setting proxy keys once into proxy.drop_client_context (globally and per profile, same
+    behaviour), and drop the keys that are now always on. Returns True if the settings dict was mutated."""
+    px = data.get("proxy")
+    if not isinstance(px, dict):
+        return False
+    old = set(_OLD_DROP_BOOLS) | set(_OLD_KEEP_COUNTS) | set(_REMOVED_PROXY_KEYS)
+    profs = [p for p in (px.get("client_profiles") or []) if isinstance(p, dict)]
+    if not (old & set(px)) and not any(old & set(p) for p in profs):
+        return False
+    base = {k: px[k] for k in px if k in old}
+    global_list = (_old_drop_list(base, {}) if "drop_client_context" not in px
+                   else [i for i in px["drop_client_context"] if i in _DROP_ORDER])
+    if "drop_client_context" not in px and (set(_OLD_DROP_BOOLS) | set(_OLD_KEEP_COUNTS)) & set(px):
+        px["drop_client_context"] = global_list
+    converted = []
+    for p in profs:
+        own = {k: p[k] for k in p if k in old}
+        if "drop_client_context" not in p and (set(_OLD_DROP_BOOLS) | set(_OLD_KEEP_COUNTS)) & set(own):
+            lst = _old_drop_list(own, base)
+            if lst != global_list:
+                p["drop_client_context"] = lst
+                converted.append(f"{p.get('name', '?')}={lst}")
+        for k in own:
+            p.pop(k, None)
+    for k in list(base):
+        px.pop(k, None)
+    import logging
+    logging.getLogger("telecode.config").info(
+        "settings: proxy profile keys migrated to drop_client_context (global=%s%s); removed %s",
+        global_list, "; " + ", ".join(converted) if converted else "", ", ".join(sorted(old)))
+    return True
+
+
 def _fixups(data: dict[str, Any]) -> bool:
-    return _ensure_standard_effort_map(data) | _ensure_model_effort_maps(data) | _migrate_slot_keys(data)
+    return (_ensure_standard_effort_map(data) | _ensure_model_effort_maps(data) | _migrate_slot_keys(data)
+            | _migrate_proxy_profile_keys(data))
 
 
 _raw: dict[str, Any] = _load()

@@ -14,6 +14,7 @@ prefix cache, which is the exact failure this whole feature exists to avoid.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Optional
 
 import aiohttp
@@ -26,6 +27,10 @@ log = logging.getLogger("telecode.proxy.llama_caps")
 _cache: dict[tuple[str, str], dict[str, bool]] = {}
 
 _PROBE_TIMEOUT = 20.0
+# A probe that could not reach an answer (server not up yet, timeout, HTTP error) is not a "no": it answers
+# False for this long and is then asked again. Only a rendered prompt settles it for the server's lifetime.
+_RETRY_AFTER_SEC = 30.0
+_failed_at: dict[tuple[str, str], float] = {}
 
 # A name that will never collide with a real tool, and is distinctive enough to
 # search for in the rendered prompt.
@@ -49,9 +54,12 @@ def invalidate(model: str = "") -> None:
     a different binary may answer differently."""
     if not model:
         _cache.clear()
+        _failed_at.clear()
         return
     for key in [k for k in _cache if k[1] == model]:
         _cache.pop(key, None)
+    for key in [k for k in _failed_at if k[1] == model]:
+        _failed_at.pop(key, None)
 
 
 async def supports_defer_loading(model: str) -> bool:
@@ -68,8 +76,11 @@ async def supports_defer_loading(model: str) -> bool:
     cached = _cache.get(key)
     if cached is not None and "defer_loading" in cached:
         return cached["defer_loading"]
+    if time.monotonic() - _failed_at.get(key, -1e9) < _RETRY_AFTER_SEC:
+        return False
 
     ok = False
+    answered = False
     try:
         body = {
             "messages": [{"role": "user", "content": "probe"}],
@@ -88,6 +99,7 @@ async def supports_defer_loading(model: str) -> bool:
                     # Both names must be reasoned about: if the VISIBLE one is
                     # missing too, the template simply doesn't render tools and
                     # the probe says nothing about defer_loading.
+                    answered = True
                     if _PROBE_VISIBLE in prompt:
                         ok = _PROBE_DEFERRED not in prompt
                     else:
@@ -98,6 +110,11 @@ async def supports_defer_loading(model: str) -> bool:
     except Exception as exc:
         log.debug("defer_loading probe failed (%s) — assuming unsupported", exc)
 
+    if not answered:
+        _failed_at[key] = time.monotonic()
+        log.debug("defer_loading probe: no answer, asking again in %.0f s", _RETRY_AFTER_SEC)
+        return False
+    _failed_at.pop(key, None)
     _cache.setdefault(key, {})["defer_loading"] = ok
     log.info("llama-server %s: defer_loading %s", model,
              "SUPPORTED — declaring all tools, prefix stays stable"

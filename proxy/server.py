@@ -16,9 +16,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
-from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional
 
@@ -29,6 +29,8 @@ from proxy import config as proxy_config
 import config
 from proxy import managed_tools  # noqa: F401  side-effect: registers tools
 from proxy import request_log
+from proxy import conv_state
+from proxy import prefix_report
 from proxy import translate as xlate
 from proxy import tokenizer as toks
 from proxy import api_triggers
@@ -428,7 +430,7 @@ class GeminiAdapter(ClientAdapter):
 async def _inject_system_prompt(
     body: dict[str, Any],
     profile: dict | None,
-    inject_date_location: bool,
+    state: dict[str, Any] | None = None,
     system_mode: str | None = None,
 ) -> dict[str, Any]:
     """Add the profile system_instruction and/or date+location to body.
@@ -439,14 +441,18 @@ async def _inject_system_prompt(
     `system_instruction` goes at the HEAD (it is the system prompt).
     Date/location goes at the TAIL, as plain text, for two reasons:
 
-      * Plain text, not a <system-reminder> block. `strip_reminders` removes
+      * Plain text, not a <system-reminder> block. Dropping reminders removes
         every reminder block it does not explicitly preserve, so a wrapped
-        injection was deleted again a couple of steps later — the flag was a
-        silent no-op for any profile with strip_reminders on.
+        injection would be deleted again a couple of steps later.
       * At the tail, because the date rolls over once a day. Anything after
         the injection point has to be re-prefilled when it changes; putting it
         last means that is only the conversation, not the whole system prompt
         and tool listing ahead of it.
+
+    Always on, and frozen per conversation (`state`, see proxy/conv_state.py):
+    the date a conversation started with stays its date, so even the tail
+    never moves; a later day is told once, as a note on the newest message
+    (_date_note).
     """
     head_parts: list[str] = []
     tail_parts: list[str] = []
@@ -454,18 +460,21 @@ async def _inject_system_prompt(
     system_md = (profile.get("system_instruction") if profile and "system_instruction" in profile
                  else proxy_config.system_instruction())
     if system_md:
-        instruction = proxy_system_instruction(system_md)
+        instruction = proxy_system_instruction(system_md, profile)
         if instruction:
             head_parts.append(instruction)
 
-    if inject_date_location:
-        from datetime import datetime
-        date_str = datetime.now().strftime("%Y-%m-%d (%A)")
-        location = await _get_location()
-        segs = [f"Current date: {date_str}."]
-        if location:
-            segs.append(f"User location: {location}.")
-        tail_parts.append(" ".join(segs))
+    date_str = _today()
+    location = await _get_location()
+    if state is not None:
+        if "date" not in state:
+            state["date"], state["loc"] = date_str, location
+            conv_state.STORE.dirty()
+        date_str, location = state["date"], state.get("loc", location)
+    segs = [f"Current date: {date_str}."]
+    if location:
+        segs.append(f"User location: {location}.")
+    tail_parts.append(" ".join(segs))
 
     if not head_parts and not tail_parts:
         return body
@@ -492,16 +501,37 @@ async def _inject_system_prompt(
     return body
 
 
+def _today() -> str:
+    from datetime import datetime
+    return datetime.now().strftime("%Y-%m-%d (%A)")
+
+
+def _date_note(state: dict[str, Any] | None, pending_notes: list[str]) -> None:
+    """The day changed since the conversation started: say so once, on the newest message (nothing after it is
+    cached), instead of changing the date line ahead of the whole history."""
+    if state is None or "date" not in state:
+        return
+    today = _today()
+    if today != state.get("date_seen", state["date"]):
+        pending_notes.append(f"(Current date is now {today}.)")
+        state["date_seen"] = today
+        conv_state.STORE.dirty()
+
+
 def _apply_tool_transforms(
     body: dict[str, Any],
     profile: dict | None,
     use_tool_search: bool,
     managed_inject_names: list[str],
-    sort_tools: bool = False,
     sticky: set[str] | None = None,
     defer_supported: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Split tools into core + deferred for the internal body.
+
+    The result is always sorted by name (no setting): tools render at the very
+    start of the prompt, so a client that reorders its list would otherwise
+    move the whole prefix. A tool_choice that names tools keeps every tool
+    declared (only the grammar narrows), and the named tools are core.
 
     The internal body uses OpenAI-shape `tools: [{type:"function", function:{...}}]`.
     We work with those directly.
@@ -566,7 +596,7 @@ def _apply_tool_transforms(
         core_names = set((profile or {}).get("core_tools") or proxy_config.core_tools() or [])
         # Tools this conversation has already loaded stay core for its lifetime.
         # Without this the array reverts on the next request and the whole
-        # prefix re-prefills a second time — see the _sticky_tools note above.
+        # prefix re-prefills a second time — see the sticky-tools note below.
         #
         # Inert when the server supports defer_loading: everything is declared
         # already, so promoting a tool would only make it *rendered* — moving
@@ -575,6 +605,8 @@ def _apply_tool_transforms(
         # than trusting the intercept loop not to have written any.)
         if not defer_supported:
             core_names |= (sticky or set())
+        # a tool the request forces must be rendered for the model to know its parameters
+        core_names |= set(xlate.tool_choice_names(body.get("tool_choice")))
 
         core_tools_out: list[dict[str, Any]] = []
         for t in tools:
@@ -584,7 +616,7 @@ def _apply_tool_transforms(
                 # if there's anything deferred. Drop incoming copies so it can't
                 # leak into the deferred listing.
                 continue
-            if name in core_names or body.get("tool_choice") == "required":
+            if name in core_names:
                 core_tools_out.append(t)
             else:
                 # Convert to Anthropic shape for BM25 / ToolSearch results
@@ -631,18 +663,23 @@ def _apply_tool_transforms(
     else:
         tools = managed_oa + tools
 
-    if sort_tools and tools:
-        tools.sort(key=_fn_name)
+    tools.sort(key=_fn_name)
 
     if tools:
         body["tools"] = tools
     elif "tools" in body:
         del body["tools"]
+    # a forced name that did not survive (stripped / managed equivalent) would make llama-server reject the request
+    forced = xlate.tool_choice_names(body.get("tool_choice"))
+    if forced and not set(forced) <= {_fn_name(t) for t in tools}:
+        body["tool_choice"] = "required" if tools else "auto"
 
     return body, deferred
 
 
 # ── Sticky loaded tools ──────────────────────────────────────────────────────
+# Kept in the per-conversation store (proxy/conv_state.py), so they survive a
+# restart and apply to every client, not only one that sends a session id.
 # Tools render at position 0 of the prompt, so ANY change to the array shifts
 # the whole prefix and llama.cpp re-prefills the entire conversation (measured:
 # 68K tokens / 51s). A ToolSearch load used to pay that twice — once on the
@@ -654,56 +691,58 @@ def _apply_tool_transforms(
 # Remembering per conversation what has been loaded removes the second break.
 # The first is unavoidable without declaring every deferred schema up front,
 # which measures at ~10,400 tokens of permanent context — a worse trade.
-_STICKY_MAX = 64
-_sticky_tools: OrderedDict[str, set[str]] = OrderedDict()
-
-
-def _conversation_key(client_body: dict[str, Any]) -> str | None:
-    """Stable per-conversation id, or None when the client doesn't supply one.
-
-    Claude Code puts a JSON blob in metadata.user_id carrying a session_id that
-    stays constant for the life of the session — a far better key than hashing
-    message content, which carries per-turn reminders that change every turn.
-    """
-    meta = client_body.get("metadata")
-    raw = meta.get("user_id") if isinstance(meta, dict) else None
-    if not isinstance(raw, str) or not raw:
-        return None
-    try:
-        sid = json.loads(raw).get("session_id")
-    except (json.JSONDecodeError, AttributeError, TypeError):
-        return raw[:128]  # opaque, but stable for this client
-    return str(sid) if sid else None
-
-
 def _sticky_get(key: str | None) -> set[str]:
-    if not key:
-        return set()
-    names = _sticky_tools.get(key)
-    if names is None:
-        return set()
-    _sticky_tools.move_to_end(key)
-    return set(names)
+    return set(conv_state.STORE.peek(key).get("sticky") or [])
 
 
 def _sticky_add(key: str | None, names: set[str]) -> None:
-    if not key or not names:
+    st = conv_state.STORE.get(key)
+    if st is None or not names:
         return
-    cur = _sticky_tools.setdefault(key, set())
-    cur |= set(names)
-    _sticky_tools.move_to_end(key)
-    while len(_sticky_tools) > _STICKY_MAX:
-        _sticky_tools.popitem(last=False)
+    st["sticky"] = sorted(set(st.get("sticky") or []) | set(names))
+    conv_state.STORE.dirty()
+
+
+def _deferred_names_for(state: dict[str, Any] | None, deferred: list[dict[str, Any]],
+                        pending_notes: list[str]) -> list[str]:
+    """The unloaded-tool names to list, sorted, frozen per conversation.
+
+    The list sits in the FIRST user message, so a change (a DocGraph host coming up or going down, an MCP
+    server connecting late, a runtime toggle) would re-prefill nearly everything. The first list stays; a
+    change is told once as a note on the newest message (queued in `pending_notes`, anchored by the caller
+    once the messages are final)."""
+    names = sorted({t["name"] for t in deferred})
+    if state is None:
+        return names
+    if "deferred" not in state:
+        state["deferred"] = names
+        state["deferred_view"] = names
+        conv_state.STORE.dirty()
+        return names
+    view = set(state.get("deferred_view") or state["deferred"])
+    cur = set(names)
+    if cur != view:
+        added, gone = sorted(cur - view), sorted(view - cur)
+        parts = []
+        if added:
+            parts.append("now also unloaded and available through ToolSearch: " + ", ".join(added))
+        if gone:
+            parts.append("no longer available: " + ", ".join(gone))
+        pending_notes.append("(Tool list update: " + "; ".join(parts) + ".)")
+        state["deferred_view"] = names
+        conv_state.STORE.dirty()
+    return list(state["deferred"])
 
 
 def _inject_deferred_reminder(
     body: dict[str, Any],
     deferred: list[dict[str, Any]],
+    names_list: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Tell the model which tool NAMES are unloaded (schemas retrievable via ToolSearch)."""
+    """Tell the model which tool NAMES are unloaded (schemas retrievable via ToolSearch). Sorted always."""
     if not deferred:
         return body
-    names = ", ".join(t["name"] for t in deferred)
+    names = ", ".join(names_list if names_list is not None else sorted({t["name"] for t in deferred}))
     reminder = (
         "<system-reminder>\n"
         f"Unloaded tools (call ToolSearch to load schema before use): {names}\n"
@@ -868,6 +907,89 @@ async def _inline_media_urls(body: dict[str, Any], inbound_protocol: str) -> Non
                                    "data": data}
 
 
+def _freeze_effort(internal: dict[str, Any], inference: dict[str, Any], state: dict[str, Any] | None) -> None:
+    """Keep the template's effort value of the conversation's first request.
+
+    The value renders in the template's very first line (Qwen4: `Reasoning effort is set to <effort>.`), so a
+    client changing effort mid-session (Claude Code does) would re-prefill the whole prompt. Later changes
+    still reach the thinking budget (`thinking_budget_tokens`, a body field, not part of the prompt)."""
+    if state is None:
+        return
+    cfg = inference.get("reasoning_effort")
+    key = str(cfg.get("template_key") or "").strip() if isinstance(cfg, dict) else ""
+    if not key:
+        return
+    ctk = dict(internal.get("chat_template_kwargs") or {})
+    cur = ctk.get(key)
+    if "effort" not in state:
+        state["effort"] = cur
+        conv_state.STORE.dirty()
+        return
+    frozen = state["effort"]
+    if cur == frozen:
+        return
+    log.info("effort: this conversation keeps %s=%r (the request asked %r; only its thinking budget applies)",
+             key, frozen, cur)
+    if frozen is None:
+        ctk.pop(key, None)
+    else:
+        ctk[key] = frozen
+    if ctk:
+        internal["chat_template_kwargs"] = ctk
+    else:
+        internal.pop("chat_template_kwargs", None)
+
+
+def _freeze_tool_descriptions(internal: dict[str, Any], state: dict[str, Any] | None) -> None:
+    """Keep each client tool's first description for the conversation while its parameters stay the same.
+
+    Clients reword tool descriptions mid-session (Claude Code does, for Bash / Read / Agent); tools render at
+    the very start of the prompt, so the reword would re-prefill everything. A changed parameter schema is a
+    real change and is taken (one re-prefill)."""
+    if state is None:
+        return
+    known = state.setdefault("tools", {})
+    changed = False
+    for t in internal.get("tools") or []:
+        fn = t.get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else None
+        if not fn or not fn.get("name"):
+            continue
+        ph = conv_state.sha(fn.get("parameters") or {})
+        desc = fn.get("description") or ""
+        ent = known.get(fn["name"])
+        if isinstance(ent, list) and len(ent) == 2 and ent[0] == ph:
+            frozen = conv_state.STORE.text(ent[1])
+            if frozen is not None:
+                if frozen != desc:
+                    fn["description"] = frozen
+                continue
+        known[fn["name"]] = [ph, conv_state.STORE.put_text(desc)]
+        changed = True
+    if changed:
+        conv_state.STORE.dirty()
+
+
+# A small helper call (a session title, a quota probe, agy's title call): no tools and either a small
+# max_tokens or a small-model name. Pinned to the last llama slot so it never takes over a slot that holds a
+# long conversation's cache.
+_SIDE_MODEL_RE = re.compile(r"haiku|flash-lite|nano", re.I)
+_SIDE_MAX_TOKENS = 1024
+
+
+def _pin_side_request(internal: dict[str, Any], active_model: str, requested_model: str) -> None:
+    if internal.get("tools") or "id_slot" in internal:
+        return
+    try:
+        mt = int(internal.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        mt = 0
+    if not (0 < mt <= _SIDE_MAX_TOKENS or _SIDE_MODEL_RE.search(requested_model or "")):
+        return
+    n = llama_cfg.as_int(llama_cfg.model_cfg(active_model).get("parallel"), 1)
+    if n >= 3:
+        internal["id_slot"] = n - 1
+
+
 async def _prepare_internal_body(
     body: dict[str, Any],
     request: web.Request,
@@ -897,14 +1019,16 @@ async def _prepare_internal_body(
 
     inference = llama_cfg.inference_for(active_model)
 
-    # 2. Profile-driven feature flags (resolved first — translation needs the
-    #    mid-conversation system-message policy).
+    # 2. Profile-driven settings: a key present in the profile wins over the global one.
     def _pget(key: str, default):
         if profile and key in profile:
             return profile[key]
         return default
 
-    system_mode = _pget("mid_system_messages", proxy_config.mid_system_messages())
+    # Mid-conversation system messages are always demoted (kept in place, re-roled to user): the only
+    # handling that is both template-safe and leaves the prefix append-only. No setting.
+    system_mode = "demote"
+    drop = proxy_config.drop_for(profile)
 
     # 2b. Inline any video supplied by URL. llama.cpp's input_video takes
     #     base64 only, so a URL has to be fetched by someone — images get away
@@ -926,6 +1050,14 @@ async def _prepare_internal_body(
 
     internal["model"] = active_model
 
+    # 3a. Per-conversation state (proxy/conv_state.py): keyed on the translated messages before any of our
+    #     transforms, so settings and injections never change the key.
+    conv_key = conv_state.conversation_key(body, internal.get("messages") or [])
+    state = conv_state.STORE.get(conv_key)
+    _freeze_effort(internal, inference, state)
+    _freeze_tool_descriptions(internal, state)
+    _pin_side_request(internal, active_model, requested_model)
+
     # 3b. Always-on system-prompt cleanup — billing header, `# Environment`
     #     and the `gitStatus:` snapshot. No setting: none of the three is
     #     useful to a local model, and gitStatus in particular sits early in
@@ -934,17 +1066,16 @@ async def _prepare_internal_body(
     #     the working tree moves. Scoped to the LEADING system message, which
     #     is the only place they occur, so nothing in the conversation can be
     #     caught by it. Runs before every injection of ours.
-    #     `strip_client_system_prompt` is the all-or-nothing version: drop the
+    #     `client_system_prompt` in drop_client_context is the all-or-nothing version: drop the
     #     leading block entirely and let `system_instruction` stand in its
     #     place. Emptied here rather than removed, so `_drop_empty_turns`
     #     below does the removal and `_inject_system_prompt` prepends a fresh
     #     system message.
-    _drop_client_sys = bool(_pget("strip_client_system_prompt",
-                                  proxy_config.strip_client_system_prompt()))
+    _drop_client_sys = "client_system_prompt" in drop
     # the instruction file that applies: the profile's own, else the global one (as _inject_system_prompt resolves it)
     if _drop_client_sys and not _pget("system_instruction", proxy_config.system_instruction()):
         log.warning(
-            "strip_client_system_prompt is on for profile %r but it has no "
+            "drop_client_context has client_system_prompt for profile %r but it has no "
             "system_instruction — this request goes upstream with no system "
             "prompt at all.",
             (profile or {}).get("name", "<none>"))
@@ -964,16 +1095,13 @@ async def _prepare_internal_body(
                     for b in _c
                 ]}
 
-    # 3c. Per-turn context blocks. The agent-type roster goes unconditionally;
-    #     skills and MCP instructions are toggles. These arrive in
-    #     mid-conversation system messages which `strip_reminders` cannot
-    #     reach, and with the default `mid_system_messages: "demote"` they are
-    #     already re-roled to `user` by now — so they are identified by
-    #     POSITION (anything after the leading system block), never by role.
-    _strip_agents = bool(_pget("strip_agent_types", proxy_config.strip_agent_types()))
-    _strip_skills = bool(_pget("strip_skills", proxy_config.strip_skills()))
-    _strip_mcp = bool(_pget("strip_mcp_instructions",
-                            proxy_config.strip_mcp_instructions()))
+    # 3c. Per-turn context blocks (agent roster, skills, MCP instructions: ids in drop_client_context; Claude
+    #     Code's `# Environment` / `gitStatus:` here always). These arrive in mid-conversation system messages
+    #     which the reminder stripper cannot reach, and they are already demoted to `user` by now, so they are
+    #     identified by POSITION (anything after the leading system block), never by role.
+    _strip_agents = "agent_types" in drop
+    _strip_skills = "skills" in drop
+    _strip_mcp = "mcp_instructions" in drop
     # the proxy's own tool search replaces the client's deferred list and its "ToolSearch is no longer available" note
     _strip_client_ts = bool(_pget("tool_search", proxy_config.tool_search()))
     _msgs = internal.get("messages", [])
@@ -998,14 +1126,13 @@ async def _prepare_internal_body(
 
     internal["messages"] = _drop_empty_turns(internal.get("messages", []))
 
-    use_tool_search = _pget("tool_search", proxy_config.tool_search())
-    inject_date_loc = _pget("inject_date_location", proxy_config.inject_date_location())
-    use_strip_reminders = _pget("strip_reminders", proxy_config.strip_reminders())
-    use_auto_load = _pget("auto_load_tools", proxy_config.auto_load_tools())
-    use_sort_tools = _pget("sort_tools", proxy_config.sort_tools())
+    use_tool_search = bool(_pget("tool_search", proxy_config.tool_search()))
+    use_strip_reminders = "reminders" in drop
+    # a blind call to a deferred tool gets its schema instead of an error: always, whenever tool search is on
+    use_auto_load = use_tool_search
 
-    # 4. System-prompt injection
-    internal = await _inject_system_prompt(internal, profile, inject_date_loc, system_mode)
+    # 4. System-prompt injection (date frozen per conversation)
+    internal = await _inject_system_prompt(internal, profile, state, system_mode)
 
     # 5. Tool transforms (split into core/deferred, inject managed)
     from proxy.managed_tools import _REGISTRY as _MGR
@@ -1020,7 +1147,6 @@ async def _prepare_internal_body(
     # Honor live runtime toggles set via the control panel
     managed_inject: list[str] = [n for n in managed_inject_raw if _is_enabled(n)]
 
-    conv_key = _conversation_key(body)
     # Cached after the first call per (server, model); any failure answers
     # False, which just means we keep doing the split ourselves.
     defer_supported = False
@@ -1029,32 +1155,22 @@ async def _prepare_internal_body(
         defer_supported = await llama_caps.supports_defer_loading(active_model)
     internal, deferred = _apply_tool_transforms(
         internal, profile, use_tool_search, managed_inject,
-        sort_tools=use_sort_tools,
         sticky=_sticky_get(conv_key),
         defer_supported=defer_supported,
     )
 
-    # 6. Inject deferred-listing reminder into first user message
+    # 6. Inject deferred-listing reminder into first user message (sorted, frozen per conversation)
+    pending_notes: list[str] = []
     if deferred:
-        internal = _inject_deferred_reminder(internal, deferred)
+        internal = _inject_deferred_reminder(
+            internal, deferred, _deferred_names_for(state, deferred, pending_notes))
 
-    # 7. Strip reminders (after our own injection, so keep ours).
-    #    `keep_claude_md` is the exclusion: the CLAUDE.md block lives inside
-    #    the reminder, so stripping would take it regardless. Any value >= 0
-    #    is honoured in both modes — as an exclusion here, as a plain limit
-    #    below.
-    try:
-        keep_md = int(_pget("keep_claude_md", proxy_config.keep_claude_md()))
-    except (TypeError, ValueError):
-        keep_md = -1
-    try:
-        keep_mem = int(_pget("keep_memory", proxy_config.keep_memory()))
-    except (TypeError, ValueError):
-        keep_mem = -1
-    try:
-        keep_rules = int(_pget("keep_rules", proxy_config.keep_rules()))
-    except (TypeError, ValueError):
-        keep_rules = -1
+    # 7. Strip reminders (after our own injection, so keep ours). The CLAUDE.md / rules / memory documents
+    #    ride inside a reminder; each is dropped only when its own id is in the list (count 0), else kept
+    #    (count -1), whether or not reminders go.
+    keep_md = 0 if "claude_md" in drop else -1
+    keep_mem = 0 if "memory" in drop else -1
+    keep_rules = 0 if "rules" in drop else -1
     if use_strip_reminders:
         internal["messages"] = _strip_reminders_from_internal(
             internal.get("messages", []), keep_md, keep_mem, keep_rules)
@@ -1062,10 +1178,20 @@ async def _prepare_internal_body(
         internal["messages"] = limit_claude_md(
             internal.get("messages", []), keep_md, keep_mem, keep_rules)
 
+    # 7b. Notes (a later date, a changed tool list): anchored on the newest message as it is now, rendered on
+    #     that same message by every later request.
+    if state is not None:
+        _date_note(state, pending_notes)
+        for text in pending_notes:
+            conv_state.add_note(state, internal.get("messages") or [], text)
+        internal["messages"] = conv_state.apply_notes(state, internal.get("messages") or [])
+        conv_state.STORE.save()
+
     # 8. Context overflow — last, so it sees the final prepared body.
     internal = await _apply_context_overflow(
         internal, active_model,
         str(_pget("context_overflow", inference.get("context_overflow", "error")) or "error"),
+        state=state,
     )
 
     managed_intercept = {
@@ -1148,6 +1274,7 @@ async def _apply_context_overflow(
     internal: dict[str, Any],
     active_model: str,
     policy: str,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Trim the prepared body so it fits the model's context window.
 
@@ -1180,6 +1307,9 @@ async def _apply_context_overflow(
     messages = list(internal.get("messages") or [])
     if not messages:
         return internal
+
+    if state is not None and policy in ("truncate_middle", "truncate_left"):
+        return await _overflow_forward(internal, messages, policy, budget, state, active_model)
 
     try:
         used = await toks.count_tokens(messages)
@@ -1232,6 +1362,76 @@ async def _apply_context_overflow(
         policy, len(dropped), len(messages), active_model,
         ctx, reserve, budget, used,
     )
+    internal["messages"] = kept
+    return internal
+
+
+# Forward-only cut (per conversation): one contiguous dropped range [start, end) of the message list. `start`
+# is fixed the first time the conversation overflows; later only `end` moves forward, and then by a chunk
+# beyond what is needed, so most turns re-use the cut as it is. A cut that moved every turn (the stateless
+# version) re-prefilled about half the context on every request; with this the prompt up to `start` stays
+# cached always, and the part after it is rebuilt only when the cut grows.
+_OVERFLOW_CHUNK = 0.15        # extra share of the budget freed each time the cut grows
+
+
+def _run_end(messages: list[dict[str, Any]], i: int, last: int) -> int:
+    """First index >= i that does not continue a tool run (a cut never splits tool_calls from its results)."""
+    while i < last and messages[i].get("role") == "tool":
+        i += 1
+    return i
+
+
+async def _overflow_forward(internal: dict[str, Any], messages: list[dict[str, Any]], policy: str,
+                            budget: int, state: dict[str, Any], active_model: str) -> dict[str, Any]:
+    first = 1 if (messages and messages[0].get("role") == "system") else 0
+    last = max(first, len(messages) - _MIN_TAIL_MESSAGES)
+    cut = state.get("cut") if isinstance(state.get("cut"), dict) else None
+    start = end = None
+    if cut:
+        s0, e0 = int(cut.get("start", -1)), int(cut.get("end", -1))
+        if first <= s0 < e0 <= last and conv_state.sha(messages[s0], 12) == cut.get("h"):
+            start, end = s0, e0
+    try:
+        kept = messages if start is None else messages[:start] + messages[end:]
+        used = await toks.count_tokens(kept)
+    except Exception as exc:
+        log.warning("context_overflow: token count failed (%s), forwarding as-is", exc)
+        return internal
+    if used <= budget:
+        if start is not None:
+            internal["messages"] = kept
+        return internal
+    if start is None:
+        start = first if policy == "truncate_left" else first + (last - first) // 2
+        start = _run_end(messages, start, last)
+        end = start
+    if start >= last:
+        log.warning("context_overflow: nothing left to drop for %s (%d tokens, budget %d)", active_model, used, budget)
+        internal["messages"] = kept
+        return internal
+    target = budget - int(budget * _OVERFLOW_CHUNK)
+    for _ in range(8):
+        # estimate per message by characters, then check with one real count
+        sizes = [len(json.dumps(m, ensure_ascii=False, default=str)) for m in messages]
+        kept_chars = sum(sizes[:start]) + sum(sizes[end:]) or 1
+        per_char = used / kept_chars
+        need = used - target
+        while end < last and need > 0:
+            need -= sizes[end] * per_char
+            end += 1
+        end = _run_end(messages, end, last)
+        kept = messages[:start] + messages[end:]
+        try:
+            used = await toks.count_tokens(kept)
+        except Exception as exc:
+            log.warning("context_overflow: token count failed mid-trim (%s)", exc)
+            return internal
+        if used <= budget or end >= last:
+            break
+    state["cut"] = {"start": start, "end": end, "h": conv_state.sha(messages[start], 12)}
+    conv_state.STORE.dirty()
+    log.warning("context_overflow(%s, forward): messages %d..%d of %d dropped for %s (budget=%d, now %d tokens)",
+                policy, start, end, len(messages), active_model, budget, used)
     internal["messages"] = kept
     return internal
 
@@ -1362,6 +1562,55 @@ def _anth_tool_to_openai_tool(s: dict[str, Any]) -> dict[str, Any]:
 # OpenAI SSE stream reader with first-tool-call decision
 # ═══════════════════════════════════════════════════════════════════════
 
+def _split_reasoning(content: str | None, reasoning: str | None,
+                     reasoning_cfg: dict[str, Any]) -> tuple[str, str | None]:
+    """(reasoning, content) of an intercepted round, for replaying it as an assistant message.
+
+    With `--reasoning-format none` the thinking arrives inside content (`...</think>answer`, the opening tag
+    being part of the generation prompt); it goes back as reasoning_content so the template renders the turn
+    as the model produced it, rather than dropping the thinking (content None) as before."""
+    rc = reasoning or ""
+    txt = content or ""
+    start = reasoning_cfg.get("start", "<think>") or "<think>"
+    end = reasoning_cfg.get("end", "</think>") or "</think>"
+    if not rc and end in txt:
+        head, _, txt = txt.partition(end)
+        rc = head.replace(start, "", 1)
+    return rc.strip(), (txt.strip() or None)
+
+
+def _intercepted_assistant(call_id: str, name: str, arguments: str, reasoning: str,
+                           content: str | None) -> dict[str, Any]:
+    msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": content,
+        "tool_calls": [{"id": call_id, "type": "function",
+                        "function": {"name": name, "arguments": arguments or "{}"}}],
+    }
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    return msg
+
+
+def _load_matched_tools(body: dict[str, Any], prep: dict[str, Any], names: set[str],
+                        matched: list[dict[str, Any]]) -> None:
+    """Make tools loaded by ToolSearch / auto-load callable from the next round on.
+
+    With defer_loading support they are already declared (just not rendered): nothing to append, the prefix
+    never moves. Without it they are appended, the list is re-sorted into the order the next request will
+    have anyway (so that request does not move position 0 a second time), and remembered per conversation."""
+    if prep.get("defer_supported"):
+        return
+    def _name(t: dict[str, Any]) -> str:
+        fn = t.get("function") if isinstance(t.get("function"), dict) else None
+        return fn.get("name", "") if fn else t.get("name", "")
+    have = {_name(t) for t in body.get("tools", [])}
+    tools = body.setdefault("tools", [])
+    tools.extend(_anth_tool_to_openai_tool(m) for m in matched if m.get("name") not in have)
+    tools.sort(key=_name)
+    _sticky_add(prep.get("conv_key"), names)
+
+
 class InterceptedToolCall:
     """Signal object: upstream started with a tool_call that matched our
     intercept set. Caller handles the call and re-invokes upstream."""
@@ -1383,11 +1632,18 @@ async def _run_upstream_round(
     intercept_names: set[str],
     known_names: set[str],
     write_lock: asyncio.Lock,
+    stats: dict[str, Any] | None = None,
 ) -> Optional[InterceptedToolCall]:
     """One upstream round-trip. Returns InterceptedToolCall if the first
     content block is an intercepted tool_call (nothing written to client);
     otherwise streams the response through to the client and returns None.
+
+    `stats` collects llama.cpp's cache numbers (timings / usage, for the prefix
+    report) and the round's text and reasoning, so an intercepted round can be
+    replayed with its reasoning on the next round.
     """
+    if stats is None:
+        stats = {}
     upstream = llama_cfg.upstream_url()
     url = f"{upstream}/v1/chat/completions"
 
@@ -1478,6 +1734,14 @@ async def _run_upstream_round(
                             event = json.loads(data_line)
                         except json.JSONDecodeError:
                             continue
+                        prefix_report.note_event(stats, event)
+                        _ch = event.get("choices") or []
+                        if _ch and isinstance(_ch[0], dict):
+                            _dl = _ch[0].get("delta") or {}
+                            if isinstance(_dl.get("reasoning_content"), str):
+                                stats.setdefault("reasoning", []).append(_dl["reasoning_content"])
+                            if isinstance(_dl.get("content"), str):
+                                stats.setdefault("content", []).append(_dl["content"])
 
                         # ── Pre-decision: watch first content signal ────────
                         just_decided = False
@@ -1717,13 +1981,17 @@ async def _run_streaming_leased(
 
             known_names = core_visible_names | deferred_names | intercept_names
 
+            rep_ctx = prefix_report.begin(prep.get("conv_key"), body, _rt + 1, request.get("_rid"))
+            round_stats: dict[str, Any] = {}
             try:
                 tool_call = await _run_upstream_round(
                     body, headers, resp, request, adapter, reasoning_cfg,
                     intercept_names=intercept_names,
                     known_names=known_names,
                     write_lock=write_lock,
+                    stats=round_stats,
                 )
+                prefix_report.finish(rep_ctx, round_stats)
             except ConnectionResetError:
                 # (aiohttp >= 3.10's ClientConnectionResetError subclasses it.)
                 # The client hung up mid-stream (agy cancels its background
@@ -1880,26 +2148,14 @@ async def _run_streaming_leased(
             # request, when the core/deferred split is recomputed.
             if matched:
                 names = {m["name"] for m in matched}
-                if not prep.get("defer_supported"):
-                    body.setdefault("tools", []).extend(
-                        _anth_tool_to_openai_tool(m) for m in matched)
-                    _sticky_add(prep.get("conv_key"), names)
+                _load_matched_tools(body, prep, names, matched)
                 core_visible_names |= names
 
-            # Append [assistant-tool_call, tool-result] to messages (OpenAI shape)
+            # Append [assistant-tool_call, tool-result] to messages (OpenAI shape), the round's reasoning kept
+            _rs, _ct = _split_reasoning("".join(round_stats.get("content") or []),
+                                        "".join(round_stats.get("reasoning") or []), reasoning_cfg)
             body.setdefault("messages", []).extend([
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [{
-                        "id": tool_call.id,
-                        "type": "function",
-                        "function": {
-                            "name": tool_name,
-                            "arguments": tool_call.arguments or "{}",
-                        },
-                    }],
-                },
+                _intercepted_assistant(tool_call.id, tool_name, tool_call.arguments, _rs, _ct),
                 {
                     "role": "tool",
                     "tool_call_id": tool_call.id,
@@ -1990,15 +2246,20 @@ async def _run_non_streaming_leased(
     summaries: list[str] = []
 
     for _rt in range(max_roundtrips):
+        rep_ctx = prefix_report.begin(prep.get("conv_key"), body, _rt + 1, request.get("_rid"))
+        round_stats: dict[str, Any] = {}
         async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
             async with session.post(url, json=body, headers=headers) as upstream_resp:
                 if upstream_resp.status != 200:
                     errtext = await upstream_resp.text()
+                    prefix_report.finish(rep_ctx, round_stats)
                     return web.json_response(
                         {"type": "error", "error": {"type": "upstream_error", "status": upstream_resp.status, "body": errtext[:500]}},
                         status=502,
                     )
                 result = await upstream_resp.json()
+        prefix_report.note_event(round_stats, result)
+        prefix_report.finish(rep_ctx, round_stats)
 
         choice = (result.get("choices") or [{}])[0]
         msg = choice.get("message", {}) or {}
@@ -2007,6 +2268,14 @@ async def _run_non_streaming_leased(
 
         if finish != "tool_calls" and not tool_calls:
             break  # done
+
+        # Same intercept sets as the streaming loop: a deferred tool that has been loaded is no longer intercepted
+        intercept_names: set[str] = set()
+        if deferred:
+            intercept_names.add("ToolSearch")
+            intercept_names |= (deferred_names - core_visible_names)
+        intercept_names |= managed_intercept
+        known_names = core_visible_names | deferred_names | intercept_names
 
         # Handle the first intercepted tool call (if any)
         handled = False
@@ -2020,10 +2289,8 @@ async def _run_non_streaming_leased(
 
             # Decide if we should intercept this call
             should_intercept = (
-                tool_name == "ToolSearch"
-                or tool_name in managed_intercept
-                or tool_name in deferred_names
-                or (tool_name and tool_name not in core_visible_names)  # hallucinated
+                tool_name in intercept_names
+                or bool(tool_name and tool_name not in known_names)  # hallucinated
             )
             if not should_intercept:
                 continue
@@ -2118,19 +2385,14 @@ async def _run_non_streaming_leased(
                 continue
 
             if matched:
-                body.setdefault("tools", []).extend(_anth_tool_to_openai_tool(m) for m in matched)
-                core_visible_names |= {m["name"] for m in matched}
+                names = {m["name"] for m in matched}
+                _load_matched_tools(body, prep, names, matched)
+                core_visible_names |= names
 
+            _rs, _ct = _split_reasoning(msg.get("content") if isinstance(msg.get("content"), str) else None,
+                                        msg.get("reasoning_content"), reasoning_cfg)
             body.setdefault("messages", []).extend([
-                {
-                    "role": "assistant",
-                    "content": msg.get("content"),
-                    "tool_calls": [{
-                        "id": tc.get("id", ""),
-                        "type": "function",
-                        "function": {"name": tool_name, "arguments": fn.get("arguments", "{}")},
-                    }],
-                },
+                _intercepted_assistant(tc.get("id", ""), tool_name, fn.get("arguments", "{}"), _rs, _ct),
                 {
                     "role": "tool",
                     "tool_call_id": tc.get("id", ""),
