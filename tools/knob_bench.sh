@@ -33,6 +33,7 @@ sets() {
     sacc)   echo "--set spec_adaptive=accept" ;;
     sjoint) echo "--set spec_adaptive=joint" ;;
     ub4096) echo "--set ubatch_size=4096" ;;
+    mib6336) echo "--set moe_hybrid_mib=6336" ;;   # the ~400 MiB LLAMA_MOE_LEND_SMALL_POOLS frees, as slots
     defer16) echo "--set prompt_defer_steps=16" ;;
     defer32) echo "--set prompt_defer_steps=32" ;;
     nodist) echo "--set kv_host_distinct=0" ;;

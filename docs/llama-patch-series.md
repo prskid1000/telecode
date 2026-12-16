@@ -110,13 +110,39 @@ the same hash (35eca84d) and the same acceptance (492/494), at 10,541 vs 8,741 M
 
 **DFlash2 acceptance, 2026-12-12 (patch 0006):** DFlash2 alone accepted 26-30 % on text the n-gram drafter cannot copy (MTP 44-72 % on the same slots), and greedy at 4k code gave 3.0-3.25 tokens per step with 7 drafted, no more than MTP with 3. Cause: qwen4exp handed the draft the plain mean of the 4 hyper-connection streams; the Qwen4 DFlash2 drafts were trained on the gated stream each tapped layer's attention reads (`attn_mix.cur`; vLLM measured 3.26 against 2.36 tokens per step for the two taps). The tap is now that stream (`LLAMA_QWEN4_DFLASH_TAP=mean` keeps the old one); the layer ids were right (file `[20, 24, ...]` = HF `[19, 23, ...]` + 1, captured as the input of layer 20). New `--spec-verify block` (`spec_verify`, tray Draft Verification): block verification (Sun et al. 2025, Algorithm 2) for a sampled draft (`spec_draft_sampling=probabilistic`), exact; tests/test-spec-block.cpp on a Markov target: 3.24 vs 3.13 tokens per step at 3 drafted, 5.36 vs 4.69 at 7, transitions within 0.2 %, equal to token rejection for a greedy draft. Open: the device-buffer feature path (`LLAMA_DFLASH_DEV`, upstream) crashed with an illegal memory access at 7 drafted, 1 slot; host copies (`LLAMA_DFLASH_DEV=0`) ran. Measured on the model 2026-12-12 (140 W, `SAMPLING=agent` unless noted; A = old tap, B = new tap, C = B + probabilistic, D = B + `--spec-verify block`), tok/s per slot: 1 slot 4k greedy A 198.6, B 271.5 (C, D equal to B: greedy); 1 slot 4k agent A 75.5, B 97.9, C 95.0, D 102.0; 5 x 4k A 42.9, B 57.3, C 50.6, D 42.2; 5 x 150k A 19.5 (acceptance 37.5 %), B 26.1 (52.3 %), D 32.3 (64.8 %, median accepted length 11.8). The 5 x 4k test spreads ~35 % run to run (B 58.5 and 38.2 in one session), so it needs ABABAB medians. Existing `--spec-adaptive cost` / `joint` on 5 x 4k: 38.3 / 26.2 (joint prefill 460 vs 556).
 
-**2026-12-16 full power, everything together (`data/bench/d1216/fp_all`, new build f8b2ea0be, 5 x 150k, slots 5,952 for base,
-6,336 with the switches).** On request one combined run instead of one per feature: base vs QLOAD + ubatch 4096 + small pools (+384
-MiB slots) + trim + lazy token table + in-place indexer. Prefill 1,102.5 -> 1,392.9 t/s (+26 %; old-build bases at full power
-993-1,145); ms per step n=20 94.3 -> 82.6, n=65 253.3 -> 244.2; median slot 26.8 -> 27.8 t/s; acceptance 79 / 78 %; RAM 28,362 ->
-25,362 MiB; VRAM 11,195 -> 11,431 (the extra slots); CPU package 83 -> 68 W, 10.4 -> 7.7 Wh; GPU 14.7 -> 13.6 Wh. Round-2 aggregate
-98.9 vs 92.7 (not used: it swings run to run). All six went live with the new build (installed 2026-12-16). Which feature carried
-which part is not separated (one run each); bisect only if something regresses.
+**2026-12-16 full power, everything together (`data/bench/d1216/fp_all`, `fp_all2`; new build f8b2ea0be; 5 x 150k, greedy,
+`tools/bench_analyze.py`).** On request one combined variant instead of one run per feature: QLOAD + ubatch 4096 + small pools
+(+384 MiB slots, 5,952 -> 6,336) + trim + lazy token table + in-place indexer, against base (run 1), then repeated (run 2):
+
+| | base | all, run 1 | all, run 2 |
+|---|---|---|---|
+| prefill (overall) | 1,102 t/s | 1,393 | 1,389 |
+| prefill per slot, early / mid / late in the 150k | 1,827 / 1,888 / 1,800 | 2,104 / 2,167 / 2,018 | 2,109 / 2,145 / 2,008 |
+| prompt step (4096 tokens) | 2,076 ms (two ubatches) | 1,786 (one) | 1,789 |
+| generating slots wait during a prompt step | 2,014 ms | 1,752 | 1,750 |
+| decode 1-24 token steps, p50 / p90 target | 42.7 / 89.0 ms | 30.2 / 74.3 | 30.5 / 74.9 |
+| decode 25-48 / 49-80 token steps, p50 | 153 / 174 ms | 162 / 162 | 162 / 166 |
+| step medians n=20 / n=65 (step_times) | 94.3 / 253.3 ms | 82.6 / 244.2 | 80.2 / 242.5 |
+| experts on the GPU (median per request) | 89.6 % | 89.3 % | 89.3 % |
+| acceptance / mean length | 78.8 % / 8.6 | 77.7 % / 9.6 | 77.7 % / 9.6 |
+| VRAM peak (margin to 11,650) | 11,196 (454) | 11,432 (218) | 11,424 (226) |
+| server RAM | 28,362 MiB | 25,362 | 25,340 |
+| run time sampled | 462 s | 420 | 418 |
+| GPU energy (integrated) / per 1k tokens | 15.05 Wh / 71 J | 13.91 / 64 | 13.95 / 65 |
+| GPU W avg, SM MHz, thermal-limited samples | 116.9, 2,538, 0 % | 118.9, 2,558, 0 % | 119.6, 2,569, 7.7 % |
+| CPU package Wh (CPU load at start) | 10.36 (70 %) | 7.72 (12 %) | 8.97 (6 %) |
+
+Reading: the repeat matches run 1 within 0.3 % prefill and 3 % per step, so the gains are real. Prefill +26 % overall and +12-15 %
+per slot: a 4096-token prompt step is one ubatch (each CPU expert read once, QLOAD no f16 copy) and takes 14 % less time; the
+overall figure gains more because the generating slots also wait 13 % less per prompt step. Decode gains only on small steps
+(1-24 tokens: -29 % p50, -16 % p90), the steps that dominate generation (814 of ~900); larger steps are unchanged, as expected when
+the batch is compute bound. The small-step gain is most likely the in-place indexer (it removes the per-layer f32 gather of every
+pooled key, ~5.6 ms per step at 5 x 150k by the op profile) - inferred, not separated. The 384 MiB of extra slots did not raise the
+GPU expert share (89.6 vs 89.3 %): with small pools the prompts lend 15 instead of 13 layers, so the slots gained are partly lent
+away, and VRAM margin fell to ~220 MiB. GPU energy -7.5 % for the same work (9 % shorter run at +2 W). CPU energy is not comparable:
+CPU package power is the whole machine, and another job had the CPU 70 % busy when the base run started. Live (installed
+2026-12-16): all six features, ubatch 4096; the live profile sizes slots itself (`moe_hybrid_auto`, 600 MiB headroom), so the
+fixed +384 MiB of this test is not part of it. Which feature carried which part is not separated; bisect only if something regresses.
 
 **2026-12-16 memory audit and three memory switches (0002 / 0003 / 0007, all default off).** One load of the 5 x 150k profile
 with `GGML_ALLOCATOR_DEBUG` (`data/bench/d1216/memaudit2`). Full-precision or unused memory found:

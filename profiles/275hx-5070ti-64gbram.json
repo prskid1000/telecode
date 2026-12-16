@@ -41,7 +41,7 @@
     "auto_start": false,
     "idle_unload_sec": 600,
     "ready_timeout_sec": 450,
-    "default_model": "qwen3.8-27b",
+    "default_model": "qwen4-35b-a3b",
     "threads": 8,
     "threads_batch": 8,
     "cont_batching": true,
@@ -59,6 +59,12 @@
     "ctx_checkpoints": 32,
     "checkpoint_min_step": 4096,
     "sleep_idle_seconds": 0,
+    "lmcache": true,
+    "lmcache_chunk_size": 256,
+    "lmcache_ram_mb": 8192,
+    "lmcache_disk": false,
+    "lmcache_disk_dir": "./data/lmcache",
+    "lmcache_disk_max_mb": 16384,
     "cpu_mask": "c03c03",
     "cpu_mask_batch": "c03c03",
     "cpu_strict": true,
@@ -81,21 +87,20 @@
     "embedding": false,
     "rerank": false,
     "models": {
-      "qwen3.6-35b-a3b": {
-        "path": "D:\\.models\\qwen3.6\\Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
-        "mmproj": "D:\\.models\\qwen3.6\\mmproj-F16.gguf",
-        "ctx_size": 200000,
+      "qwen4-35b-a3b": {
+        "path": "D:\\.models\\qwen4-35B\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        "ctx_size": 1000000,
         "n_gpu_layers": 99,
-        "n_cpu_moe": 26,
         "flash_attn": "on",
         "cache_type_k": "q4_0",
         "cache_type_v": "q4_0",
-        "cache_reuse": 256,
         "jinja": true,
-        "mmproj_offload": false,
         "reasoning_format": "none",
+        "reasoning_preserve": true,
+        "table_memory": "disk",
+        "fit": "on",
         "inference_defaults": {
-          "temperature": 0.6,
+          "temperature": 1.0,
           "top_p": 0.95,
           "top_k": 20,
           "min_p": 0.0,
@@ -109,118 +114,76 @@
             "emit_thinking_blocks": true
           },
           "thinking": {
-            "template_key": "enable_thinking",
+            "template_key": "",
             "enabled": true
           },
           "reasoning_effort": {
             "template_key": "reasoning_effort",
             "map": {
-              "none": "low",
+              "none": "off",
               "minimal": "low",
               "low": "low",
-              "medium": "medium",
+              "medium": "high",
               "high": "high",
-              "xhigh": "high",
-              "max": "high",
-              "adaptive": "medium"
+              "xhigh": "xhigh",
+              "max": "xhigh",
+              "adaptive": "high"
             }
           }
         },
-        "reasoning_preserve": true,
         "moe_hybrid": true,
         "moe_hybrid_auto": true,
-        "moe_hybrid_mib": 4096,
-        "env": {
-          "GGML_OP_OFFLOAD_MIN_BATCH": "64"
-        },
+        "moe_hybrid_mib": 6144,
+        "shard": "D:\\.models\\qwen4-35B\\Qwen4-35B-A3B-ngram-Q8_0.gguf",
+        "moe_hybrid_lend": true,
+        "moe_hybrid_prompt_seed": 64,
+        "moe_hybrid_remember": true,
+        "kv_host": true,
+        "moe_hybrid_prefetch": 1024,
         "moe_hybrid_max_tokens": 64,
-        "moe_hybrid_swap_every": 8,
-        "moe_hybrid_swap_max": 32,
+        "moe_hybrid_swap_every": 4,
+        "moe_hybrid_swap_max": 48,
         "moe_hybrid_skip_weight": 0,
         "moe_hybrid_tail_skip": 0,
-        "vram_budget_mib": 11400,
+        "moe_cache_auto_headroom_mib": 600,
+        "env": "GGML_OP_OFFLOAD_MIN_BATCH=64",
+        "vram_budget_mib": 11600,
         "ubatch_size": 4096,
         "batch_size": 4096,
-        "spec_type": "ngram-mod",
-        "head_subset": 32768,
-        "parallel": 3,
-        "kv_unified": true,
-        "moe_hybrid_prefetch": 1024,
-        "load_readers": 4,
-        "load_chunk_mb": 64,
-        "backend_sampling": true,
-        "head_subset_ids": "data/head-ids.txt",
+        "spec_type": "draft-dflash2,ngram-mod",
+        "draft_n": 3,
+        "spec_draft_n_ubatch": 256,
         "spec_ngram_mod_n_min": 16,
         "spec_ngram_mod_n_max": 48,
         "spec_ngram_mod_n_match": 24,
-        "moe_cache_auto_headroom_mib": 600,
-        "cache_ram": 0,
-        "cache_idle_slots": false
-      },
-      "qwen3.8-27b": {
-        "path": "D:/.models/qwen3.8/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",
-        "mmproj": "D:\\.models\\qwen3.8\\mmproj-F16.gguf",
-        "ctx_size": 65536,
-        "n_gpu_layers": 99,
-        "override_tensor": "^token_embd\\.weight=CPU,^output\\.weight=CPU",
-        "flash_attn": "on",
-        "cache_type_k": "q4_0",
-        "cache_type_v": "q4_0",
-        "cache_reuse": 256,
-        "jinja": true,
-        "mmproj_offload": false,
-        "reasoning_format": "none",
-        "inference_defaults": {
-          "temperature": 0.6,
-          "top_p": 0.95,
-          "top_k": 20,
-          "min_p": 0.0,
-          "presence_penalty": 0.0,
-          "repeat_penalty": 1.0,
-          "max_tokens": -1,
-          "reasoning": {
-            "enabled": true,
-            "start": "<think>",
-            "end": "</think>",
-            "emit_thinking_blocks": true
-          },
-          "thinking": {
-            "template_key": "enable_thinking",
-            "enabled": true
-          },
-          "reasoning_effort": {
-            "template_key": "reasoning_effort",
-            "map": {
-              "none": "low",
-              "minimal": "low",
-              "low": "low",
-              "medium": "medium",
-              "high": "xhigh",
-              "xhigh": "xhigh",
-              "max": "xhigh",
-              "adaptive": "medium"
-            }
-          }
-        },
-        "reasoning_preserve": true,
-        "draft_n": 3,
-        "ubatch_size": 512,
-        "batch_size": 2048,
-        "spec_type": "ngram-mod,draft-mtp",
-        "head_subset": 32768,
-        "parallel": 1,
-        "load_readers": 4,
+        "parallel": 5,
+        "kv_unified": true,
+        "load_readers": 8,
         "load_chunk_mb": 64,
         "backend_sampling": true,
-        "head_subset_ids": "data/head-ids.txt",
-        "spec_draft_n_ubatch": 64,
-        "spec_draft_head_subset": 32768,
-        "spec_draft_head_subset_ids": "data/head-ids.txt",
-        "draft_p_min": 0.6,
-        "spec_ngram_mod_n_min": 24,
-        "spec_ngram_mod_n_max": 64,
-        "spec_ngram_mod_n_match": 24,
-        "lmcache": false
+        "lmcache": true,
+        "cache_ram": 0,
+        "ctx_checkpoints": 8,
+        "cache_idle_slots": false,
+        "moe_hybrid_prompt_all": true,
+        "mmproj": "D:\\.models\\qwen4-35B\\mmproj-F16.gguf",
+        "mmproj_offload": false,
+        "kv_index_unshared": true,
+        "kv_rows_per_token": 258,
+        "cuda_pool_trim_mib": 32,
+        "prompt_defer_steps": 8,
+        "lmcache_ram_mb": 4096,
+        "lmcache_disk": false,
+        "moe_hybrid_dedup": true,
+        "draft_model": "D:\\.models\\qwen4-35B\\dflash2-incoai\\incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf",
+        "kv_index_vram": "pooled",
+        "spec_draft_sampling": "probabilistic",
+        "spec_verify": "block",
+        "fa_qload": 1,
+        "moe_lend_small_pools": true,
+        "kv_index_trim": true,
+        "tok_embd_lazy": true,
+        "indexer_inplace": true
       }
     },
     "inference": {
@@ -279,23 +242,18 @@
     },
     "load_mode": "mlock",
     "custom_build": {
-      "source_dir": "",
-      "tag": "b12891",
+      "source_dir": "./build/llama.cpp",
+      "tag": "",
       "cuda": true
     },
     "vram_ceiling_mib": 11700,
     "preflight_vram": true,
     "preflight_overhead_mib": 450,
-    "win_power_throttle_off": true,
-    "win_process_priority": "high",
-    "prevent_sleep": true,
-    "lmcache": true,
-    "lmcache_chunk_size": 256,
-    "lmcache_ram_mb": 8192,
-    "lmcache_disk": false,
-    "lmcache_disk_max_mb": 16384,
     "lmcache_checkpoints": 4,
     "lmcache_disk_idle_sec": 30,
+    "win_power_throttle_off": true,
+    "prevent_sleep": true,
+    "win_process_priority": "high",
     "watchdog_sec": 5,
     "min_free_vram_mib": 0,
     "env": {}
@@ -310,14 +268,15 @@
     "port": 1235,
     "protocols": [
       "anthropic",
-      "openai"
+      "openai",
+      "gemini"
     ],
     "cors_origins": [
       "https://pivot.claude.ai"
     ],
     "model_mapping": {
-      "claude-opus-5": "qwen3.6-35b-a3b",
-      "claude-sonnet-5": "qwen3.8-27b"
+      "claude-opus-5-5": "qwen4-35b-a3b",
+      "claude-sonnet-5-5": "qwen4-35b-a3b"
     },
     "client_profiles": [
       {
@@ -349,6 +308,9 @@
           "docgraph_test_impact",
           "web_search"
         ],
+        "core_tools": [
+          "StructuredOutput"
+        ],
         "keep_claude_md": -1
       },
       {
@@ -365,11 +327,14 @@
           "web_search"
         ],
         "auto_load_tools": true,
-        "strip_reminders": true,
+        "strip_reminders": false,
+        "core_tools": [
+          "StructuredOutput"
+        ],
         "sort_tools": true,
         "strip_skills": true,
         "strip_mcp_instructions": true,
-        "keep_claude_md": 0,
+        "keep_claude_md": -1,
         "keep_memory": 0
       },
       {
@@ -380,7 +345,7 @@
         },
         "system_instruction": "system.md",
         "tool_search": true,
-        "strip_reminders": true,
+        "strip_reminders": false,
         "auto_load_tools": true,
         "inject_date_location": true,
         "inject_managed": [
@@ -409,26 +374,40 @@
           "Glob",
           "Grep",
           "Agent",
-          "Skill"
+          "Skill",
+          "Workflow",
+          "SendMessage",
+          "StructuredOutput",
+          "PowerShell",
+          "Monitor",
+          "TaskStop",
+          "AskUserQuestion",
+          "ListAgents",
+          "mcp__magic-db__run_sql",
+          "mcp__magic-db__list_targets",
+          "WebFetch"
         ],
         "sort_tools": true,
-        "keep_claude_md": 2,
+        "keep_claude_md": -1,
+        "strip_agent_types": false,
         "strip_skills": false,
         "strip_mcp_instructions": false,
-        "strip_client_system_prompt": true
+        "strip_client_system_prompt": false
       }
     ],
     "debug": true,
     "tool_search": true,
     "auto_load_tools": true,
-    "strip_reminders": true,
+    "strip_reminders": false,
     "mid_system_messages": "demote",
     "max_roundtrips": 15,
     "sort_tools": true,
     "keep_claude_md": -1,
     "strip_client_system_prompt": false,
+    "strip_agent_types": true,
     "strip_skills": false,
-    "strip_mcp_instructions": false
+    "strip_mcp_instructions": false,
+    "claude_alias_to_loaded": true
   },
   "tools": {
     "claude": {
@@ -462,7 +441,7 @@
       "env": {
         "ANTHROPIC_BASE_URL": "http://localhost:1235",
         "ANTHROPIC_AUTH_TOKEN": "local",
-        "ANTHROPIC_MODEL": "qwen3.6-35b",
+        "ANTHROPIC_MODEL": "qwen4-35b-a3b",
         "BASH_DEFAULT_TIMEOUT_MS": "1800000",
         "BASH_MAX_TIMEOUT_MS": "3600000",
         "DISABLE_PROMPT_CACHING": "1",
@@ -483,7 +462,7 @@
       "api": {
         "base_url": "http://localhost:1235/v1",
         "api_key": "local",
-        "model": "qwen3.6-35b",
+        "model": "qwen4-35b-a3b",
         "format": "openai"
       },
       "capture_interval": 3,
@@ -492,7 +471,7 @@
     }
   },
   "tray": {
-    "last_section": "logs"
+    "last_section": "llama"
   },
   "docgraph": {
     "binary": "",
@@ -516,14 +495,14 @@
       "idle_unload_sec": 30,
       "torch_compile": true,
       "daemon": {
-        "enabled": false,
-        "port": 5577,
-        "idle_exit_sec": 300
+        "enabled": true,
+        "port": 5540,
+        "idle_exit_sec": 600
       }
     },
     "rerank": {
       "model": "",
-      "default": true,
+      "default": false,
       "gpu": true,
       "idle_unload_sec": 30,
       "torch_compile": true
@@ -531,7 +510,7 @@
     "llm": {
       "model": "",
       "host": "localhost",
-      "port": 1235,
+      "port": 918,
       "format": "anthropic",
       "max_tokens": 150,
       "max_tokens_wiki": 4096,
@@ -551,5 +530,13 @@
     "wiki": {
       "depth": 12
     }
+  },
+  "design": {
+    "local_helpers": false,
+    "verifier": {
+      "enabled": true,
+      "is_local": false
+    },
+    "local_tools": false
   }
 }

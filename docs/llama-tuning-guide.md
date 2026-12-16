@@ -317,8 +317,14 @@ VRAM, RAM, GPU energy, CPU per token or slot spread better with none worse; same
 agent sampling with a `base` next to them. No waiting for a quiet CPU since 2026-12-14 (real agent runs share the machine): the
 load is logged per run, and the A/B pair runs back to back.
 
+**Reference for this machine (2026-12-16, live profile, new build f8b2ea0be, full power, 5 x 150k greedy):** prefill 1,390 t/s
+overall (~2,100 per slot early in the context, ~2,010 late), small decode steps (1-24 tokens) 30 ms p50 / 75 ms p90, step medians
+n=20 ~81 ms and n=65 ~243 ms, acceptance ~78 %, VRAM peak ~11,430 MiB with 6,336 MiB of slots, server RAM ~25.3 GB, GPU ~14 Wh
+per run (~65 J per 1k tokens). Before 2026-12-16: prefill 993-1,145, n=20 ~94 ms, RAM ~28.4 GB (PS "2026-12-16 full power").
+
 | Tool | Use |
 |---|---|
+| `tools/bench_analyze.py` | detailed comparison of run folders: prefill by depth, decode steps by size, mixed steps, GPU expert share, VRAM margin, power and energy per token (`label=run_dir ...`) |
 | `tools/knob_bench.sh` | the standard batch: `VARIANTS="base X base"`, `PROMPTS`, `SLOTS`, `PAD`, `SAMPLING=agent`, `EXE` (a snapshot folder), one `batch.jsonl` line per run |
 | `AB=N ABV=variant` | in-server A/B: one server, one prefill, N pairs of rounds A B B A; env-only variants (`GGML_AB`); the step trace tags B steps `ab 1` |
 | `tools/moe_cache_bench.py` | the engine under knob_bench (`--slots --pad-tokens --rounds --ab`) |
@@ -410,6 +416,10 @@ building or retrying anything (CLAUDE.md rule).
 - **Old runs** lack power (before 12-08), CPU load (before 12-11) and argv: the index marks them, do not compare blindly.
 
 ---
+
+- **CPU package power is the whole machine.** `cpu_pkg_wh` counts every process, so compare it only between runs with a similar
+  `cpu_load_start_pct` (2026-12-16: a base run that started at 70 % CPU load from another job read 10.4 Wh against 7.7-9.0 for the
+  variant). GPU energy is the server's alone; the sampler covers the whole run (462 of 465 s), the "partly covered" note is seconds.
 
 - **Device buffers kept outside the ggml allocator must not move under a CUDA graph.** ggml replays a graph whose ggml tensors did not change without capturing it again, so a static buffer that grows and frees its old copy (the kv-host stage copy did, crash fixed 2026-12-15) leaves earlier graphs pointing at freed memory: an illegal memory access a step later, gone with `GGML_CUDA_DISABLE_GRAPHS=1` or `CUDA_LAUNCH_BLOCKING=1`. Either never move such a buffer, or make the graph check notice (`ggml_cuda_fattn_stage_moved`). Bisect a crash like this with the feature switches one run each; compute-sanitizer is too slow to reach a step deep in a 5-slot run.
 
