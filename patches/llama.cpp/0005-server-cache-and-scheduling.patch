@@ -2814,10 +2814,10 @@ index 0000000000000000000000000000000000000000..d02cf005722724a59b195aa28ee0ff68
 +};
 diff --git a/tools/server/server-prompt-share.h b/tools/server/server-prompt-share.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..6ad2e7fbc75fb119783475a50abd71b5222a9c83
+index 0000000000000000000000000000000000000000..d7966bd7b518dc3dd08bac359b7c01d858de2160
 --- /dev/null
 +++ b/tools/server/server-prompt-share.h
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,134 @@
 +#pragma once
 +
 +#include "log.h"
@@ -2895,6 +2895,9 @@ index 0000000000000000000000000000000000000000..6ad2e7fbc75fb119783475a50abd71b5
 +            return false;
 +        }
 +        links.push_back({ best->id, s.id, best->task->id, s.task->id, best_n });
++        // s returns to the started state later and starts its prompt timer again (upstream asserts a fresh start)
++        s.stats.t_start       = 0;
++        s.stats.t_prompt_last = 0;
 +        s.state = st_wait;
 +        LOG_INF("prompt-share: slot %d waits for slot %d to reach %d shared tokens (has %d, leader at %d)\n",
 +                s.id, best->id, best_n, n_have, (int) best->prompt.n_tokens());
