@@ -65,6 +65,8 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
 | `0006-speculative` | old `0005` (adaptive draft length and joint rows of `0011` removed 2026-12-16) |
 | `0007-fast-load-and-cpu-kernels` | old `0004` |
 
+**2026-12-16 equal split (`0006`).** Upstream `llama_batch_allocr::split_equal` with `n_keep_tail` (the rollback tail of speculative decoding on recurrent / hybrid memory, `n_rs_seq + 1`) defers every seq whose remainder would be shorter than the tail, but leaves the kept seqs at the length the expansion reached, which a 1-token seq caps at 1. The server fills its leftover batch budget with a few tokens of other slots, so a batch of 4092 / 1 / 2 / 1 tokens ran as 4091 ubatches: 54-61 s at full power, 78-99 s at low power, instead of 1.7 s (round 2 of the 5-slot benches, 4 of 11 runs, and this morning's `gc` runs). `src/llama-spec-split.cpp` (`llama_spec_split_regrow`, one call in `split_equal`) grows the kept seqs back to `n_ubatch` and stops at the last size where every one finishes or keeps the tail. Caught with a debug build (seq counts per batch), 3 of 3 runs stalled without the fix and 0 of 3 with it; unit test `long_seq_regrows_after_deferral` in `tests/test-batch-alloc.cpp`. Generic: every recurrent / hybrid model with a drafter. Worth reporting upstream.
+
 **2026-12-16 removed: `--spec-adaptive` (all modes) and `--moe-hybrid-fill` / `--moe-hybrid-fill-spec`.** `--spec-adaptive budget`
 at 5 x 150k (`data/bench/d1216/bf`, `base budget base`): generation 25.0 t/s vs base 38.8 / 39.7 (-36 %), prefill 1,328 vs 1,346 /
 1,374, GPU 15.08 vs 14.20 Wh; accept / cost (2026-12-04) and joint (2026-12-11/12) had lost before. Patch 0006 drops

@@ -1,6 +1,6 @@
 Title: CUDA: graphs per batch size, stable layout, Blackwell MMVQ, GQA packing, fork kernels, pool trim
 Add-on: CUDA graphs keyed by the shape of a split's first and last node so alternating draft / verify batch sizes keep their graphs, and a stable layout for batches up to 64 tokens (ggml_backend_sched_set_stable_layout, sizes in 256 KiB steps); MMVQ rows for consumer Blackwell (sm_120); single-token vec flash attention packs the query heads of one K/V head (q4_0 / q8_0 cache, GGML_CUDA_FATTN_VEC_PACK=0 turns it off); SCALE -> VIEW -> SILU fused for the merged qwen4exp hc weight; GGML_CUDA_DISABLE_VMM; GGML_CUDA_POOL_TRIM_MIB / GGML_CUDA_POOL_TRACE; GGML_CUDA_OP_PROFILE; nine standalone kernels from the qwen4-5090-stack fork (argmax, top-k, mmq-few, mmvf, sparse FA block scheduling). GGML_CUDA_MMID_CHUNK (default 1, 0 = off): a quantized MUL_MAT_ID above the MMVQ batch of a type MMQ lacks (IQ1_M) runs as MMVQ over chunks of tokens instead of the syncing fallback, so the split stays in CUDA graphs.
-Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
+Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
 index 00278f04aa310b80553b06170b89d51027af26ea..67382d7590e225fe033cbaa08c1986c90a9a77a0 100644

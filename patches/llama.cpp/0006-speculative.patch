@@ -1,6 +1,6 @@
 Title: Speculative decoding: ngram-suffix drafter, block verification, HiDraft far pages, Qwen4 DFlash2 tap
-Add-on: The ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-suffix.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams. --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp). The DFlash tap writes each tapped layer input into the target-feature buffer at the tap (src/llama-spec-tap.cpp), not at the end of the graph, so tapped activations no longer stay alive through all later layers. Any architecture: the graph callback writes the DFlash features of every layer below the current one when they are final (src/llama-spec-tap.cpp build_layer_inp_dev_tap_before), so a tapped layer input is not kept alive to the end of the prompt graph; Qwen4 still taps its own gated stream where it sets it.
-Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
+Add-on: The ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-suffix.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams. --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp). The DFlash tap writes each tapped layer input into the target-feature buffer at the tap (src/llama-spec-tap.cpp), not at the end of the graph, so tapped activations no longer stay alive through all later layers. Any architecture: the graph callback writes the DFlash features of every layer below the current one when they are final (src/llama-spec-tap.cpp build_layer_inp_dev_tap_before), so a tapped layer input is not kept alive to the end of the prompt graph; Qwen4 still taps its own gated stream where it sets it. Equal split with a rollback tail (src/llama-spec-split.*, a hook in split_equal): after the seqs whose remainder would be shorter than the tail are deferred, the kept ones grow back to n_ubatch (upstream left a long prompt chunk batched with a few tokens of other seqs at one token per ubatch: 4096 ubatches, 54-99 s instead of 1.7 s); unit test in tests/test-batch-alloc.cpp.
+Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..1069658bf6a96c11120324878605cd904ab9c6b3 100644
@@ -2060,18 +2060,40 @@ index 0000000000000000000000000000000000000000..74441cc918724ff0ee340926378c542a
 +}
 +#endif
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..e3d99c671db51c92a836e5da39d1a2a993a65cbd 100644
+index 426c487411eeead95e75076f936ab4c1e2518e2a..7a0544778ca05aab7af9df45b4d68c4f3a5c639d 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -18,6 +18,8 @@ set(LLAMA_CORE_SOURCES
+@@ -18,6 +18,9 @@ set(LLAMA_CORE_SOURCES
      llama-cparams.cpp
      llama-grammar.cpp
      llama-graph.cpp
 +    llama-hidraft.cpp
 +    llama-spec-tap.cpp
++    llama-spec-split.cpp
      llama-hparams.cpp
      llama-impl.cpp
      llama-io.cpp
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index b13a81a970a590a33f2772495ee6237a5f4e34fd..362917dba2005fc0d6f2f1ec210188f96e7bbb78 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -6,6 +6,7 @@
+ #include "llama-hparams.h"
+ #include "llama-model.h"
+ #include "llama-context.h"
++#include "llama-spec-split.h"
+ 
+ #include <cassert>
+ #include <cstring>
+@@ -879,6 +880,8 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+             }
+         }
+ 
++        llama_spec_split_regrow(idxs_per_seq, cur_idx, [&](uint32_t s) -> const idx_vec_t & { return seq_set_map[cur_seq_set[s]]; }, used, n_used, n_keep, n_ubatch, n_keep_tail);
++
+         n_seqs = n_keep;
+     }
+ 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index cb3c929603d98be512a3dd8405fa75fc0070d2ea..7adcfa88b7ab54bfb078b9e6af8cf8e26db92702 100644
 --- a/src/llama-graph.cpp
@@ -3132,6 +3154,103 @@ index 0000000000000000000000000000000000000000..199b6578e0d76bd2e4e921df3cc18b0b
 +    hidraft_state * st = ctx_dft ? find_state(llama_get_model(ctx_dft)) : nullptr;
 +    return st ? st->stats : llama_hidraft_stats{};
 +}
+diff --git a/src/llama-spec-split.cpp b/src/llama-spec-split.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1965d0e0527e6f6de879f8e0de4cc245c96439fa
+--- /dev/null
++++ b/src/llama-spec-split.cpp
+@@ -0,0 +1,65 @@
++#include "llama-spec-split.h"
++
++void llama_spec_split_regrow(
++        std::vector<std::vector<int32_t>> & idxs_per_seq,
++        std::vector<int32_t> & cur_idx,
++        const std::function<const std::vector<int32_t> & (uint32_t)> & seq_idxs,
++        std::vector<bool> & used,
++        uint32_t & n_used,
++        uint32_t n_keep,
++        uint32_t n_ubatch,
++        uint32_t n_keep_tail) {
++    if (n_keep == 0) {
++        return;
++    }
++
++    auto n_remaining = [&](uint32_t s) {
++        return (uint32_t) (seq_idxs(s).size() - cur_idx[s]);
++    };
++
++    // the current size is valid: the kept seqs passed the tail check
++    size_t n_valid = idxs_per_seq[0].size();
++
++    while ((idxs_per_seq[0].size() + 1)*n_keep <= n_ubatch) {
++        bool can_expand = true;
++        for (uint32_t s = 0; s < n_keep; ++s) {
++            if (n_remaining(s) == 0) {
++                can_expand = false;
++                break;
++            }
++        }
++        if (!can_expand) {
++            break;
++        }
++
++        bool valid = true;
++        for (uint32_t s = 0; s < n_keep; ++s) {
++            const int32_t idx = seq_idxs(s)[cur_idx[s]];
++
++            idxs_per_seq[s].push_back(idx);
++
++            used[idx] = true;
++            ++n_used;
++
++            ++cur_idx[s];
++
++            const uint32_t remaining = n_remaining(s);
++            valid = valid && (remaining == 0 || remaining >= n_keep_tail);
++        }
++        if (valid) {
++            n_valid = idxs_per_seq[0].size();
++        }
++    }
++
++    // back to the last valid size
++    for (uint32_t s = 0; s < n_keep; ++s) {
++        while (idxs_per_seq[s].size() > n_valid) {
++            used[idxs_per_seq[s].back()] = false;
++            --n_used;
++
++            idxs_per_seq[s].pop_back();
++
++            --cur_idx[s];
++        }
++    }
++}
+diff --git a/src/llama-spec-split.h b/src/llama-spec-split.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..072266d449c3d4d5af9fd680c24d074a8824062d
+--- /dev/null
++++ b/src/llama-spec-split.h
+@@ -0,0 +1,20 @@
++#pragma once
++
++#include <cstdint>
++#include <functional>
++#include <vector>
++
++// split_equal with n_keep_tail (the rollback tail of speculative decoding on recurrent / hybrid memory): after the seqs whose
++// remainder would be shorter than the tail are deferred, the kept seqs may have stopped at the length of a deferred one (often
++// 1 token). Grow them again up to n_ubatch and stop at the last size where every kept seq finishes or keeps n_keep_tail tokens.
++// Without this a long prompt chunk batched with a few tokens of other seqs runs as one ubatch per token.
++//   idxs_per_seq / cur_idx: the first n_keep entries are the kept seqs (equal lengths); seq_idxs(s): every batch index of seq s
++void llama_spec_split_regrow(
++        std::vector<std::vector<int32_t>> & idxs_per_seq,
++        std::vector<int32_t> & cur_idx,
++        const std::function<const std::vector<int32_t> & (uint32_t)> & seq_idxs,
++        std::vector<bool> & used,
++        uint32_t & n_used,
++        uint32_t n_keep,
++        uint32_t n_ubatch,
++        uint32_t n_keep_tail);
 diff --git a/src/llama-spec-tap.cpp b/src/llama-spec-tap.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..0121630b187a0ec61f6a4b71b06b2aa18173f51c
@@ -3292,6 +3411,46 @@ index 263e20b62d2c977d83f17c0024a28f1140bf5d60..118bc262182690ea95c5eeab07316ede
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
+diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
+index 89ede6a829b414b24bff595010530a249abc4df1..6b8aa133f9e1bf47a61b1420e41bea08125e6e2a 100644
+--- a/tests/test-batch-alloc.cpp
++++ b/tests/test-batch-alloc.cpp
+@@ -8,6 +8,7 @@
+ #include "../src/llama-memory.h"
+ #include "../src/llama-vocab.h"
+ 
++#include <algorithm>
+ #include <cstdlib>
+ #include <initializer_list>
+ #include <map>
+@@ -941,6 +942,27 @@ static void test_keep_tail(testing & t) {
+         t.assert_equal(1, ub.seq_id[0][0]);
+         t.assert_equal(7u, ba.get_n_used());
+     });
++
++    t.test("long_seq_regrows_after_deferral", [&](testing & t) {
++        // a long prompt chunk batched with a few tokens of other seqs (the server's leftover batch budget): seq 3 caps the
++        // equal expansion at 1 token and seq 2 would keep 1 < n_keep_tail, so it is deferred; seq 0 must not run 1 token per ubatch
++        batch_builder bb;
++        make_batch(bb, {30, 1, 2, 1});
++
++        llama_batch_allocr ba(1);
++        t.assert_true(ba.init(bb.b, vocab, false));
++
++        int n_ubatches = 0;
++        uint32_t n_max = 0;
++        for (llama_ubatch ub = ba.split_equal(16, false, 4); ub.n_tokens > 0; ub = ba.split_equal(16, false, 4)) {
++            t.assert_true(ub.equal_seqs());
++            n_max = std::max(n_max, ub.n_tokens);
++            ++n_ubatches;
++        }
++        t.assert_equal("every token used", 34u, ba.get_n_used());
++        t.assert_true("a full-size ubatch for the long seq", n_max >= 14u);
++        t.assert_true("a few ubatches, not one per token", n_ubatches <= 6);
++    });
+ }
+ 
+ static void test_mrope(testing & t) {
 diff --git a/tests/test-spec-block.cpp b/tests/test-spec-block.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..f101e6bd56f966f6191b39e4e355d464d2248333

@@ -1,6 +1,6 @@
 Title: Pruning: output-head subset, layer prune, MoE routing threshold, SWA truncation
 Add-on: Memory savers that drop work or weights, each off by default. --head-subset N keeps N rows of the output head in device memory (dense models and MTP / draft steps, --spec-draft-head-subset); LLAMA_PRUNE_LAYERS / LLAMA_KEEP_RATIO skip layers at run time (never the per-layer-embedding layers or the last one); GGML_CUDA_MOE_THRESHOLD lets the fused routing kernel drop low-weight experts (ids -1, GGML_TENSOR_FLAG_MOE_MAY_SKIP marks where every consumer accepts it); --no-swa-full truncates SWA layers to the window.
-Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
+Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index fba91052e11f7c59fde107aba9c070e80537fa13..b3a618de47aaf537861c572fdd308e23d2251642 100644
