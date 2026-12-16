@@ -222,9 +222,31 @@ _ENV_BLOCK_RE = re.compile(
 _GIT_STATUS_RE = re.compile(r"^gitStatus:(?=[ \t]*This is the git status)", re.M)
 _TOP_HEADING_RE = re.compile(r"^# \S", re.M)
 
+# What the model needs from the environment block: where it is and which shell runs its commands. Without the working
+# directory it rebuilt one from the memory path (`D--Projects-x-build-1-sand` -> `build/1-sand`) and wrote files to the
+# wrong folder (2026-12-17). The OS build string, the model name and the knowledge cutoff go: they describe Claude, not
+# the local model. All of these stay fixed for a session, so keeping them costs no cache within a conversation.
+_ENV_KEEP_RE = re.compile(
+    r"^ - (?:Primary working directory|Additional working directories|Is a git repository|Platform|Shell):", re.M)
 
-def _cut_to_next_heading(text: str, start_re: re.Pattern[str]) -> str:
-    """Remove each `start_re` match through to the next top-level heading."""
+
+def _compact_env(block: str) -> str:
+    """The kept lines of one environment block (with the indented path list under a kept item), or ""."""
+    kept: list[str] = []
+    keep_children = False
+    for line in block.splitlines():
+        if _ENV_KEEP_RE.match(line):
+            kept.append(line.rstrip())
+            keep_children = True
+        elif keep_children and line.startswith("  ") and line.strip().startswith("- "):
+            kept.append(line.rstrip())
+        else:
+            keep_children = False
+    return "# Environment\n" + "\n".join(kept) if kept else ""
+
+
+def _cut_to_next_heading(text: str, start_re: re.Pattern[str], keep=None) -> str:
+    """Remove each `start_re` match through to the next top-level heading (or replace it with keep(block))."""
     out = text
     for _ in range(8):
         m = start_re.search(out)
@@ -232,18 +254,25 @@ def _cut_to_next_heading(text: str, start_re: re.Pattern[str]) -> str:
             break
         nxt = _TOP_HEADING_RE.search(out, m.end())
         end = nxt.start() if nxt else len(out)
-        head, tail = out[:m.start()], out[end:]
-        if head.strip() and tail.strip():
-            out = head.rstrip() + "\n\n" + tail.lstrip()
-        else:
-            out = (head + tail).strip()
+        out = _splice(out, m.start(), end, keep(out[m.start():end]) if keep else "")
     return out
 
 
+def _splice(out: str, start: int, end: int, repl: str) -> str:
+    """Replace out[start:end] with repl, the pieces joined by one blank line. The compact environment block has
+    no "You have been invoked" line, so _ENV_BLOCK_RE cannot match it again."""
+    head, tail = out[:start], out[end:]
+    if repl:
+        return "\n\n".join(x for x in (head.rstrip(), repl, tail.lstrip()) if x)
+    if head.strip() and tail.strip():
+        return head.rstrip() + "\n\n" + tail.lstrip()
+    return (head + tail).strip()
+
+
 def strip_client_system_noise(text: str) -> str:
-    """Drop the billing header, `# Environment` and `gitStatus:` blocks."""
+    """Drop the billing header and the `gitStatus:` block; cut `# Environment` down to the working directory and shell."""
     text = _BILLING_HEADER_RE.sub("", text)
-    text = _cut_to_next_heading(text, _ENV_BLOCK_RE)
+    text = _cut_to_next_heading(text, _ENV_BLOCK_RE, keep=_compact_env)
     text = _cut_to_next_heading(text, _GIT_STATUS_RE)
     return text.strip()
 
@@ -319,9 +348,10 @@ _CLIENT_DEFERRED_RE = re.compile(r"^The following deferred tools are now availab
 _CLIENT_NO_TOOLSEARCH_RE = re.compile(r"^ToolSearch is no longer available\.[^\n]*(?:\n|$)", re.M)
 
 
-def _cut_env_block(text: str, start_re: "re.Pattern[str]") -> str:
+def _cut_env_block(text: str, start_re: "re.Pattern[str]", keep=None) -> str:
     """Remove each `start_re` match through to the next top-level heading or per-turn block boundary,
-    whichever comes first (a later message packs the environment next to other listings)."""
+    whichever comes first (a later message packs the environment next to other listings); or replace it
+    with keep(block)."""
     out = text
     for _ in range(8):
         m = start_re.search(out)
@@ -329,11 +359,7 @@ def _cut_env_block(text: str, start_re: "re.Pattern[str]") -> str:
             break
         ends = [x.start() for x in (_TOP_HEADING_RE.search(out, m.end()), _TURN_BOUNDARY_RE.search(out, m.end())) if x]
         end = min(ends) if ends else len(out)
-        head, tail = out[:m.start()], out[end:]
-        if head.strip() and tail.strip():
-            out = head.rstrip() + "\n\n" + tail.lstrip()
-        else:
-            out = (head + tail).strip()
+        out = _splice(out, m.start(), end, keep(out[m.start():end]) if keep else "")
     return out
 
 
@@ -342,10 +368,10 @@ def strip_turn_context(text: str, *, agents: bool = True, skills: bool = False,
     """Remove the toggled-on listings (agent-type roster on by default).
     client_tool_search: also remove the client's own deferred-tool list and its "ToolSearch is no longer
     available" note (the proxy's tool search replaces both).
-    Always: Claude Code's `# Environment` and `gitStatus:` blocks. Newer builds send them in a
+    Always: Claude Code's `gitStatus:` block, and `# Environment` cut to the working directory and shell. Newer builds send them in a
     mid-conversation system message (messages[1]) instead of the leading system block; they are the same
     noise strip_client_system_noise removes there (anchored on Claude Code's exact wording)."""
-    text = _cut_env_block(text, _ENV_BLOCK_RE)
+    text = _cut_env_block(text, _ENV_BLOCK_RE, keep=_compact_env)
     text = _cut_env_block(text, _GIT_STATUS_RE)
     if client_tool_search:
         text = _cut_to_boundary(text, _CLIENT_DEFERRED_RE)

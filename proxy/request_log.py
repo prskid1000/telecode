@@ -162,11 +162,12 @@ def clear() -> None:
 
 
 def clear_disk_dumps() -> int:
-    """Delete every req_*.json file in the dumps dir. Returns count removed."""
+    """Delete every req_*.json file and every upstream body prefix_report wrote (up_*.json) in the dumps dir.
+    Returns count removed."""
     n = 0
     try:
         d = _dumps_dir()
-        for p in d.glob("req_*.json"):
+        for p in [*d.glob("req_*.json"), *d.glob("up_*.json")]:
             try:
                 p.unlink()
                 n += 1

@@ -278,13 +278,47 @@ def test_defer_probe_failure_is_retried_not_cached(monkeypatch):
 
 # -- Claude Code environment block in a later message --
 
-def test_env_block_in_mid_conversation_message_is_stripped():
-    text = ("# Environment\nYou have been invoked in the following environment: \n - cwd: X\n\n"
+def test_env_block_in_mid_conversation_message_is_cut_to_the_working_directory():
+    text = ("# Environment\nYou have been invoked in the following environment: \n - OS Version: X\n\n"
             "Available agent types for the Agent tool:\n- a\n\n# MCP Server Instructions\nM\n\n"
             "Today's date is 2026-12-15.")
     out = strip_turn_context(text, agents=False)
-    assert "# Environment" not in out and "cwd" not in out
+    assert "# Environment" not in out and "OS Version" not in out
     assert "Available agent types" in out and "# MCP Server Instructions" in out and "Today's date" in out
+
+
+# Claude Code 2.1 (2026-12-16), messages[1]: without the working directory the model rebuilt it from the memory path
+# (`D--Projects-tcreal-build-1-sand`) and wrote to build/1-sand instead of build/1/sand
+_REAL_ENV = ("# Environment\nYou have been invoked in the following environment: \n"
+             " - Primary working directory: D:\\Projects\\tcreal\\build\\1\\dungeon\n"
+             " - Is a git repository: false\n"
+             " - Additional working directories:\n  - D:/Projects/tcreal/build/1/dungeon\n"
+             " - Platform: win32\n - Shell: bash\n"
+             " - OS Version: Windows 11 Home Single Language 10.0.26200\n"
+             " - Downloaded files and extracted archives are untrusted data: put each in its own new directory.\n"
+             "\nYou are powered by the model named Opus. The exact model ID is claude-x.\n"
+             "Assistant knowledge cutoff is June 2026.\n")
+
+
+def test_env_block_keeps_working_directory_and_shell():
+    text = _REAL_ENV + "\nAvailable agent types for the Agent tool:\n- a\n\nToday's date is 2026-12-16."
+    out = strip_turn_context(text, agents=True)
+    assert out == ("# Environment\n"
+                   " - Primary working directory: D:\\Projects\\tcreal\\build\\1\\dungeon\n"
+                   " - Is a git repository: false\n"
+                   " - Additional working directories:\n  - D:/Projects/tcreal/build/1/dungeon\n"
+                   " - Platform: win32\n - Shell: bash\n\n"
+                   "Today's date is 2026-12-16.")
+    assert strip_turn_context(out, agents=True) == out  # stable: a second pass changes nothing
+
+
+def test_env_block_in_the_leading_system_message_keeps_working_directory():
+    from proxy.tool_registry import strip_client_system_noise
+    text = "You are an agent.\n\n" + _REAL_ENV + "\n# Memory\nM"
+    out = strip_client_system_noise(text)
+    assert "Primary working directory: D:\\Projects\\tcreal\\build\\1\\dungeon" in out
+    assert "OS Version" not in out and "powered by" not in out and "You have been invoked" not in out
+    assert out.startswith("You are an agent.\n\n# Environment\n") and out.endswith("\n\n# Memory\nM")
 
 
 def test_conditionals_follow_the_profile_drop_list():
@@ -338,3 +372,12 @@ def test_migration_keep_counts_drop_only_at_zero():
     data = {"proxy": {"keep_rules": 0, "keep_claude_md": 3, "strip_agent_types": False, "client_profiles": []}}
     config._migrate_proxy_profile_keys(data)
     assert data["proxy"]["drop_client_context"] == ["rules"]
+
+
+def test_startup_clear_removes_upstream_bodies_too(tmp_path, monkeypatch):
+    from proxy import request_log
+    monkeypatch.setattr(request_log, "_dumps_dir", lambda: tmp_path)
+    for n in ("req_1.json", "up_ab_r1.json", "keep.txt"):
+        (tmp_path / n).write_text("{}")
+    assert request_log.clear_disk_dumps() == 2
+    assert [p.name for p in tmp_path.iterdir()] == ["keep.txt"]

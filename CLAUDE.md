@@ -119,7 +119,7 @@ Raw bytes → pyte `HistoryScreen`+`Stream` → snapshot → diff vs previous (p
 - **Win Job Object** — every spawn bound to a process-wide Job flagged `KILL_ON_JOB_CLOSE`. atexit fallback without pywin32.
 - **`kill_process_tree(pid)`** — graceful first; `taskkill /T` on Win, `killpg` on Unix.
 - **`sweep_port(port, whitelist)`** — kills orphans whose exe **or** cmdline matches the whitelist; foreign listeners logged.
-- **`LlamaSupervisor`** — one active llama-server; callers that send requests use `async with sup.use_model(name)` (load or switch + count the request in one step; `ensure_model` = the same with an empty block, for tray / startup). Switch = drain: in-flight requests are never killed. `_wait_ready` polls `/health`, checks `proc.poll()` per iteration; after `status:"ok"` returns at once when the OS says our child owns the listening port (`_listener_pid`), else re-polls 1s later to catch orphans. Inflight-gated idle unload. `run_exclusive(fn, *args)` = drain, unload, run a blocking job with every new request held until it ends (the load benchmark). Windows stop = force kill straight away: nothing graceful reaches a windowless llama-server (taskkill without /F, CTRL_BREAK and even CTRL_C were measured not to end it).
+- **`LlamaSupervisor`** — one active llama-server; callers that send requests use `async with sup.use_model(name)` (load or switch + count the request in one step; `ensure_model` = the same with an empty block, for tray / startup). Switch = drain: in-flight requests are never killed. `_wait_ready` polls `/health`, checks `proc.poll()` per iteration; after `status:"ok"` returns at once when the OS says our child owns the listening port (`_listener_pid`), else re-polls 1s later to catch orphans. Inflight-gated idle unload. `run_exclusive(fn, *args)` = drain, unload, run a blocking job with every new request held until it ends (the load benchmark). Windows stop = force kill straight away: nothing graceful reaches a windowless llama-server (taskkill without /F, CTRL_BREAK and even CTRL_C were measured not to end it). When `taskkill /F` itself times out (a loaded machine, 2026-12-17) the child is ended directly (`proc.kill()`), and a load refused because the old server still holds the GPU first tries that kill again.
 
 Child refuses to die: check `tasklist /FI "IMAGENAME eq llama-server.exe"` — should empty within ~2s after telecode exits. If not, Job didn't take (look for `could not create Job Object` — usually missing pywin32).
 
@@ -214,7 +214,7 @@ Reasoning is two layers (body `thinking_budget_tokens` vs per-model template eff
 
 Multi-protocol aiohttp proxy on port 1235 in front of llama.cpp: Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` and Gemini
 `/v1beta/models/*` run one pipeline (internal shape = OpenAI, rule 8): profile match -> model mapping (`claude-*` goes to the loaded
-model) -> translation -> client-context stripping (billing header / `# Environment` / `gitStatus` always; agent roster, skills, MCP
+model) -> translation -> client-context stripping (billing header / `gitStatus` always, `# Environment` cut to the working directory and shell; agent roster, skills, MCP
 instructions, Claude Code's own deferred-tool list and CLAUDE.md / rules / memory counts per profile) -> managed-tool injection ->
 tool search (core + deferred + `ToolSearch`; with the patched build's `defer_loading` every tool is declared and the prompt never
 shifts) -> system prompt / date at the tail -> intercept loop -> adapters. `/v1/responses` is a passthrough for Codex. Every

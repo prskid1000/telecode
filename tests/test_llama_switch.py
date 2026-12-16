@@ -35,6 +35,9 @@ class FakeProc:
             raise subprocess.TimeoutExpired("llama-server", timeout)
         return self.returncode
 
+    def kill(self):  # TerminateProcess: set by the fixture to model the GPU
+        self.on_kill(self)
+
 
 class FakeGpu:
     def __init__(self) -> None:
@@ -68,6 +71,8 @@ def sup(monkeypatch):
 
     def fake_kill(pid, force=False, timeout=5.0):
         t.order.append(("kill", pid))
+        if pid in t.taskkill_hangs:  # taskkill timed out: nothing happened
+            return False
         for p in t.procs:
             if p.pid == pid:
                 p.returncode = 1
@@ -77,12 +82,23 @@ def sup(monkeypatch):
 
     monkeypatch.setattr(process, "kill_process_tree", fake_kill)
 
+    def direct_kill(p):
+        t.order.append(("terminate", p.pid))
+        if p.pid in t.unkillable:
+            return
+        p.returncode = 1
+        t.gpu.held.pop(p.pid, None)
+
+    t.unkillable = set()
+    t.taskkill_hangs = set()
+
     async def fake_spawn(self, model_name, cache_scale=1.0):
         t.spawns.append(model_name)
         await asyncio.sleep(0.05)  # a load takes a while
         if model_name in t.fail:
             raise RuntimeError(f"llama-server exited during startup ({model_name})")
         proc = FakeProc()
+        proc.on_kill = direct_kill
         t.procs.append(proc)
         t.gpu.held[proc.pid] = 8000
         self._proc = proc
@@ -241,6 +257,34 @@ async def test_no_spawn_while_the_old_pid_holds_vram(sup, caplog):
     # released: the load goes ahead
     sup.t.gpu.held.pop(old_pid)
     assert await sup.ensure_model("B") == "B"
+    assert sup.t.spawns == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_hung_taskkill_falls_back_to_a_direct_kill(sup):
+    # 2026-12-17: taskkill /F timed out after 5 s on a loaded machine and the server held the GPU for 8 min
+    sup.t.settings["unload_confirm_timeout_sec"] = 0.5
+    await sup.ensure_model("A")
+    old_pid = sup.t.procs[0].pid
+    sup.t.taskkill_hangs.add(old_pid)
+    assert await sup.ensure_model("B") == "B"
+    assert ("terminate", old_pid) in sup.t.order
+    assert sup.t.spawns == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_refusal_retries_the_kill_of_a_still_running_server(sup):
+    sup.t.settings["unload_confirm_timeout_sec"] = 0.5
+    await sup.ensure_model("A")
+    old_pid = sup.t.procs[0].pid
+    sup.t.taskkill_hangs.add(old_pid)
+    sup.t.unkillable.add(old_pid)
+    with pytest.raises(ModelLoadError, match="process still running"):
+        await sup.ensure_model("B")
+    # the process can be ended now: the next request kills it again and loads
+    sup.t.unkillable.discard(old_pid)
+    assert await sup.ensure_model("B") == "B"
+    assert sup.t.order.count(("terminate", old_pid)) >= 2
     assert sup.t.spawns == ["A", "B"]
 
 

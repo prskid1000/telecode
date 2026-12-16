@@ -187,6 +187,14 @@ def kill_process_tree(pid: int, force: bool = False, timeout: float = 5.0) -> bo
         return False
 
 
+def _terminate_child(proc: "subprocess.Popen") -> None:
+    """End a child we spawned without a helper process (TerminateProcess on Windows, SIGKILL elsewhere)."""
+    try:
+        proc.kill()
+    except OSError as exc:
+        log.warning("kill failed for pid %d: %s", proc.pid, exc)
+
+
 # ── Port probe + orphan sweep ────────────────────────────────────────
 
 def _port_in_use(host: str, port: int) -> bool:
@@ -1092,7 +1100,10 @@ class LlamaSupervisor:
                     await asyncio.sleep(0.1)
 
             if proc.poll() is None:
-                kill_process_tree(proc.pid, force=True)
+                if not kill_process_tree(proc.pid, force=True):
+                    # taskkill itself can time out on a machine under load (2026-12-17: 5 s, then the server held
+                    # the GPU for 8 min); end our own child directly
+                    _terminate_child(proc)
                 try:
                     await loop.run_in_executor(None, proc.wait, 2)
                 except subprocess.TimeoutExpired:
@@ -1157,6 +1168,13 @@ class LlamaSupervisor:
         proc = self._held_proc
         if proc is None:
             return
+        if proc.poll() is None:
+            # still our child and still running: a kill that failed earlier gets another try before refusing
+            _terminate_child(proc)
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, proc.wait, 5)
+            except subprocess.TimeoutExpired:
+                pass
         released, _ = await self._gpu_released(proc, None, False)
         if released:
             self._held_proc = None
