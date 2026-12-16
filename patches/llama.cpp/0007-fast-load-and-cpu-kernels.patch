@@ -1,5 +1,5 @@
 Title: Fast model load and CPU MUL_MAT_ID kernels
-Add-on: LLAMA_FAST_READ: parallel unbuffered GGUF reads straight into the tensors (src/llama-fast-read.cpp, LLAMA_FAST_READ_THREADS / _CHUNK_MB); GGML_CUDA_HOST_REGISTER_ALLOC; CPU MUL_MAT_ID kernels for the experts the MoE hybrid leaves on the CPU: leaner IQ4_XS and IQ3_S row kernels and generated four-row Q4_0 / Q4_1 / Q5_0 kernels (arch/x86/quants-x4.inc), bit-identical to the single-row ones (tests/test-vec-dot-x4.cpp; GGML_CPU_VEC_DOT_X4=0 turns them off). Generated multi-token kernels (arch/x86/quants-xn.inc, tools/gen_vec_dot_xn.py) for 2, 3, 4 and 8 tokens of one expert on every x86 quant type, IQ and K and legacy: the weight block is decoded once and dotted with each token; the largest fitting kernel per token group, bit-identical (GGML_CPU_VEC_DOT_XN=0 turns them off; GGML_CPU_MMID_STATS=N prints tokens per expert); per type the count up to which they keep an expert from upstream's tiled path is measured (ggml_cpu_xn_tiled_from: e.g. Q4_K up to 64, IQ3_S 16, IQ3_XXS 8; GGML_CPU_XN_TILED_FROM=N for every type, 8 = upstream). AVX2 Q8_K activation quantiser (arch/x86/quants-q8k.inc, ~3x the scalar reference, same bytes; GGML_CPU_Q8K_AVX2=0 off) and MUL_MAT_ID skips activation rows no CPU expert reads (ids -1: experts the MoE hybrid runs on the GPU; GGML_CPU_MMID_SKIP_UNUSED=0 off); tests/test-quantize-q8k.cpp.
+Add-on: LLAMA_FAST_READ: parallel unbuffered GGUF reads straight into the tensors (src/llama-fast-read.cpp, LLAMA_FAST_READ_THREADS / _CHUNK_MB); GGML_CUDA_HOST_REGISTER_ALLOC; CPU MUL_MAT_ID kernels for the experts the MoE hybrid leaves on the CPU: leaner IQ4_XS and IQ3_S row kernels and generated four-row Q4_0 / Q4_1 / Q5_0 kernels (arch/x86/quants-x4.inc), bit-identical to the single-row ones (tests/test-vec-dot-x4.cpp; GGML_CPU_VEC_DOT_X4=0 turns them off). Generated multi-token kernels (arch/x86/quants-xn.inc, tools/gen_vec_dot_xn.py) for 2, 3, 4 and 8 tokens of one expert on every x86 quant type, IQ and K and legacy: the weight block is decoded once and dotted with each token; the largest fitting kernel per token group, bit-identical (GGML_CPU_VEC_DOT_XN=0 turns them off; GGML_CPU_MMID_STATS=N prints tokens per expert); per type the count up to which they keep an expert from upstream's tiled path is measured (ggml_cpu_xn_tiled_from: e.g. Q4_K up to 64, IQ3_S 16, IQ3_XXS 8; GGML_CPU_XN_TILED_FROM=N for every type, 8 = upstream). AVX2 Q8_K activation quantiser (arch/x86/quants-q8k.inc, ~3x the scalar reference, same bytes; GGML_CPU_Q8K_AVX2=0 off) and MUL_MAT_ID skips activation rows no CPU expert reads (ids -1: experts the MoE hybrid runs on the GPU; GGML_CPU_MMID_SKIP_UNUSED=0 off); tests/test-quantize-q8k.cpp. LLAMA_TOK_EMBD_LAZY=1 (default off): the token table is read a row per token on demand (lazy read, as the per-layer table) when the model has its own output head (Qwen4-35B: 970 MiB BF16 not held in RAM).
 Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc b/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc
@@ -15166,7 +15166,7 @@ index 0000000000000000000000000000000000000000..84b6249a8d5108115a0ef328cfcd8180
 +
 +#endif
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index d076412eb98b49cb848f9ceb1562092a871eff2b..16383a9e9aee7e87a3cfe67fbd207ff7e9b87f03 100644
+index d076412eb98b49cb848f9ceb1562092a871eff2b..2079f9d486f412a61dae696fef19dc10e46aeaea 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -5,6 +5,7 @@
@@ -15201,7 +15201,22 @@ index d076412eb98b49cb848f9ceb1562092a871eff2b..16383a9e9aee7e87a3cfe67fbd207ff7
          contexts.emplace_back(ctx);
  
          // Save tensors data offset info of the main file.
-@@ -1863,10 +1867,90 @@ bool llama_model_loader::load_all_data(
+@@ -1191,7 +1195,13 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
+ 
+     // do not lazy-read small tensors, it has significant overhead and is not worth it
+     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
+-    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
++    // LLAMA_TOK_EMBD_LAZY: the token table is read a row per token, so it is worth it below the size limit too
++    static const bool tok_embd_lazy = [] {
++        const char * e = getenv("LLAMA_TOK_EMBD_LAZY");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    const bool forced = tok_embd_lazy && name == "token_embd.weight";
++    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size && !forced) {
+         return false;
+     }
+ 
+@@ -1863,10 +1873,90 @@ bool llama_model_loader::load_all_data(
          });
      }
  
@@ -15324,6 +15339,26 @@ index 0cc4421fe51c9390df2a7b7e7a27d1691124209b..fa11397f8a8522f25f838ce9c17c28e2
                      pimpl->mlock_bufs.emplace_back(new llama_mlock);
                      auto & mlock_buf = pimpl->mlock_bufs.back();
                      mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..92ad7698f6007e13373e79dfd8f38feafaad3f0e 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -185,7 +185,14 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+     const int trunk_flags = nf.trunk;
+     const int mtp_flags   = nf.mtp;
+ 
+-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
++    // LLAMA_TOK_EMBD_LAZY: read the rows of the token table on demand (lazy read, like the per-layer table) instead of all of it;
++    // only with a separate output head, the lm head must not be a lazy table
++    int tok_embd_flags = 0;
++    if (const char * e = getenv("LLAMA_TOK_EMBD_LAZY"); e != nullptr && atoi(e) != 0 && has_lm_head() &&
++            ml.get_weight(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str()) != nullptr) {
++        tok_embd_flags |= TENSOR_READ_LAZY;
++    }
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, tok_embd_flags);
+ 
+     // there is no output_norm: the final hyper-connection mixer carries it
+     // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
 index 263e20b62d2c977d83f17c0024a28f1140bf5d60..882c5322dd212be1be8a4072248e9b502afbe72b 100644
 --- a/tests/CMakeLists.txt

@@ -110,6 +110,21 @@ the same hash (35eca84d) and the same acceptance (492/494), at 10,541 vs 8,741 M
 
 **DFlash2 acceptance, 2026-12-12 (patch 0006):** DFlash2 alone accepted 26-30 % on text the n-gram drafter cannot copy (MTP 44-72 % on the same slots), and greedy at 4k code gave 3.0-3.25 tokens per step with 7 drafted, no more than MTP with 3. Cause: qwen4exp handed the draft the plain mean of the 4 hyper-connection streams; the Qwen4 DFlash2 drafts were trained on the gated stream each tapped layer's attention reads (`attn_mix.cur`; vLLM measured 3.26 against 2.36 tokens per step for the two taps). The tap is now that stream (`LLAMA_QWEN4_DFLASH_TAP=mean` keeps the old one); the layer ids were right (file `[20, 24, ...]` = HF `[19, 23, ...]` + 1, captured as the input of layer 20). New `--spec-verify block` (`spec_verify`, tray Draft Verification): block verification (Sun et al. 2025, Algorithm 2) for a sampled draft (`spec_draft_sampling=probabilistic`), exact; tests/test-spec-block.cpp on a Markov target: 3.24 vs 3.13 tokens per step at 3 drafted, 5.36 vs 4.69 at 7, transitions within 0.2 %, equal to token rejection for a greedy draft. Open: the device-buffer feature path (`LLAMA_DFLASH_DEV`, upstream) crashed with an illegal memory access at 7 drafted, 1 slot; host copies (`LLAMA_DFLASH_DEV=0`) ran. Measured on the model 2026-12-12 (140 W, `SAMPLING=agent` unless noted; A = old tap, B = new tap, C = B + probabilistic, D = B + `--spec-verify block`), tok/s per slot: 1 slot 4k greedy A 198.6, B 271.5 (C, D equal to B: greedy); 1 slot 4k agent A 75.5, B 97.9, C 95.0, D 102.0; 5 x 4k A 42.9, B 57.3, C 50.6, D 42.2; 5 x 150k A 19.5 (acceptance 37.5 %), B 26.1 (52.3 %), D 32.3 (64.8 %, median accepted length 11.8). The 5 x 4k test spreads ~35 % run to run (B 58.5 and 38.2 in one session), so it needs ABABAB medians. Existing `--spec-adaptive cost` / `joint` on 5 x 4k: 38.3 / 26.2 (joint prefill 460 vs 556).
 
+**2026-12-16 memory audit and three memory switches (0002 / 0003 / 0007, all default off).** One load of the 5 x 150k profile
+with `GGML_ALLOCATOR_DEBUG` (`data/bench/d1216/memaudit2`). Full-precision or unused memory found:
+- VRAM: prompt compute buffer 2,629 MiB (f16 K / V copy ~1.95 GB, see QLOAD); generated-batch graph 714 MiB, of which one 488 MB f32
+  tensor: the raw index keys of every pool, because the lend planner measured small batches with `init_full()`, where every pool is
+  new (a small batch rebuilds a handful; all of them only after a sequence edit); recurrent state 349 MiB f32 (not changed: it
+  accumulates); BF16 / F32 weights ~200 MiB (not changed: output would move).
+- RAM: index cache 1,374 MiB q4_0, half of it the pooled key that `kv_index_vram=pooled` never reads there; token table 970 MiB BF16
+  read one row per token; checkpoints ~75 MiB each (f32 state, up to 8 per slot; not changed).
+Switches: `LLAMA_MOE_LEND_SMALL_POOLS` (0002: the small-batch measure uses the pools a 64-token batch can complete; a full rebuild
+lends slots for that step through the existing lend path), `LLAMA_KV_INDEX_TRIM` (0003: the idx hparams drop the pooled column,
+so state save / restore stay consistent; refuses to start without the device copy), `LLAMA_TOK_EMBD_LAZY` (0007: marks the token
+table for the lazy read below upstream's 4 GiB auto limit, only with a separate output head). Checks (1 slot, 60k, greedy, back to
+back): trim and lazy table give the base hash `35eca84d`, RAM -1,125 / -938 MiB; small pools: decode room 819 -> 433 MiB, VRAM
+-410 MiB, hash moves because prompts lend 15 instead of 13 layers (graphs unchanged). Speed A/B with the freed VRAM pending full power.
+
 **Rebased on upstream master f8b2ea0be (after b13338), 2026-12-15.** 95 upstream commits. 0001 / 0005 / 0006 applied with
 `git apply --3way` and no conflict; 0002 / 0003 / 0004 / 0007 needed hand merges and adaptations:
 - 0002: upstream (#34202) now shares a target's compute buffers with its draft contexts (MTP / DFlash / draft model). With lend

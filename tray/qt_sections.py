@@ -5473,6 +5473,23 @@ def _models(window) -> QWidget:
                            "slots can use: check the VRAM plan."),
             "0003-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
         yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.tok_embd_lazy", "Token Table Read on Demand",
+                        "LLAMA_TOK_EMBD_LAZY (patch 0007): the token embedding table stays in the model file and only the rows "
+                        "of tokens that occur are read (as the per-layer table already is), instead of all of it in RAM. "
+                        "Qwen4-35B: 970 MiB less RAM, same output; one 4 KB read per token not seen before. Only for "
+                        "models with their own output head.", default=False),
+            "0007-"))
+        yield
+        _sl.addWidget(_shown_when(_patch_dep(
+            _toggle_row(f"{p}.kv_index_trim", "Index Rows without Pooled Keys",
+                        "LLAMA_KV_INDEX_TRIM (patch 0003, Qwen4, with KV Cache in RAM and Attention Index in VRAM = pooled): the "
+                        "index cache in RAM stores each token's raw key only. Its pooled key half is never read there once the "
+                        "pooled keys live in VRAM, so this frees that half: about 690 MiB of RAM at 1M cells. Same output.",
+                        default=False),
+            "0003-", [f"{p}.kv_host", f"{p}.kv_index_vram"], lambda on, v: bool(on) and str(v or "") == "pooled"),
+            [f"{p}.path"], _idx_for))
+        yield
         _sl.addWidget(_shown_when(_patch_dep(
             _toggle_row(f"{p}.indexer_inplace", "Index Scored in Place",
                         "LLAMA_INDEXER_INPLACE (patch 0003, Qwen4): the attention index scores each pooled key where it lies "
@@ -5891,6 +5908,14 @@ def _models(window) -> QWidget:
                         "buffer of their own (about 2 GB at ubatch 2048), so Slot Memory can be that much larger. Those "
                         "layers' experts are copied back before the next generated token.", default=False),
             [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        _sl_hy.addWidget(_patch_dep(
+            _toggle_row(f"{p}.moe_lend_small_pools", "Lend: Size Generation Room for Real Steps",
+                        "LLAMA_MOE_LEND_SMALL_POOLS (patch 0002, Qwen4 attention index): the memory kept free for generated "
+                        "batches is measured with the index pools a small batch really rebuilds, not all of them (5 x 150k: "
+                        "about 714 -> ~150 MiB), so Slot Memory can be that much larger. A full rebuild after a conversation "
+                        "edit still works: that one step borrows slots like a prompt batch. Same output.", default=False),
+            "0002-", [f"{p}.moe_hybrid", f"{p}.moe_hybrid_lend"], lambda on, lend: bool(on) and bool(lend)))
         yield
         _sl_hy.addWidget(_dependent(
             _toggle_row(f"{p}.moe_hybrid_dedup", "Experts Once in Memory",

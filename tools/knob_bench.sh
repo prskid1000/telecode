@@ -77,6 +77,9 @@ envs() {
     nodedup)  echo "GGML_CUDA_KV_HOST_DEDUP=0" ;;
     qload)    echo "GGML_CUDA_FA_QLOAD=1" ;;                 # prompt attention reads q4_0 / q8_0 K/V in place (no f16 copy)
     qload2)   echo "GGML_CUDA_FA_QLOAD=2" ;;                 # verify mode: both paths, NaN where they differ
+    trim)     echo "LLAMA_KV_INDEX_TRIM=1" ;;               # index cache rows without the pooled key (kv_host + kv_index_vram=pooled)
+    small)    echo "LLAMA_MOE_LEND_SMALL_POOLS=1" ;;        # lend keeps free only what a small batch needs, not a full pool rebuild
+    toklazy)  echo "LLAMA_TOK_EMBD_LAZY=1" ;;               # token table read a row per token on demand (lazy read)
   esac
 }
 # "a+b": the --set edits and environment variables of every part

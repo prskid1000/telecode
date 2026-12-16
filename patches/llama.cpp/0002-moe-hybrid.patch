@@ -1,5 +1,5 @@
 Title: MoE hybrid: expert slots in VRAM, CPU for the rest, lending, doorbell, rebalance
-Add-on: The MoE hybrid mode (src/llama-moe-hybrid.*, --moe-hybrid-*): each MoE layer keeps its most used experts in a slot pool in device memory and the CPU computes the others at the same time; rebalances move experts by decayed routing scores (LLAMA_MOE_SWAP_* tune them); --moe-hybrid-fused-cpu runs the CPU branch as two fused ops; --moe-hybrid-lend lets prompt batches compute in the slot memory (sized over the Qwen4 index fill when that patch is applied, and with the stable layout of the CUDA graphs patch when that one is); --moe-hybrid-dedup; per-request expert hit rate in the server log; the scheduler copies the inputs of a CPU split early; LLAMA_MOE_DOORBELL runs the whole decode step as one device graph with the CPU experts answered through a mailbox in mapped host memory (ggml/src/ggml-cuda/moe-doorbell.cuh); qwen4exp / qwen35moe build the shared expert so it overlaps the CPU experts. GGML_SCHED_PROF times the scheduler.
+Add-on: The MoE hybrid mode (src/llama-moe-hybrid.*, --moe-hybrid-*): each MoE layer keeps its most used experts in a slot pool in device memory and the CPU computes the others at the same time; rebalances move experts by decayed routing scores (LLAMA_MOE_SWAP_* tune them); --moe-hybrid-fused-cpu runs the CPU branch as two fused ops; --moe-hybrid-lend lets prompt batches compute in the slot memory (sized over the Qwen4 index fill when that patch is applied, and with the stable layout of the CUDA graphs patch when that one is); --moe-hybrid-dedup; per-request expert hit rate in the server log; the scheduler copies the inputs of a CPU split early; LLAMA_MOE_DOORBELL runs the whole decode step as one device graph with the CPU experts answered through a mailbox in mapped host memory (ggml/src/ggml-cuda/moe-doorbell.cuh); qwen4exp / qwen35moe build the shared expert so it overlaps the CPU experts. GGML_SCHED_PROF times the scheduler. LLAMA_MOE_LEND_SMALL_POOLS=1 (default off): with a pooled attention index, lend measures the generated-batch room with the pools a small batch really rebuilds (not every pool), so less memory is kept free; a full rebuild after a sequence edit lends slots for that step.
 Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -2492,10 +2492,10 @@ index 0000000000000000000000000000000000000000..e892f935e535850b010721adb299d44b
 +} // namespace llama_moe_hybrid_cpu
 diff --git a/src/llama-moe-hybrid-ctx.cpp b/src/llama-moe-hybrid-ctx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..759c35e994b37cdebe3e576baf1f6d861f8eb6f0
+index 0000000000000000000000000000000000000000..c1b3b3c66369a6a8328f48e45828348844e1cb83
 --- /dev/null
 +++ b/src/llama-moe-hybrid-ctx.cpp
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,265 @@
 +// MoE hybrid mode (telecode patch series): the parts of llama_context that create it, lend its memory to the scheduler and share it
 +// with another context. Members of llama_context, so llama-context.cpp only calls them.
 +
@@ -2507,6 +2507,7 @@ index 0000000000000000000000000000000000000000..759c35e994b37cdebe3e576baf1f6d86
 +#include "llama-moe-hybrid.h"
 +
 +#include <algorithm>
++#include <cstdlib>
 +#include <stdexcept>
 +#include <vector>
 +
@@ -2633,13 +2634,38 @@ index 0000000000000000000000000000000000000000..759c35e994b37cdebe3e576baf1f6d86
 +        ggml_backend_sched_set_stable_layout(sched.get(), true);
 +#endif
 +        const uint32_t n_small[2] = { n_seqs, (uint32_t) std::max(moe_hybrid->max_tokens(), 1) };
++        const llama_memory_context_i * mctx_small = mctx;
++#ifdef LLAMA_KPOOL_RESERVE_WALK // the Qwen4 attention patch
++        // LLAMA_MOE_LEND_SMALL_POOLS: init_full() makes every pool new, so a generated batch would be laid out to rebuild all of
++        // them (Qwen4-35B, 5 x 150k: a 488 MB f32 key tensor, 714 of the 819 MiB kept free). A small batch pools only the blocks
++        // it completes; the full rebuild after a sequence edit is rare and simply lends the slots it reaches for that one step
++        llama_memory_context_ptr mctx_small_own;
++        auto * mem_small = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
++        static const bool small_pools = [] {
++            const char * e = getenv("LLAMA_MOE_LEND_SMALL_POOLS");
++            return e != nullptr && atoi(e) != 0;
++        }();
++        if (small_pools && mem_small != nullptr && mem_small->get_mem_idx() != nullptr && mem_small->get_kpool() > 0) {
++            const uint32_t n_max = std::min(n_tokens, std::max(n_small[0], n_small[1]));
++            mem_small->kpool_reserve_new = n_max/mem_small->get_kpool() + std::min(n_max, n_seqs);
++            mctx_small_own = memory->init_full();
++            if (mctx_small_own) {
++                mctx_small = mctx_small_own.get();
++            }
++        }
++#endif
 +        for (uint32_t n : n_small) {
 +            n = std::min(n, n_tokens);
 +            std::fill(sizes.begin(), sizes.end(), 0);
-+            if (graph_reserve(n, std::min(n, n_seqs), n, mctx, true, sizes.data())) {
++            if (graph_reserve(n, std::min(n, n_seqs), n, mctx_small, true, sizes.data())) {
 +                small = std::max(small, sizes[i_lend]);
 +            }
 +        }
++#ifdef LLAMA_KPOOL_RESERVE_WALK
++        if (mem_small != nullptr) {
++            mem_small->kpool_reserve_new = 0;
++        }
++#endif
 +#ifdef GGML_SCHED_STABLE_LAYOUT
 +        ggml_backend_sched_set_stable_layout(sched.get(), false);
 +#endif

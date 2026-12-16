@@ -463,6 +463,7 @@ PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     # (setting, variable, kind); the patch that reads a variable is the one whose added lines name it (patcher.setting_patch_map)
     # decode step as one device graph, CPU experts through a mailbox in mapped host memory
     ("moe_doorbell",          "LLAMA_MOE_DOORBELL",            "on"),
+    ("moe_lend_small_pools",  "LLAMA_MOE_LEND_SMALL_POOLS",    "on"),
     ("moe_doorbell_threads",  "LLAMA_MOE_DOORBELL_THREADS",    "int"),
     # expert rebalance tuning
     ("moe_swap_decay",        "LLAMA_MOE_SWAP_DECAY",          "float"),
@@ -473,6 +474,8 @@ PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     # Qwen4 attention index
     ("kv_index_vram",         "LLAMA_KV_INDEX_VRAM",           "str"),
     ("indexer_inplace",       "LLAMA_INDEXER_INPLACE",         "on"),
+    ("kv_index_trim",         "LLAMA_KV_INDEX_TRIM",           "on"),
+    ("tok_embd_lazy",         "LLAMA_TOK_EMBD_LAZY",           "on"),
     ("indexer_chunk",         "LLAMA_INDEXER_CHUNK",           "int0"),
     # kernel switches, on in the build
     ("fattn_vec_pack",        "GGML_CUDA_FATTN_VEC_PACK",      "off"),
