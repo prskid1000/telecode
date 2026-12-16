@@ -55,6 +55,10 @@ for name, d in runs:
     gwh = c.get('gpu_power_avg_w', 0) * (sm[-1]['t'] - sm[0]['t']) / 3600 if sm else 0
     print(f'  GPU {c["gpu_power_avg_w"]} W avg, sm {c["gpu_sm_avg_mhz"]} MHz, thermal {c["gpu_thermal_pct"]} %, power-cap {c["gpu_power_cap_pct"]} % of samples, max {c["gpu_temp_max_c"]:.0f} C, util {c["gpu_util_avg_pct"]} %')
     print(f'  CPU pkg {c["cpu_pkg_avg_w"]} W, {c["cpu_pkg_wh"]} Wh, util {c["cpu_util_avg_pct"]} %, start load {c["cpu_load_start_pct"]} %; server CPU {c["server_cpu_s"]:.0f} s')
+    if 'cpu_other_s' in c:   # runs from 2026-12-16 on: the CPU split between the bench and other work (bench_record._Sampler)
+        pin = (f'; bench cores ({c["cpu_pin_cores"]}) busy {c["cpu_pin_busy_pct"]} %, other work on them {c["cpu_pin_other_pct"]} %'
+               if 'cpu_pin_cores' in c else '')
+        print(f'  CPU split: other work {c["cpu_other_s"]:.0f} s = {c["cpu_other_avg_cores"]} cores avg ({c["cpu_other_pct_machine"]} % of the machine){pin}')
     span = sm[-1]['t'] - sm[0]['t']
     gpu_wh = sum((b['t'] - a['t']) * a['power_w'] for a, b in zip(sm, sm[1:])) / 3600
     print(f'  sampled {span:.0f} s: GPU {gpu_wh:.2f} Wh; tokens prompt {ptok} gen {gtok}; acceptance {acc["rate"]*100:.1f} % len {acc["mean_len"]:.2f}')

@@ -417,6 +417,7 @@ building or retrying anything (CLAUDE.md rule).
 
 ---
 
+- **Other work on the bench's own cores.** Since 2026-12-16 every run records the CPU split (`bench_analyze.py` line "CPU split"): other work in cores on average, and the share of the server's `--cpu-mask` cores taken by other processes. Decode steps are CPU-bound in part (experts on the CPU), so compare decode times only between runs with a similar "other work on them" share (the ub 8192 run of 2026-12-16 had 36 %: its decode steps were not used). Prefill runs mostly on the GPU and is less affected.
 - **CPU package power is the whole machine.** `cpu_pkg_wh` counts every process, so compare it only between runs with a similar
   `cpu_load_start_pct` (2026-12-16: a base run that started at 70 % CPU load from another job read 10.4 Wh against 7.7-9.0 for the
   variant). GPU energy is the server's alone; the sampler covers the whole run (462 of 465 s), the "partly covered" note is seconds.

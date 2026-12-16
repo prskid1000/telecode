@@ -214,10 +214,57 @@ class _CpuMeter(threading.Thread):
                 pass
 
 
+def _per_cpu_busy() -> list[float] | None:
+    """Busy seconds of every logical CPU since boot (all processes), or None where it cannot be read."""
+    if sys.platform != "win32":
+        try:
+            out = []
+            with open("/proc/stat") as fh:
+                for line in fh:
+                    if line.startswith("cpu") and line[3:4].isdigit():
+                        f = [int(x) for x in line.split()[1:]]
+                        out.append((sum(f) - f[3] - (f[4] if len(f) > 4 else 0)) / os.sysconf("SC_CLK_TCK"))  # minus idle, iowait
+            return out or None
+        except Exception:
+            return None
+
+    class _PPI(ctypes.Structure):   # SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION; KernelTime includes IdleTime
+        _fields_ = [("idle", ctypes.c_longlong), ("kernel", ctypes.c_longlong), ("user", ctypes.c_longlong),
+                    ("dpc", ctypes.c_longlong), ("intr", ctypes.c_longlong), ("intr_count", ctypes.c_ulong)]
+    try:
+        n = os.cpu_count() or 1
+        buf = (_PPI * n)()
+        ret = ctypes.c_ulong()
+        if ctypes.windll.ntdll.NtQuerySystemInformation(8, ctypes.byref(buf), ctypes.sizeof(buf), ctypes.byref(ret)) != 0:
+            return None
+        return [(c.kernel + c.user - c.idle) / 1e7 for c in buf[:ret.value // ctypes.sizeof(_PPI)]]
+    except Exception:
+        return None
+
+
+def _cpu_mask_cores(argv: list) -> list[int]:
+    """The logical CPUs of llama-server's --cpu-mask (hex), [] when it has none."""
+    for i, a in enumerate(argv[:-1]):
+        if a == "--cpu-mask":
+            try:
+                m = int(str(argv[i + 1]).lower().removeprefix("0x"), 16)
+            except ValueError:
+                return []
+            return [b for b in range(m.bit_length()) if m >> b & 1]
+    return []
+
+
 class _Sampler(threading.Thread):
-    def __init__(self, pid: int, every: float = 2.0) -> None:
+    """Every `every` s: GPU (nvidia-smi), CPU power / load (typeperf), the server's own CPU seconds (srv_cpu_s) and the CPU seconds of
+    the whole machine (all_cpu_s) and of the server's pinned cores (pin_cpu_s), all cumulative from the first sample. Other work on the
+    machine = all_cpu_s - srv_cpu_s; other work on the bench's own cores ~ pin_cpu_s - srv_cpu_s (a lower bound: server threads outside
+    the mask, e.g. HTTP and driver threads, count as the server's)."""
+
+    def __init__(self, pid: int, every: float = 2.0, pin: list[int] | None = None) -> None:
         super().__init__(daemon=True)
         self.pid, self.every, self.rows = pid, every, []
+        self.pin = list(pin or [])
+        self.busy0 = _per_cpu_busy()
         self._stop = threading.Event()
         self.smi = shutil.which("nvidia-smi")
         self.cpu = _CpuMeter()
@@ -242,6 +289,12 @@ class _Sampler(threading.Thread):
             cs = _cpu_seconds(self.pid)
             if cs is not None:
                 row["srv_cpu_s"] = round(cs, 2)
+            busy = _per_cpu_busy()
+            if busy and self.busy0 and len(busy) == len(self.busy0):
+                d = [b - b0 for b, b0 in zip(busy, self.busy0)]
+                row["all_cpu_s"] = round(sum(d), 2)
+                if self.pin:
+                    row["pin_cpu_s"] = round(sum(d[c] for c in self.pin if c < len(d)), 2)
             self.rows.append(row)
             self._stop.wait(self.every)
 
@@ -348,7 +401,7 @@ class Recorder:
         return hits
 
     def start_samples(self, pid: int) -> None:
-        self.sampler = _Sampler(pid)
+        self.sampler = _Sampler(pid, pin=_cpu_mask_cores(list((self.rec.get("config") or {}).get("argv") or [])))
         self.sampler.start()
 
     def finish(self, results: dict, log_path: str = "") -> str:
@@ -378,6 +431,20 @@ class Recorder:
             cs = [r["srv_cpu_s"] for r in rows if "srv_cpu_s" in r]
             if cs:
                 self.rec["conditions"]["server_cpu_s"] = cs[-1]
+            # CPU split: the bench's server vs other work on the machine, and other work on the server's own pinned cores
+            last = next((r for r in reversed(rows) if "all_cpu_s" in r and "srv_cpu_s" in r), None)
+            if last and last["t"] > 0:
+                c, n = self.rec["conditions"], os.cpu_count() or 1
+                srv0 = next((r["srv_cpu_s"] for r in rows if "srv_cpu_s" in r), 0.0)
+                srv = last["srv_cpu_s"] - srv0
+                c["cpu_all_s"], c["cpu_other_s"] = last["all_cpu_s"], round(max(0.0, last["all_cpu_s"] - srv), 1)
+                c["cpu_other_avg_cores"] = round(c["cpu_other_s"] / last["t"], 2)          # other work, in busy cores on average
+                c["cpu_other_pct_machine"] = round(100 * c["cpu_other_s"] / (last["t"] * n), 1)
+                if "pin_cpu_s" in last and self.sampler.pin:
+                    k = len(self.sampler.pin)
+                    c["cpu_pin_cores"] = k
+                    c["cpu_pin_busy_pct"] = round(100 * last["pin_cpu_s"] / (last["t"] * k), 1)
+                    c["cpu_pin_other_pct"] = round(100 * max(0.0, last["pin_cpu_s"] - srv) / (last["t"] * k), 1)
         self.rec["results"] = results
         self.rec.update(parse_log(log_path))
         self.rec["meta"]["end"] = _dt.datetime.now().isoformat(timespec="seconds")

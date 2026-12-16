@@ -144,6 +144,37 @@ CPU package power is the whole machine, and another job had the CPU 70 % busy wh
 2026-12-16): all six features, ubatch 4096; the live profile sizes slots itself (`moe_hybrid_auto`, 600 MiB headroom), so the
 fixed +384 MiB of this test is not part of it. Which feature carried which part is not separated; bisect only if something regresses.
 
+**2026-12-16 slot pool size and ubatch 8192 (`data/bench/d1216/slots`, `ub`; same build and profile, all six features on, 5 x 150k,
+greedy, full power).** Two questions after the combined run: does the extra slot memory pay, and can freed memory carry ubatch 8192?
+
+| | 6,336 MiB (fp_all2) | 5,952 MiB | 5,600 MiB | 5,600 MiB + ub 8192 |
+|---|---|---|---|---|
+| prefill (overall) | 1,389 t/s | 1,268 | 1,284 | 1,289 |
+| prefill per slot, early / mid / late | 2,109 / 2,145 / 2,008 | 1,986 / 2,167 / 2,008 | 1,886 / 2,111 / 2,018 | 2,194 / 2,113 / 1,981 |
+| prompt step, tokens / p50 | 4,096 / 1,789 ms | 4,096 / 1,798 | 4,096 / 1,820 | 8,192 / 3,494 |
+| generating slots wait during a prompt step | 1,750 ms | 1,754 | 1,800 | 3,445 |
+| decode 1-24 token steps, p50 / p90 | 30.5 / 74.9 ms | 34.6 / 76.9 | 31.9 / 80.8 | 46.0 / 110.2 (*) |
+| experts on the GPU (median, range) | 89.3 % (60.7-96.2) | 89.0 (58.8-92.9) | 88.3 (54.8-95.8) | 86.1 (56.2-91.2) |
+| acceptance / mean length | 77.7 % / 9.6 | 72.9 / 9.4 | 71.6 / 7.1 | 74.2 / 10.5 |
+| VRAM peak (margin to 11,650) | 11,424 (226) | 11,012 (638) | 10,738 (912) | 11,068 (582) |
+| GPU energy | 13.95 Wh | 13.79 | 14.10 | 14.13 |
+| CPU load (machine, average) | 52 % | 48 % | 69 % | 68 %; other work 36 % of the bench's 8 cores |
+
+(*) not used: other work took 36 % of the server's pinned cores during that run (first run with the CPU split, see
+docs/dev/bench-record.md); prefill is GPU-bound and was compared.
+
+Reading, slot pool: each ~370 MiB of slots buys 0.3-0.7 points of GPU expert share. The prefill and acceptance gaps between sizes
+are the lend layout effect: a different slot size lends different layers, the greedy text changes and acceptance with it (77.7 %
+for both 6,336 runs, 71.6-72.9 % for the others), so more decode steps run; the per-chunk prompt rates are equal. Not a reason to
+run at a ~220 MiB margin; the live auto-size (6,144, 600 MiB headroom) stays.
+
+Reading, ubatch 8192: split by how many slots read in one step, 8192 is +3.4 / +4.2 / +2.4 % per token with 1 / 2 / 3 slots
+reading and -1.9 % with 5 (8192 run against the fp_all2 4096 run). Overall prefill is equal (1,289 vs 1,284 at the same slot size):
+the larger prompt arena lends fewer slots (experts on GPU -2.2 points), which takes back the per-step gain, and generating slots wait
+twice as long per prompt step. At 4096 the step is dominated by per-token work (attention over 100k+ tokens, experts), so doubling
+the chunk spreads little fixed cost (2048 -> 4096 was +14 %). 4096 stays. An adaptive chunk (larger only when no slot generates)
+would gain at most these few percent; its value is the other direction, smaller chunks while slots generate.
+
 **2026-12-16 memory audit and three memory switches (0002 / 0003 / 0007, all default off).** One load of the 5 x 150k profile
 with `GGML_ALLOCATOR_DEBUG` (`data/bench/d1216/memaudit2`). Full-precision or unused memory found:
 - VRAM: prompt compute buffer 2,629 MiB (f16 K / V copy ~1.95 GB, see QLOAD); generated-batch graph 714 MiB, of which one 488 MB f32
