@@ -59,6 +59,10 @@ sets() {
     fused)  echo "--set moe_hybrid_fused_cpu=true" ;;    # CPU experts in two fused ops
     pmax1k) echo "--set moe_hybrid_prompt_max=1024" ;;   # batches of 65..1024 tokens run hybrid too
     nopf)   echo "--set moe_hybrid_prefetch=0" ;;        # no second-stream expert prefetch
+    mt32)   echo "--set moe_hybrid_max_tokens=32" ;;     # largest batch run hybrid (live 64)
+    mt128)  echo "--set moe_hybrid_max_tokens=128" ;;
+    sfx)    echo "--set spec_type=draft-dflash2,ngram-suffix" ;;  # suffix drafter instead of ngram-mod
+    sfxmod) echo "--set spec_type=draft-dflash2,ngram-mod,ngram-suffix" ;;  # all three: suffix first, then ngram-mod, then DFlash2
   esac
 }
 # environment variables for llama-server (inherited through the bench; the profile's own extras are added on top)
@@ -77,6 +81,7 @@ envs() {
     qload)    echo "GGML_CUDA_FA_QLOAD=1" ;;                 # prompt attention reads q4_0 / q8_0 K/V in place (no f16 copy)
     qload2)   echo "GGML_CUDA_FA_QLOAD=2" ;;                 # verify mode: both paths, NaN where they differ
     trim)     echo "LLAMA_KV_INDEX_TRIM=1" ;;               # index cache rows without the pooled key (kv_host + kv_index_vram=pooled)
+    async)    echo "LLAMA_SERVER_ASYNC_DECODE=1" ;;         # deferred decode sync
     small)    echo "LLAMA_MOE_LEND_SMALL_POOLS=1" ;;        # lend keeps free only what a small batch needs, not a full pool rebuild
     toklazy)  echo "LLAMA_TOK_EMBD_LAZY=1" ;;               # token table read a row per token on demand (lazy read)
   esac
