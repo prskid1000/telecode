@@ -5445,24 +5445,26 @@ def _models(window) -> QWidget:
                         "starving the others.", default=0),
             [f"{p}.kv_unified", f"{p}.parallel"], lambda u, n: (u is None or bool(u)) and int(n or 1) != 1))
         yield
-        _sl.addWidget(_toggle_row(f"{p}.kv_host", "KV Cache in RAM",
+        # rows for models that pick their attended cells with an indexer (Qwen4 QSA, DeepSeek V4 / GLM5 DSA): shown only for them,
+        # read from the GGUF header like MoE / dense
+        _idx_for = lambda pth: _has_attn_index(str(pth or ""), key)
+        _sl.addWidget(_shown_when(_toggle_row(f"{p}.kv_host", "KV Cache in RAM",
                                   "--kv-host (patched build): the attention K/V cache lives in pinned RAM that the GPU reads directly, so "
                                   "it takes no VRAM at any context size (about 5.8 KB of RAM per token on Qwen4-35B). For models that "
-                                  "attend to selected cells only (Qwen4).", default=False))
+                                  "attend to selected cells only (Qwen4).", default=False), [f"{p}.path"], _idx_for))
         yield
-        _sl.addWidget(_toggle_row(f"{p}.kv_index_unshared", "Index Memory by Cache Size",
+        _sl.addWidget(_shown_when(_toggle_row(f"{p}.kv_index_unshared", "Index Memory by Cache Size",
                                   "--kv-index-unshared (patched build, Qwen4): the attention index reserves graph memory for the "
                                   "shared cache once, where the default reserves it once per slot (about 1.9 GB of VRAM per slot "
                                   "at 600k). Requests that ask for several completions of one prompt (n > 1) may then need "
-                                  "more memory when they run.", default=False))
+                                  "more memory when they run.", default=False), [f"{p}.path"], _idx_for))
         yield
-        _sl.addWidget(_number_row(f"{p}.kv_rows_per_token", "Cell Lists per Token up to", 0, 4096, 1, 0, "tok",
+        _sl.addWidget(_shown_when(_number_row(f"{p}.kv_rows_per_token", "Cell Lists per Token up to", 0, 4096, 1, 0, "tok",
                                   "--kv-rows-per-token (patched build, Qwen4): batches up to this many tokens give every token its "
                                   "own list of attended cells. The default shares one list per 8 tokens above 8 tokens per slot, "
                                   "a graph about 1 GB larger that the generated-batch reserve then holds in VRAM. 0 = default.",
-                                  default=0))
+                                  default=0), [f"{p}.path"], _idx_for))
         yield
-        _idx_for = lambda pth: _has_attn_index(str(pth or ""), key)
         _sl.addWidget(_shown_when(_patch_dep(
             _enum_row_strs(f"{p}.kv_index_vram", "Attention Index in VRAM",
                            [("Off (RAM with the cache)", ""), ("Pooled keys only (~0.9 GB at 1M)", "pooled"),
@@ -5540,11 +5542,11 @@ def _models(window) -> QWidget:
             "0003-"))
         yield
         _sl.addWidget(_shown_when(_patch_dep(
-            _number_row(f"{p}.kv_host_distinct", "RAM Cache: Copy Only Used Rows", 0, 2, 1, 0, "",
+            _number_row(f"{p}.kv_host_distinct", "RAM Cache: Copy Only Used Rows", 0, 1, 1, 0, "",
                         "GGML_CUDA_KV_HOST_DISTINCT (patch 0003, with KV Cache in RAM): a prompt batch copies only the cache rows "
                         "its own sequence reads into GPU memory, instead of the whole shared cache or none of it. 1 = where the "
                         "whole cache is too large to copy (past 320 MiB; before, those prompts read host memory a few bytes at "
-                        "a time and the later slots of 5 x 150k prefilled ~2x slower), 2 = always, 0 = off.", default=1),
+                        "a time and the later slots of 5 x 150k prefilled ~2x slower), 0 = off.", default=1),
             "0003-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
         yield
         _sl.addWidget(_shown_when(_patch_dep(
@@ -5558,13 +5560,6 @@ def _models(window) -> QWidget:
                         "GGML_CUDA_KV_HOST_DEDUP (patch 0003, with KV Cache in RAM): a generated or verified batch copies each "
                         "distinct cache row from RAM once (the tokens of a step pick about half the same rows). Exact. On by "
                         "default; off only to compare.", default=True),
-            "0003-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
-        yield
-        _sl.addWidget(_shown_when(_patch_dep(
-            _toggle_row(f"{p}.kv_host_rowcopy", "RAM Cache: Copy Claimed Rows Only",
-                        "GGML_CUDA_KV_HOST_ROWCOPY (patch 0003, with KV Cache in RAM and an attention conversion chunk cap): "
-                        "the chunked conversion copies only the rows it reads instead of the whole cache. On by default; off "
-                        "only to compare.", default=True),
             "0003-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
         yield
         _sl.addWidget(_shown_when(_patch_dep(
@@ -5600,12 +5595,12 @@ def _models(window) -> QWidget:
                         "as the reference, about 3x faster). On by default; off only to compare.", default=True),
             "0007-"))
         yield
-        _sl.addWidget(_patch_dep(
+        _sl.addWidget(_shown_when(_patch_dep(
             _enum_row_strs(f"{p}.dflash_tap", "DFlash2 Feature Tap",
                            [("Gated attention input (default)", ""), ("Mean (old)", "mean")],
                            "LLAMA_QWEN4_DFLASH_TAP (patch 0006, Qwen4 with a DFlash2 drafter): which target hidden state the "
                            "drafter reads. The gated stream at the attention input gave +33-37 % at 5 x 150k over the mean."),
-            "0006-"))
+            "0006-"), [f"{p}.path"], _idx_for))
         yield
         _sl.addWidget(_patch_dep(
             _enum_row_strs(f"{p}.hidraft_type", "HiDraft Page Type",
@@ -5830,23 +5825,6 @@ def _models(window) -> QWidget:
                         "--moe-hybrid-gpu-only: only compute resident experts on GPU and skip host CPU fallback entirely. "
                         "Eliminates CPU OpenMP thread bottleneck and achieves 45+ tok/s throughput during parallel generation.", default=False),
             [f"{p}.moe_hybrid"], _hy_on))
-        yield
-        # doorbell (patch 0011)
-        _sl_hy.addWidget(_patch_dep(
-            _toggle_row(f"{p}.moe_doorbell", "One GPU Graph per Step (Doorbell)",
-                        "LLAMA_MOE_DOORBELL (patch 0002, EXPERIMENTAL): a generated batch runs as one GPU graph; each layer's "
-                        "CPU experts are handed to a CPU thread through pinned memory and the GPU waits for the answer inside the "
-                        "graph, instead of 41 CPU splits per step. Removes the launch and split overhead (4-8 ms per step, more when "
-                        "the CPU is busy). Needs expert types the fused CPU kernels take; not with Dedup. If the GPU ever waits "
-                        "1.5 s for an answer it goes on without the CPU experts and llama.log says so: then turn this off.",
-                        default=False),
-            "0002-", [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], lambda on, gpu_only: bool(on) and not bool(gpu_only)))
-        yield
-        _sl_hy.addWidget(_patch_dep(
-            _number_row(f"{p}.moe_doorbell_threads", "Doorbell CPU Threads", 1, 32, 1, 0, "",
-                        help_text="LLAMA_MOE_DOORBELL_THREADS (patch 0002): threads that compute the CPU experts for the doorbell "
-                                  "(they spin while a step runs). Default 8.", default=8),
-            "0002-", [f"{p}.moe_hybrid", f"{p}.moe_doorbell"], lambda on, db: bool(on) and bool(db)))
         yield
         _sl_hy.addWidget(_patch_dep(
             _toggle_row(f"{p}.trace_lend", "Log: Slot Lending",

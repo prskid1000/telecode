@@ -1,7 +1,6 @@
 {
   "repo": "build/llama.cpp",
   "new_files": [
-    "ggml/src/ggml-cuda/moe-doorbell.cuh",
     "src/llama-moe-hybrid-cpu.h",
     "src/llama-moe-hybrid.cpp",
     "src/llama-moe-hybrid.h",
@@ -50,6 +49,14 @@
     "ggml/src/ggml-cuda/fattn-qload-q8_0-ncols2_2.cu",
     "ggml/src/ggml-cuda/fattn-qload-q8_0-ncols2_4.cu",
     "ggml/src/ggml-cuda/fattn-qload-q8_0-ncols2_8.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_1.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_2.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_4.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_8.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_1.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_2.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_4.cu",
+    "ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_8.cu",
     "src/llama-spec-tap.cpp"
   ],
   "patches": [
@@ -63,7 +70,7 @@
       "file": "0002-moe-hybrid.patch",
       "exact": true,
       "independent": true,
-      "description": "MoE hybrid: expert slots in VRAM, CPU for the rest, lending, doorbell, rebalance"
+      "description": "MoE hybrid: expert slots in VRAM, CPU for the rest, lending, rebalance"
     },
     {
       "file": "0003-qwen4-attention-memory.patch",

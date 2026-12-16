@@ -378,7 +378,7 @@ building or retrying anything (CLAUDE.md rule).
 8. **Drafter.** Try what the model ships with (MTP) and any trained draft model, each with and without ngram-mod, at agent
    sampling, 5 x 150k, ABAB with `base`. Then `draft_n` +-1. Keep `spec_draft_n_ubatch` 256. Read CAT 0006 and section 4 above.
 9. **Knob sweep, in this order** (one variant per `knob_bench.sh` run, `base` first and last, `SAMPLING=agent` when drafting is
-   touched): ngram-mod lengths, then `prompt_defer_steps`, then the 0003 copy knobs (`kv_host_distinct`, row copy), then CPU
+   touched): ngram-mod lengths, then `prompt_defer_steps`, then the 0003 copy knobs (`kv_host_distinct`, `kv_host_dedup`), then CPU
    kernel switches (`cpu_vec_dot_x4`, xn kernels), then anything experimental. Record prefill t/s, ms per step at equal batch
    size (`step_times.py`), peak VRAM, server RAM, Wh, CPU s per generated token, slot spread.
 10. **Decide.** A win is any of those better with none worse. Generation may drop at most 5 % and only for a clear gain elsewhere;
@@ -444,7 +444,7 @@ shape, new hardware, new upstream code).
 - Experts in pageable memory, `--no-host` (2026-12-08): prompts 40 % slower.
 - mmap weights for a lookup-table model (2026-12-04): prompts 3.3x slower.
 - `cache_idle_slots` on a shared unified cache (2026-12-08): lost four conversations.
-- `KV_HOST_DISTINCT=2` (2026-12-11/12): 537 vs 574 t/s.
+- `KV_HOST_DISTINCT=2` (2026-12-11/12): 537 vs 574 t/s (mode 2 code removed 2026-12-16).
 - Chunked K/V copy + attention overlap (2026-12-15): exact (`35eca84d...` at 1 slot 60k), but at 5 x 150k (`pd` on, ~120 W) `steps <= 24` were slower (`99.2` at 2 chunks / `95.5` at 4 chunks vs `93.5 ms` base) because 10-layer attention (~3 ms total) is smaller than the split launch and stream-event overhead.
 
 **Expert placement**
@@ -454,7 +454,7 @@ shape, new hardware, new upstream code).
 - `moe_swap_steps 4` (2026-12-11/12): prefill 508 vs 574.
 - Per-layer slot shares from routing, half-life on prompt counts, counts per output phase (2026-12-05): no hit-rate gain.
 - First dedup with copy-out on the device stream (2026-12-08): 3-5 % slower.
-- Doorbell, one device graph per step (2026-12-11/12): +1 % prefill (noise), RAM +3.5 GB, CPU 0.42 s per token.
+- Doorbell, one device graph per step (2026-12-11/12): +1 % prefill (noise), RAM +3.5 GB, CPU 0.42 s per token (code removed 2026-12-16).
 - No host wait before the prompt expert copy (2026-12-09): within noise.
 - Old MoE cache modes: CPU-miss, promotion, foresight, PCIe share, tail skip, route bias, prewarm (dropped ~2026-10-19): 35.6-38.2
   vs static 54.6 tok/s.

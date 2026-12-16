@@ -1,11 +1,11 @@
 # tools/knob_bench.sh: one run per variant (default 5 slots x ~150k, 2 prompts per slot: round 2 = all slots decoding at depth), step trace on.
-# usage: OUT=data/bench/<dir> [VARIANTS="base pd pd+rowcopy0 ... base"] [NPRED=768] [SAMPLING=greedy|agent] [SLOTS=5] [PAD=150000]
+# usage: OUT=data/bench/<dir> [VARIANTS="base pd pd+sprof ... base"] [NPRED=768] [SAMPLING=greedy|agent] [SLOTS=5] [PAD=150000]
 #        [PROMPTS=2] [EXE=llama/llama-server.exe] [EXTRA="--set k=v ..."] [QUIET=1] [AB=N ABV=<env variant>] bash tools/knob_bench.sh
 #        (each run writes run.json with its own GPU / CPU samples; tools/bench_sampler.ps1 is only for older runs)
 # AB=N ABV=v: each listed variant is A, and N pairs of extra rounds (A B B A ...) run in the same loaded server with v's environment
 # variables as variant B (GGML_AB, needs a build with ggml-ab.h and a knob that reads it). Rounds after the first prefill only the
 # new suffix, so a pair costs two decode rounds. step_times.py splits the steps of such a run into A and B.
-# A variant is one name from sets() / envs() or several joined with "+" (e.g. pd+rowcopy0): sets() gives --set edits, envs() environment
+# A variant is one name from sets() / envs() or several joined with "+" (e.g. pd+sprof): sets() gives --set edits, envs() environment
 # variables for llama-server. Variants that only switch an environment variable or a runtime knob can also be measured inside one loaded
 # server (AB=1 below), which saves the prefill of every run. Read the result with: python tools/step_times.py <dir>
 # The CPU is not waited for by default (2026-12-14: real agent runs share the machine with other work); the load at the start of each run
@@ -24,7 +24,6 @@ quiet() {
 sets() {
   case $1 in
     base)   echo "" ;;
-    bell)   echo "--set moe_doorbell=true --set moe_hybrid_dedup=false" ;;
     swap)   echo "--set moe_swap_steps=4" ;;
     kvpool) echo "--set kv_index_vram=pooled" ;;
     inpl)   echo "--set indexer_inplace=true" ;;
@@ -39,7 +38,6 @@ sets() {
     defer16) echo "--set prompt_defer_steps=16" ;;
     defer32) echo "--set prompt_defer_steps=32" ;;
     nodist) echo "--set kv_host_distinct=0" ;;
-    dist2)  echo "--set kv_host_distinct=2" ;;
     ng16)   echo "--set spec_ngram_mod_n_max=16" ;;
     ng24)   echo "--set spec_ngram_mod_n_max=24" ;;
     mtpng)  echo "--set spec_type=draft-mtp,ngram-mod --set draft_model=null --set draft_n=2" ;;
@@ -67,7 +65,6 @@ sets() {
 # environment variables for llama-server (inherited through the bench; the profile's own extras are added on top)
 envs() {
   case $1 in
-    rowcopy0) echo "GGML_CUDA_KV_HOST_ROWCOPY=0" ;;          # kv-host attention: no row copy / padded gather
     pathtr)   echo "GGML_CUDA_KV_HOST_PATH=200" ;;           # log the kv-host attention path every 200 calls
     sprof)    echo "GGML_SCHED_PROF=20" ;;                   # scheduler split timing every 20 graphs
     opprof)   echo "GGML_CUDA_OP_PROFILE=2 GGML_CUDA_DISABLE_GRAPHS=1" ;;  # GPU time per op and shape

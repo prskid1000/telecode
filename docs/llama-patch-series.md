@@ -42,7 +42,7 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
 - **Method:** `tools/knob_bench.sh` (5 slots x ~150k, `--prompts 2`: round 2 = all slots decoding at depth, `trace_steps`
   on) + `tools/bench_sampler.ps1` (GPU power / util / temp, server CPU every 2 s) + `tools/step_times.py` (ms per step at equal
   batch size: a step's work does not depend on the text, unlike per-slot t/s, which loops and drafts skew; per variant with repeats
-  pooled). `base` first and last. Variants can carry environment variables (`envs()`) and combine with `+` (`pd+rowcopy0`);
+  pooled). `base` first and last. Variants can carry environment variables (`envs()`) and combine with `+` (`pd+sprof`);
   `EXE=` runs a scratch build, `SLOTS` / `PAD` / `PROMPTS` / `EXTRA` change the shape. Since 2026-12-14 the bench does not wait for
   a quiet CPU (real agent runs share the machine with other work); the load at the start of each run is logged next to it (`QUIET=1`
   waits). One-off batch scripts per day are not written any more: a new variant is a line in `sets()` / `envs()`.
@@ -58,7 +58,7 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
 | New patch | Old parts |
 |---|---|
 | `0001-pruning` | head subset, layer prune, MoE threshold, `--no-swa-full` (from old `0001`) |
-| `0002-moe-hybrid` | hybrid core (old `0001`), lending + hit rate (`0007`), lend sizing (`0008`), doorbell + rebalance knobs (`0011`), sched prof |
+| `0002-moe-hybrid` | hybrid core (old `0001`), lending + hit rate (`0007`), lend sizing (`0008`), rebalance knobs (`0011`), sched prof (doorbell removed 2026-12-16) |
 | `0003-qwen4-attention-memory` | `--kv-host` + rows-only conversion (`0007`), index memory / rows per token / indexer chunk / FA chunk rows (`0008`), index VRAM + in-place indexer (`0011`) |
 | `0004-cuda-graphs-and-kernels` | old `0002` (without async decode), fork kernels `0010`, pool trim / op profile (`0008`) |
 | `0005-server-cache-and-scheduling` | old `0003`, `0009`, async decode (`0002`), step trace (`0008`) |
@@ -198,7 +198,7 @@ back): trim and lazy table give the base hash `35eca84d`, RAM -1,125 / -938 MiB;
   external buffer changes, and `set_external_buffer` refuses a shared pool. Found on the way (already in b13258): `share_arena`
   only flagged a reserve, so the draft never really computed in the lent memory while `lend()` still evicted slots per draft
   graph; it now sets the external buffer on the existing scheduler. Upstream's MoE cache (#33473, #34635) is off by default and
-  already excluded by hybrid mode. `moe-doorbell.cuh` includes `common-context.cuh` (common.cuh split, #34725).
+  already excluded by hybrid mode. `moe-doorbell.cuh` included `common-context.cuh` (common.cuh split, #34725; the doorbell was removed 2026-12-16).
 - 0003: upstream's q4_0 / q8_0 tile kernel (#31234) owns `ggml_cuda_fattn_kv_dtype` now (block types); the QLOAD loaders use
   those block types (strides in blocks). That tile kernel is picked only on RDNA3/4, so on NVIDIA the MMA path still reserves the
   f16 scratch and QLOAD still matters. Upstream moved the Qwen4 index scoring into a shared `build_qsa_mask` (#34533): the
@@ -353,7 +353,7 @@ view at offset 0 (e.g. `attn_pregate`, a view of the q+gate matmul) reuse its pa
 (top-k MoE fusion alloc deps on or off moved it). `free_extra_space` now uses the layout sizes. Not a reason to disable fusion.
 `0011` (2026-12-11, ideas from a source review of Strata / PolyStrata / Basalt / FreeToken / Betelgeuse; every part off unless
 switched on, and the tray (`llamacpp/config.py` `PATCHED_ENV_KNOBS`) turns the model page's settings into these variables only while
-the patch is enabled): **doorbell** (`LLAMA_MOE_DOORBELL=1`, tray "One GPU Graph per Step", EXPERIMENTAL): a hybrid MoE generated
+the patch is enabled): **doorbell** (`LLAMA_MOE_DOORBELL=1`, EXPERIMENTAL; measured no gain and removed 2026-12-16, see the catalogue's Tried and rejected): a hybrid MoE generated
 batch runs as one device graph. `GGML_OP_MOE_DOORBELL` (one CUDA block, `ggml-cuda/moe-doorbell.cuh`) copies the layer input, ids
 and router weights into a mailbox in mapped host memory and bumps a sequence word; a poller thread in `llama_moe_hybrid` runs
 `route()` and the fused CPU kernels on its own spin-then-park pool and sets the done word; `GGML_OP_MOE_DOORBELL_WAIT` adds the answer

@@ -1,5 +1,5 @@
 Title: Speculative decoding: adaptive draft length, joint rows, ngram-suffix drafter, block verification, Qwen4 DFlash2 tap
-Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-adaptive.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams (LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean). --spec-adaptive budget: after drafting, each sequence keeps the draft rows that raise expected accepted tokens per verify time (TETRIS-style, per-position acceptance priors; --spec-budget-cap N); --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp). The DFlash tap writes each tapped layer input into the target-feature buffer at the tap (src/llama-spec-tap.cpp), not at the end of the graph, so tapped activations no longer stay alive through all later layers.
+Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-adaptive.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams (LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean). --spec-adaptive budget: after drafting, each sequence keeps the draft rows that raise expected accepted tokens per verify time (TETRIS-style, per-position acceptance priors; --spec-budget-cap N); --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp). The DFlash tap writes each tapped layer input into the target-feature buffer at the tap (src/llama-spec-tap.cpp), not at the end of the graph, so tapped activations no longer stay alive through all later layers. Any architecture: the graph callback writes the DFlash features of every layer below the current one when they are final (src/llama-spec-tap.cpp build_layer_inp_dev_tap_before), so a tapped layer input is not kept alive to the end of the prompt graph; Qwen4 still taps its own gated stream where it sets it.
 Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
@@ -2788,10 +2788,22 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..e3d99c671db51c92a836e5da39d1a2a9
      llama-impl.cpp
      llama-io.cpp
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index cb3c929603d98be512a3dd8405fa75fc0070d2ea..2d3f34c70581b6c5760768c5cf3007771a189498 100644
+index cb3c929603d98be512a3dd8405fa75fc0070d2ea..7adcfa88b7ab54bfb078b9e6af8cf8e26db92702 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4738,6 +4738,10 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -1826,6 +1826,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     }
+ 
+ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
++    // DFlash target features (llama-spec-tap.cpp): the layer inputs set for the layers below il are final, write them now instead
++    // of at the end of the graph
++    if (layer_inp_dev != nullptr && il > 0) {
++        build_layer_inp_dev_tap_before(il);
++    }
+     if (cb_func) {
+         cb_func(ubatch, cur, name, il);
+     }
+@@ -4738,6 +4743,10 @@ void llm_graph_context::build_layer_inp_dev() const {
      if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
          return;
      }
@@ -2802,7 +2814,7 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..2d3f34c70581b6c5760768c5cf300777
  
      auto inp = std::make_unique<llm_graph_input_batch_idxs>();
  
-@@ -4750,6 +4754,11 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4750,6 +4759,11 @@ void llm_graph_context::build_layer_inp_dev() const {
          if (!cparams.embeddings_layer_inp[il]) {
              continue;
          }
@@ -2815,15 +2827,17 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..2d3f34c70581b6c5760768c5cf300777
          ggml_tensor * src = res->t_layer_inp[il];
          GGML_ASSERT(src != nullptr && "layer input tensor is null");
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index af382cc3e315edbbcf10a7b35afd59d857b296de..f5f47227afdc7b28be48bc2e0c50d4df997195cb 100644
+index af382cc3e315edbbcf10a7b35afd59d857b296de..08fc14b1d1e82fa5beb3b4c287fa615ac6d7c62b 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -1625,6 +1625,13 @@ struct llm_graph_context {
+@@ -1625,6 +1625,15 @@ struct llm_graph_context {
      // write enabled layer inputs into layer_inp_dev at their batch rows
      void build_layer_inp_dev() const;
  
 +    // llama-spec-tap.cpp (DFlash): write tapped layer il's input into layer_inp_dev at the tap, build_layer_inp_dev() skips it
 +    void build_layer_inp_dev_tap(int il) const;
++    // the taps of every layer below il that the model set and did not tap itself (called from cb(): any architecture)
++    void build_layer_inp_dev_tap_before(int il) const;
 +    bool layer_inp_dev_tapped(size_t il) const;
 +    bool layer_inp_dev_tap_left() const;
 +    mutable std::vector<bool> layer_inp_dev_tap_done;
@@ -3835,10 +3849,10 @@ index 0000000000000000000000000000000000000000..199b6578e0d76bd2e4e921df3cc18b0b
 +}
 diff --git a/src/llama-spec-tap.cpp b/src/llama-spec-tap.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..86847f10a2537b307d6cadf5722eb939689f5d69
+index 0000000000000000000000000000000000000000..0121630b187a0ec61f6a4b71b06b2aa18173f51c
 --- /dev/null
 +++ b/src/llama-spec-tap.cpp
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,70 @@
 +// DFlash target features written at the tap (telecode patch series, 0006 speculative).
 +// build_layer_inp_dev() writes every tapped layer input into layer_inp_dev at the end of the graph, so each tapped activation
 +// (n_embd x n_tokens f32) stays alive through all later layers and the prompt graph grows by up to one per tapped layer. A model
@@ -3848,6 +3862,8 @@ index 0000000000000000000000000000000000000000..86847f10a2537b307d6cadf5722eb939
 +#include "llama-graph.h"
 +
 +#include "llama-cparams.h"
++
++#include <algorithm>
 +
 +void llm_graph_context::build_layer_inp_dev_tap(int il) const {
 +    if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
@@ -3882,6 +3898,17 @@ index 0000000000000000000000000000000000000000..86847f10a2537b307d6cadf5722eb939
 +        layer_inp_dev_tap_done.resize(cparams.embeddings_layer_inp.size(), false);
 +    }
 +    layer_inp_dev_tap_done[il] = true;
++}
++
++void llm_graph_context::build_layer_inp_dev_tap_before(int il) const {
++    // a model sets res->t_layer_inp[j] once in layer j (Qwen4 replaces a first value later in the layer, so only the layers below il,
++    // which are done, are taken); one that already tapped a layer itself is skipped
++    const int n = std::min<int>(il, (int) std::min(cparams.embeddings_layer_inp.size(), res->t_layer_inp.size()));
++    for (int j = 0; j < n; ++j) {
++        if (cparams.embeddings_layer_inp[j] && res->t_layer_inp[j] != nullptr && !layer_inp_dev_tapped((size_t) j)) {
++            build_layer_inp_dev_tap(j);
++        }
++    }
 +}
 +
 +bool llm_graph_context::layer_inp_dev_tapped(size_t il) const {

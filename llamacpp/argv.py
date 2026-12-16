@@ -151,6 +151,8 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("lmcache_chunk_size",          "--lmcache-chunk-size",        "value_nz"),
     ("lmcache_ram_mb",              "--lmcache-ram-mb",            "value"),
     ("lmcache_checkpoints",         "--lmcache-checkpoints",       "value"),
+    ("lmcache_lazy",                "--lmcache-lazy",              "flag"),
+    ("lmcache_no_previous",         "--lmcache-no-previous",       "flag"),
     ("lmcache_disk",                "--lmcache-disk",              "flag"),
     ("lmcache_disk_dir",            "--lmcache-disk-dir",          "path"),
     ("lmcache_disk_max_mb",         "--lmcache-disk-max-mb",       "value_nz"),
@@ -754,7 +756,8 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     # skips it there (server-context.cpp: slot.ctx_dft == nullptr), which is harmless
     if not gcfg.get("lmcache"):
         suppressed_global.update({"lmcache", "lmcache_chunk_size", "lmcache_ram_mb", "lmcache_checkpoints", "lmcache_disk",
-                                  "lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec"})
+                                  "lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec", "lmcache_lazy",
+                                  "lmcache_no_previous"})
     elif not gcfg.get("lmcache_disk"):
         suppressed_global.update({"lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec"})
     for k, flag, kind in _GLOBAL_FLAG_SPECS:

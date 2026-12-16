@@ -33,7 +33,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    Qwen4 profile setting. In short:
    - **Base upstream master f8b2ea0be** (after b13338, since 2026-12-15; series.json `tag`, `llamacpp.custom_build.tag` empty = that), seven **independent** patches (`patches/llama.cpp/series.json`; any
      subset applies, each builds alone): `0001` pruning (head subset, layer prune, MoE threshold), `0002` MoE hybrid (slots,
-     lending, doorbell, rebalance), `0003` Qwen4 attention memory (`--kv-host`, index memory, in-place indexer), `0004` CUDA graphs
+     lending, rebalance), `0003` Qwen4 attention memory (`--kv-host`, index memory, in-place indexer), `0004` CUDA graphs
      + kernels (incl. the fork kernels), `0005` server (LMCache, tool checkpoints, defer_loading, prompt defer, async decode),
      `0006` speculative (adaptive length, joint rows, ngram-suffix), `0007` fast load + CPU MUL_MAT_ID kernels
      (`arch/x86/quants-x4.inc` from `tools/gen_vec_dot_x4.py`: run it again after a rebase; bit-identity test

@@ -1,5 +1,5 @@
 Title: Qwen4 attention memory: K/V cache in host memory, index memory, in-place indexer
-Add-on: For qwen4exp (pooled attention index, attention through K/V row lists, upstream since b13186), all off by default: --kv-host keeps the K/V cache in pinned host memory mapped into the device (flash attention and SET_ROWS bring what they touch into device memory in wide reads, a rows-only q4_0 -> f16 conversion); --kv-index-unshared sizes the index graph by the cache alone; --kv-rows-per-token gives batches up to N tokens a cell list per token; LLAMA_INDEXER_CHUNK scores a prompt in chunks of tokens with a range mask per token; GGML_CUDA_FA_CHUNK_ROWS converts large quantized caches in chunks; LLAMA_KV_INDEX_VRAM=pooled|full keeps the index keys in device memory under --kv-host (pooled: a compact copy, one row per pool slot, ~190 MiB at 1M cells); LLAMA_INDEXER_INPLACE scores the pooled keys where they lie (ggml_lightning_indexer_rows). GGML_CUDA_KV_HOST_DISTINCT=0|1|2: a prompt batch on a RAM cache copies only the rows its lists name (1, default: where the whole cache is past the 320 MiB copy; 2: always). GGML_CUDA_KV_HOST_OVERLAP=N (measuring, with CUDA graphs off): logs per layer the share of the rows a batch gathers that the previous batch gathered too. GGML_CUDA_KV_HOST_ROWCOPY (default 1): a decode / verify batch at depth on a mapped K / V copies only the rows it claims with wide reads instead of the whole cache (~430 MiB per layer and step at 5 x 150k); 0 = the whole copy. GGML_CUDA_KV_HOST_DEDUP (default 1): a decode / verify gather copies each distinct row once and names the packed copies (the tokens of a 5-slot batch pick about half the same rows); 0 = one copy per list entry. GGML_CUDA_FA_QLOAD=0|1|2 (default 0, fattn-qload.*): the MMA flash attention kernel reads a q4_0 / q8_0 K / V of head size 256 in place instead of converting it to f16 first (the f16 scratch, ~1.95 GB of the prompt compute buffer, is no longer reserved); 2 = run both and check the in-place result bit for bit against the converted one. LLAMA_KV_INDEX_TRIM=1 (default off, with --kv-host and LLAMA_KV_INDEX_VRAM=pooled): the index cache rows in RAM drop the pooled key half, which lives in the device copy only (half the index cache).
+Add-on: For qwen4exp (pooled attention index, attention through K/V row lists, upstream since b13186), all off by default: --kv-host keeps the K/V cache in pinned host memory mapped into the device (flash attention and SET_ROWS bring what they touch into device memory in wide reads, a rows-only q4_0 -> f16 conversion); --kv-index-unshared sizes the index graph by the cache alone; --kv-rows-per-token gives batches up to N tokens a cell list per token; LLAMA_INDEXER_CHUNK scores a prompt in chunks of tokens with a range mask per token; GGML_CUDA_FA_CHUNK_ROWS converts large quantized caches in chunks; LLAMA_KV_INDEX_VRAM=pooled|full keeps the index keys in device memory under --kv-host (pooled: a compact copy, one row per pool slot, ~190 MiB at 1M cells); LLAMA_INDEXER_INPLACE scores the pooled keys where they lie (ggml_lightning_indexer_rows). GGML_CUDA_KV_HOST_DISTINCT=0|1: a prompt batch on a RAM cache copies only the rows its lists name (1, default: where the whole cache is past the 320 MiB copy). GGML_CUDA_KV_HOST_OVERLAP=N (measuring, with CUDA graphs off): logs per layer the share of the rows a batch gathers that the previous batch gathered too. GGML_CUDA_KV_HOST_DEDUP (default 1): a decode / verify gather copies each distinct row once and names the packed copies (the tokens of a 5-slot batch pick about half the same rows); 0 = one copy per list entry. GGML_CUDA_FA_QLOAD=0|1|2 (default 0, fattn-qload.*): the MMA flash attention kernel reads a q4_0 / q8_0 K / V of head size 256 in place instead of converting it to f16 first (the f16 scratch, ~1.95 GB of the prompt compute buffer, is no longer reserved); 2 = run both and check the in-place result bit for bit against the converted one. LLAMA_KV_INDEX_TRIM=1 (default off, with --kv-host and LLAMA_KV_INDEX_VRAM=pooled): the index cache rows in RAM drop the pooled key half, which lives in the device copy only (half the index cache). GGML_CUDA_FA_QLOAD also covers head size 128 (K and V both 128: llama 3.x, qwen3, qwen3moe, glm4, mistral; the same Turing / Ampere MMA configs load whole 128-wide rows per tile), instances in fattn-qload-<type>-d128-ncols2_<n>.cu, and test-backend-ops runs the in-place cases at head size 128 too. Vulkan's supports_op for LIGHTNING_INDEXER refuses the I32 range mask and the row list (src[4], ggml_lightning_indexer_rows), which its shader would read as a dense f16 mask and in-order k rows, so the scheduler runs those on the CPU.
 Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -232,10 +232,10 @@ index 0e9a6acd4d8d65c1c52007961846f074b99cfd62..be54481412a7f2daf8a92563b1831df0
  static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
 diff --git a/ggml/src/ggml-cuda/fattn-kv-host.cu b/ggml/src/ggml-cuda/fattn-kv-host.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..da024d6a5e3dadf2d7a1054d9a9d3f5cf4ea062a
+index 0000000000000000000000000000000000000000..a18f3ebfb3435c1ac867dee0fba7356162ae4035
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-kv-host.cu
-@@ -0,0 +1,645 @@
+@@ -0,0 +1,610 @@
 +#include "fattn-kv-host.cuh"
 +#include "fattn-common.cuh"
 +#include "fattn.cuh"
@@ -533,8 +533,6 @@ index 0000000000000000000000000000000000000000..da024d6a5e3dadf2d7a1054d9a9d3f5c
 +        R2.view_src = nullptr;
 +        R2.buffer = K2.buffer;
 +        dst2.src[5] = &R2;
-+    } else if (fattn_distinct_mode() == 2 && fattn_mapped_distinct(ctx, dst, whole_max)) {
-+        return true;
 +    } else if (n_kv*K->nb[1] <= whole_max && n_kv*V->nb[1] <= whole_max) {
 +        k_data = fattn_stage_get(ctx.device, 0, n_kv*K->nb[1] + 256, stream);
 +        v_data = fattn_stage_get(ctx.device, 1, n_kv*V->nb[1] + 256, stream);
@@ -544,7 +542,7 @@ index 0000000000000000000000000000000000000000..da024d6a5e3dadf2d7a1054d9a9d3f5c
 +        CUDA_CHECK(cudaMemcpyAsync(k_data, K->data, n_kv*K->nb[1], cudaMemcpyHostToDevice, stream));
 +        CUDA_CHECK(cudaMemcpyAsync(v_data, V->data, n_kv*V->nb[1], cudaMemcpyHostToDevice, stream));
 +    } else {
-+        return fattn_distinct_mode() >= 1 && fattn_mapped_distinct(ctx, dst, whole_max);
++        return fattn_distinct_mode() != 0 && fattn_mapped_distinct(ctx, dst, whole_max);
 +    }
 +    K2.data = k_data;
 +    V2.data = v_data;
@@ -631,15 +629,7 @@ index 0000000000000000000000000000000000000000..da024d6a5e3dadf2d7a1054d9a9d3f5c
 +    }
 +}
 +
-+// GGML_CUDA_KV_HOST_ROWCOPY (default 1): a chunked batch on a mapped K / V whose row lists name no more entries than there are cells (decode and
-+// draft verification at depth) copies only the rows it claims, 16 bytes at a time, instead of the whole cache: at 5 x 150k the whole
-+// copy moved ~430 MiB per attention layer and step over PCIe for ~12 MiB of rows the step reads. 0 = the whole copy as before.
-+static int fattn_rowcopy_mode() {
-+    static const int mode = [] { const char * e = getenv("GGML_CUDA_KV_HOST_ROWCOPY"); return e ? atoi(e) : 1; }();
-+    return mode;
-+}
-+
-+// packed row e of dst = row list[e] of src (the claimed rows of a chunk), 16 bytes at a time; entries past *count are skipped
++// packed row e of dst = row list[e] of src (the claimed rows), 16 bytes at a time; entries past *count are skipped
 +static __global__ void fattn_copy_claimed(const char * __restrict__ src, char * __restrict__ dst, const int32_t * __restrict__ list,
 +        const int32_t * __restrict__ count, const int row_words) {
 +    const int64_t e = blockIdx.x;
@@ -675,24 +665,7 @@ index 0000000000000000000000000000000000000000..da024d6a5e3dadf2d7a1054d9a9d3f5c
 +    const char * k_src = (const char *) K->data;
 +    const char * v_src = (const char *) V->data;
 +    const size_t whole_max = (size_t) 320 << 20;
-+    // few rows of a mapped cache: copy the claimed rows per chunk (below), not the whole cache
-+    const bool by_rows = fattn_rowcopy_mode() != 0 && ggml_cuda_tensor_is_mapped(K) && ggml_cuda_tensor_is_mapped(V) &&
-+                         n_grp*n_per <= n_kv && K->nb[1] % 16 == 0 && V->nb[1] % 16 == 0 &&
-+                         ((uintptr_t) K->data) % 16 == 0 && ((uintptr_t) V->data) % 16 == 0;
-+    char * k_rows = nullptr;
-+    char * v_rows = nullptr;
-+    ggml_cuda_pool_alloc<int32_t> ident(ctx.pool());
-+    if (by_rows) {
-+        k_rows = fattn_stage_get(ctx.device, 0, n_cap*K->nb[1] + 256, stream);
-+        v_rows = fattn_stage_get(ctx.device, 1, n_cap*V->nb[1] + 256, stream);
-+        if (k_rows != nullptr && v_rows != nullptr) {
-+            ident.alloc(n_cap);
-+            fattn_iota<<<(unsigned int) ((n_cap + 255)/256), 256, 0, stream>>>(ident.get(), n_cap);
-+        } else {
-+            k_rows = v_rows = nullptr;
-+        }
-+    }
-+    if (k_rows == nullptr && ggml_cuda_tensor_is_mapped(K) && ggml_cuda_tensor_is_mapped(V) && n_kv*K->nb[1] <= whole_max && n_kv*V->nb[1] <= whole_max) {
++    if (ggml_cuda_tensor_is_mapped(K) && ggml_cuda_tensor_is_mapped(V) && n_kv*K->nb[1] <= whole_max && n_kv*V->nb[1] <= whole_max) {
 +        char * k_st = fattn_stage_get(ctx.device, 0, n_kv*K->nb[1] + 256, stream);
 +        char * v_st = fattn_stage_get(ctx.device, 1, n_kv*V->nb[1] + 256, stream);
 +        if (k_st != nullptr && v_st != nullptr) {
@@ -725,16 +698,8 @@ index 0000000000000000000000000000000000000000..da024d6a5e3dadf2d7a1054d9a9d3f5c
 +
 +        fattn_rows_claim<<<nb, 256, 0, stream>>>(rows_g, n, pos.get(), list.get(), count.get());
 +        fattn_rows_remap<<<nb, 256, 0, stream>>>(rows_g, n, pos.get(), r2.get());
-+        if (k_rows != nullptr) {
-+            // the claimed rows from host memory with wide reads, then the conversion from device memory
-+            fattn_copy_claimed<<<(unsigned int) n, std::min((int) (K->nb[1]/16), 256), 0, stream>>>(k_src, k_rows, list.get(), count.get(), (int) (K->nb[1]/16));
-+            fattn_copy_claimed<<<(unsigned int) n, std::min((int) (V->nb[1]/16), 256), 0, stream>>>(v_src, v_rows, list.get(), count.get(), (int) (V->nb[1]/16));
-+            fattn_gather_f16_cuda(K, k_rows, k_f16, ident.get(), count.get(), n, stream);
-+            fattn_gather_f16_cuda(V, v_rows, v_f16, ident.get(), count.get(), n, stream);
-+        } else {
-+            fattn_gather_f16_cuda(K, k_src, k_f16, list.get(), count.get(), n, stream);
-+            fattn_gather_f16_cuda(V, v_src, v_f16, list.get(), count.get(), n, stream);
-+        }
++        fattn_gather_f16_cuda(K, k_src, k_f16, list.get(), count.get(), n, stream);
++        fattn_gather_f16_cuda(V, v_src, v_f16, list.get(), count.get(), n, stream);
 +
 +        ggml_tensor K2 = *K;
 +        ggml_tensor V2 = *V;
@@ -790,7 +755,7 @@ index 0000000000000000000000000000000000000000..da024d6a5e3dadf2d7a1054d9a9d3f5c
 +// prompt's lists name only its own sequence's cells, so the copy grows with that sequence and not with all the slots. Without it a
 +// cache past the whole copy (320 MiB) was converted reading host memory a few bytes at a time: at 5 x 150k the MTP draft context's
 +// prompt steps took ~5x longer from the 3rd slot on (2026-12-11). Needs the row count on the host, so not while a graph is captured.
-+// GGML_CUDA_KV_HOST_DISTINCT: 0 off, 1 (default) only where the whole copy does not fit, 2 also instead of the whole copy.
++// GGML_CUDA_KV_HOST_DISTINCT: 0 off, 1 (default) where the whole copy does not fit.
 +static bool fattn_dedup_on() {
 +    static const bool on = [] { const char * e = getenv("GGML_CUDA_KV_HOST_DEDUP"); return e == nullptr || atoi(e) != 0; }();
 +    return on;
@@ -941,16 +906,18 @@ index 76afe70d0526d7da39fb44bd6b1204e0f34925db..c33280113a549c6fdb7b5a47e08892dd
  }
 diff --git a/ggml/src/ggml-cuda/fattn-qload-mma.cuh b/ggml/src/ggml-cuda/fattn-qload-mma.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..2f82e8ab6c46ab53983ca6724e7d10ad00a5e04e
+index 0000000000000000000000000000000000000000..45ccb519c2b4db880bb49e3e94436e30b19f178a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-qload-mma.cuh
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,41 @@
 +#pragma once
 +
 +// MMA kernel instances reading q4_0 / q8_0 K and V in place (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
-+// Head size 256 only (Qwen4 QSA attention), K and V of the same type, every ncols1 / ncols2 the dispatch in fattn.cu can pick.
-+// Instantiated in fattn-qload-<type>-ncols2_<n>.cu. Another head size needs its instances here and in those files, and the head
-+// size checks in fattn-qload.cu (ggml_cuda_fattn_qload_applies) and fattn.cu (ggml_cuda_flash_attn_ext_mma_qload).
++// Head sizes 256 (Qwen4 QSA attention) and 128 (llama 3.x, qwen3, qwen3moe, glm4, mistral), K and V of the same head size and type,
++// every ncols1 / ncols2 the dispatch in fattn.cu can pick. Instantiated in fattn-qload-<type>-ncols2_<n>.cu (256) and
++// fattn-qload-<type>-d128-ncols2_<n>.cu (128). Another head size needs its instances here and in files of its own, and the head
++// size checks in fattn-qload.cu (ggml_cuda_fattn_qload_applies) and fattn.cu (ggml_cuda_flash_attn_ext_mma_qload). Its MMA config
++// (fattn-mma-f16.cuh) must load whole rows per tile (2*nbatch_K2 >= DKQ, 2*nbatch_V2 >= DV), checked at run time in applies().
 +
 +// fattn-mma-f16.cuh has no include guard: include it first
 +
@@ -971,6 +938,67 @@ index 0000000000000000000000000000000000000000..2f82e8ab6c46ab53983ca6724e7d10ad
 +GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE, 2, GGML_TYPE_Q8_0)
 +GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE, 4, GGML_TYPE_Q8_0)
 +GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE, 8, GGML_TYPE_Q8_0)
++
++// head size 128: the Turing / Ampere configs (fattn-mma-f16.cuh) give nbatch_K2 = nbatch_V2 = 64 = 128/2 for every ncols, so each
++// K / V tile holds whole rows as at 256; ncols2 up to 8 (get_ncols2), no sparse variant (may_use_sparse is 256 / 512 / 576 only)
++#define GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128 128
++
++GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 1, GGML_TYPE_Q4_0)
++GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 2, GGML_TYPE_Q4_0)
++GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 4, GGML_TYPE_Q4_0)
++GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 8, GGML_TYPE_Q4_0)
++GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 1, GGML_TYPE_Q8_0)
++GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 2, GGML_TYPE_Q8_0)
++GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 4, GGML_TYPE_Q8_0)
++GGML_CUDA_FATTN_QLOAD_CASES(extern, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 8, GGML_TYPE_Q8_0)
+diff --git a/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_1.cu b/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_1.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f1928a9e1846d861557c30c76980075c66a21a3
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_1.cu
+@@ -0,0 +1,6 @@
++// MMA kernel instances reading q4_0 K / V of head size 128 in place, ncols2 = 1 (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
++
++#include "fattn-mma-f16.cuh"
++#include "fattn-qload-mma.cuh"
++
++GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 1, GGML_TYPE_Q4_0)
+diff --git a/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_2.cu b/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_2.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fe43c75fa56ff12a71779261b2c256ce44dd4b9
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_2.cu
+@@ -0,0 +1,6 @@
++// MMA kernel instances reading q4_0 K / V of head size 128 in place, ncols2 = 2 (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
++
++#include "fattn-mma-f16.cuh"
++#include "fattn-qload-mma.cuh"
++
++GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 2, GGML_TYPE_Q4_0)
+diff --git a/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_4.cu b/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_4.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..ede799e7fae5bb4613788a5b42284497dc7cb131
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_4.cu
+@@ -0,0 +1,6 @@
++// MMA kernel instances reading q4_0 K / V of head size 128 in place, ncols2 = 4 (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
++
++#include "fattn-mma-f16.cuh"
++#include "fattn-qload-mma.cuh"
++
++GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 4, GGML_TYPE_Q4_0)
+diff --git a/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_8.cu b/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_8.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..33a192ea192819950235f4cead88f12dc4db3f61
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-qload-q4_0-d128-ncols2_8.cu
+@@ -0,0 +1,6 @@
++// MMA kernel instances reading q4_0 K / V of head size 128 in place, ncols2 = 8 (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
++
++#include "fattn-mma-f16.cuh"
++#include "fattn-qload-mma.cuh"
++
++GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 8, GGML_TYPE_Q4_0)
 diff --git a/ggml/src/ggml-cuda/fattn-qload-q4_0-ncols2_1.cu b/ggml/src/ggml-cuda/fattn-qload-q4_0-ncols2_1.cu
 new file mode 100644
 index 0000000000000000000000000000000000000000..52cfc9d597bc596ec0e95216594d4292fade464f
@@ -1019,6 +1047,54 @@ index 0000000000000000000000000000000000000000..b5aa9413368ab4952031211ac19b9bc5
 +#include "fattn-qload-mma.cuh"
 +
 +GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE, 8, GGML_TYPE_Q4_0)
+diff --git a/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_1.cu b/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_1.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..e731767e0af16840183e447db84d0641a28bb562
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_1.cu
+@@ -0,0 +1,6 @@
++// MMA kernel instances reading q8_0 K / V of head size 128 in place, ncols2 = 1 (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
++
++#include "fattn-mma-f16.cuh"
++#include "fattn-qload-mma.cuh"
++
++GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 1, GGML_TYPE_Q8_0)
+diff --git a/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_2.cu b/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_2.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..af854ed582cbedcfeae5dd172968e5a9c26bf3f5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_2.cu
+@@ -0,0 +1,6 @@
++// MMA kernel instances reading q8_0 K / V of head size 128 in place, ncols2 = 2 (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
++
++#include "fattn-mma-f16.cuh"
++#include "fattn-qload-mma.cuh"
++
++GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 2, GGML_TYPE_Q8_0)
+diff --git a/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_4.cu b/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_4.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..d855528a7d9ef605a2b5349e1892f355f18ebe35
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_4.cu
+@@ -0,0 +1,6 @@
++// MMA kernel instances reading q8_0 K / V of head size 128 in place, ncols2 = 4 (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
++
++#include "fattn-mma-f16.cuh"
++#include "fattn-qload-mma.cuh"
++
++GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 4, GGML_TYPE_Q8_0)
+diff --git a/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_8.cu b/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_8.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ebfc362c89d04e2e6d15b2b75d267589e9b8276
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_8.cu
+@@ -0,0 +1,6 @@
++// MMA kernel instances reading q8_0 K / V of head size 128 in place, ncols2 = 8 (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
++
++#include "fattn-mma-f16.cuh"
++#include "fattn-qload-mma.cuh"
++
++GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128, 8, GGML_TYPE_Q8_0)
 diff --git a/ggml/src/ggml-cuda/fattn-qload-q8_0-ncols2_1.cu b/ggml/src/ggml-cuda/fattn-qload-q8_0-ncols2_1.cu
 new file mode 100644
 index 0000000000000000000000000000000000000000..3a9822951befa4b1b9a5e1cdcd968188d8b7a649
@@ -1069,10 +1145,10 @@ index 0000000000000000000000000000000000000000..f25e18ffbb12749c62166fb7e0d897b6
 +GGML_CUDA_FATTN_QLOAD_CASES(, GGML_CUDA_FATTN_QLOAD_HEAD_SIZE, 8, GGML_TYPE_Q8_0)
 diff --git a/ggml/src/ggml-cuda/fattn-qload.cu b/ggml/src/ggml-cuda/fattn-qload.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..6abc72d66be9ae60e4565ce8c2b635f589af4851
+index 0000000000000000000000000000000000000000..726c9ec45c4b6be3a071887ba705b040b3b3ec54
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-qload.cu
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,101 @@
 +// Host side of the MMA kernel reading q4_0 / q8_0 K and V in place (GGML_CUDA_FA_QLOAD, see fattn-qload.cuh).
 +
 +#include "fattn-mma-f16.cuh"
@@ -1097,8 +1173,9 @@ index 0000000000000000000000000000000000000000..6abc72d66be9ae60e4565ce8c2b635f5
 +    if (K->type != V->type || (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q8_0)) {
 +        return false;
 +    }
-+    constexpr int D = GGML_CUDA_FATTN_QLOAD_HEAD_SIZE;
-+    if (Q->ne[0] != D || K->ne[0] != D || V->ne[0] != D) {
++    // the head sizes with instances (fattn-qload-mma.cuh), K and V alike
++    const int D = (int) Q->ne[0];
++    if ((D != GGML_CUDA_FATTN_QLOAD_HEAD_SIZE && D != GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128) || K->ne[0] != D || V->ne[0] != D) {
 +        return false;
 +    }
 +    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
@@ -1152,8 +1229,8 @@ index 0000000000000000000000000000000000000000..6abc72d66be9ae60e4565ce8c2b635f5
 +    bool & l = logged[dst->src[1]->type == GGML_TYPE_Q8_0];
 +    if (!l) {
 +        l = true;
-+        GGML_LOG_INFO("%s: GGML_CUDA_FA_QLOAD=%d: %s K/V read in place by the MMA kernel%s\n", __func__, mode,
-+                ggml_type_name(dst->src[1]->type), mode == 2 ? ", checked against the f16 conversion" : "");
++        GGML_LOG_INFO("%s: GGML_CUDA_FA_QLOAD=%d: %s K/V (head size %d) read in place by the MMA kernel%s\n", __func__, mode,
++                ggml_type_name(dst->src[1]->type), (int) dst->src[0]->ne[0], mode == 2 ? ", checked against the f16 conversion" : "");
 +    }
 +    if (mode != 2) {
 +        run_q(ctx, dst);
@@ -1352,7 +1429,7 @@ index 0000000000000000000000000000000000000000..d6b86b1db01fab6efe63c2f160b3206b
 +typedef void (*ggml_cuda_fattn_qload_fn_t)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +bool ggml_cuda_fattn_qload_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_fattn_qload_fn_t run_q, ggml_cuda_fattn_qload_fn_t run_f16);
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 718f40b921fc72a0ddfb54bfad6b74c8065e773f..3c636fa886c15af20c8b9667631d329e9f977350 100644
+index 718f40b921fc72a0ddfb54bfad6b74c8065e773f..85ccaef8cc2baee7a897909e2cccd0b91f23ab87 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -8,6 +8,8 @@
@@ -1364,13 +1441,13 @@ index 718f40b921fc72a0ddfb54bfad6b74c8065e773f..3c636fa886c15af20c8b9667631d329e
  
  template <int ncols1>
  __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
-@@ -644,10 +646,28 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+@@ -644,10 +646,36 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
      }
  }
  
 +// fattn-qload.cu: the MMA kernel on q4_0 / q8_0 K and V read in place (instances in fattn-qload-*.cu)
-+static void ggml_cuda_flash_attn_ext_mma_qload(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    constexpr int D = GGML_CUDA_FATTN_QLOAD_HEAD_SIZE;
++template <int D>
++static void ggml_cuda_flash_attn_ext_mma_qload_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 +    GGML_ASSERT(dst->src[0]->ne[0] == D && dst->src[2]->ne[0] == D && dst->src[1]->type == dst->src[2]->type);
 +    if (dst->src[1]->type == GGML_TYPE_Q4_0) {
 +        ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<D, D, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
@@ -1378,6 +1455,14 @@ index 718f40b921fc72a0ddfb54bfad6b74c8065e773f..3c636fa886c15af20c8b9667631d329e
 +        GGML_ASSERT(dst->src[1]->type == GGML_TYPE_Q8_0);
 +        ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<D, D, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
 +    }
++}
++
++static void ggml_cuda_flash_attn_ext_mma_qload(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (dst->src[0]->ne[0] == GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128) {
++        ggml_cuda_flash_attn_ext_mma_qload_head_size<GGML_CUDA_FATTN_QLOAD_HEAD_SIZE_128>(ctx, dst);
++        return;
++    }
++    ggml_cuda_flash_attn_ext_mma_qload_head_size<GGML_CUDA_FATTN_QLOAD_HEAD_SIZE>(ctx, dst);
 +}
 +
  static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1393,7 +1478,7 @@ index 718f40b921fc72a0ddfb54bfad6b74c8065e773f..3c636fa886c15af20c8b9667631d329e
      if constexpr (GGML_CUDA_FA_F16_F16) {
          if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
              ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
-@@ -1051,6 +1071,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1051,6 +1079,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
  size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
      GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
  
@@ -1404,7 +1489,7 @@ index 718f40b921fc72a0ddfb54bfad6b74c8065e773f..3c636fa886c15af20c8b9667631d329e
      const ggml_tensor * Q = dst->src[0];
      const ggml_tensor * K = dst->src[1];
      const ggml_tensor * V = dst->src[2];
-@@ -1080,6 +1104,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1080,6 +1112,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
          case BEST_FATTN_KERNEL_NONE:
              break;
      }
@@ -1416,7 +1501,7 @@ index 718f40b921fc72a0ddfb54bfad6b74c8065e773f..3c636fa886c15af20c8b9667631d329e
  
      const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
          ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V);
-@@ -1087,8 +1116,26 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1087,8 +1124,26 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
      return f16_extra.end - (uintptr_t) dst->data;
  }
  
@@ -1798,6 +1883,22 @@ index cc8ddf4ac2a7e4cc632b78aaf8ba8518d161f9e8..4aaaaae0e8ab0d44e105ea382fe390f8
      GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
      GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
  
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 468798e8ee55b63a7feb9247c6413cb3620b34b2..fe2005dff24373300b6d111cb2266bbebbd1d0f9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -18951,6 +18951,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 if (!ggml_vk_lightning_indexer_k_type_supported(k->type) || !ggml_vk_lightning_indexer_shmem_support(device)) {
+                     return false;
+                 }
++                // the shader reads a dense f16 mask and k rows in order: an I32 range mask (one range per token) or a row list
++                // (src[4], ggml_lightning_indexer_rows) would be read as such, so leave both to another backend (the CPU)
++                if (m->type != GGML_TYPE_F16 || op->src[4] != nullptr) {
++                    return false;
++                }
+ 
+                 // the shader block size is hardcoded to head size 128
+                 if (q->ne[0] != 128) {
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
 index 2fb0da7c804ed4908fd811bbdec05d80614a44b9..f546b78005604e5aae91f33c37173b2026e578ab 100644
 --- a/ggml/src/ggml.c
@@ -2645,7 +2746,7 @@ index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..18c26efb20aa23857879e1c26c7b399d
  
      const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 83973eb1939d1b6ee41c67effd715a4b53ada784..dfe6e6179669af1c517de38bd1ee1073af36900d 100644
+index 83973eb1939d1b6ee41c67effd715a4b53ada784..26047fd4b68f8a5fafa42ae96329dc15e96a891c 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -12230,6 +12230,74 @@ struct test_lightning_indexer : public test_case {
@@ -2738,11 +2839,11 @@ index 83973eb1939d1b6ee41c67effd715a4b53ada784..dfe6e6179669af1c517de38bd1ee1073
      for (int64_t nb : {1, 3, 8, 64, 512}) {
          for (int64_t n_slices : {1, 4}) {
              test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, n_slices));
-@@ -16617,6 +16693,36 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16617,6 +16693,55 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 3000, 2304, nb, 16, type_KV));
          }
      }
-+    // q4_0 / q8_0 K/V of head size 256 at prompt sizes: with GGML_CUDA_FA_QLOAD=1 the CUDA MMA kernel reads them in place instead of
++    // q4_0 / q8_0 K/V of head size 256 (and 128, below) at prompt sizes: with GGML_CUDA_FA_QLOAD=1 the CUDA MMA kernel reads them in place instead of
 +    // converting them to f16 (2 = both, the in-place result checked bit for bit against the converted one); run with 0 and with 1 / 2
 +    for (ggml_type type_KV : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
 +        // row lists: QSA prompt batches (gqa 12 -> ncols2 8), other GQA ratios, lists not a multiple of 256 (no GQA tiles, OOB rows)
@@ -2771,11 +2872,30 @@ index 83973eb1939d1b6ee41c67effd715a4b53ada784..dfe6e6179669af1c517de38bd1ee1073
 +        for (int64_t nb : {2, 8, 64}) {
 +            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {8, 1}, 8192, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 512));
 +        }
++        // head size 128 (llama 3.x, qwen3, glm4, mistral; upstream's cases cover quantized K/V at prompt sizes for 64 / 72 only):
++        // row lists, then dense batch sizes over ncols1 and GQA ratios over ncols2, then the odd shapes as above
++        for (int64_t nb : {3, 8, 16}) {
++            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 8, 16384, nb*1024, nb, 3, type_KV));
++        }
++        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 4096, 1024, 32, 2, type_KV));
++        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 4096,  512, 64, 2, type_KV));
++        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 8, 4096, 1000, 16, 2, type_KV));
++        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 8, 4096, 1024, 8, 3, type_KV, true));
++        for (int64_t gqa : {1, 2, 4, 8}) {
++            for (int64_t nb : {3, 16, 77, 512}) {
++                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {gqa, 1}, 1024, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV));
++            }
++        }
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 2}, 512, 32, true, true, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {4, 1}, 512, 32, true, false, 0.0f, 10.0f, GGML_PREC_F32, type_KV, type_KV));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {2, 1}, 512, 32, false, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 1000, 32, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 1024, 32, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, false));
 +    }
  
      // flash attention with an indexed bias (Inkling 2 relative-position bias)
      for (bool kv_rows : {false, true}) {
-@@ -17318,6 +17424,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17318,6 +17443,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
  

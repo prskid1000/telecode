@@ -1,5 +1,5 @@
 Title: Fast model load and CPU MUL_MAT_ID kernels
-Add-on: LLAMA_FAST_READ: parallel unbuffered GGUF reads straight into the tensors (src/llama-fast-read.cpp, LLAMA_FAST_READ_THREADS / _CHUNK_MB); GGML_CUDA_HOST_REGISTER_ALLOC; CPU MUL_MAT_ID kernels for the experts the MoE hybrid leaves on the CPU: leaner IQ4_XS and IQ3_S row kernels and generated four-row Q4_0 / Q4_1 / Q5_0 kernels (arch/x86/quants-x4.inc), bit-identical to the single-row ones (tests/test-vec-dot-x4.cpp; GGML_CPU_VEC_DOT_X4=0 turns them off). Generated multi-token kernels (arch/x86/quants-xn.inc, tools/gen_vec_dot_xn.py) for 2, 3, 4 and 8 tokens of one expert on every x86 quant type, IQ and K and legacy: the weight block is decoded once and dotted with each token; the largest fitting kernel per token group, bit-identical (GGML_CPU_VEC_DOT_XN=0 turns them off; GGML_CPU_MMID_STATS=N prints tokens per expert); per type the count up to which they keep an expert from upstream's tiled path is measured (ggml_cpu_xn_tiled_from: e.g. Q4_K up to 64, IQ3_S 16, IQ3_XXS 8; GGML_CPU_XN_TILED_FROM=N for every type, 8 = upstream). AVX2 Q8_K activation quantiser (arch/x86/quants-q8k.inc, ~3x the scalar reference, same bytes; GGML_CPU_Q8K_AVX2=0 off) and MUL_MAT_ID skips activation rows no CPU expert reads (ids -1: experts the MoE hybrid runs on the GPU; GGML_CPU_MMID_SKIP_UNUSED=0 off); tests/test-quantize-q8k.cpp. LLAMA_TOK_EMBD_LAZY=1 (default off): the token table is read a row per token on demand (lazy read, as the per-layer table) when the model has its own output head (Qwen4-35B: 970 MiB BF16 not held in RAM).
+Add-on: LLAMA_FAST_READ: parallel unbuffered GGUF reads straight into the tensors (src/llama-fast-read.cpp, LLAMA_FAST_READ_THREADS / _CHUNK_MB); GGML_CUDA_HOST_REGISTER_ALLOC; CPU MUL_MAT_ID kernels for the experts the MoE hybrid leaves on the CPU: leaner IQ4_XS and IQ3_S row kernels and generated four-row Q4_0 / Q4_1 / Q5_0 kernels (arch/x86/quants-x4.inc), bit-identical to the single-row ones (tests/test-vec-dot-x4.cpp; GGML_CPU_VEC_DOT_X4=0 turns them off). Generated multi-token kernels (arch/x86/quants-xn.inc, tools/gen_vec_dot_xn.py) for 2, 3, 4 and 8 tokens of one expert on every x86 quant type, IQ and K and legacy: the weight block is decoded once and dotted with each token; the largest fitting kernel per token group, bit-identical (GGML_CPU_VEC_DOT_XN=0 turns them off; GGML_CPU_MMID_STATS=N prints tokens per expert); per type the count up to which they keep an expert from upstream's tiled path is measured (ggml_cpu_xn_tiled_from: e.g. Q4_K up to 64, IQ3_S 16, IQ3_XXS 8; GGML_CPU_XN_TILED_FROM=N for every type, 8 = upstream). AVX2 Q8_K activation quantiser (arch/x86/quants-q8k.inc, ~3x the scalar reference, same bytes; GGML_CPU_Q8K_AVX2=0 off) and MUL_MAT_ID skips activation rows no CPU expert reads (ids -1: experts the MoE hybrid runs on the GPU; GGML_CPU_MMID_SKIP_UNUSED=0 off); tests/test-quantize-q8k.cpp. LLAMA_TOK_EMBD_LAZY=1 (default off): the token table is read a row per token on demand (lazy read, as the per-layer table) when the model has its own output head, any architecture (set in the loader: token_embd.weight with an output.weight in the file; Qwen4-35B: 970 MiB BF16 not held in RAM).
 Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc b/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc
@@ -15166,7 +15166,7 @@ index 0000000000000000000000000000000000000000..84b6249a8d5108115a0ef328cfcd8180
 +
 +#endif
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index d076412eb98b49cb848f9ceb1562092a871eff2b..2079f9d486f412a61dae696fef19dc10e46aeaea 100644
+index d076412eb98b49cb848f9ceb1562092a871eff2b..ae4bad76dcadfa3decce837741940840b3fcd261 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -5,6 +5,7 @@
@@ -15216,7 +15216,21 @@ index d076412eb98b49cb848f9ceb1562092a871eff2b..2079f9d486f412a61dae696fef19dc10
          return false;
      }
  
-@@ -1863,10 +1873,90 @@ bool llama_model_loader::load_all_data(
+@@ -1499,6 +1509,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         return NULL;
+     }
+ 
++    // LLAMA_TOK_EMBD_LAZY: any model with its own output head (an untied token table, only looked up a row per input token) reads the
++    // token table on demand; a tied table is the output head too and stays whole
++    if (!(flags & TENSOR_READ_LAZY) && tn.str() == "token_embd.weight" && getenv("LLAMA_TOK_EMBD_LAZY") != nullptr &&
++            atoi(getenv("LLAMA_TOK_EMBD_LAZY")) != 0 && get_weight("output.weight") != nullptr) {
++        flags |= TENSOR_READ_LAZY;
++    }
++
+     if (flags & TENSOR_READ_LAZY) {
+         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
+         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+@@ -1863,10 +1880,90 @@ bool llama_model_loader::load_all_data(
          });
      }
  

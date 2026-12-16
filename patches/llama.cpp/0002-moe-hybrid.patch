@@ -1,5 +1,5 @@
-Title: MoE hybrid: expert slots in VRAM, CPU for the rest, lending, doorbell, rebalance
-Add-on: The MoE hybrid mode (src/llama-moe-hybrid.*, --moe-hybrid-*): each MoE layer keeps its most used experts in a slot pool in device memory and the CPU computes the others at the same time; rebalances move experts by decayed routing scores (LLAMA_MOE_SWAP_* tune them); --moe-hybrid-fused-cpu runs the CPU branch as two fused ops; --moe-hybrid-lend lets prompt batches compute in the slot memory (sized over the Qwen4 index fill when that patch is applied, and with the stable layout of the CUDA graphs patch when that one is); --moe-hybrid-dedup; per-request expert hit rate in the server log; the scheduler copies the inputs of a CPU split early; LLAMA_MOE_DOORBELL runs the whole decode step as one device graph with the CPU experts answered through a mailbox in mapped host memory (ggml/src/ggml-cuda/moe-doorbell.cuh); qwen4exp / qwen35moe build the shared expert so it overlaps the CPU experts. GGML_SCHED_PROF times the scheduler. LLAMA_MOE_LEND_SMALL_POOLS=1 (default off): with a pooled attention index, lend measures the generated-batch room with the pools a small batch really rebuilds (not every pool), so less memory is kept free; a full rebuild after a sequence edit lends slots for that step.
+Title: MoE hybrid: expert slots in VRAM, CPU for the rest, lending, rebalance
+Add-on: The MoE hybrid mode (src/llama-moe-hybrid.*, --moe-hybrid-*): each MoE layer keeps its most used experts in a slot pool in device memory and the CPU computes the others at the same time; rebalances move experts by decayed routing scores (LLAMA_MOE_SWAP_* tune them); --moe-hybrid-fused-cpu runs the CPU branch as two fused ops; --moe-hybrid-lend lets prompt batches compute in the slot memory (sized over the Qwen4 index fill when that patch is applied, and with the stable layout of the CUDA graphs patch when that one is); --moe-hybrid-dedup; per-request expert hit rate in the server log; the scheduler copies the inputs of a CPU split early; a mapped host buffer type for the CUDA device (reached through the registry, used by --kv-host of the Qwen4 attention memory patch); qwen4exp / qwen35moe / qwen3next / qwen2moe / deepseek / deepseek2 / glm4moe / dots1 / hunyuan-moe / ernie4.5-moe / bailingmoe / bailingmoe2 / kimi-linear / exaone-moe build the shared expert first (same ops, only the graph order changes) so it overlaps the CPU experts. One predicate (llama_moe_hybrid_unsupported: weights before the FFN, expert biases, a post-expert norm, Hadamard-rotated experts, per-expert scales) decides both which MoE layers the graph runs in the hybrid form and which ones the hybrid tracks: a layer the graph would run through the ordinary MUL_MAT_ID gets no slots and is never compacted by --moe-hybrid-dedup (the load log counts them), dedup turns itself off when some batch size would neither run in the hybrid form nor be offloaded, and a compacted layer that LoRA adapters would send down that path aborts instead of reading moved rows. GGML_SCHED_PROF times the scheduler. LLAMA_MOE_LEND_SMALL_POOLS=1 (default off): with a pooled attention index, lend measures the generated-batch room with the pools a small batch really rebuilds (not every pool), so less memory is kept free; a full rebuild after a sequence edit lends slots for that step.
 Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -327,52 +327,6 @@ index 359314f12e655b7efb99971817b91eeb7e74953f..1d5d7ff61db2562ff48a82fa9f934673
      // Set a callback to be called when the compute buffers of a graph are being reallocated
      GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
  
-diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 85b13dfa19c722cf747496dbad3f70c289e0bbb4..e07ec9c0849b6cf2b70cfb9d72e855eea916b477 100644
---- a/ggml/include/ggml.h
-+++ b/ggml/include/ggml.h
-@@ -437,6 +437,9 @@ extern "C" {
- 
-         GGML_OP_SIGMOID_BACK,
- 
-+        GGML_OP_MOE_DOORBELL,
-+        GGML_OP_MOE_DOORBELL_WAIT,
-+
-         GGML_OP_COUNT,
-     };
- 
-@@ -2547,6 +2550,31 @@ extern "C" {
-             struct ggml_tensor  * weights,
-             struct ggml_tensor  * mask);
- 
-+    // MoE CPU experts reached from inside a device graph through mapped host memory (a "doorbell", the scheme of Strata / Basalt /
-+    // FreeToken): ggml_moe_doorbell copies x [n_embd, n_tok] F32, ids [n_used, n_tok] I32 and w [n_used, n_tok] F32 into box (a tensor in
-+    // memory the device and the host share, laid out by the caller: a 64-byte header, then the regions at the given byte offsets) and
-+    // rings: header word 0 (seq) goes up by one. A host thread watching seq computes the CPU experts into the out region and sets header
-+    // word 1 (done) to seq. ggml_moe_doorbell_wait (after the device's own experts) waits for done == seq and returns a + out.
-+    // Header (int64): [0] seq, [1] done, [2] tag, [3] n_tok, [4] error (the wait gave up: set by the device), [5..7] unused.
-+    // The device ops only: no CPU implementation
-+    GGML_API struct ggml_tensor * ggml_moe_doorbell(
-+            struct ggml_context * ctx,
-+            struct ggml_tensor  * box,
-+            struct ggml_tensor  * x,
-+            struct ggml_tensor  * ids,
-+            struct ggml_tensor  * w,
-+            int32_t               tag,
-+            int32_t               off_x,
-+            int32_t               off_ids,
-+            int32_t               off_w);
-+
-+    // a [n_embd, n_tok] F32 contiguous; ring: the result of ggml_moe_doorbell; off_out: byte offset of the out region in box
-+    GGML_API struct ggml_tensor * ggml_moe_doorbell_wait(
-+            struct ggml_context * ctx,
-+            struct ggml_tensor  * a,
-+            struct ggml_tensor  * box,
-+            struct ggml_tensor  * ring,
-+            int32_t               off_out);
-     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
-     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
-     // using a richer representation through streams.
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
 index a608f38a3a38a13ff999df4ab1ac28ca34179204..1a3e4c68b510508770d9fcd409024d56f51db025 100644
 --- a/ggml/src/ggml-alloc.c
@@ -977,45 +931,6 @@ index 019f4141c80c9c2dca805f65fd2bbd372c2b9b6c..5fe6f7f661eb41e8d7d9bbd9fe110876
  void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {
      GGML_ASSERT(sched);
      sched->callback_realloc = callback;
-diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 0f919217b35667e834ba04038e682b4cb41032f2..afa64c09575b1cf891a208edd63dbe7cb8456cb4 100644
---- a/ggml/src/ggml-cpu/ggml-cpu.c
-+++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2304,6 +2304,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
-             {
-                 ggml_compute_forward_top_k_mask(params, tensor);
-             } break;
-+        case GGML_OP_MOE_DOORBELL:
-+        case GGML_OP_MOE_DOORBELL_WAIT:
-+            {
-+                GGML_ABORT("%s: device op, no CPU implementation", ggml_op_name(tensor->op));
-+            }
-         case GGML_OP_MAP_CUSTOM1:
-             {
-                 ggml_compute_forward_map_custom1(params, tensor);
-@@ -2494,6 +2499,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
-         case GGML_OP_REPEAT_BACK:
-         case GGML_OP_LEAKY_RELU:
-         case GGML_OP_SLEEP:
-+        case GGML_OP_MOE_DOORBELL:
-+        case GGML_OP_MOE_DOORBELL_WAIT:
-             {
-                 n_tasks = 1;
-             } break;
-diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index c2a887620657080d6ddddb31524fb81001f1e35a..ba3bb86d9be118208c5520584814f3a95bea0448 100644
---- a/ggml/src/ggml-cpu/ggml-cpu.cpp
-+++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -441,6 +441,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
-     }
- 
-     switch (op->op) {
-+        case GGML_OP_MOE_DOORBELL:
-+        case GGML_OP_MOE_DOORBELL_WAIT:
-+            return false; // device ops
-         case GGML_OP_FLASH_ATTN_EXT:
-             // Q is read as F32 (a BF16 Q is not supported yet)
-             return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 index d0213417f5d4aae2dc2d104a98f7cde1fecb107c..3ab0904a5650589912c70933868ca477d81d49db 100644
 --- a/ggml/src/ggml-cuda/common.cuh
@@ -1031,18 +946,10 @@ index d0213417f5d4aae2dc2d104a98f7cde1fecb107c..3ab0904a5650589912c70933868ca477
  #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5e867e370 100644
+index 37b4133803967a314d49336091f915097d578960..7f7ad421eabaa8565502e42fa93810d3d10fa341 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -69,6 +69,7 @@
- #include "ggml-cuda/cumsum.cuh"
- #include "ggml-cuda/fill.cuh"
- #include "ggml-cuda/lightning-indexer.cuh"
-+#include "ggml-cuda/moe-doorbell.cuh"
- #include "ggml-cuda/top-k-mask.cuh"
- #include "ggml.h"
- 
-@@ -1952,6 +1953,160 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+@@ -1952,6 +1952,160 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
      return &ggml_backend_cuda_buffer_type_host;
  }
  
@@ -1203,20 +1110,7 @@ index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5
  //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
  //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  //}
-@@ -2304,6 +2459,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
-         case GGML_OP_LIGHTNING_INDEXER:
-             ggml_cuda_lightning_indexer(ctx, dst);
-             break;
-+        case GGML_OP_MOE_DOORBELL:
-+            ggml_cuda_op_moe_doorbell(ctx, dst);
-+            break;
-+        case GGML_OP_MOE_DOORBELL_WAIT:
-+            ggml_cuda_op_moe_doorbell_wait(ctx, dst);
-+            break;
-         case GGML_OP_TOP_K_MASK:
-             ggml_cuda_op_top_k_mask(ctx, dst);
-             break;
-@@ -2346,6 +2507,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -2346,6 +2500,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -1229,7 +1123,7 @@ index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
-@@ -2355,6 +2522,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -2355,6 +2515,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -1242,7 +1136,7 @@ index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
-@@ -2365,6 +2538,14 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -2365,6 +2531,14 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -1257,7 +1151,7 @@ index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -2376,6 +2557,14 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -2376,6 +2550,14 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -1272,35 +1166,7 @@ index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -2972,6 +3161,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
-     // [TAG_CONVERT_SCRATCH]
-     cuda_ctx->convert_scratch_clear();
- 
-+    // a doorbell (GGML_OP_MOE_DOORBELL) is answered by a host thread while the graph runs: under WDDM the launched work may sit in the
-+    // driver's batch until the next CUDA call, which would leave the host waiting for a doorbell that never rang. A stream query submits it
-+    for (int i = 0; i < cgraph->n_nodes; ++i) {
-+        if (cgraph->nodes[i]->op == GGML_OP_MOE_DOORBELL) {
-+            if (cudaStreamQuery(cuda_ctx->stream()) == cudaErrorNotReady) {
-+                (void) cudaGetLastError(); // an answer, not a failure of the next kernel launch
-+            }
-+            break;
-+        }
-+    }
-+
-     return GGML_STATUS_SUCCESS;
- }
- 
-@@ -4082,6 +4282,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
-             return true;
-         case GGML_OP_LIGHTNING_INDEXER:
-             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
-+        case GGML_OP_MOE_DOORBELL:
-+        case GGML_OP_MOE_DOORBELL_WAIT:
-+            return ggml_cuda_moe_doorbell_supported(op);
-         case GGML_OP_TOP_K_MASK:
-             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
-         case GGML_OP_CUSTOM:
-@@ -4092,7 +4295,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4092,7 +4274,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  #else
              return true;
  #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -1308,7 +1174,7 @@ index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5
          default:
              return false;
      }
-@@ -4101,7 +4303,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4101,7 +4282,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
      const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
@@ -1318,7 +1184,7 @@ index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -4156,6 +4359,20 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
+@@ -4156,6 +4338,20 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
      CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
  }
  
@@ -1339,7 +1205,7 @@ index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5
  static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .get_name                = */ ggml_backend_cuda_device_get_name,
      /* .get_description         = */ ggml_backend_cuda_device_get_description,
-@@ -4172,6 +4389,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -4172,6 +4368,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -1347,7 +1213,7 @@ index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5
  };
  
  // backend reg
-@@ -4267,6 +4485,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -4267,6 +4464,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_comm_init") == 0) {
          return (void *)ggml_backend_cuda_comm_init;
      }
@@ -1357,223 +1223,6 @@ index 37b4133803967a314d49336091f915097d578960..bb06a7d1170d65b0b872de733bab3cd5
      if (strcmp(name, "ggml_backend_comm_free") == 0) {
          return (void *)ggml_backend_cuda_comm_free;
      }
-diff --git a/ggml/src/ggml-cuda/moe-doorbell.cuh b/ggml/src/ggml-cuda/moe-doorbell.cuh
-new file mode 100644
-index 0000000000000000000000000000000000000000..0c51c2edb761585664a63d041371ad51d21c402c
---- /dev/null
-+++ b/ggml/src/ggml-cuda/moe-doorbell.cuh
-@@ -0,0 +1,118 @@
-+#pragma once
-+
-+// GGML_OP_MOE_DOORBELL / GGML_OP_MOE_DOORBELL_WAIT (see ggml.h): the device hands a MoE layer's CPU experts to a host thread through
-+// mapped host memory and waits for the result inside the same graph, so a hybrid MoE decode step needs no graph split per layer.
-+// Both kernels run as one block: a doorbell moves at most a few hundred KB, and only one layer is in flight at a time.
-+
-+#include "common.cuh"
-+#include "common-context.cuh"
-+
-+#define MOE_DOORBELL_THREADS 1024
-+
-+// nanoseconds since some point, device side
-+static __device__ __forceinline__ unsigned long long moe_doorbell_ns() {
-+    unsigned long long t;
-+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-+    return t;
-+}
-+
-+static __global__ void moe_doorbell_publish_kernel(
-+        const float * __restrict__ x, const int64_t n_x, const int32_t * __restrict__ ids, const float * __restrict__ w, const int64_t n_ids,
-+        float * x_box, int32_t * ids_box, float * w_box, volatile long long * hdr, const int tag, const int n_tok) {
-+    for (int64_t i = threadIdx.x; i < n_x; i += blockDim.x) {
-+        x_box[i] = x[i];
-+    }
-+    for (int64_t i = threadIdx.x; i < n_ids; i += blockDim.x) {
-+        ids_box[i] = ids[i];
-+        w_box[i]   = w[i];
-+    }
-+    __syncthreads();
-+    if (threadIdx.x == 0) {
-+        // the data before the header, the header before seq: the host reads seq first, then everything else
-+        __threadfence_system();
-+        hdr[2] = tag;
-+        hdr[3] = n_tok;
-+        hdr[5] = n_ids;
-+        __threadfence_system();
-+        hdr[0] = hdr[0] + 1;
-+        __threadfence_system();
-+    }
-+}
-+
-+static __global__ void moe_doorbell_wait_kernel(
-+        const float * __restrict__ a, float * __restrict__ dst, const int64_t n, const float * out_box, volatile long long * hdr) {
-+    __shared__ int ok;
-+    if (threadIdx.x == 0) {
-+        const long long seq = hdr[0];
-+        const unsigned long long t0 = moe_doorbell_ns();
-+        ok = 1;
-+        // the host answers in about a millisecond; give up well before the 2 s display driver timeout, flagging the error
-+        while (hdr[1] != seq) {
-+            if (moe_doorbell_ns() - t0 > 1500000000ull) {
-+                hdr[4] = 1;
-+                ok = 0;
-+                break;
-+            }
-+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-+            __nanosleep(200);
-+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-+        }
-+        __threadfence_system();
-+    }
-+    __syncthreads();
-+    const volatile float * out = out_box;
-+    if (ok) {
-+        for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
-+            dst[i] = a[i] + out[i];
-+        }
-+    } else {
-+        for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
-+            dst[i] = a[i];
-+        }
-+    }
-+}
-+
-+static void ggml_cuda_op_moe_doorbell(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    const ggml_tensor * box = dst->src[0];
-+    const ggml_tensor * x   = dst->src[1];
-+    const ggml_tensor * ids = dst->src[2];
-+    const ggml_tensor * w   = dst->src[3];
-+
-+    const int32_t tag     = ggml_get_op_params_i32(dst, 0);
-+    const int32_t off_x   = ggml_get_op_params_i32(dst, 1);
-+    const int32_t off_ids = ggml_get_op_params_i32(dst, 2);
-+    const int32_t off_w   = ggml_get_op_params_i32(dst, 3);
-+
-+    char * base = (char *) box->data;
-+    moe_doorbell_publish_kernel<<<1, MOE_DOORBELL_THREADS, 0, ctx.stream()>>>(
-+        (const float *) x->data, ggml_nelements(x), (const int32_t *) ids->data, (const float *) w->data, ggml_nelements(ids),
-+        (float *) (base + off_x), (int32_t *) (base + off_ids), (float *) (base + off_w), (volatile long long *) base,
-+        tag, (int) ids->ne[1]);
-+    CUDA_CHECK(cudaGetLastError());
-+}
-+
-+static void ggml_cuda_op_moe_doorbell_wait(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    const ggml_tensor * a   = dst->src[0];
-+    const ggml_tensor * box = dst->src[1];
-+
-+    const int32_t off_out = ggml_get_op_params_i32(dst, 0);
-+
-+    char * base = (char *) box->data;
-+    moe_doorbell_wait_kernel<<<1, MOE_DOORBELL_THREADS, 0, ctx.stream()>>>(
-+        (const float *) a->data, (float *) dst->data, ggml_nelements(a), (const float *) (base + off_out), (volatile long long *) base);
-+    CUDA_CHECK(cudaGetLastError());
-+}
-+
-+// the box must be device-addressable host memory (a mapped host buffer), the operands contiguous
-+static bool ggml_cuda_moe_doorbell_supported(const ggml_tensor * op) {
-+    const ggml_tensor * box = op->op == GGML_OP_MOE_DOORBELL ? op->src[0] : op->src[1];
-+    if (box == nullptr || box->buffer == nullptr || !ggml_backend_buffer_is_host(box->buffer)) {
-+        return false;
-+    }
-+    for (int i = 0; i < GGML_MAX_SRC && op->src[i] != nullptr; ++i) {
-+        if (!ggml_is_contiguous(op->src[i])) {
-+            return false;
-+        }
-+    }
-+    return true;
-+}
-diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 2fb0da7c804ed4908fd811bbdec05d80614a44b9..d2c77d3a77ce61317c08b1515aaf840e64c57dce 100644
---- a/ggml/src/ggml.c
-+++ b/ggml/src/ggml.c
-@@ -1128,9 +1128,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
-     "SLEEP",
- 
-     "SIGMOID_BACK",
-+
-+    "MOE_DOORBELL",
-+    "MOE_DOORBELL_WAIT",
- };
- 
--static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
-+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
- 
- static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
-     "none",
-@@ -1245,9 +1248,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
-     "sleep(x)",
- 
-     "sigmoid_back(x)",
-+
-+    "moe_doorbell(box,x,ids,w)",
-+    "moe_doorbell_wait(a,box)",
- };
- 
--static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
-+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
- 
- static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
- 
-@@ -6715,6 +6721,60 @@ struct ggml_tensor * ggml_lightning_indexer(
-     return result;
- }
- 
-+struct ggml_tensor * ggml_moe_doorbell(
-+        struct ggml_context * ctx,
-+        struct ggml_tensor  * box,
-+        struct ggml_tensor  * x,
-+        struct ggml_tensor  * ids,
-+        struct ggml_tensor  * w,
-+        int32_t               tag,
-+        int32_t               off_x,
-+        int32_t               off_ids,
-+        int32_t               off_w) {
-+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && w->type == GGML_TYPE_F32);
-+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(ids) && ggml_is_contiguous(w));
-+    GGML_ASSERT(ggml_nrows(x) == ids->ne[1] && ggml_nelements(ids) == ggml_nelements(w));
-+    GGML_ASSERT(off_x >= 64 && off_ids >= 64 && off_w >= 64);
-+    GGML_ASSERT((size_t) off_x   + ggml_nbytes(x)   <= ggml_nbytes(box));
-+    GGML_ASSERT((size_t) off_ids + ggml_nbytes(ids) <= ggml_nbytes(box));
-+    GGML_ASSERT((size_t) off_w   + ggml_nbytes(w)   <= ggml_nbytes(box));
-+
-+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-+
-+    const int32_t params[4] = { tag, off_x, off_ids, off_w };
-+    ggml_set_op_params(result, params, sizeof(params));
-+
-+    result->op     = GGML_OP_MOE_DOORBELL;
-+    result->src[0] = box;
-+    result->src[1] = x;
-+    result->src[2] = ids;
-+    result->src[3] = w;
-+
-+    return result;
-+}
-+
-+struct ggml_tensor * ggml_moe_doorbell_wait(
-+        struct ggml_context * ctx,
-+        struct ggml_tensor  * a,
-+        struct ggml_tensor  * box,
-+        struct ggml_tensor  * ring,
-+        int32_t               off_out) {
-+    GGML_ASSERT(a->type == GGML_TYPE_F32 && ggml_is_contiguous(a));
-+    GGML_ASSERT(ring->op == GGML_OP_MOE_DOORBELL && ring->src[0] == box);
-+    GGML_ASSERT(off_out >= 64 && (size_t) off_out + ggml_nbytes(a) <= ggml_nbytes(box));
-+
-+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
-+
-+    const int32_t params[1] = { off_out };
-+    ggml_set_op_params(result, params, sizeof(params));
-+
-+    result->op     = GGML_OP_MOE_DOORBELL_WAIT;
-+    result->src[0] = a;
-+    result->src[1] = box;
-+    result->src[2] = ring;
-+
-+    return result;
-+}
- // ggml_dsv4_hc_comb
- 
- struct ggml_tensor * ggml_dsv4_hc_comb(
 diff --git a/include/llama.h b/include/llama.h
 index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..6ab2c334a4a1c49ec68c1d4c55511e8dec461535 100644
 --- a/include/llama.h
@@ -2028,7 +1677,7 @@ index 096c3d887caac8273ebf87337e3c21f794e0bcd4..1968138335d6c5e3ae6e98c55576ccf5
      bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
      bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index cb3c929603d98be512a3dd8405fa75fc0070d2ea..6166f6735843b6edfb9c5fd6caeec6833615c3fa 100644
+index cb3c929603d98be512a3dd8405fa75fc0070d2ea..91d9e318a9882559443261294170622e65d93e81 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -3,6 +3,7 @@
@@ -2103,7 +1752,7 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..6166f6735843b6edfb9c5fd6caeec683
      // select experts
      ggml_tensor * selected_experts = selected_experts_in;
      if (selected_experts == nullptr) {
-@@ -2620,6 +2636,57 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2620,6 +2636,49 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
          moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
  
@@ -2113,14 +1762,17 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..6166f6735843b6edfb9c5fd6caeec683
 +    ggml_tensor * hy_route = nullptr; // CPU op: the ids of the CPU branch, and the routing counts
 +    ggml_tensor * hy_slots = nullptr; // device: the slot of each selected expert, -1 if not resident
 +    ggml_tensor * hy_w     = nullptr; // the router weights, contiguous (read by the CPU)
-+    ggml_tensor * hy_ring  = nullptr; // LLAMA_MOE_DOORBELL: the doorbell of the CPU experts (device op), answered before ffn_moe_out
 +    if (moe_hybrid != nullptr && cache.slots == nullptr && moe_hybrid->usable(il, n_tokens) && selected_experts->type == GGML_TYPE_I32) {
-+        const bool hdmd_experts = hdmd && (hdmd->rot.count(up_exps) || hdmd->rot.count(gate_exps) || hdmd->rot.count(down_exps) || hdmd->rot.count(gate_up_exps));
-+        bool plain = !weight_before_ffn && !hdmd_experts && loras->empty() && post_exp_norm == nullptr &&
-+            !(up_exps_b || gate_exps_b || down_exps_b || gate_up_exps_b);
++        // the load-time part is the tracking's own predicate (a layer it refuses is not tracked, so not usable)
++        bool plain = loras->empty() && llama_moe_hybrid_unsupported(model, { up_exps, gate_exps, down_exps, gate_up_exps },
++            up_exps_b || gate_exps_b || down_exps_b || gate_up_exps_b, post_exp_norm != nullptr) == nullptr;
 +        for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
 +            // per-expert scales select with the router ids (get_rows), which the CPU branch marks -1
 +            plain = plain && (w == nullptr || (moe_hybrid->bank(w) != nullptr && get_weight_scale(w) == nullptr));
++        }
++        for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
++            // the ordinary path reads the experts by id: a layer compacted by --moe-hybrid-dedup cannot take it (LoRA adapters)
++            GGML_ASSERT((plain || w == nullptr || !moe_hybrid->compacted(w)) && "--moe-hybrid-dedup does not support LoRA adapters on the experts");
 +        }
 +        if (plain) {
 +            ggml_tensor * ids_c = ggml_cont(ctx0, selected_experts); // [n_expert_used, n_tokens]
@@ -2140,19 +1792,8 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..6166f6735843b6edfb9c5fd6caeec683
 +                    ggml_tensor * w_c = ggml_cont(ctx0, weights);
 +                    ggml_build_forward_expand(gf, w_c);
 +                    hy_w = w_c;
-+                    if (moe_hybrid->doorbell(il) && !moe_hybrid->wide(n_tokens) && type_op == LLM_FFN_SILU &&
-+                            (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f) && cur->type == GGML_TYPE_F32) {
-+                        // the CPU experts through the doorbell: rung here, before the device computes its own experts
-+                        ggml_tensor * x_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
-+                        x_c = ggml_reshape_2d(ctx0, x_c, n_embd, n_tokens);
-+                        hy_ring = moe_hybrid->build_doorbell(ctx0, x_c, ids_c, w_c, il);
-+                        ggml_backend_sched_set_tensor_backend(sched, hy_ring, moe_hybrid->backend());
-+                        cb(hy_ring, "ffn_moe_hybrid_ring", il);
-+                        ggml_build_forward_expand(gf, hy_ring);
-+                    } else {
-+                        hy_route = moe_hybrid->build_route(ctx0, ids_c, w_c, il);
-+                        cb(hy_route, "ffn_moe_hybrid_route", il);
-+                    }
++                    hy_route = moe_hybrid->build_route(ctx0, ids_c, w_c, il);
++                    cb(hy_route, "ffn_moe_hybrid_route", il);
 +                }
 +            }
 +        }
@@ -2161,7 +1802,7 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..6166f6735843b6edfb9c5fd6caeec683
      cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
  
      if (weight_before_ffn) {
-@@ -2780,12 +2847,83 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2780,12 +2839,83 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          return experts;
      };
  
@@ -2181,7 +1822,7 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..6166f6735843b6edfb9c5fd6caeec683
 +    // the hybrid form builds the experts twice: the resident ones on the device (their slots, -1 for the others), then the others on
 +    // the CPU from the host experts (-1 for the resident ones). mul_mat_id leaves zero rows for ids < 0, so the two results add up.
 +    // The GPU-only and the fused-CPU forms build the device branch alone
-+    const int n_pass = (hy_slots != nullptr && !moe_hybrid->gpu_only() && hy_fused == nullptr && hy_ring == nullptr) ? 2 : 1;
++    const int n_pass = (hy_slots != nullptr && !moe_hybrid->gpu_only() && hy_fused == nullptr) ? 2 : 1;
 +    ggml_tensor * hy_dev  = nullptr;
 +    ggml_tensor * experts = nullptr;
 +    if (hy_slots != nullptr) {
@@ -2251,7 +1892,7 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..6166f6735843b6edfb9c5fd6caeec683
  
      if (down_exps_b) {
          experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
-@@ -2816,6 +2954,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2816,6 +2946,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
  
      ggml_build_forward_expand(gf, experts);
  
@@ -2269,25 +1910,13 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..6166f6735843b6edfb9c5fd6caeec683
      ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
  
      assert(n_expert_used > 0);
-@@ -2845,6 +2994,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2845,6 +2986,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          moe_out = ggml_cont(ctx0, moe_out);
      }
  
 +    if (hy_fused != nullptr) {
 +        // the CPU branch comes weighted and summed: added on the device
 +        moe_out = ggml_add(ctx0, moe_out, hy_fused);
-+        ggml_backend_sched_set_tensor_backend(sched, moe_out, moe_hybrid->backend());
-+    }
-+
-+    if (hy_ring != nullptr) {
-+        // device work that the model wants to overlap with the CPU branch (a shared expert) before the device waits for the answer
-+        if (moe_overlap != nullptr) {
-+            ggml_build_forward_expand(gf, moe_overlap);
-+        }
-+        if (!ggml_is_contiguous(moe_out)) {
-+            moe_out = ggml_cont(ctx0, moe_out);
-+        }
-+        moe_out = moe_hybrid->build_doorbell_wait(ctx0, moe_out, hy_ring);
 +        ggml_backend_sched_set_tensor_backend(sched, moe_out, moe_hybrid->backend());
 +    }
 +
@@ -2492,10 +2121,10 @@ index 0000000000000000000000000000000000000000..e892f935e535850b010721adb299d44b
 +} // namespace llama_moe_hybrid_cpu
 diff --git a/src/llama-moe-hybrid-ctx.cpp b/src/llama-moe-hybrid-ctx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..c1b3b3c66369a6a8328f48e45828348844e1cb83
+index 0000000000000000000000000000000000000000..c728cbc13fea80f30e45d9911a18253b596cbdab
 --- /dev/null
 +++ b/src/llama-moe-hybrid-ctx.cpp
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,279 @@
 +// MoE hybrid mode (telecode patch series): the parts of llama_context that create it, lend its memory to the scheduler and share it
 +// with another context. Members of llama_context, so llama-context.cpp only calls them.
 +
@@ -2560,6 +2189,20 @@ index 0000000000000000000000000000000000000000..c1b3b3c66369a6a8328f48e458283488
 +            hp.fused_cpu   = cparams.moe_hybrid_fused_cpu;
 +            hp.lend        = cparams.moe_hybrid_lend;
 +            hp.dedup       = cparams.moe_hybrid_dedup;
++            // a compacted host tensor must never meet the ordinary MUL_MAT_ID, which reads experts by id: every batch has to run
++            // in the hybrid form (up to max(max_tokens, prompt_max)) or go to the GPU (op offload, batches of GGML_OP_OFFLOAD_MIN_BATCH
++            // = 32 and more); a batch in between would run on the CPU over moved rows
++            if (hp.dedup) {
++                const char *  env_mb = getenv("GGML_OP_OFFLOAD_MIN_BATCH");
++                const int32_t min_b  = env_mb != nullptr && atoi(env_mb) > 0 ? atoi(env_mb) : 32;
++                const int32_t range  = std::max(std::clamp(hp.max_tokens, 1, 64), hp.prompt_max);
++                if (range < (int32_t) cparams.n_ubatch && !(cparams.op_offload && range >= min_b - 1)) {
++                    LLAMA_LOG_WARN("%s: --moe-hybrid-dedup is off: batches of %d..%d tokens would read compacted experts on the CPU "
++                                   "(raise --moe-hybrid-max-tokens / --moe-hybrid-prompt-max to %d, or keep op offload on)\n",
++                                   __func__, range + 1, cparams.op_offload ? min_b - 1 : (int) cparams.n_ubatch, min_b - 1);
++                    hp.dedup = false;
++                }
++            }
 +            try {
 +                moe_hybrid = std::make_unique<llama_moe_hybrid>(model, backend_ptrs[i], backend_buft[i], hp);
 +            } catch (const std::exception & e) {
@@ -2763,10 +2406,10 @@ index 0000000000000000000000000000000000000000..c1b3b3c66369a6a8328f48e458283488
 +}
 diff --git a/src/llama-moe-hybrid.cpp b/src/llama-moe-hybrid.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..6d464e2b15def3167210ffffa2520aeee130b3ca
+index 0000000000000000000000000000000000000000..8a1e43cb71404ff1ab68817ef817e6e307c05e84
 --- /dev/null
 +++ b/src/llama-moe-hybrid.cpp
-@@ -0,0 +1,2067 @@
+@@ -0,0 +1,1772 @@
 +#include "llama-moe-hybrid.h"
 +
 +#include "llama-impl.h"
@@ -2780,14 +2423,7 @@ index 0000000000000000000000000000000000000000..6d464e2b15def3167210ffffa2520aee
 +#endif
 +
 +#include <algorithm>
-+#include <atomic>
 +#include <chrono>
-+#include <condition_variable>
-+#include <mutex>
-+#include <thread>
-+#if defined(_MSC_VER) || defined(__x86_64__) || defined(__i386__)
-+#include <immintrin.h>
-+#endif
 +#include <cmath>
 +#include <cstdio>
 +#include <cstdlib>
@@ -2816,6 +2452,30 @@ index 0000000000000000000000000000000000000000..6d464e2b15def3167210ffffa2520aee
 +}
 +
 +} // namespace
++
++const char * llama_moe_hybrid_unsupported(const llama_model & model, std::initializer_list<const ggml_tensor *> exps, bool bias, bool post_norm) {
++    if (model.arch == LLM_ARCH_LLAMA4) {
++        return "router weights applied before the FFN";
++    }
++    if (bias) {
++        return "expert biases";
++    }
++    if (post_norm) {
++        return "a post-expert norm";
++    }
++    for (const ggml_tensor * w : exps) {
++        if (w != nullptr && model.hdmd.rot.count(w)) {
++            return "Hadamard-rotated experts";
++        }
++    }
++    for (const ggml_tensor * w : exps) {
++        // per-expert scales select with the router ids (get_rows), which the CPU branch marks -1; the slots hold the expert rows only
++        if (w != nullptr && (model.w_scales.get(w) != nullptr || model.w_scales.get_input(w) != nullptr)) {
++            return "scaled expert weights";
++        }
++    }
++    return nullptr;
++}
 +
 +struct llama_moe_hybrid::impl {
 +    struct layer {
@@ -3067,6 +2727,7 @@ index 0000000000000000000000000000000000000000..6d464e2b15def3167210ffffa2520aee
 +
 +        layers.resize(model.layers.size());
 +        size_t per_slot = 0; // bytes of one expert of every tracked layer
++        std::map<std::string, int> n_unsupported; // MoE layers not tracked by llama_moe_hybrid_unsupported, by reason
 +        for (size_t il = 0; il < model.layers.size(); ++il) {
 +            layer & l = layers[il];
 +            l.il = (int32_t) il;
@@ -3088,10 +2749,30 @@ index 0000000000000000000000000000000000000000..6d464e2b15def3167210ffffa2520aee
 +            if (!ok) {
 +                continue;
 +            }
++            // the layers build_moe_ffn will not run in the hybrid form read their host experts by id: no slots, no dedup
++            const llama_layer & ml = model.layers[il];
++            const char * why = llama_moe_hybrid_unsupported(model, { ml.ffn_up_exps, ml.ffn_gate_exps, ml.ffn_down_exps, ml.ffn_gate_up_exps },
++                    ml.ffn_up_exps_b || ml.ffn_gate_exps_b || ml.ffn_down_exps_b || ml.ffn_gate_up_exps_b, ml.ffn_post_exp_norm != nullptr);
++            if (why != nullptr) {
++                n_unsupported[why]++;
++                continue;
++            }
 +            l.tracked = true;
 +            l.experts = experts;
 +            for (const ggml_tensor * w : experts) {
 +                per_slot += w->nb[2];
++            }
++        }
++        if (!n_unsupported.empty()) {
++            std::string why;
++            int n_skip = 0;
++            for (const auto & [reason, n] : n_unsupported) {
++                why += (why.empty() ? "" : ", ") + std::string(reason) + " (" + std::to_string(n) + ")";
++                n_skip += n;
++            }
++            LLAMA_LOG_WARN("llama_moe_hybrid: %d MoE layers are not tracked, the graph runs them without the hybrid: %s\n", n_skip, why.c_str());
++            if (per_slot == 0) {
++                throw std::runtime_error("MoE hybrid mode: no MoE layer can run in the hybrid form (" + why + ")");
 +            }
 +        }
 +        if (per_slot == 0) {
@@ -3563,7 +3244,6 @@ index 0000000000000000000000000000000000000000..6d464e2b15def3167210ffffa2520aee
 +    }
 +
 +    ~impl() {
-+        db.reset(); // its threads read the layers
 +        if (state_dirty) {
 +            save_state();
 +        }
@@ -4276,14 +3956,6 @@ index 0000000000000000000000000000000000000000..6d464e2b15def3167210ffffa2520aee
 +    }
 +
 +    void before_compute_inner(int64_t n_tokens) {
-+        if (db != nullptr) {
-+            // the poller runs route() (counts, misses, stats) while a graph that rings is on the device: that graph must be done before
-+            // this thread touches the same state. Free when the caller already read its outputs, which waits for the device too
-+            ggml_backend_synchronize(backend);
-+            if (n_tokens <= params.max_tokens) {
-+                db->arm();
-+            }
-+        }
 +        apply_deferred();
 +        count_pending();
 +        pf.active = params.prefetch > 0 && n_tokens >= params.prefetch && n_tokens > params.prompt_max;
@@ -4320,334 +3992,10 @@ index 0000000000000000000000000000000000000000..6d464e2b15def3167210ffffa2520aee
 +        }
 +        maybe_save_state();
 +    }
-+
-+    // LLAMA_MOE_DOORBELL=1: generated batches reach the CPU experts from inside the device graph (ggml_moe_doorbell): the device writes a
-+    // layer's input, ids and router weights into a mailbox in mapped host memory and rings, the poller thread below runs route() and the
-+    // fused CPU kernels on the pool and answers, the device adds the answer after its own experts. No graph split per layer, so a step is
-+    // one device graph (one CUDA graph launch) instead of 82 splits, 41 of them CPU ones. Only one layer is in flight at a time (the device
-+    // waits for the answer before the next layer), so one mailbox serves every layer
-+    struct doorbell_t {
-+        impl * o = nullptr;
-+        ggml_context_ptr ctx;
-+        ggml_backend_buffer_ptr buf;
-+        ggml_tensor * box = nullptr;
-+        int32_t off_x = 0, off_ids = 0, off_w = 0, off_out = 0;
-+        int64_t n_embd = 0, max_tok = 0, n_used_max = 0;
-+        volatile int64_t * hdr = nullptr;
-+
-+        struct lw { ggml_tensor * g = nullptr; ggml_tensor * u = nullptr; ggml_tensor * d = nullptr; int64_t n_ff = 0; bool ok = false; };
-+        std::vector<lw> lws;
-+
-+        std::vector<int32_t> route_out;
-+        std::vector<float>   act;
-+
-+        // pool: helpers 1..nth-1, the poller is thread 0
-+        int nth = 1;
-+        std::vector<std::thread> th;
-+        std::atomic<bool>    stop{false};
-+        std::atomic<int64_t> job_gen{0};
-+        std::atomic<int>     job_left{0};
-+        std::atomic<int>     parked{0};
-+        void (*job_fn)(ggml_tensor *, int, int, void *) = nullptr;
-+        ggml_tensor * job_dst = nullptr;
-+        std::mutex hmtx;
-+        std::condition_variable hcv;
-+
-+        // poller
-+        std::thread poller;
-+        std::atomic<int64_t> armed_until{0};
-+        std::mutex pmtx;
-+        std::condition_variable pcv;
-+        int64_t n_rings = 0, n_cpu_layers = 0;
-+        bool err_logged = false;
-+
-+        static int64_t now_us() {
-+            return ggml_time_us();
-+        }
-+
-+        static ggml_tensor make_t(ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, void * data) {
-+            ggml_tensor t = {};
-+            t.type  = type;
-+            t.ne[0] = ne0; t.ne[1] = ne1; t.ne[2] = ne2; t.ne[3] = 1;
-+            t.nb[0] = ggml_type_size(type);
-+            t.nb[1] = ggml_row_size(type, ne0);
-+            t.nb[2] = t.nb[1]*ne1;
-+            t.nb[3] = t.nb[2]*ne2;
-+            t.data  = data;
-+            return t;
-+        }
-+
-+        void run_parallel(void (*fn)(ggml_tensor *, int, int, void *), ggml_tensor * dst) {
-+            job_fn  = fn;
-+            job_dst = dst;
-+            job_left.store(nth - 1);
-+            job_gen.fetch_add(1);
-+            if (parked.load() > 0) {
-+                { std::lock_guard<std::mutex> lk(hmtx); }
-+                hcv.notify_all();
-+            }
-+            fn(dst, 0, nth, nullptr);
-+            while (job_left.load() > 0) {
-+                YieldProcessorCompat();
-+            }
-+        }
-+
-+        static inline void YieldProcessorCompat() {
-+#if defined(_MSC_VER) || defined(__x86_64__) || defined(__i386__)
-+            _mm_pause();
-+#else
-+            std::this_thread::yield();
-+#endif
-+        }
-+
-+        void helper(int ith) {
-+            int64_t seen = job_gen.load();
-+            int64_t idle_since = now_us();
-+            int spins = 0;
-+            while (!stop.load(std::memory_order_relaxed)) {
-+                const int64_t g = job_gen.load();
-+                if (g != seen) {
-+                    seen = g;
-+                    job_fn(job_dst, ith, nth, nullptr);
-+                    job_left.fetch_sub(1);
-+                    idle_since = now_us();
-+                    spins = 0;
-+                    continue;
-+                }
-+                if (++spins < 256) {
-+                    YieldProcessorCompat();
-+                    continue;
-+                }
-+                spins = 0;
-+                // a step runs a layer about every millisecond: stay hot for a while, then sleep until the next job
-+                if (now_us() - idle_since > 3000) {
-+                    std::unique_lock<std::mutex> lk(hmtx);
-+                    parked.fetch_add(1);
-+                    hcv.wait(lk, [&] { return stop.load() || job_gen.load() != seen; });
-+                    parked.fetch_sub(1);
-+                    idle_since = now_us();
-+                }
-+            }
-+        }
-+
-+        void answer(int64_t seq) {
-+            const int64_t tag   = hdr[2];
-+            const int64_t n_tok = hdr[3];
-+            const int64_t n_ids = hdr[5];
-+            char * base = (char *) box->data;
-+            float * out = (float *) (base + off_out);
-+            bool computed = false;
-+            if (tag >= 0 && tag < (int64_t) lws.size() && lws[tag].ok && n_tok > 0 && n_tok <= max_tok && n_ids > 0 &&
-+                    n_ids % n_tok == 0 && n_ids / n_tok <= n_used_max) {
-+                const int64_t n_used = n_ids / n_tok;
-+                layer & l = o->layers[tag];
-+                lw & w = lws[tag];
-+                ggml_tensor ids_t = make_t(GGML_TYPE_I32, n_used, n_tok, 1, base + off_ids);
-+                ggml_tensor wts_t = make_t(GGML_TYPE_F32, n_used, n_tok, 1, base + off_w);
-+                ggml_tensor rt_t  = make_t(GGML_TYPE_I32, n_used, n_tok, 1, route_out.data());
-+                rt_t.src[0] = &ids_t;
-+                rt_t.src[1] = &wts_t;
-+                impl::route(&rt_t, 0, 1, &l);
-+                bool any = false;
-+                for (int64_t i = 0; i < n_ids; ++i) {
-+                    any = any || route_out[i] >= 0;
-+                }
-+                if (any) {
-+#ifdef LLAMA_MOE_HYBRID_FUSED_CPU
-+                    ggml_tensor cur_t = make_t(GGML_TYPE_F32, n_embd, 1, n_tok, base + off_x);
-+                    ggml_tensor act_t = make_t(GGML_TYPE_F32, w.n_ff, n_used, n_tok, act.data());
-+                    act_t.src[0] = &cur_t; act_t.src[1] = &rt_t; act_t.src[2] = w.g; act_t.src[3] = w.u;
-+                    run_parallel(fused_gate_up, &act_t);
-+                    ggml_tensor w3_t  = make_t(GGML_TYPE_F32, 1, n_used, n_tok, base + off_w);
-+                    ggml_tensor out_t = make_t(GGML_TYPE_F32, n_embd, n_tok, 1, out);
-+                    out_t.src[0] = &act_t; out_t.src[1] = &rt_t; out_t.src[2] = &w3_t; out_t.src[3] = w.d;
-+                    run_parallel(fused_down, &out_t);
-+                    computed = true;
-+                    n_cpu_layers++;
-+#endif
-+                }
-+            }
-+            if (!computed) {
-+                memset(out, 0, (size_t) std::max<int64_t>(std::min(n_tok, max_tok), 0)*n_embd*sizeof(float));
-+            }
-+            std::atomic_thread_fence(std::memory_order_seq_cst);
-+            hdr[1] = seq;
-+            std::atomic_thread_fence(std::memory_order_seq_cst);
-+            n_rings++;
-+        }
-+
-+        void poll() {
-+            int64_t done = hdr[1];
-+            int spins = 0;
-+            while (!stop.load(std::memory_order_relaxed)) {
-+                const int64_t seq = hdr[0];
-+                if (seq != done) {
-+                    std::atomic_thread_fence(std::memory_order_acquire);
-+                    answer(seq);
-+                    done = seq;
-+                    const int64_t t = now_us() + 200000;
-+                    if (armed_until.load() < t) {
-+                        armed_until.store(t);
-+                    }
-+                    continue;
-+                }
-+                if (++spins < 1024) {
-+                    YieldProcessorCompat();
-+                    continue;
-+                }
-+                spins = 0;
-+                if (now_us() > armed_until.load()) {
-+                    std::unique_lock<std::mutex> lk(pmtx);
-+                    pcv.wait(lk, [&] { return stop.load() || now_us() <= armed_until.load() || hdr[0] != done; });
-+                }
-+            }
-+        }
-+
-+        // a graph that may ring is about to run: the poller stays awake for it
-+        void arm() {
-+            const int64_t t = now_us() + 500000;
-+            armed_until.store(t);
-+            { std::lock_guard<std::mutex> lk(pmtx); }
-+            pcv.notify_one();
-+            if (hdr[4] != 0) {
-+                if (!err_logged) {
-+                    err_logged = true;
-+                    LLAMA_LOG_ERROR("llama_moe_hybrid: doorbell: the device waited 1.5 s for the CPU experts and went on without them; "
-+                                    "this output is wrong, unset LLAMA_MOE_DOORBELL\n");
-+                }
-+                hdr[4] = 0;
-+            }
-+        }
-+
-+        ~doorbell_t() {
-+            stop.store(true);
-+            { std::lock_guard<std::mutex> lk(pmtx); }
-+            pcv.notify_all();
-+            { std::lock_guard<std::mutex> lk(hmtx); }
-+            hcv.notify_all();
-+            if (poller.joinable()) {
-+                poller.join();
-+            }
-+            for (auto & t : th) {
-+                if (t.joinable()) {
-+                    t.join();
-+                }
-+            }
-+            if (n_rings > 0) {
-+                LLAMA_LOG_INFO("llama_moe_hybrid: doorbell: %lld layer rings answered, %lld with CPU experts\n",
-+                        (long long) n_rings, (long long) n_cpu_layers);
-+            }
-+        }
-+    };
-+    std::unique_ptr<doorbell_t> db;
-+
-+    void db_init(const llama_model & model) {
-+        const char * e = getenv("LLAMA_MOE_DOORBELL");
-+        if (e == nullptr || atoi(e) == 0 || no_alloc || params.gpu_only) {
-+            return;
-+        }
-+        if (params.dedup) {
-+            // route() may wait for the device there (copies_wait), which a device waiting for the answer would never let finish
-+            LLAMA_LOG_WARN("llama_moe_hybrid: doorbell: not with --moe-hybrid-dedup, off\n");
-+            return;
-+        }
-+#ifndef LLAMA_MOE_HYBRID_FUSED_CPU
-+        LLAMA_LOG_WARN("llama_moe_hybrid: doorbell: needs the fused CPU kernels (ggml-cpu), off\n");
-+        GGML_UNUSED(model);
-+        return;
-+#else
-+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-+        typedef ggml_backend_buffer_type_t (*mapped_fn)(ggml_backend_dev_t);
-+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-+        mapped_fn fn = reg ? (mapped_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_mapped_host_buffer_type") : nullptr;
-+        ggml_backend_buffer_type_t mapped = fn ? fn(dev) : nullptr;
-+        if (mapped == nullptr) {
-+            LLAMA_LOG_WARN("llama_moe_hybrid: doorbell: the device cannot map host memory, off\n");
-+            return;
-+        }
-+        auto d = std::make_unique<doorbell_t>();
-+        d->o          = this;
-+        d->n_embd     = model.hparams.n_embd;
-+        d->max_tok    = params.max_tokens;
-+        d->n_used_max = n_used_max;
-+        d->lws.resize(layers.size());
-+        int64_t n_ff_max = 0;
-+        int n_ok = 0;
-+        for (size_t il = 0; il < layers.size(); ++il) {
-+            if (!layers[il].tracked) {
-+                continue;
-+            }
-+            const llama_layer & ml = model.layers[il];
-+            doorbell_t::lw & w = d->lws[il];
-+            w.g = ml.ffn_gate_up_exps ? ml.ffn_gate_up_exps : ml.ffn_gate_exps;
-+            w.u = ml.ffn_gate_up_exps ? ml.ffn_gate_up_exps : ml.ffn_up_exps;
-+            w.d = ml.ffn_down_exps;
-+            if (w.g == nullptr || w.u == nullptr || w.d == nullptr || !fused_type_ok(w.g) || !fused_type_ok(w.d) ||
-+                    (!ml.ffn_gate_up_exps && (w.u->type != w.g->type || w.u->ne[1] != w.g->ne[1])) || w.d->ne[1] != d->n_embd) {
-+                continue;
-+            }
-+            w.n_ff = ml.ffn_gate_up_exps ? w.g->ne[1]/2 : w.g->ne[1];
-+            w.ok = true;
-+            n_ff_max = std::max(n_ff_max, w.n_ff);
-+            n_ok++;
-+        }
-+        if (n_ok == 0) {
-+            LLAMA_LOG_WARN("llama_moe_hybrid: doorbell: no layer has expert types the fused CPU kernels take, off\n");
-+            return;
-+        }
-+        auto al = [](size_t v) { return (v + 255) & ~(size_t) 255; };
-+        size_t off = 256;
-+        const size_t sx   = (size_t) d->n_embd*d->max_tok*sizeof(float);
-+        const size_t sids = (size_t) d->n_used_max*d->max_tok*sizeof(int32_t);
-+        d->off_x   = (int32_t) off; off = al(off + sx);
-+        d->off_ids = (int32_t) off; off = al(off + sids);
-+        d->off_w   = (int32_t) off; off = al(off + sids);
-+        d->off_out = (int32_t) off; off = al(off + sx);
-+        ggml_init_params ip = { ggml_tensor_overhead()*2, nullptr, true };
-+        d->ctx.reset(ggml_init(ip));
-+        d->box = ggml_new_tensor_1d(d->ctx.get(), GGML_TYPE_I8, (int64_t) off);
-+        ggml_set_name(d->box, "moe_hybrid_doorbell");
-+        d->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(d->ctx.get(), mapped));
-+        if (!d->buf) {
-+            LLAMA_LOG_WARN("llama_moe_hybrid: doorbell: could not allocate the mailbox, off\n");
-+            return;
-+        }
-+        ggml_backend_buffer_clear(d->buf.get(), 0);
-+        d->hdr = (volatile int64_t *) d->box->data;
-+        d->route_out.resize((size_t) d->n_used_max*d->max_tok);
-+        d->act.resize((size_t) n_ff_max*d->n_used_max*d->max_tok);
-+        const char * et = getenv("LLAMA_MOE_DOORBELL_THREADS");
-+        d->nth = std::clamp(et ? atoi(et) : 8, 1, 64);
-+        doorbell_t * dp = d.get();
-+        for (int i = 1; i < d->nth; ++i) {
-+            d->th.emplace_back([dp, i] { dp->helper(i); });
-+        }
-+        d->poller = std::thread([dp] { dp->poll(); });
-+        LLAMA_LOG_INFO("llama_moe_hybrid: doorbell on: %d of the tracked layers, %d CPU threads, %.2f MiB mailbox in mapped host memory\n",
-+                n_ok, d->nth, off/1024.0/1024.0);
-+        db = std::move(d);
-+#endif
-+    }
 +};
 +
 +llama_moe_hybrid::llama_moe_hybrid(const llama_model & model, ggml_backend_t backend, ggml_backend_buffer_type_t buft, const llama_moe_hybrid_params & params) :
 +    pimpl(new impl(model, backend, buft, params)) {
-+    pimpl->db_init(model);
-+}
-+
-+bool llama_moe_hybrid::doorbell(int32_t il) const {
-+    return pimpl->db != nullptr && il >= 0 && il < (int32_t) pimpl->db->lws.size() && pimpl->db->lws[il].ok;
-+}
-+
-+ggml_tensor * llama_moe_hybrid::build_doorbell(ggml_context * ctx, ggml_tensor * x, ggml_tensor * ids, ggml_tensor * weights, int32_t il) const {
-+    auto & d = *pimpl->db;
-+    GGML_ASSERT(x->ne[0] == d.n_embd && ggml_nrows(x) <= d.max_tok && ids->ne[0] <= d.n_used_max);
-+    return ggml_moe_doorbell(ctx, d.box, x, ids, weights, il, d.off_x, d.off_ids, d.off_w);
-+}
-+
-+ggml_tensor * llama_moe_hybrid::build_doorbell_wait(ggml_context * ctx, ggml_tensor * a, ggml_tensor * ring) const {
-+    auto & d = *pimpl->db;
-+    return ggml_moe_doorbell_wait(ctx, a, d.box, ring, d.off_out);
 +}
 +
 +llama_moe_hybrid::~llama_moe_hybrid() = default;
@@ -4836,15 +4184,16 @@ index 0000000000000000000000000000000000000000..6d464e2b15def3167210ffffa2520aee
 +}
 diff --git a/src/llama-moe-hybrid.h b/src/llama-moe-hybrid.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..cbac41cb8e7b5ed66aa5e8e5b8cd4677344a4950
+index 0000000000000000000000000000000000000000..cf387f687c38e0c81295b9b5285936123b950729
 --- /dev/null
 +++ b/src/llama-moe-hybrid.h
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,146 @@
 +#pragma once
 +
 +#include "ggml-backend.h"
 +
 +#include <cstdint>
++#include <initializer_list>
 +#include <map>
 +#include <memory>
 +#include <string>
@@ -4852,6 +4201,13 @@ index 0000000000000000000000000000000000000000..cbac41cb8e7b5ed66aa5e8e5b8cd4677
 +struct llama_model;
 +struct ggml_context;
 +struct ggml_tensor;
++
++// why the experts of a MoE layer cannot run in the hybrid form, nullptr if they can: weights applied before the FFN (llama4), expert
++// biases (gpt-oss), a post-expert norm, Hadamard-rotated experts, per-expert scales. One predicate for build_moe_ffn and the tracking:
++// a layer it refuses runs the ordinary MUL_MAT_ID over its host tensors, which reads the experts by id, so the hybrid does not track it
++// (no slots, never compacted by --moe-hybrid-dedup). exps: up, gate, down, gate_up (nullptr ones are ignored). LoRA adapters come after
++// the load: build_moe_ffn checks them itself
++const char * llama_moe_hybrid_unsupported(const llama_model & model, std::initializer_list<const ggml_tensor *> exps, bool bias, bool post_norm);
 +
 +// Hybrid MoE decoding for experts kept in host memory (the scheme of Strata's hybrid mode):
 +//  - every tracked layer keeps the same number of its experts in device memory ("slots")
@@ -4925,13 +4281,6 @@ index 0000000000000000000000000000000000000000..cbac41cb8e7b5ed66aa5e8e5b8cd4677
 +    // the ids for the CPU branch (the expert where it is not resident, -1 where it is or when tail-skipped)
 +    ggml_tensor * build_route(ggml_context * ctx, ggml_tensor * selected, ggml_tensor * weights, int32_t il) const;
 +
-+    // LLAMA_MOE_DOORBELL=1 (see impl::doorbell_t): layer il's CPU experts can be reached from inside the device graph
-+    bool doorbell(int32_t il) const;
-+    // x [n_embd, n_tok] F32, ids / weights [n_used, n_tok] contiguous: rings; the result goes to build_doorbell_wait
-+    ggml_tensor * build_doorbell(ggml_context * ctx, ggml_tensor * x, ggml_tensor * ids, ggml_tensor * weights, int32_t il) const;
-+    // a [n_embd, n_tok] F32 contiguous: a + the CPU experts' weighted sum, once the host answered
-+    ggml_tensor * build_doorbell_wait(ggml_context * ctx, ggml_tensor * a, ggml_tensor * ring) const;
-+
 +    // prompt batches: count the experts host expert tensor w's layer selected (n ids), read by the scheduler's copy callback
 +    void count(const ggml_tensor * w, const int32_t * ids, size_t n) const;
 +
@@ -4985,6 +4334,454 @@ index 0000000000000000000000000000000000000000..cbac41cb8e7b5ed66aa5e8e5b8cd4677
 +};
 +
 +using llama_moe_hybrid_ptr = std::unique_ptr<llama_moe_hybrid>;
+diff --git a/src/models/bailingmoe.cpp b/src/models/bailingmoe.cpp
+index dfa3add92da130540fe70dd707479f69c0ed5666..550b4e78ebf598eda24c846065e043c7208e840a 100644
+--- a/src/models/bailingmoe.cpp
++++ b/src/models/bailingmoe.cpp
+@@ -112,6 +112,17 @@ llama_model_bailingmoe::graph::graph(const llm_graph_params & params) : llm_grap
+                 LLM_NORM_RMS, il);
+         cb(cur, "ffn_norm", il);
+ 
++        // the shared expert, built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn adds it between its
++        // device and CPU branches, so the device computes it while the CPU computes the missed experts. Otherwise the graph order is unchanged
++        ggml_tensor * ffn_shexp = build_ffn(cur,
++                model.layers[il].ffn_up_shexp,   NULL,
++                model.layers[il].ffn_gate_shexp, NULL,
++                model.layers[il].ffn_down_shexp, NULL,
++                NULL,
++                LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(ffn_shexp, "ffn_shexp", il);
++        moe_overlap = ffn_shexp;
++
+         ggml_tensor * moe_out =
+             build_moe_ffn(cur,
+                     model.layers[il].ffn_gate_inp,
+@@ -125,17 +136,9 @@ llama_model_bailingmoe::graph::graph(const llm_graph_params & params) : llm_grap
+                     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                     il);
+         cb(moe_out, "ffn_moe_out", il);
++        moe_overlap = nullptr;
+ 
+-        // FFN shared expert
+         {
+-            ggml_tensor * ffn_shexp = build_ffn(cur,
+-                    model.layers[il].ffn_up_shexp,   NULL,
+-                    model.layers[il].ffn_gate_shexp, NULL,
+-                    model.layers[il].ffn_down_shexp, NULL,
+-                    NULL,
+-                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+-            cb(ffn_shexp, "ffn_shexp", il);
+-
+             cur = ggml_add(ctx0, moe_out, ffn_shexp);
+             cb(cur, "ffn_out", il);
+         }
+diff --git a/src/models/bailingmoe2.cpp b/src/models/bailingmoe2.cpp
+index 6bdcded016f63e02c860c2a93f58c2cd9efdb5c7..308c0ddd9de6140e7a368aff2a25f5b2741a1f52 100644
+--- a/src/models/bailingmoe2.cpp
++++ b/src/models/bailingmoe2.cpp
+@@ -156,6 +156,17 @@ llama_model_bailingmoe2::graph::graph(const llm_graph_params & params) :
+                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+             cb(cur, "ffn_out", il);
+         } else {
++            // the shared expert, built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn adds it between its
++            // device and CPU branches, so the device computes it while the CPU computes the missed experts. Otherwise the graph order is unchanged
++            ggml_tensor * ffn_shexp =
++                build_ffn(cur,
++                    model.layers[il].ffn_up_shexp, NULL,
++                    model.layers[il].ffn_gate_shexp, NULL,
++                    model.layers[il].ffn_down_shexp, NULL,
++                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(ffn_shexp, "ffn_shexp", il);
++            moe_overlap = ffn_shexp;
++
+             ggml_tensor * moe_out = build_moe_ffn(cur,
+                 model.layers[il].ffn_gate_inp,
+                 model.layers[il].ffn_up_exps,
+@@ -168,16 +179,9 @@ llama_model_bailingmoe2::graph::graph(const llm_graph_params & params) :
+                 (llama_expert_gating_func_type) hparams.expert_gating_func,
+                 il);
+             cb(moe_out, "ffn_moe_out", il);
++            moe_overlap = nullptr;
+ 
+             {
+-                ggml_tensor * ffn_shexp =
+-                    build_ffn(cur,
+-                        model.layers[il].ffn_up_shexp, NULL,
+-                        model.layers[il].ffn_gate_shexp, NULL,
+-                        model.layers[il].ffn_down_shexp, NULL,
+-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-                cb(ffn_shexp, "ffn_shexp", il);
+-
+                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
+                 cb(cur, "ffn_out", il);
+             }
+diff --git a/src/models/deepseek.cpp b/src/models/deepseek.cpp
+index 8b7865f244b3409edc64a27d78200fa985deedae..9d84f99f4530c7d1a438c61d11b2af8d886c3a2d 100644
+--- a/src/models/deepseek.cpp
++++ b/src/models/deepseek.cpp
+@@ -136,6 +136,17 @@ llama_model_deepseek::graph::graph(const llm_graph_params & params) :
+             cb(cur, "ffn_out", il);
+         } else {
+             // MoE branch
++            // the shared expert, built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn adds it between its
++            // device and CPU branches, so the device computes it while the CPU computes the missed experts. Otherwise the graph order is unchanged
++            ggml_tensor * ffn_shexp =
++                build_ffn(cur,
++                    model.layers[il].ffn_up_shexp, NULL,
++                    model.layers[il].ffn_gate_shexp, NULL,
++                    model.layers[il].ffn_down_shexp, NULL,
++                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(ffn_shexp, "ffn_shexp", il);
++            moe_overlap = ffn_shexp;
++
+             ggml_tensor * moe_out = build_moe_ffn(cur,
+                 model.layers[il].ffn_gate_inp,
+                 model.layers[il].ffn_up_exps,
+@@ -148,17 +159,9 @@ llama_model_deepseek::graph::graph(const llm_graph_params & params) :
+                 LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                 il);
+             cb(moe_out, "ffn_moe_out", il);
++            moe_overlap = nullptr;
+ 
+-            // FFN shared expert
+             {
+-                ggml_tensor * ffn_shexp =
+-                    build_ffn(cur,
+-                        model.layers[il].ffn_up_shexp, NULL,
+-                        model.layers[il].ffn_gate_shexp, NULL,
+-                        model.layers[il].ffn_down_shexp, NULL,
+-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-                cb(ffn_shexp, "ffn_shexp", il);
+-
+                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
+                 cb(cur, "ffn_out", il);
+             }
+diff --git a/src/models/deepseek2.cpp b/src/models/deepseek2.cpp
+index dff61a954d754bccb5e825a17bd8cdb77f331734..0abb52c3eb90d03f21cb3310dafe6119f67d9615 100644
+--- a/src/models/deepseek2.cpp
++++ b/src/models/deepseek2.cpp
+@@ -643,6 +643,17 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
+                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+             cb(cur, "ffn_out", il);
+         } else {
++            // FFN shared expert, built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn adds it between its
++            // device and CPU branches, so the device computes it while the CPU computes the missed experts. Otherwise the graph order is unchanged
++            ggml_tensor * ffn_shexp =
++                build_ffn(cur,
++                    model.layers[il].ffn_up_shexp, NULL,
++                    model.layers[il].ffn_gate_shexp, NULL,
++                    model.layers[il].ffn_down_shexp, NULL,
++                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(ffn_shexp, "ffn_shexp", il);
++            moe_overlap = ffn_shexp;
++
+             // MoE branch
+             ggml_tensor * moe_out = build_moe_ffn(cur,
+                 model.layers[il].ffn_gate_inp,
+@@ -658,17 +669,9 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
+                 nullptr,
+                 model.layers[il].ffn_gate_up_exps);
+             cb(moe_out, "ffn_moe_out", il);
++            moe_overlap = nullptr;
+ 
+-            // FFN shared expert
+             {
+-                ggml_tensor * ffn_shexp =
+-                    build_ffn(cur,
+-                        model.layers[il].ffn_up_shexp, NULL,
+-                        model.layers[il].ffn_gate_shexp, NULL,
+-                        model.layers[il].ffn_down_shexp, NULL,
+-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-                cb(ffn_shexp, "ffn_shexp", il);
+-
+                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
+                 cb(cur, "ffn_out", il);
+             }
+diff --git a/src/models/dots1.cpp b/src/models/dots1.cpp
+index 3f4b9e51364f6bbaf621a0f31ca6b47e63c64c54..64b08c7c9bee0bf3965f43774786af61aa6a749d 100644
+--- a/src/models/dots1.cpp
++++ b/src/models/dots1.cpp
+@@ -140,6 +140,17 @@ llama_model_dots1::graph::graph(const llm_graph_params & params) :
+                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+             cb(cur, "ffn_out", il);
+         } else {
++            // the shared expert, built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn adds it between its
++            // device and CPU branches, so the device computes it while the CPU computes the missed experts. Otherwise the graph order is unchanged
++            ggml_tensor * ffn_shexp =
++                build_ffn(cur,
++                    model.layers[il].ffn_up_shexp, NULL,
++                    model.layers[il].ffn_gate_shexp, NULL,
++                    model.layers[il].ffn_down_shexp, NULL,
++                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(ffn_shexp, "ffn_shexp", il);
++            moe_overlap = ffn_shexp;
++
+             ggml_tensor * moe_out = build_moe_ffn(cur,
+                 model.layers[il].ffn_gate_inp,
+                 model.layers[il].ffn_up_exps,
+@@ -152,16 +163,9 @@ llama_model_dots1::graph::graph(const llm_graph_params & params) :
+                 (llama_expert_gating_func_type) hparams.expert_gating_func,
+                 il);
+             cb(moe_out, "ffn_moe_out", il);
++            moe_overlap = nullptr;
+ 
+             {
+-                ggml_tensor * ffn_shexp =
+-                    build_ffn(cur,
+-                        model.layers[il].ffn_up_shexp, NULL,
+-                        model.layers[il].ffn_gate_shexp, NULL,
+-                        model.layers[il].ffn_down_shexp, NULL,
+-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-                cb(ffn_shexp, "ffn_shexp", il);
+-
+                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
+                 cb(cur, "ffn_out", il);
+             }
+diff --git a/src/models/ernie4-5-moe.cpp b/src/models/ernie4-5-moe.cpp
+index c1af284a0481ad377c5017f6ab397108a0db4994..559921b1646429e043908a250d13f50bd964a074 100644
+--- a/src/models/ernie4-5-moe.cpp
++++ b/src/models/ernie4-5-moe.cpp
+@@ -75,6 +75,20 @@ llama_model_ernie4_5_moe::graph::graph(const llm_graph_params & params) :
+             cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
+             cb(cur, "ffn_norm", il);
+ 
++            // Shared expert (if present), built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn adds it between
++            // its device and CPU branches, so the device computes it while the CPU computes the missed experts. Otherwise the graph order is unchanged
++            ggml_tensor * ffn_shexp = nullptr;
++            if (hparams.n_ff_shexp > 0) {
++                ffn_shexp =
++                    build_ffn(cur,
++                        model.layers[il].ffn_up_shexp, NULL,
++                        model.layers[il].ffn_gate_shexp, NULL,
++                        model.layers[il].ffn_down_shexp, NULL,
++                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
++                cb(ffn_shexp, "ffn_shexp", il);
++            }
++            moe_overlap = ffn_shexp;
++
+             ggml_tensor * moe_out = build_moe_ffn(cur,
+                                         model.layers[il].ffn_gate_inp,
+                                         model.layers[il].ffn_up_exps,
+@@ -87,17 +101,9 @@ llama_model_ernie4_5_moe::graph::graph(const llm_graph_params & params) :
+                                         LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                                         il);
+             cb(moe_out, "ffn_moe_out", il);
++            moe_overlap = nullptr;
+ 
+-            // Shared expert (if present)
+-            if (hparams.n_ff_shexp > 0) {
+-                ggml_tensor * ffn_shexp =
+-                    build_ffn(cur,
+-                        model.layers[il].ffn_up_shexp, NULL,
+-                        model.layers[il].ffn_gate_shexp, NULL,
+-                        model.layers[il].ffn_down_shexp, NULL,
+-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-                cb(ffn_shexp, "ffn_shexp", il);
+-
++            if (ffn_shexp != nullptr) {
+                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
+             } else {
+                 cur = moe_out;
+diff --git a/src/models/exaone-moe.cpp b/src/models/exaone-moe.cpp
+index c85ca8ce673e8e9dce8862327ed3efe165dad176..30eaac3557f8d5924f1e5aeeb0a074e947cd6784 100644
+--- a/src/models/exaone-moe.cpp
++++ b/src/models/exaone-moe.cpp
+@@ -186,6 +186,17 @@ llama_model_exaone_moe::graph::graph(const llm_graph_params & params) :
+             cb(cur, "ffn_out", il);
+         } else {
+             // MoE branch
++            // the shared expert, built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn adds it between its
++            // device and CPU branches, so the device computes it while the CPU computes the missed experts. Otherwise the graph order is unchanged
++            ggml_tensor * ffn_shexp =
++                build_ffn(cur,
++                    model.layers[il].ffn_up_shexp, NULL,
++                    model.layers[il].ffn_gate_shexp, NULL,
++                    model.layers[il].ffn_down_shexp, NULL,
++                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(ffn_shexp, "ffn_shexp", il);
++            moe_overlap = ffn_shexp;
++
+             ggml_tensor * moe_out = build_moe_ffn(cur,
+                 model.layers[il].ffn_gate_inp,
+                 model.layers[il].ffn_up_exps,
+@@ -198,17 +209,9 @@ llama_model_exaone_moe::graph::graph(const llm_graph_params & params) :
+                 (llama_expert_gating_func_type) hparams.expert_gating_func,
+                 il);
+             cb(moe_out, "ffn_moe_out", il);
++            moe_overlap = nullptr;
+ 
+-            // FFN shared expert
+             {
+-                ggml_tensor * ffn_shexp =
+-                    build_ffn(cur,
+-                        model.layers[il].ffn_up_shexp, NULL,
+-                        model.layers[il].ffn_gate_shexp, NULL,
+-                        model.layers[il].ffn_down_shexp, NULL,
+-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-                cb(ffn_shexp, "ffn_shexp", il);
+-
+                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
+                 cb(cur, "ffn_out", il);
+             }
+diff --git a/src/models/glm4-moe.cpp b/src/models/glm4-moe.cpp
+index 73de9cbea9bffc2e9bd460aa8d4732ed7d46cdad..2ff38b094f52227067738d63b75a6dce77f20031 100644
+--- a/src/models/glm4-moe.cpp
++++ b/src/models/glm4-moe.cpp
+@@ -357,6 +357,18 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
+                     LLM_FFN_SILU, LLM_FFN_PAR, il);
+             cb(cur, "ffn_out", il);
+         } else {
++            // Process shared expert on original input, built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn
++            // adds it between its device and CPU branches, so the device computes it while the CPU computes the missed experts.
++            // Otherwise the graph order is unchanged
++            ggml_tensor * shared_out = build_ffn(cur,
++                    model.layers[il].ffn_up_shexp,   NULL,
++                    model.layers[il].ffn_gate_shexp, NULL,
++                    model.layers[il].ffn_down_shexp, NULL,
++                    NULL,
++                    LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(shared_out, "ffn_shexp_out", il);
++            moe_overlap = shared_out;
++
+             // Process routed experts using existing MoE infrastructure
+             ggml_tensor * routed_out = build_moe_ffn(cur,
+                     model.layers[il].ffn_gate_inp,
+@@ -370,15 +382,7 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
+                     (llama_expert_gating_func_type) hparams.expert_gating_func,
+                     il);
+             cb(routed_out, "ffn_moe_out", il);
+-
+-            // Process shared expert on original input
+-            ggml_tensor * shared_out = build_ffn(cur,
+-                    model.layers[il].ffn_up_shexp,   NULL,
+-                    model.layers[il].ffn_gate_shexp, NULL,
+-                    model.layers[il].ffn_down_shexp, NULL,
+-                    NULL,
+-                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+-            cb(shared_out, "ffn_shexp_out", il);
++            moe_overlap = nullptr;
+ 
+             // Final output: routed_output + shared_output
+             cur = ggml_add(ctx0, routed_out, shared_out);
+diff --git a/src/models/hunyuan-moe.cpp b/src/models/hunyuan-moe.cpp
+index 0bcf008104a34c47b98ff61b6e85aba93d2aa90b..667d509c39a666b09b55e54c5b05fb0167cfd0d1 100644
+--- a/src/models/hunyuan-moe.cpp
++++ b/src/models/hunyuan-moe.cpp
+@@ -139,6 +139,9 @@ llama_model_hunyuan_moe::graph::graph(const llm_graph_params & params) : llm_gra
+                 NULL,
+                 LLM_FFN_SILU, LLM_FFN_PAR, il);
+         cb(cur_mlp, "ffn_mlp", il);
++        // in the MoE hybrid form, build_moe_ffn adds it between its device and CPU branches, so the device computes it while the CPU
++        // computes the missed experts. Otherwise the graph order is unchanged
++        moe_overlap = cur_mlp;
+ 
+         // MoE branch
+         ggml_tensor * cur_moe = build_moe_ffn(cur,
+@@ -154,6 +157,7 @@ llama_model_hunyuan_moe::graph::graph(const llm_graph_params & params) : llm_gra
+                 LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                 il);
+         cb(cur_moe, "ffn_moe_out", il);
++        moe_overlap = nullptr;
+ 
+         ggml_tensor * ffn_out = ggml_add(ctx0, cur_moe, cur_mlp);
+         cb(ffn_out, "ffn_out", il);
+diff --git a/src/models/kimi-linear.cpp b/src/models/kimi-linear.cpp
+index 81b147152c7e2d59f8557e7ff424d03eafd48256..11b63e3a06c2661b577244724cf90bf867eb89a1 100644
+--- a/src/models/kimi-linear.cpp
++++ b/src/models/kimi-linear.cpp
+@@ -506,6 +506,16 @@ llama_model_kimi_linear::graph::graph(const llm_graph_params & params) :
+             cb(cur, "ffn_out", il);
+         } else {
+             // MoE layer
++            // the shared expert, built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn adds it between its
++            // device and CPU branches, so the device computes it while the CPU computes the missed experts. Otherwise the graph order is unchanged
++            ggml_tensor * ffn_shexp = build_ffn(cur,
++                    layer.ffn_up_shexp, NULL,
++                    layer.ffn_gate_shexp, NULL,
++                    layer.ffn_down_shexp, NULL,
++                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(ffn_shexp, "ffn_shexp", il);
++            moe_overlap = ffn_shexp;
++
+             // Kimi uses moe_renormalize=True and routed_scaling_factor (stored as expert_weights_scale) = 2.446
+             ggml_tensor * moe_out = build_moe_ffn(cur,
+                 layer.ffn_gate_inp,
+@@ -520,16 +530,9 @@ llama_model_kimi_linear::graph::graph(const llm_graph_params & params) :
+                 (llama_expert_gating_func_type) hparams.expert_gating_func,
+                 il);
+             cb(moe_out, "ffn_moe_out", il);
++            moe_overlap = nullptr;
+ 
+-            // Shared expert
+             {
+-                ggml_tensor * ffn_shexp = build_ffn(cur,
+-                        layer.ffn_up_shexp, NULL,
+-                        layer.ffn_gate_shexp, NULL,
+-                        layer.ffn_down_shexp, NULL,
+-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-                cb(ffn_shexp, "ffn_shexp", il);
+-
+                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
+                 cb(cur, "ffn_out", il);
+             }
+diff --git a/src/models/qwen2moe.cpp b/src/models/qwen2moe.cpp
+index abb2f5a8c510c5ad14a2a7e109b70684c10b8f32..70a7ff3f4ede90f91332137930f10bc64ee7da1e 100644
+--- a/src/models/qwen2moe.cpp
++++ b/src/models/qwen2moe.cpp
+@@ -119,21 +119,9 @@ llama_model_qwen2moe::graph::graph(const llm_graph_params & params) : llm_graph_
+                 LLM_NORM_RMS, il);
+         cb(cur, "ffn_norm", il);
+ 
+-        ggml_tensor * moe_out =
+-            build_moe_ffn(cur,
+-                    model.layers[il].ffn_gate_inp,
+-                    model.layers[il].ffn_up_exps,
+-                    model.layers[il].ffn_gate_exps,
+-                    model.layers[il].ffn_down_exps,
+-                    nullptr,
+-                    n_expert, n_expert_used,
+-                    LLM_FFN_SILU, false,
+-                    hparams.expert_weights_scale,
+-                    LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+-                    il);
+-        cb(moe_out, "ffn_moe_out", il);
+-
+-        // FFN shared expert
++        // FFN shared expert, built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn adds it between its device
++        // and CPU branches, so the device computes it while the CPU computes the missed experts. Otherwise the graph order is unchanged
++        ggml_tensor * ffn_shexp_out = nullptr;
+         {
+             ggml_tensor * cur_gate_inp = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+             cb(cur_gate_inp, "ffn_shexp_gate_inp", il);
+@@ -150,9 +138,27 @@ llama_model_qwen2moe::graph::graph(const llm_graph_params & params) : llm_graph_
+                     LLM_FFN_SILU, LLM_FFN_PAR, il);
+             cb(cur_ffn, "ffn_shexp", il);
+ 
+-            ggml_tensor * ffn_shexp_out = ggml_mul(ctx0, cur_ffn, cur_gate);
++            ffn_shexp_out = ggml_mul(ctx0, cur_ffn, cur_gate);
+             cb(ffn_shexp_out, "ffn_shexp_out", il);
++        }
++        moe_overlap = ffn_shexp_out;
+ 
++        ggml_tensor * moe_out =
++            build_moe_ffn(cur,
++                    model.layers[il].ffn_gate_inp,
++                    model.layers[il].ffn_up_exps,
++                    model.layers[il].ffn_gate_exps,
++                    model.layers[il].ffn_down_exps,
++                    nullptr,
++                    n_expert, n_expert_used,
++                    LLM_FFN_SILU, false,
++                    hparams.expert_weights_scale,
++                    LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
++                    il);
++        cb(moe_out, "ffn_moe_out", il);
++        moe_overlap = nullptr;
++
++        {
+             moe_out = ggml_add(ctx0, moe_out, ffn_shexp_out);
+             cb(moe_out, "ffn_out", il);
+ 
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
 index 42c863821f2717bae26f3846624e5ba9df4ecf47..380150ad18b0ac86f59cbff33c8aa7a0e8e27d62 100644
 --- a/src/models/qwen35moe.cpp
@@ -5044,6 +4841,67 @@ index 42c863821f2717bae26f3846624e5ba9df4ecf47..380150ad18b0ac86f59cbff33c8aa7a0
          cur = ggml_add(ctx0, moe_out, ffn_shexp);
          cb(cur, "ffn_out", il);
      } else {
+diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
+index 2c093cd09ff3c33e869924e166dea37bf521063f..a2f936a75f3f1c9e1be0e411766c628abb556e42 100644
+--- a/src/models/qwen3next.cpp
++++ b/src/models/qwen3next.cpp
+@@ -549,24 +549,11 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
+ ggml_tensor * llama_model_qwen3next::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+     // Check if this is an MoE layer
+     if (model.layers[il].ffn_gate_inp != nullptr) {
+-        // MoE branch
+-        ggml_tensor * moe_out =
+-            build_moe_ffn(cur,
+-                model.layers[il].ffn_gate_inp,
+-                model.layers[il].ffn_up_exps,
+-                model.layers[il].ffn_gate_exps,
+-                model.layers[il].ffn_down_exps,
+-                nullptr,
+-                n_expert, n_expert_used,
+-                LLM_FFN_SILU, true,
+-                hparams.expert_weights_scale,
+-                LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-                nullptr, model.layers[il].ffn_gate_up_exps);
+-        cb(moe_out, "ffn_moe_out", il);
+-
+-        // Add shared experts if present - following Qwen3Next reference implementation
++        // the shared expert is built first (not yet added to the graph): in the MoE hybrid form, build_moe_ffn adds it between its device
++        // and CPU branches, so the device computes it while the CPU computes the missed experts. Otherwise the graph order is unchanged
++        ggml_tensor * ffn_shexp = nullptr;
+         if (model.layers[il].ffn_up_shexp != nullptr) {
+-            ggml_tensor * ffn_shexp =
++            ffn_shexp =
+                 build_ffn(cur,
+                     model.layers[il].ffn_up_shexp,   NULL,
+                     model.layers[il].ffn_gate_shexp, NULL,
+@@ -586,7 +573,27 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_ffn(ggml_tensor * cur, c
+ 
+             ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+             cb(ffn_shexp, "ffn_shexp_gated", il);
++        }
++        moe_overlap = ffn_shexp;
+ 
++        // MoE branch
++        ggml_tensor * moe_out =
++            build_moe_ffn(cur,
++                model.layers[il].ffn_gate_inp,
++                model.layers[il].ffn_up_exps,
++                model.layers[il].ffn_gate_exps,
++                model.layers[il].ffn_down_exps,
++                nullptr,
++                n_expert, n_expert_used,
++                LLM_FFN_SILU, true,
++                hparams.expert_weights_scale,
++                LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
++                nullptr, model.layers[il].ffn_gate_up_exps);
++        cb(moe_out, "ffn_moe_out", il);
++        moe_overlap = nullptr;
++
++        // Add shared experts if present - following Qwen3Next reference implementation
++        if (ffn_shexp != nullptr) {
+             cur = ggml_add(ctx0, moe_out, ffn_shexp);
+             cb(cur, "ffn_out", il);
+         } else {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
 index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..4d654263cfdbe0b48769592f409c4de75adae6bd 100644
 --- a/src/models/qwen4exp.cpp

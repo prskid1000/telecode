@@ -461,10 +461,7 @@ def parse_env_text(text: Any, source: str = "env") -> dict[str, str]:
 # when not empty. A knob whose patch is switched off in the Patched Build card (or missing) sets nothing.
 PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     # (setting, variable, kind); the patch that reads a variable is the one whose added lines name it (patcher.setting_patch_map)
-    # decode step as one device graph, CPU experts through a mailbox in mapped host memory
-    ("moe_doorbell",          "LLAMA_MOE_DOORBELL",            "on"),
     ("moe_lend_small_pools",  "LLAMA_MOE_LEND_SMALL_POOLS",    "on"),
-    ("moe_doorbell_threads",  "LLAMA_MOE_DOORBELL_THREADS",    "int"),
     # expert rebalance tuning
     ("moe_swap_decay",        "LLAMA_MOE_SWAP_DECAY",          "float"),
     ("moe_swap_floor",        "LLAMA_MOE_SWAP_FLOOR",          "float"),
@@ -485,7 +482,6 @@ PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     ("cpu_vec_dot_x4",        "GGML_CPU_VEC_DOT_X4",           "off"),
     ("host_register_alloc",   "GGML_CUDA_HOST_REGISTER_ALLOC", "off"),
     ("kv_host_dedup",         "GGML_CUDA_KV_HOST_DEDUP",       "off"),
-    ("kv_host_rowcopy",       "GGML_CUDA_KV_HOST_ROWCOPY",     "off"),
     ("mmid_chunk",            "GGML_CUDA_MMID_CHUNK",          "off"),
     ("cpu_vec_dot_xn",        "GGML_CPU_VEC_DOT_XN",           "off"),
     ("cpu_xn_tiled_from",     "GGML_CPU_XN_TILED_FROM",        "int"),
