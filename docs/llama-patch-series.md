@@ -134,8 +134,9 @@ All 127 subsets apply. Checks (low power, so no speed numbers): test-backend-ops
 MUL_MAT_ID 1576/1576, MUL_MAT 2932/2932, lightning indexer 332/332, test-moe-hybrid-fused, test-vec-dot-x4 (432, 0 different),
 test-quantize-q8k, test-spec-adaptive all pass. Real model (1 slot, 60k, greedy, drafter on, back to back): installed b13258 build
 and the new build give the same hash for base (79d7991e, acceptance 61 %, 189 steps) and for the in-place indexer (1d6bdf6d);
-QLOAD=2 = base. Note: the in-place indexer is NOT bit-exact against base on this pad (acceptance 43 %, 232 steps) on either build;
-on 12-15 it matched with another pad, so it can flip near-tied top-k picks. The 5 x 150k speed A/B old vs new waits for full power
+QLOAD=2 = base. With lend on the in-place indexer moved the hash
+(1d6bdf6d, acceptance 43 %) on both builds; with lend off (2026-12-16) base and in-place give the same hash (11d2ba28, acceptance
+71 % both): the indexer is exact, the difference is the lend layout of its smaller graph, as with QLOAD. The 5 x 150k speed A/B old vs new waits for full power
 before the new build is installed.
 
 **Rebased on b13258, 2026-12-14.** The seven group diffs applied to b13258 with `git apply --3way` and no conflict, each the same size as on b13186 (nothing of ours was merged upstream meanwhile); all 127 subsets apply; the series builds with CUDA and the unit tests pass. Upstream changes in files we patch: #34597 (FA mask scan with one mask shared by several sequences: a correctness fix), #34348 (MMVF for small F32 matrices), #34398 (scheduler grows in place), #34461 (Qwen4 hyper-connection norm on the layer's device: matters with a layer split only), #34449 (prompt running hash removed: we do not use it); none does what a patch of ours does. New the same day, all built and unit-tested, model A/B pending: `GGML_CUDA_KV_HOST_ROWCOPY` (0003: a decode / verify batch at depth copies only the K / V rows it claims; the chunked path copied each layer's whole mapped K and V, ~4.3 GB per step at 5 x 150k, which is why a 20-token step took 144 ms there against ~40 ms at 4k), `--prompt-share-min` (0005), the AVX2 Q8_K quantiser and the MUL_MAT_ID unused-row skip (0007).

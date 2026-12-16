@@ -336,7 +336,11 @@ Method that held up:
 4. Benchmarks run from a snapshot of `build-cuda/bin` (`bench-ab`, ...), so the next build can link while they run.
 5. Exactness: 1 slot, greedy, one 60k prompt, 512 tokens (`SLOTS=1 PAD=60000 PROMPTS=1 NPRED=512 SAMPLING=greedy`), then compare
    `outputs_sha256`. Several slots in greedy are not reproducible run to run (the batch make-up follows timing), so a 5-slot
-   hash difference proves nothing.
+   hash difference proves nothing. A change that makes the prompt graph smaller or larger (QLOAD, the in-place indexer) changes
+   what the lend planner lends, i.e. which experts run on the GPU and which on the CPU, and that alone changes the greedy hash.
+   Compare such a change with lending off as well (`EXTRA="--set moe_hybrid_mib=4096 --set moe_hybrid_lend=false"`); only a
+   difference there is the change's own. The baseline hash also follows the live pad files (proxy / tray sources), so always run
+   `base` in the same session.
 6. `moe_cache_bench.py` uses the configured `moe_hybrid_mib` as is (no auto gate): pass the gate's size (6,144 here) or the run
    can pass the VRAM limit (6,600 did, 2026-12-14). It warns when a run's fingerprint was measured before (`--no-repeat` exits 3).
 
