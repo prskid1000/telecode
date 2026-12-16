@@ -201,7 +201,7 @@ Every experiment that was measured and dropped, removed, or kept off by default 
 | Larger slot pool 6,900 MiB at 5 x 150k | profile | 2026-12-09 | passed the 11,650 MiB limit (5,952 peaks 11,001) | PS "Measured on b13043" |
 | Doorbell (+ dedup off) | 0002 | 2026-12-11/12 | prefill 581 (+1 %, noise), RAM +3.5 GB, CPU 0.42 s/token | PS "Knob batch" |
 | `moe_swap_steps 4` | 0002 | 2026-12-11/12 | prefill 508 vs base 573.8 / 574.3 t/s | PS "Knob batch" |
-| `ubatch 4096` | profile | 2026-12-11/12 | prefill 559 vs base 573.8 / 574.3 t/s | PS "Knob batch" |
+| `ubatch 4096` | profile | 2026-12-11/12 | prefill 559 vs base 573.8 / 574.3 t/s, measured in Vantage Quiet (GPU power capped, prefill ~1/3 of full power) on b13186: retest at full power, alone and with `GGML_CUDA_FA_QLOAD=1` | PS "Knob batch" |
 | `prompt_defer_steps 16` | 0005 | 2026-12-11/12 | prefill equal, CPU 0.55 s/token, 12.1 Wh | PS "Knob batch" |
 | `spec_adaptive joint` | 0006 | 2026-12-11/12 | prefill equal, CPU 0.45 s/token | PS "Knob batch" |
 | `spec_ngram_mod_n_max 16` | profile | 2026-12-11/12 | steps faster (377-491 vs 600+ ms) but prefill 510 | PS "Knob batch" |
