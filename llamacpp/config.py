@@ -462,12 +462,6 @@ def parse_env_text(text: Any, source: str = "env") -> dict[str, str]:
 PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     # (setting, variable, kind); the patch that reads a variable is the one whose added lines name it (patcher.setting_patch_map)
     ("moe_lend_small_pools",  "LLAMA_MOE_LEND_SMALL_POOLS",    "on"),
-    # expert rebalance tuning
-    ("moe_swap_decay",        "LLAMA_MOE_SWAP_DECAY",          "float"),
-    ("moe_swap_floor",        "LLAMA_MOE_SWAP_FLOOR",          "float"),
-    ("moe_swap_margin",       "LLAMA_MOE_SWAP_MARGIN",         "float"),
-    ("moe_swap_ratio",        "LLAMA_MOE_SWAP_RATIO",          "float"),
-    ("moe_swap_steps",        "LLAMA_MOE_SWAP_STEPS",          "int"),
     # Qwen4 attention index
     ("kv_index_vram",         "LLAMA_KV_INDEX_VRAM",           "str"),
     ("indexer_inplace",       "LLAMA_INDEXER_INPLACE",         "on"),
@@ -487,8 +481,7 @@ PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     ("cpu_xn_tiled_from",     "GGML_CPU_XN_TILED_FROM",        "int"),
     ("cpu_mmid_skip_unused",  "GGML_CPU_MMID_SKIP_UNUSED",     "off"),
     ("cpu_q8k_avx2",          "GGML_CPU_Q8K_AVX2",             "off"),
-    # speculative: the Qwen4 DFlash2 tap and the HiDraft far-page store (with --spec-dflash-far-pages)
-    ("dflash_tap",            "LLAMA_QWEN4_DFLASH_TAP",        "str"),
+    # speculative: the HiDraft far-page store (with --spec-dflash-far-pages)
     ("hidraft_type",          "LLAMA_HIDRAFT_TYPE",            "str"),
     ("hidraft_sel_layer",     "LLAMA_HIDRAFT_SEL_LAYER",       "int"),
     ("hidraft_max_tokens",    "LLAMA_HIDRAFT_MAX_TOKENS",      "int"),

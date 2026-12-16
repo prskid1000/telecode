@@ -5595,13 +5595,6 @@ def _models(window) -> QWidget:
                         "as the reference, about 3x faster). On by default; off only to compare.", default=True),
             "0007-"))
         yield
-        _sl.addWidget(_shown_when(_patch_dep(
-            _enum_row_strs(f"{p}.dflash_tap", "DFlash2 Feature Tap",
-                           [("Gated attention input (default)", ""), ("Mean (old)", "mean")],
-                           "LLAMA_QWEN4_DFLASH_TAP (patch 0006, Qwen4 with a DFlash2 drafter): which target hidden state the "
-                           "drafter reads. The gated stream at the attention input gave +33-37 % at 5 x 150k over the mean."),
-            "0006-"), [f"{p}.path"], _idx_for))
-        yield
         _sl.addWidget(_patch_dep(
             _enum_row_strs(f"{p}.hidraft_type", "HiDraft Page Type",
                            [("q8_0 (default)", ""), ("f16", "f16")],
@@ -5768,56 +5761,12 @@ def _models(window) -> QWidget:
                         "up to 2048 move at once.", default=32),
             [f"{p}.moe_hybrid"], _hy_on))
         yield
-        # rebalance tuning (patch 0002): absent = the build's values
-        _sl_hy.addWidget(_patch_dep(
-            _number_row(f"{p}.moe_swap_decay", "Rebalance: Score Decay", 0.0, 1.0, 0.01, 2, "",
-                        help_text="LLAMA_MOE_SWAP_DECAY (patch 0002): the routing scores are multiplied by this after every "
-                                  "rebalance that moved experts. With several slots a rebalance runs every step, so 0.7 forgets in "
-                                  "about two steps; Strata keeps 0.92 every two steps. Higher = steadier slots. Default 0.7.",
-                        default=0.7),
-            "0002-", [f"{p}.moe_hybrid"], _hy_on))
-        yield
-        _sl_hy.addWidget(_patch_dep(
-            _number_row(f"{p}.moe_swap_steps", "Rebalance Every", 0, 64, 1, 0, "steps",
-                        help_text="LLAMA_MOE_SWAP_STEPS (patch 0002): rebalance every N generated batches instead of every Swap "
-                                  "Every tokens (with 5 slots a batch holds 5-15 tokens, so Swap Every 4 means every batch). "
-                                  "0 = by tokens (default).", default=0),
-            "0002-", [f"{p}.moe_hybrid"], _hy_on))
-        yield
-        _sl_hy.addWidget(_patch_dep(
-            _number_row(f"{p}.moe_swap_ratio", "Rebalance: Win Ratio", 0.0, 4.0, 0.05, 2, "x",
-                        help_text="LLAMA_MOE_SWAP_RATIO (patch 0002): an expert takes a slot only if its score is this many times "
-                                  "the score of the one it replaces (Strata: 1.5). 0 = off (default).", default=0.0),
-            "0002-", [f"{p}.moe_hybrid"], _hy_on))
-        yield
-        _sl_hy.addWidget(_patch_dep(
-            _number_row(f"{p}.moe_swap_margin", "Rebalance: Win Margin", 0.0, 16.0, 0.1, 1, "",
-                        help_text="LLAMA_MOE_SWAP_MARGIN (patch 0002): and by at least this much (routing counts). Default 1.5.",
-                        default=1.5),
-            "0002-", [f"{p}.moe_hybrid"], _hy_on))
-        yield
-        _sl_hy.addWidget(_patch_dep(
-            _number_row(f"{p}.moe_swap_floor", "Rebalance: Minimum Score", 0.0, 16.0, 0.1, 1, "",
-                        help_text="LLAMA_MOE_SWAP_FLOOR (patch 0002): an expert needs at least this score to take a slot (ignores "
-                                  "one-off picks). Default 2.0.", default=2.0),
-            "0002-", [f"{p}.moe_hybrid"], _hy_on))
-        yield
-        _sl_hy.addWidget(_dependent(
-            _number_row(f"{p}.moe_hybrid_skip_weight", "Tail Skip Weight", 0.0, 0.5, 0.005, 3, "",
-                        help_text="--moe-hybrid-skip-weight: skip CPU computation of non-resident experts whose router weight is below this threshold, 0 = off (default: 0.04).", default=0.04),
-            [f"{p}.moe_hybrid"], _hy_on))
-        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_cache_bias", "Prefer GPU Experts", 0.0, 4.0, 0.05, 2, "",
                         help_text="--moe-hybrid-cache-bias: while generating, the routing picks experts already in the GPU slots more easily "
                                   "(+F on their router logit, for the choice only; the mixing weights stay the router's). More experts run on "
-                                  "the GPU, so decoding gets faster, but the answer can change (lossy, like Tail Skip). PolyStrata used 0.5. "
+                                  "the GPU, so decoding gets faster, but the answer can change (lossy). PolyStrata used 0.5. "
                                   "Check quality (e.g. the OCR bench) before keeping it. 0 = off.", default=0.0),
-            [f"{p}.moe_hybrid"], _hy_on))
-        yield
-        _sl_hy.addWidget(_dependent(
-            _number_row(f"{p}.moe_hybrid_tail_skip", "Tail Skip Rank", 0, 32, 1, 0, "",
-                        help_text="--moe-hybrid-tail-skip: skip CPU computation of non-resident experts ranked N or higher, 0 = off (default: 6).", default=6),
             [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_dependent(
@@ -5841,27 +5790,10 @@ def _models(window) -> QWidget:
         # additions of 2026-11-24 (inferzero / FreeToken ideas): all off by default, none adds VRAM
         _hy_cpu = lambda on, gpu_only: bool(on) and not bool(gpu_only)
         _sl_hy.addWidget(_dependent(
-            _number_row(f"{p}.moe_hybrid_fill", "Fill on Miss", 0, 64, 1, 0, "experts",
-                        help_text="--moe-hybrid-fill: after every generated token, up to N of the experts it computed on the CPU (highest "
-                                  "router weight first) take the slot of their layer's coldest expert at once (only when they score at least as high), "
-                                  "instead of waiting for the next rebalance. Each move is one expert over PCIe (~1.8 MB on Qwen3.6-35B-A3B Q4). Try 4-16; "
-                                  "0 = rebalances only (default).", default=0),
-            [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only"], _hy_cpu))
-        yield
-        _sl_hy.addWidget(_dependent(
-            _number_row(f"{p}.moe_hybrid_fill_spec", "Fill: Draft Position Decay", 0.0, 1.0, 0.05, 2, "",
-                        help_text="--moe-hybrid-fill-spec D: with speculative decoding, a miss of draft token t in a verify batch ranks "
-                                  "as router weight x D^t for Fill on Miss (the first draft tokens are the ones likely kept), and the batch may "
-                                  "move up to fill x (1 + D + D^2 + ...) experts. Needs Fill on Miss. Try 0.6-0.8; 0 = off (default).",
-                        default=0.0),
-            [f"{p}.moe_hybrid", f"{p}.moe_hybrid_gpu_only", f"{p}.moe_hybrid_fill"],
-            lambda on, gpu_only, fill: _hy_cpu(on, gpu_only) and bool(fill)))
-        yield
-        _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_prompt_max", "Short Prompts in Hybrid", 0, 8192, 64, 0, "tok",
                         help_text="--moe-hybrid-prompt-max: prompt batches above Max Batch and up to this many tokens (tool results, "
                                   "short follow-ups) also run in the hybrid form - resident experts on the GPU, the others on the CPU, exact "
-                                  "(no tail skip) - instead of copying every expert of every layer to the GPU. Try 512-2048; "
+                                  "- instead of copying every expert of every layer to the GPU. Try 512-2048; "
                                   "0 = off (default).", default=0),
             [f"{p}.moe_hybrid"], _hy_on))
         yield
@@ -6303,30 +6235,6 @@ def _models(window) -> QWidget:
                          "expected accepted tokens are below this is dropped and the model drafts instead. Below 0 = auto (the model "
                          "drafter's running mean, -F until measured); 0 = off.")
         )
-        yield
-
-        # draft length control (patch 0005)
-        _sl.addWidget(_dependent(
-            _enum_row_strs(f"{p}.spec_adaptive", "Adaptive Draft Length",
-                           [("Off", ""), ("accept (MTP +1 / -1)", "accept"), ("cost (measured, expert-aware)", "cost"),
-                            ("joint (cost, rows shared across slots; patch 0011)", "joint"),
-                            ("budget (cut drafts by expected accepted tokens per verify time)", "budget")],
-                           "PATCHED BUILD. --spec-adaptive. accept: MTP / draft-model drafts go one token longer after a fully "
-                           "accepted draft and one shorter after an early miss, up to Draft Max Tokens (set that to 4-5 as the ceiling). "
-                           "cost: every drafter, the n-gram ones too, drafts the length with the most expected accepted tokens per second, "
-                           "from its acceptance by position and the measured time of verify batches by size; with experts on the CPU a "
-                           "long verify batch costs more, so drafts get shorter or are skipped. joint (patch 0011): cost with the "
-                           "acceptance of each slot and the draft rows of all slots of a step chosen together, the likeliest rows "
-                           "first (set Draft Max Tokens above 2 so rows can move to the slots that accept them). budget (patch 0006): "
-                           "joint while drafting, then every slot keeps only the draft rows that raise expected accepted tokens per "
-                           "verify time, from per-position acceptance."),
-            [f"{p}.spec_type"], _spec_value_is_active))
-        yield
-        _sl.addWidget(_patch_dep(
-            _number_row(f"{p}.spec_budget_cap", "Budget Max Rows per Slot", 0, 1024, 1, 0, "rows",
-                         "--spec-budget-cap (patch 0006): with Adaptive Draft Length = budget, at most N draft rows per slot and "
-                         "step. 0 = no cap."), "0006-",
-            [f"{p}.spec_adaptive"], lambda v: v == "budget"))
         yield
 
         # Lookup caches only matter for spec_type=ngram-cache.

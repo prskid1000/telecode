@@ -24,13 +24,10 @@ quiet() {
 sets() {
   case $1 in
     base)   echo "" ;;
-    swap)   echo "--set moe_swap_steps=4" ;;
     kvpool) echo "--set kv_index_vram=pooled" ;;
     inpl)   echo "--set indexer_inplace=true" ;;
     nopack) echo "--set fattn_vec_pack=false" ;;
     nox4)   echo "--set cpu_vec_dot_x4=false" ;;
-    sacc)   echo "--set spec_adaptive=accept" ;;
-    sjoint) echo "--set spec_adaptive=joint" ;;
     ub4096) echo "--set ubatch_size=4096" ;;
     ub6144) echo "--set batch_size=6144 --set ubatch_size=6144" ;;
     ub8192) echo "--set batch_size=8192 --set ubatch_size=8192" ;;
@@ -58,8 +55,10 @@ sets() {
     oprof)  echo "--set trace_op_profile=true" ;;
     pd)     echo "--set spec_draft_sampling=probabilistic --set spec_verify=block" ;;
     ps2048) echo "--set prompt_share_min=2048" ;;
-    budget) echo "--set spec_adaptive=budget" ;;
     place)  echo "--set ctx_checkpoint_place=true" ;;
+    fused)  echo "--set moe_hybrid_fused_cpu=true" ;;    # CPU experts in two fused ops
+    pmax1k) echo "--set moe_hybrid_prompt_max=1024" ;;   # batches of 65..1024 tokens run hybrid too
+    nopf)   echo "--set moe_hybrid_prefetch=0" ;;        # no second-stream expert prefetch
   esac
 }
 # environment variables for llama-server (inherited through the bench; the profile's own extras are added on top)
@@ -86,7 +85,7 @@ envs() {
 vsets() { local o=""; for p in ${1//+/ }; do o="$o $(sets $p)"; done; echo $o; }
 venvs() { local o=""; for p in ${1//+/ }; do o="$o $(envs $p)"; done; echo $o; }
 i=0
-for V in ${VARIANTS:-base bell swap kvpool inpl nopack nox4 sacc sjoint ub4096 defer16 base}; do
+for V in ${VARIANTS:-base bell kvpool inpl nopack nox4 ub4096 defer16 base}; do
   i=$((i+1)); quiet
   st=$(powershell -NoProfile -ExecutionPolicy Bypass -File $D/state.ps1 | tr -d "\r")
   E=$(venvs $V); L=$V; ABA=""

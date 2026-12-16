@@ -25,4 +25,9 @@ one-line JSON summary on stdout stays (scripts read it), and it is the `results`
 
 Reading a record: `python tools/bench_record.py RUN_DIR` re-parses its log; `bench_record.load(run_dir)` returns the dict.
 
+Comparing runs: `tg_tok_s` is the plain mean of the per-request generation speeds (10 requests in a 5-slot run). One request that
+finishes alone (no other slot busy) runs several times faster than the rest and moves the mean by tens of percent (2026-12-16:
+329.7 vs 127.3 t/s for one request decided a "36 %" gap whose real size was 3 to 6 %). Compare runs on the round wall times
+(`rounds[].s`, `rounds[].wall_tok_s`), the prompt speed and the decode step times (`steps`), never on `tg_tok_s` alone.
+
 What the profiler numbers mean (and the traps) is in [docs/llama-tuning-guide.md](../llama-tuning-guide.md) "Reading the profilers".

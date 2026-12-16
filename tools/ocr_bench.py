@@ -1,7 +1,7 @@
 """OCR accuracy of a vision model on synthetic images with known text, from clean to nearly illegible.
 
     python tools/ocr_bench.py --model qwen3.6-35b-a3b --label base
-    python tools/ocr_bench.py --model qwen3.6-35b-a3b --label skip08 --set moe_hybrid_skip_weight=0.08 --set moe_hybrid_tail_skip=4
+    python tools/ocr_bench.py --model qwen3.6-35b-a3b --label bias05 --set moe_hybrid_cache_bias=0.5
 
 Starts llama-server with telecode's own command line for the model (as configured: context, slots, mmproj; `--set` edits a model key,
 `--extra` appends flags), asks it to transcribe every image (greedy, thinking off) and scores the answers against the text that was drawn.

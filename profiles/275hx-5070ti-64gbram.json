@@ -143,8 +143,6 @@
         "moe_hybrid_max_tokens": 64,
         "moe_hybrid_swap_every": 4,
         "moe_hybrid_swap_max": 48,
-        "moe_hybrid_skip_weight": 0,
-        "moe_hybrid_tail_skip": 0,
         "moe_cache_auto_headroom_mib": 600,
         "env": "GGML_OP_OFFLOAD_MIN_BATCH=64",
         "vram_budget_mib": 11600,

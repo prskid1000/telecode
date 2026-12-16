@@ -3,7 +3,7 @@
 Moved out of CLAUDE.md on 2026-12-08 (it pushed CLAUDE.md past the 150k-character limit; the other long sections followed to docs/dev/ the same day). CLAUDE.md keeps a summary;
 this file is the full record, newest material first within each dated entry. Append new results here.
 
-**Base: upstream b13186** (2026-12-11). **The series is now seven independent patches** (earlier: a chain `0001`-`0011`, each
+**Base: upstream master 571cefad8** (b13368 + 4, rebased 2026-12-16; series.json `tag`). **The series is now seven independent patches** (earlier: a chain `0001`-`0011`, each
 needing the one before). Each applies alone to the tag, and any subset applies (all 127 checked); the tray switches each one on or
 off on its own, and every setting row of a patch hides while it is off. Apply = `git apply --3way` with the `telecode-union` merge
 driver (`llamacpp/patch_union.py`, configured in the checkout's own `.git`): where two patches add lines at the same place (a params
@@ -11,8 +11,8 @@ field, a command line option, a hook in one function) both insertions are kept, 
 change the same lines the apply fails. The patcher records what it applied (`.git/telecode-applied.json`) because a reverse check
 cannot see a patch whose lines were merged next to another's. Code that needs another patch is guarded by a macro that patch
 defines: `LLAMA_KPOOL_RESERVE_WALK` (`0003`, read by `0002`'s lend sizing), `GGML_SCHED_STABLE_LAYOUT` (`0004`, read by `0002`).
-Each patch keeps its own copy of what it shares (the server's generated-batch size: `hy_n_gen` in `0002`, `n_gen_batch` in
-`0006`, `defer_n_gen` in `0005`). Every group builds alone (CPU build) and all seven together (CUDA).
+Each patch keeps its own copy of what it shares (the server's generated-batch size: `hy_n_gen` in `0002`, `defer_n_gen` in
+`0005`; `0006`'s `n_gen_batch` went with `--spec-adaptive` on 2026-12-16). Every group builds alone (CPU build) and all seven together (CUDA).
 
 ### Writing a group patch (rules, owner 2026-12-11)
 
@@ -22,7 +22,7 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
    a params field, a CLI option, a one-line call). A member of an upstream class may be defined in the group's file
    (`llama-moe-hybrid-ctx.cpp` defines `llama_context::moe_hybrid_*`). New `.cpp` files go into the CMake list; `ggml-cuda/*.cu` is globbed.
 3. **Two groups touching one spot:** insert, never edit the same lines. Insertions at one place are union-merged (earlier patch
-   first), so each group uses its own names and no line identical to another group's insertion (`hy_n_gen` / `n_gen_batch` /
+   first), so each group uses its own names and no line identical to another group's insertion (`hy_n_gen` /
    `defer_n_gen`, not one shared counter).
 4. **Code that needs another group** is guarded by a macro that group defines in a header (`#ifdef LLAMA_KPOOL_RESERVE_WALK`,
    `#ifdef GGML_SCHED_STABLE_LAYOUT`), so it compiles away when that group is off.
@@ -52,18 +52,29 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
 - **Same session only:** compare runs of one session and one power mode (Lenovo Vantage quiet measured at a 45 W GPU cap on 2026-12-11, not the 70 W it claims; Performance / Custom on the charger: 130-141 W); the CPU load
   at the start of each run is logged (no quiet wait since 2026-12-14); note which wins are kernel / CPU side (larger at full power) and re-check those at full power.
 - **Uniform speed at n = 5:** in an all-generating step every slot advances 1 + its drafts, so the spread comes from prompt chunks
-  blocking generating slots (`prompt_defer_steps`, `--gen-during-prefill` measures it) and from draft acceptance
-  (`--spec-adaptive joint`). Report the spread for every tweak.
+  blocking generating slots (`prompt_defer_steps`, `--gen-during-prefill` measures it) and from draft acceptance.
+  Report the spread for every tweak.
 
 | New patch | Old parts |
 |---|---|
 | `0001-pruning` | head subset, layer prune, MoE threshold, `--no-swa-full` (from old `0001`) |
-| `0002-moe-hybrid` | hybrid core (old `0001`), lending + hit rate (`0007`), lend sizing (`0008`), rebalance knobs (`0011`), sched prof (doorbell removed 2026-12-16) |
+| `0002-moe-hybrid` | hybrid core (old `0001`), lending + hit rate (`0007`), lend sizing (`0008`), rebalance knobs (`0011`), sched prof (doorbell, fill on miss removed 2026-12-16) |
 | `0003-qwen4-attention-memory` | `--kv-host` + rows-only conversion (`0007`), index memory / rows per token / indexer chunk / FA chunk rows (`0008`), index VRAM + in-place indexer (`0011`) |
 | `0004-cuda-graphs-and-kernels` | old `0002` (without async decode), fork kernels `0010`, pool trim / op profile (`0008`) |
 | `0005-server-cache-and-scheduling` | old `0003`, `0009`, async decode (`0002`), step trace (`0008`) |
-| `0006-speculative` | old `0005`, joint rows (`0011`) |
+| `0006-speculative` | old `0005` (adaptive draft length and joint rows of `0011` removed 2026-12-16) |
 | `0007-fast-load-and-cpu-kernels` | old `0004` |
+
+**2026-12-16 removed: `--spec-adaptive` (all modes) and `--moe-hybrid-fill` / `--moe-hybrid-fill-spec`.** `--spec-adaptive budget`
+at 5 x 150k (`data/bench/d1216/bf`, `base budget base`): generation 25.0 t/s vs base 38.8 / 39.7 (-36 %), prefill 1,328 vs 1,346 /
+1,374, GPU 15.08 vs 14.20 Wh; accept / cost (2026-12-04) and joint (2026-12-11/12) had lost before. Patch 0006 drops
+`common/spec-adaptive.*` (cost table, joint allocator, budget cutter), `--spec-adaptive`, `--spec-budget-cap`, the server's
+generation-batch timing (`n_gen_batch`, `common_speculative_observe_batch`); the ngram-suffix tests moved to
+`tests/test-spec-suffix.cpp`; the per-sequence last draft length stays for the ngram-suffix request stats. Fill on Miss: fill 8 was
+much worse (2026-12-05); fill 2 + fill-spec 0.5 aborted in the first steps at `llama-moe-hybrid.cpp:246`
+`GGML_ASSERT(l.exp_in_slot[m.s] == m.y && l.slot_of[m.x] < 0)` (fill admission and the rebalance plan made from the same pre-state).
+Patch 0002 drops the flags, `fill_missed()`, the miss list and `last_use`. Telecode: settings, tray rows, knob_bench variants
+(`sacc`, `sjoint`, `budget`, `fill2s`) removed. Rows in CAT "Tried and rejected".
 
 **2026-12-15 in-place quantized K / V in the MMA attention kernel (patch 0003, `GGML_CUDA_FA_QLOAD`, default 0) and the DFlash
 tap fix (patch 0006).** The prompt compute buffer is 2,629 MiB, about 1.95 GB of it the f16 copy of the q4_0 K / V that flash
@@ -108,7 +119,7 @@ the same hash (35eca84d) and the same acceptance (492/494), at 10,541 vs 8,741 M
 
 - **2026-12-15 in-place indexer test (`0003`, `data/bench/d1215/inpl_exact`):** `test_lightning_indexer_rows` in test-backend-ops: a shuffled row list into a larger k, I32 range masks (as qwen4exp uses them, empty ranges included) and dense f16 masks, k f32 / f16 / q4_0 / q8_0, 1 / 7 / 20 / 33 / 65 tokens (the vector kernel below 8 tokens, the tile kernel from 8) and a 64-head case: 40 cases, CUDA matches the CPU reference. The 4-head indexer has no tensor-core path, so reading q4_0 rows in place uses the same f32 kernels as the gathered f32 copy: 1 slot 60k greedy gives `35eca84dcfc52f78` with `LLAMA_INDEXER_INPLACE` off and on. The run was at the 45 W cap, so its speed is not a result; the 5 x 150k A/B waits for full power. Only the test changed in the patch; the installed binaries are unchanged.
 
-**DFlash2 acceptance, 2026-12-12 (patch 0006):** DFlash2 alone accepted 26-30 % on text the n-gram drafter cannot copy (MTP 44-72 % on the same slots), and greedy at 4k code gave 3.0-3.25 tokens per step with 7 drafted, no more than MTP with 3. Cause: qwen4exp handed the draft the plain mean of the 4 hyper-connection streams; the Qwen4 DFlash2 drafts were trained on the gated stream each tapped layer's attention reads (`attn_mix.cur`; vLLM measured 3.26 against 2.36 tokens per step for the two taps). The tap is now that stream (`LLAMA_QWEN4_DFLASH_TAP=mean` keeps the old one); the layer ids were right (file `[20, 24, ...]` = HF `[19, 23, ...]` + 1, captured as the input of layer 20). New `--spec-verify block` (`spec_verify`, tray Draft Verification): block verification (Sun et al. 2025, Algorithm 2) for a sampled draft (`spec_draft_sampling=probabilistic`), exact; tests/test-spec-block.cpp on a Markov target: 3.24 vs 3.13 tokens per step at 3 drafted, 5.36 vs 4.69 at 7, transitions within 0.2 %, equal to token rejection for a greedy draft. Open: the device-buffer feature path (`LLAMA_DFLASH_DEV`, upstream) crashed with an illegal memory access at 7 drafted, 1 slot; host copies (`LLAMA_DFLASH_DEV=0`) ran. Measured on the model 2026-12-12 (140 W, `SAMPLING=agent` unless noted; A = old tap, B = new tap, C = B + probabilistic, D = B + `--spec-verify block`), tok/s per slot: 1 slot 4k greedy A 198.6, B 271.5 (C, D equal to B: greedy); 1 slot 4k agent A 75.5, B 97.9, C 95.0, D 102.0; 5 x 4k A 42.9, B 57.3, C 50.6, D 42.2; 5 x 150k A 19.5 (acceptance 37.5 %), B 26.1 (52.3 %), D 32.3 (64.8 %, median accepted length 11.8). The 5 x 4k test spreads ~35 % run to run (B 58.5 and 38.2 in one session), so it needs ABABAB medians. Existing `--spec-adaptive cost` / `joint` on 5 x 4k: 38.3 / 26.2 (joint prefill 460 vs 556).
+**DFlash2 acceptance, 2026-12-12 (patch 0006):** DFlash2 alone accepted 26-30 % on text the n-gram drafter cannot copy (MTP 44-72 % on the same slots), and greedy at 4k code gave 3.0-3.25 tokens per step with 7 drafted, no more than MTP with 3. Cause: qwen4exp handed the draft the plain mean of the 4 hyper-connection streams; the Qwen4 DFlash2 drafts were trained on the gated stream each tapped layer's attention reads (`attn_mix.cur`; vLLM measured 3.26 against 2.36 tokens per step for the two taps). The tap is now that stream (the old one, `LLAMA_QWEN4_DFLASH_TAP=mean`, was removed 2026-12-16); the layer ids were right (file `[20, 24, ...]` = HF `[19, 23, ...]` + 1, captured as the input of layer 20). New `--spec-verify block` (`spec_verify`, tray Draft Verification): block verification (Sun et al. 2025, Algorithm 2) for a sampled draft (`spec_draft_sampling=probabilistic`), exact; tests/test-spec-block.cpp on a Markov target: 3.24 vs 3.13 tokens per step at 3 drafted, 5.36 vs 4.69 at 7, transitions within 0.2 %, equal to token rejection for a greedy draft. Open: the device-buffer feature path (`LLAMA_DFLASH_DEV`, upstream) crashed with an illegal memory access at 7 drafted, 1 slot; host copies (`LLAMA_DFLASH_DEV=0`) ran. Measured on the model 2026-12-12 (140 W, `SAMPLING=agent` unless noted; A = old tap, B = new tap, C = B + probabilistic, D = B + `--spec-verify block`), tok/s per slot: 1 slot 4k greedy A 198.6, B 271.5 (C, D equal to B: greedy); 1 slot 4k agent A 75.5, B 97.9, C 95.0, D 102.0; 5 x 4k A 42.9, B 57.3, C 50.6, D 42.2; 5 x 150k A 19.5 (acceptance 37.5 %), B 26.1 (52.3 %), D 32.3 (64.8 %, median accepted length 11.8). The 5 x 4k test spreads ~35 % run to run (B 58.5 and 38.2 in one session), so it needs ABABAB medians. Existing `--spec-adaptive cost` / `joint` on 5 x 4k: 38.3 / 26.2 (joint prefill 460 vs 556).
 
 **2026-12-16 full power, everything together (`data/bench/d1216/fp_all`, `fp_all2`; new build f8b2ea0be; 5 x 150k, greedy,
 `tools/bench_analyze.py`).** On request one combined variant instead of one run per feature: QLOAD + ubatch 4096 + small pools
@@ -189,6 +200,35 @@ so state save / restore stay consistent; refuses to start without the device cop
 table for the lazy read below upstream's 4 GiB auto limit, only with a separate output head). Checks (1 slot, 60k, greedy, back to
 back): trim and lazy table give the base hash `35eca84d`, RAM -1,125 / -938 MiB; small pools: decode room 819 -> 433 MiB, VRAM
 -410 MiB, hash moves because prompts lend 15 instead of 13 layers (graphs unchanged). Speed A/B with the freed VRAM pending full power.
+
+**Rebased on upstream master 571cefad8 (b13368 + 4), 2026-12-16.** 19 upstream commits after f8b2ea0be. All seven patches
+applied alone with `git apply --3way` and no conflict; each was regenerated on the new base from its own worktree apply
+(`--full-index`), and 0001 / 0002 / 0003 / 0004 / 0006 / 0007 are line for line the same as before (only index lines and hunk
+offsets moved): nothing of ours was merged upstream, no hunk became a no-op. Upstream changes next to ours:
+- #32303 server disk cache (`--cache-disk PATH`, `--cache-disk-max-size`, `--cache-disk-min-tokens`; off unless `--cache-disk`
+  is given, and it needs `--cache-ram`): a prompt the RAM prompt cache drops, and at shutdown / sleep every idle slot, is written
+  to `{compat}-{sha256}.cache` (tokens, state, draft state, a checkpoint subset picked by the new `server_prompt::n_system` /
+  `last_user_pos`); the slot scheduler's `has_better` / `load` also look at the disk entries; new `llama_state_seq_compat_id`
+  (a layout-only state write; the 0003 index memory is a `llama_kv_cache`, so it takes the layout path too). In 0005 the
+  `--lmcache-*` options and params now sit after upstream's `cache_disk_*` ones, and LMCache's shutdown flush runs after
+  upstream's `flush_prompt_cache()` (union of insertions, both guarded). No flag or env name is shared (`--lmcache-disk*` /
+  `LLAMA_ARG_LMCACHE_DISK*` vs `--cache-disk*` / `LLAMA_ARG_CACHE_DISK*`; checked for every flag the series adds). Two
+  insertions in 0005's own blocks: a start warning when `--cache-disk` and `--lmcache-disk` are both on (the same conversation
+  may be written twice, once per cache, as the existing warning says for `--cache-ram` in RAM), and an LMCache slot lend keeps
+  the borrowing task's `n_system` / `last_user_pos` (`copy_prompt_to` clones the lender's; only upstream's disk save reads them,
+  so nothing changes while `--cache-disk` is off). Telecode never emits `--cache-disk`. Overlap: upstream's disk cache does what
+  the LMCache disk tier does (finished conversations on disk across restarts, LRU size cap); ours differs in writing at idle
+  time from LMCache entries (lazy, one entry per conversation, LMCache checkpoints, speculative state), upstream's writes on RAM
+  eviction / shutdown from the prompt cache. Kept as is; a later A/B could retire one of them.
+- #34805 MUL_MAT_ID tiles contiguous per expert (`mmid.cu`, not touched by us; the 0004 MMID chunk path calls MMVQ per chunk
+  and does not read `tile_spec`). #33381 BF16 residual fused into MMVQ / MMVF (`x_bias_type`, default F32; our 0004 mmvq / mmvf /
+  fusion hunks merged next to it; the 0004 small-k MMVF path is F32-output only, so it never sees a BF16 bias). #33130 MoE cache
+  dedupe of physical expert banks across looped layers (`llama-moe-cache.cpp`, upstream's MoE cache, still excluded by the
+  hybrid): not our `--moe-hybrid-dedup` (host copy without the slotted experts). #34215 BF16 SSM_CONV / GATED_DELTA_NET,
+  #33664 quantized KV in the CPU tiled flash attention (`ops.cpp`; our 0003 hunks there are the lightning indexer only),
+  #34791 DFlash draft vocabulary in the converter (Python only).
+`patch_series.py independent`: 127 subsets, 0 failed. Not built yet (build, unit tests and the 1-slot 60k greedy hash check
+pending).
 
 **Rebased on upstream master f8b2ea0be (after b13338), 2026-12-15.** 95 upstream commits. 0001 / 0005 / 0006 applied with
 `git apply --3way` and no conflict; 0002 / 0003 / 0004 / 0007 needed hand merges and adaptations:
@@ -365,7 +405,7 @@ sets an error word and llama.log says the output was wrong. Not with `--moe-hybr
 measured 2.75 ms per layer from RAM, 0.66 ms from VRAM (5 x 150k). `pooled` adds a device tensor holding only the pooled half
 (`kv_layer::k_aux`); a restore or a seq edit stales the pools, so they are re-pooled into it. `LLAMA_INDEXER_INPLACE=1`:
 `ggml_lightning_indexer_rows` scores the keys through `pool_cells`, no f32 copy. **Rebalance**: `LLAMA_MOE_SWAP_DECAY / FLOOR /
-MARGIN / RATIO / STEPS` expose the constants (0.7 / 2.0 / 1.5 / off / by tokens). With 5 slots `swap_every 4` (tokens) meant a
+MARGIN / RATIO / STEPS` exposed the constants (0.7 / 2.0 / 1.5 / off / by tokens; removed 2026-12-16, the defaults stay as constants). With 5 slots `swap_every 4` (tokens) meant a
 rebalance every step, decaying the scores by 0.7 each time. **`--spec-adaptive joint`**: cost mode with acceptance per sequence and
 the draft rows of a step handed out greedily across sequences (Basalt). Not done: a grouped expert kernel (the second read of an
 expert in one step mostly hits L2) and GPU reads of missed experts from RAM (would pin ~16 GB).
@@ -583,7 +623,7 @@ every slot once `--mmproj` is loaded, so LMCache was off on every vision model; 
 (`server_tokens::has_media()`), and a restored slot keeps `has_mtmd`. `argv` no longer leaves `--lmcache` out with a draft context.
 `0001`: the hybrid forced `skip_weight >= 0.06` and `tail_skip <= 3` on every generation batch of more than one token row (MTP verify,
 several slots: a Strata "parallel throttle" carry-over), so `--moe-hybrid-skip-weight 0` was lossy on exactly those batches; the
-configured values now hold for all generation batches (prompt batches never skip); speed not measured yet. `server_tokens::get_tokens()` asserted `!has_mtmd`; it now asserts that the list holds no media chunk, which is what it needs. Measured (one slot, 64k context, A 14.9k tokens, B 15.1k evicts it, then A + a follow-up): restored with its MTP state, 140 tokens read instead of ~15k (2.2 s instead of ~10 s), draft acceptance 0.79 on the restored turn; an entry is 171 MiB + 37 MiB draft at 15k tokens (~2.5 KiB per token for the draft), 361 MB on disk with its checkpoints; after a restart the disk entry restored (4 tokens read).
+configured values now hold for all generation batches (prompt batches never skip); speed not measured yet (both skip options were removed 2026-12-16: the hybrid is always exact). `server_tokens::get_tokens()` asserted `!has_mtmd`; it now asserts that the list holds no media chunk, which is what it needs. Measured (one slot, 64k context, A 14.9k tokens, B 15.1k evicts it, then A + a follow-up): restored with its MTP state, 140 tokens read instead of ~15k (2.2 s instead of ~10 s), draft acceptance 0.79 on the restored turn; an entry is 171 MiB + 37 MiB draft at 15k tokens (~2.5 KiB per token for the draft), 361 MB on disk with its checkpoints; after a restart the disk entry restored (4 tokens read).
 
 **2026-12-08 generation hint, short prompt tails (`0007`, `0009`).** `llama_moe_hybrid_set_generation(ctx, bool)`: the server marks a
 decode that holds only generated tokens (sampled + drafts), and the hybrid never takes such a batch for a prompt; before, two slots'

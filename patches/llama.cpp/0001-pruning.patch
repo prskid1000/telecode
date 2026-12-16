@@ -3,10 +3,10 @@ Add-on: Memory savers that drop work or weights, each off by default. --head-sub
 Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 84c413878fa306855e5e4dcc774c18443322bb5d..a4fe93d8e533da6b4546da940db2a2384c280d46 100644
+index fba91052e11f7c59fde107aba9c070e80537fa13..b3a618de47aaf537861c572fdd308e23d2251642 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -2781,6 +2781,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2811,6 +2811,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_cache_cpu_share = share;
          }
      ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
@@ -71,7 +71,7 @@ index 5cd1fcbb909126651d7bc81702917ca3c1f69794..7640167a05a36a5e5abf6f923ac7f169
  }
  
 diff --git a/common/common.h b/common/common.h
-index 84b507d8d7e4c71c74e80492b8c1f35058dc61d9..c21e89bb1da681b6d6420af32d6ecc29708b4379 100644
+index ae99a08097aab7e27e1c5c6a4bd5e956bfba78e3..7cda04f5f38552ec63cd1dbc842721f8e615d3f7 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -358,6 +358,9 @@ struct common_params_speculative_draft {
@@ -109,7 +109,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..93465cd4d71127aaa26db0b0e17b9c56
      if (has_draft) {
          // default to global devices value
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 85b13dfa19c722cf747496dbad3f70c289e0bbb4..16eaf46a9edd42f29086fcfd032b96ce019d4fca 100644
+index fd988ce1773b5f5e6997f3df880b76dd6e39fcb2..24cd7de36b8a904acbd9a66ef2aba1931f49832f 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -501,6 +501,7 @@ extern "C" {
@@ -209,7 +209,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..6279b02d1aa4a6839a358c2a3828bfc7
      llama-sampler.cpp
      llama-vocab.cpp
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index c556c7f4c19e8f271f7771b117e8ffa50c9b8d10..b8540c7875fe1e06f5c47444dc810f006567bf3e 100644
+index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..1c0586b442b9c0b8beea7088a34de007e6620f43 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -10,6 +10,7 @@
@@ -261,7 +261,7 @@ index c556c7f4c19e8f271f7771b117e8ffa50c9b8d10..b8540c7875fe1e06f5c47444dc810f00
          /*.layer_inp_dev =*/ layer_inp_dev,
          /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
          /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
-@@ -4418,6 +4439,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -4481,6 +4502,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
              ret[buft].context += size;
          }
      }
@@ -271,7 +271,7 @@ index c556c7f4c19e8f271f7771b117e8ffa50c9b8d10..b8540c7875fe1e06f5c47444dc810f00
      if (model.no_alloc()) {
          for (size_t i = 0; i < backends.size(); ++i) {
              ggml_backend_t             backend = backends[i].get();
-@@ -4710,6 +4734,8 @@ llama_context_params llama_context_default_params() {
+@@ -4773,6 +4797,8 @@ llama_context_params llama_context_default_params() {
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,

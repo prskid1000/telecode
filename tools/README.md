@@ -42,7 +42,6 @@ three times). Rules for every test that loads a model:
 | tool | what it does |
 |---|---|
 | `moe_cache_lru_fuzz.bat` / `.cpp` | the expert-cache planner (`src/llama-moe-cache.cpp`) on random input, no GPU: invariants over 160000 steps. `FUZZ_TRACE=1` prints a fingerprint of the whole state per seed: build it against two versions and the traces must be equal for a refactor to be safe. |
-| `spec_policy_sim.cpp` | simulation of the adaptive draft-length policy in five worlds (copy of `common_spec_policy`). |
 | `vec_dot_xn_bench.py --exe test-vec-dot-x4.exe [--write tools/vec_dot_xn_wins.json]` | the CPU multi-token dot products (0007) against the single-row and tiled paths, 2..64 tokens, alternating rounds; writes the per-type win list and `_tiled_from` crossovers that `gen_vec_dot_xn.py` turns into `quants-xn.inc`. `--score-only` re-scores an earlier run. |
 | `build_head_subset_ids.py` | ranks the tokens of your own text for `--head-subset-ids` and `--spec-draft-head-subset-ids`. |
 | `prune_layers.py` | ShortGPT structural layer pruner: removes redundant middle layers from GGUF models so 27B-32B dense models fit 100% in 12GB VRAM at 40+ tok/s. |

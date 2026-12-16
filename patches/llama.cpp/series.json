@@ -7,11 +7,9 @@
     "tests/test-moe-hybrid-fused.cpp",
     "tools/server/server-lmcache.cpp",
     "tools/server/server-lmcache.h",
-    "common/spec-adaptive.cpp",
-    "common/spec-adaptive.h",
     "common/spec-suffix.cpp",
     "common/spec-suffix.h",
-    "tests/test-spec-adaptive.cpp",
+    "tests/test-spec-suffix.cpp",
     "ggml/src/ggml-cpu/arch/x86/quants-x4.inc",
     "include/llama-fast-read.h",
     "src/llama-fast-read.cpp",
@@ -94,7 +92,7 @@
       "file": "0006-speculative.patch",
       "exact": true,
       "independent": true,
-      "description": "Speculative decoding: adaptive draft length, joint rows, ngram-suffix drafter"
+      "description": "Speculative decoding: ngram-suffix drafter, block verification, HiDraft far pages, DFlash tap"
     },
     {
       "file": "0007-fast-load-and-cpu-kernels.patch",
@@ -103,6 +101,6 @@
       "description": "Fast model load and CPU MUL_MAT_ID kernels"
     }
   ],
-  "tag": "f8b2ea0be",
+  "tag": "571cefad8",
   "apply": "git apply --3way with the telecode-union merge driver (llamacpp/patch_union.py); any subset applies"
 }

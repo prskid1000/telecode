@@ -1,5 +1,6 @@
 """Replay a MoE hybrid routing dump against slot policies, offline: the share of selected experts that would be resident and the experts
-moved per generated token, for the rebalance settings and --moe-hybrid-fill values to compare. No model, no GPU.
+moved per generated token, for the rebalance settings and fill-on-miss values to compare (fill is simulated only; the server flag was removed
+2026-12-16 after measuring worse). No model, no GPU.
 
 Make a dump with the patched llama-server (patch 0002): set LLAMA_MOE_HYBRID_DUMP=<file> in the environment of one real run (e.g. a
 moe_cache_bench.py run or a normal chat session), then:

@@ -1,17 +1,15 @@
-Title: Speculative decoding: adaptive draft length, joint rows, ngram-suffix drafter, block verification, Qwen4 DFlash2 tap
-Add-on: --spec-adaptive accept|cost|joint (common/spec-adaptive.*): the MTP / draft-model length per sequence follows acceptance (accept), the expected accepted tokens per second from measured verify times (cost), or one greedy allocation of draft rows across sequences (joint); the ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-adaptive.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams (LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean). --spec-adaptive budget: after drafting, each sequence keeps the draft rows that raise expected accepted tokens per verify time (TETRIS-style, per-position acceptance priors; --spec-budget-cap N); --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp). The DFlash tap writes each tapped layer input into the target-feature buffer at the tap (src/llama-spec-tap.cpp), not at the end of the graph, so tapped activations no longer stay alive through all later layers. Any architecture: the graph callback writes the DFlash features of every layer below the current one when they are final (src/llama-spec-tap.cpp build_layer_inp_dev_tap_before), so a tapped layer input is not kept alive to the end of the prompt graph; Qwen4 still taps its own gated stream where it sets it.
+Title: Speculative decoding: ngram-suffix drafter, block verification, HiDraft far pages, Qwen4 DFlash2 tap
+Add-on: The ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts from the longest earlier match in the request and a history of outputs. Unit tests tests/test-spec-suffix.cpp, tests/test-spec-block.cpp. --spec-verify token|block (common/spec-block.*): with --spec-draft-sampling probabilistic, verify the sampled draft as one block (Sun et al. 2025, Algorithm 2): exact, the most tokens per step any verifier keeps; token rejection under a grammar. Qwen4 (qwen4exp): the DFlash target features are the gated stream each tapped layer's attention reads, not the mean of the residual streams. --spec-suffix-global N: one ngram-suffix store shared by all slots, --spec-suffix-tau F: a weak suffix draft yields to the model drafter (tests/test-spec-suffix-global.cpp); --spec-dflash-far-pages N (HiDraft): a sliding-window DFlash draft also sees up to N pages of 64 older positions picked by key similarity and n-gram matches, the draft's K/V kept in host memory (src/llama-hidraft*, common/spec-farpage.*, tests/test-spec-farpage.cpp). The DFlash tap writes each tapped layer input into the target-feature buffer at the tap (src/llama-spec-tap.cpp), not at the end of the graph, so tapped activations no longer stay alive through all later layers. Any architecture: the graph callback writes the DFlash features of every layer below the current one when they are final (src/llama-spec-tap.cpp build_layer_inp_dev_tap_before), so a tapped layer input is not kept alive to the end of the prompt graph; Qwen4 still taps its own gated stream where it sets it.
 Base: upstream master f8b2ea0be (after b13338). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..6975bab27162255a3568afdbfa7e482b58e00ca1 100644
+index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..1069658bf6a96c11120324878605cd904ab9c6b3 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
-@@ -111,6 +111,14 @@ add_library(${TARGET}
+@@ -111,6 +111,12 @@ add_library(${TARGET}
      sampling.h
      speculative.cpp
      speculative.h
-+    spec-adaptive.cpp
-+    spec-adaptive.h
 +    spec-block.cpp
 +    spec-block.h
 +    spec-farpage.cpp
@@ -22,10 +20,10 @@ index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..6975bab27162255a3568afdbfa7e482b
      subproc.h
      trie.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 84c413878fa306855e5e4dcc774c18443322bb5d..3d71439c5b719b820d24d2a6f6461a0368649bb2 100644
+index fba91052e11f7c59fde107aba9c070e80537fa13..61994637cd0467955a7b4826aa557486b9cb4c4d 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -4336,6 +4336,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4366,6 +4366,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              }
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
@@ -62,46 +60,10 @@ index 84c413878fa306855e5e4dcc774c18443322bb5d..3d71439c5b719b820d24d2a6f6461a03
      add_opt(common_arg(
          {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
          "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
-@@ -4413,6 +4443,132 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4443,6 +4473,96 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
  
-+    add_opt(common_arg(
-+        {"--spec-adaptive"}, "{none,accept,cost,joint,budget}",
-+        "draft length control (default: none):\n"
-+        "- accept: draft-model drafters (MTP, ...) go one token longer after a fully accepted draft and one shorter after an early miss, "
-+        "between 1 and --spec-draft-n-max\n"
-+        "- cost: every drafter drafts the length with the most expected accepted tokens per second, from its acceptance by position and "
-+        "the measured time of verify batches by size (with experts on the CPU, long drafts cost more and get shorter); 0 = skip the drafter\n"
-+        "- joint: cost, with acceptance per slot and the draft rows of all slots of a step chosen together (the likeliest rows first)\n"
-+        "- budget: joint, then the drafts of every drafter (n-gram ones included) cut together after drafting: the likeliest rows of all "
-+        "slots first while the expected tokens per verify time of the whole step rise (--spec-budget-cap: rows per slot at most)",
-+        [](common_params & params, const std::string & value) {
-+            if (value == "none") {
-+                params.speculative.adaptive = 0;
-+            } else if (value == "accept") {
-+                params.speculative.adaptive = 1;
-+            } else if (value == "cost") {
-+                params.speculative.adaptive = 2;
-+            } else if (value == "joint") {
-+                params.speculative.adaptive = 3;
-+            } else if (value == "budget") {
-+                params.speculative.adaptive = 4;
-+            } else {
-+                throw std::invalid_argument("--spec-adaptive must be none, accept, cost, joint or budget");
-+            }
-+        }
-+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_ADAPTIVE"));
-+    add_opt(common_arg(
-+        {"--spec-budget-cap"}, "N",
-+        string_format("--spec-adaptive budget: at most N draft rows per slot and step (default: %d, 0 = no cap)", params.speculative.budget_cap),
-+        [](common_params & params, int value) {
-+            if (value < 0 || value > 1024) {
-+                throw std::invalid_argument("--spec-budget-cap must be between 0 and 1024");
-+            }
-+            params.speculative.budget_cap = value;
-+        }
-+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_BUDGET_CAP"));
 +    add_opt(common_arg(
 +        {"--spec-suffix-n-max"}, "N",
 +        string_format("ngram-suffix: longest draft (default: %d)", params.speculative.ngram_suffix.n_max),
@@ -196,7 +158,7 @@ index 84c413878fa306855e5e4dcc774c18443322bb5d..3d71439c5b719b820d24d2a6f6461a03
          {"--spec-ngram-simple-size-n"}, "N",
          string_format("ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_simple.size_n),
 diff --git a/common/common.h b/common/common.h
-index 84b507d8d7e4c71c74e80492b8c1f35058dc61d9..70a9b7b10e36c3a832fdd55e373703b1d586b804 100644
+index ae99a08097aab7e27e1c5c6a4bd5e956bfba78e3..410ab00a1e0593319a852e434da15eeabd449494 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -192,6 +192,7 @@ enum common_speculative_type {
@@ -235,14 +197,11 @@ index 84b507d8d7e4c71c74e80492b8c1f35058dc61d9..70a9b7b10e36c3a832fdd55e373703b1
  struct common_params_speculative_ngram_cache {
      std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
      std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
-@@ -412,6 +427,11 @@ struct common_params_speculative {
+@@ -412,6 +427,8 @@ struct common_params_speculative {
  
      common_params_speculative_ngram_cache ngram_cache;
  
 +    common_params_speculative_ngram_suffix ngram_suffix;
-+
-+    int32_t adaptive = 0; // draft length control, enum common_spec_adaptive_mode (0 = none, 1 = accept, 2 = cost)
-+    int32_t budget_cap = 0; // --spec-adaptive budget: at most this many draft rows per sequence and step (0 = no cap)
 +
      bool has_dft() const {
          return !draft.mparams.empty();
@@ -350,440 +309,6 @@ index f19bd27c40f8b41de21d409caaa9e343a1eb7d5b..9113d4e5f6fe6f30876c70bba7fd3c75
  // assume idxs == [ 0, 1, 2, ..., draft.size() ]
  std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
  
-diff --git a/common/spec-adaptive.cpp b/common/spec-adaptive.cpp
-new file mode 100644
-index 0000000000000000000000000000000000000000..0d8386e30d5a115fb47693cec46f96aa66e1992f
---- /dev/null
-+++ b/common/spec-adaptive.cpp
-@@ -0,0 +1,339 @@
-+#include "spec-adaptive.h"
-+
-+#include <algorithm>
-+#include <cmath>
-+
-+static constexpr double SPEC_COST_EMA   = 0.1;   // weight of a new decode time
-+static constexpr double SPEC_ACC_DECAY  = 0.995; // per observation: the acceptance counts follow about the last 200 drafts
-+static constexpr double SPEC_ACC_PRIOR  = 0.6;
-+static constexpr double SPEC_ACC_WEIGHT = 2.0;
-+static constexpr double SPEC_COST_SLOPE = 0.01;  // extrapolation from one measured size: +1% per extra token
-+
-+common_spec_cost_table::common_spec_cost_table(int32_t n_max_tokens) :
-+    t_us((size_t) std::max(n_max_tokens, 2) + 1, 0.0),
-+    n   ((size_t) std::max(n_max_tokens, 2) + 1, 0) {
-+}
-+
-+void common_spec_cost_table::observe(int32_t n_tokens, double t_us_obs) {
-+    if (n_tokens <= 0 || n_tokens >= (int32_t) t_us.size() || !(t_us_obs > 0.0)) {
-+        return;
-+    }
-+    if (n[n_tokens] == 0) {
-+        t_us[n_tokens] = t_us_obs;
-+    } else {
-+        t_us[n_tokens] += SPEC_COST_EMA * (t_us_obs - t_us[n_tokens]);
-+    }
-+    n[n_tokens]++;
-+}
-+
-+bool common_spec_cost_table::measured(int32_t n_tokens) const {
-+    return n_tokens > 0 && n_tokens < (int32_t) n.size() && n[n_tokens] > 0;
-+}
-+
-+double common_spec_cost_table::estimate(int32_t n_tokens) const {
-+    const int32_t sz = (int32_t) n.size();
-+    if (n_tokens <= 0) {
-+        return 0.0;
-+    }
-+    if (n_tokens < sz && n[n_tokens] > 0) {
-+        return t_us[n_tokens];
-+    }
-+    int32_t lo = -1;
-+    int32_t hi = -1;
-+    for (int32_t i = std::min(n_tokens, sz) - 1; i > 0; --i) {
-+        if (n[i] > 0) {
-+            lo = i;
-+            break;
-+        }
-+    }
-+    for (int32_t i = n_tokens + 1; i < sz; ++i) {
-+        if (n[i] > 0) {
-+            hi = i;
-+            break;
-+        }
-+    }
-+    if (lo < 0 && hi < 0) {
-+        return -1.0;
-+    }
-+    if (lo >= 0 && hi >= 0) {
-+        const double f = double(n_tokens - lo) / double(hi - lo);
-+        return t_us[lo] + f * (t_us[hi] - t_us[lo]);
-+    }
-+    if (lo < 0) {
-+        // only larger sizes measured: a smaller batch costs at most as much
-+        return t_us[hi];
-+    }
-+    // only smaller sizes measured: the slope of the two largest, never below the optimistic minimum
-+    int32_t lo2 = -1;
-+    for (int32_t i = lo - 1; i > 0; --i) {
-+        if (n[i] > 0) {
-+            lo2 = i;
-+            break;
-+        }
-+    }
-+    double slope = SPEC_COST_SLOPE * t_us[lo];
-+    if (lo2 > 0) {
-+        slope = std::max(slope, (t_us[lo] - t_us[lo2]) / double(lo - lo2));
-+    }
-+    return t_us[lo] + slope * double(n_tokens - lo);
-+}
-+
-+void common_spec_accept_stats::observe(int32_t n_drafted, int32_t n_accepted) {
-+    if (n_drafted <= 0) {
-+        return;
-+    }
-+    n_accepted = std::clamp(n_accepted, 0, n_drafted);
-+    if ((int32_t) reached.size() < n_drafted) {
-+        reached.resize(n_drafted, 0.0);
-+        acc.resize(n_drafted, 0.0);
-+    }
-+    for (size_t i = 0; i < reached.size(); ++i) {
-+        reached[i] *= SPEC_ACC_DECAY;
-+        acc[i]     *= SPEC_ACC_DECAY;
-+    }
-+    // positions 0..n_accepted were checked (the first rejected one too, unless every token was accepted)
-+    const int32_t n_checked = std::min(n_drafted, n_accepted + 1);
-+    for (int32_t i = 0; i < n_checked; ++i) {
-+        reached[i] += 1.0;
-+    }
-+    for (int32_t i = 0; i < n_accepted; ++i) {
-+        acc[i] += 1.0;
-+    }
-+}
-+
-+double common_spec_accept_stats::rate(int32_t i) const {
-+    const double r = i < (int32_t) reached.size() ? reached[i] : 0.0;
-+    const double a = i < (int32_t) acc.size()     ? acc[i]     : 0.0;
-+    return (a + SPEC_ACC_PRIOR * SPEC_ACC_WEIGHT) / (r + SPEC_ACC_WEIGHT);
-+}
-+
-+double common_spec_accept_stats::rate_prior(int32_t i, double p, double w) const {
-+    const double r = i < (int32_t) reached.size() ? reached[i] : 0.0;
-+    const double a = i < (int32_t) acc.size()     ? acc[i]     : 0.0;
-+    return (a + p * w) / (r + w);
-+}
-+
-+std::vector<int32_t> common_spec_joint_lens(const std::vector<const common_spec_accept_stats *> & seq, const common_spec_accept_stats & drafter,
-+        const common_spec_cost_table & cost, int32_t k_max, int32_t n_other, double t_draft_us_per_tok, bool explore) {
-+    const size_t ns = seq.size();
-+    std::vector<int32_t> k(ns, 0);
-+    if (ns == 0 || k_max <= 0) {
-+        return k;
-+    }
-+    n_other = std::max(n_other, 0);
-+    const int32_t n_base = n_other + (int32_t) ns;
-+    if (cost.estimate(n_base) < 0.0) {
-+        k.assign(ns, k_max); // nothing measured yet: draft fully, the measurements follow
-+        return k;
-+    }
-+    const double t_tok = std::max(t_draft_us_per_tok, 0.0);
-+    // p[s]: probability that every draft token of s so far is accepted, i.e. the expected gain of its next row is p[s] * rate(k[s])
-+    std::vector<double> p(ns, 1.0);
-+    auto next_gain = [&](size_t s) {
-+        if (k[s] >= k_max) {
-+            return -1.0;
-+        }
-+        const double r = seq[s] != nullptr ? seq[s]->rate_prior(k[s], drafter.rate(k[s]), 4.0) : drafter.rate(k[s]);
-+        return p[s] * r;
-+    };
-+    double e_sum = (double) ns; // each sequence's sampled token
-+    int32_t n_rows = 0;
-+    double best_v = e_sum / std::max(cost.estimate(n_base), 1e-9);
-+    std::vector<int32_t> best = k;
-+    const int32_t n_rows_max = k_max * (int32_t) ns;
-+    while (n_rows < n_rows_max) {
-+        size_t bs = ns;
-+        double bg = -1.0;
-+        for (size_t s = 0; s < ns; ++s) {
-+            const double g = next_gain(s);
-+            if (g > bg) {
-+                bg = g;
-+                bs = s;
-+            }
-+        }
-+        if (bs == ns || bg <= 0.0) {
-+            break;
-+        }
-+        e_sum += bg;
-+        p[bs] = bg;
-+        k[bs]++;
-+        n_rows++;
-+        const double t = cost.estimate(n_base + n_rows) + (double) n_rows * t_tok;
-+        if (t <= 0.0) {
-+            continue;
-+        }
-+        const double v = e_sum / t;
-+        if (v > best_v * (1.0 + 1e-9)) {
-+            best_v = v;
-+            best   = k;
-+        }
-+    }
-+    if (explore) {
-+        // one row more than the best when that size is unmeasured: to the sequence the greedy order would give it next
-+        int32_t n_best = 0;
-+        for (int32_t v : best) {
-+            n_best += v;
-+        }
-+        if (n_best < n_rows_max && !cost.measured(n_base + n_best + 1)) {
-+            size_t bs = ns;
-+            double bg = -1.0;
-+            for (size_t s = 0; s < ns; ++s) {
-+                if (best[s] >= k_max) {
-+                    continue;
-+                }
-+                double ps = 1.0;
-+                for (int32_t i = 0; i < best[s]; ++i) {
-+                    ps *= seq[s] != nullptr ? seq[s]->rate_prior(i, drafter.rate(i), 4.0) : drafter.rate(i);
-+                }
-+                const double g = ps * (seq[s] != nullptr ? seq[s]->rate_prior(best[s], drafter.rate(best[s]), 4.0) : drafter.rate(best[s]));
-+                if (g > bg) {
-+                    bg = g;
-+                    bs = s;
-+                }
-+            }
-+            if (bs < ns) {
-+                best[bs]++;
-+            }
-+        }
-+    }
-+    return best;
-+}
-+
-+double common_spec_expected_tokens(const common_spec_accept_stats & st, int32_t k) {
-+    double e = 1.0; // the token the target samples itself
-+    double p = 1.0;
-+    for (int32_t i = 0; i < k; ++i) {
-+        p *= st.rate(i);
-+        e += p;
-+    }
-+    return e;
-+}
-+
-+int32_t common_spec_best_len(const common_spec_accept_stats & st, const common_spec_cost_table & cost, int32_t k_max,
-+        int32_t n_other, double t_draft_us_per_tok, bool explore) {
-+    if (k_max <= 0) {
-+        return 0;
-+    }
-+    n_other = std::max(n_other, 0);
-+    if (cost.estimate(n_other + 1) < 0.0) {
-+        return k_max; // nothing measured yet: draft fully, the measurements follow
-+    }
-+    int32_t best   = 0;
-+    double  best_v = -1.0;
-+    double  e      = 1.0;
-+    double  p      = 1.0;
-+    for (int32_t k = 0; k <= k_max; ++k) {
-+        if (k > 0) {
-+            p *= st.rate(k - 1);
-+            e += p;
-+        }
-+        const double t = cost.estimate(n_other + 1 + k) + double(k) * std::max(t_draft_us_per_tok, 0.0);
-+        if (t <= 0.0) {
-+            continue;
-+        }
-+        const double v = e / t;
-+        if (v > best_v * (1.0 + 1e-9)) {
-+            best_v = v;
-+            best   = k;
-+        }
-+    }
-+    if (explore && best < k_max && !cost.measured(n_other + 1 + best + 1)) {
-+        return best + 1;
-+    }
-+    return best;
-+}
-+
-+int32_t common_spec_accept_step(int32_t cur, int32_t n_drafted, int32_t n_accepted, int32_t n_lo, int32_t n_hi) {
-+    n_lo = std::max(n_lo, 1);
-+    n_hi = std::max(n_hi, n_lo);
-+    if (n_drafted <= 0) {
-+        return std::clamp(cur, n_lo, n_hi);
-+    }
-+    if (n_accepted >= n_drafted) {
-+        // every drafted token was right: one more next time (only when the draft was as long as allowed)
-+        if (n_drafted >= cur) {
-+            cur++;
-+        }
-+    } else if (n_accepted + 1 < n_drafted) {
-+        // a miss before the last drafted token: the tail was wasted
-+        cur--;
-+    }
-+    return std::clamp(cur, n_lo, n_hi);
-+}
-+
-+std::vector<int32_t> common_spec_budget_lens(const std::vector<std::vector<double>> & surv, const common_spec_cost_table & cost,
-+        int32_t n_base, int32_t cap, bool explore) {
-+    const size_t ns = surv.size();
-+    std::vector<int32_t> full(ns, 0);
-+    for (size_t s = 0; s < ns; ++s) {
-+        full[s] = cap > 0 ? std::min<int32_t>((int32_t) surv[s].size(), cap) : (int32_t) surv[s].size();
-+    }
-+    n_base = std::max(n_base, 1);
-+    if (cost.estimate(n_base) < 0.0) {
-+        return full; // nothing measured yet: verify everything, the measurements follow
-+    }
-+    // all rows, likeliest first; a sequence's rows stay in order (survival does not rise along a draft, ties go to the earlier row)
-+    struct row {
-+        double  p;
-+        int32_t s;
-+        int32_t i;
-+    };
-+    std::vector<row> rows;
-+    for (size_t s = 0; s < ns; ++s) {
-+        double prev = 1.0;
-+        for (int32_t i = 0; i < full[s]; ++i) {
-+            const double p = std::min(std::max(surv[s][i], 0.0), prev);
-+            prev = p;
-+            rows.push_back({ p, (int32_t) s, i });
-+        }
-+    }
-+    std::stable_sort(rows.begin(), rows.end(), [](const row & a, const row & b) {
-+        return a.p > b.p || (a.p == b.p && a.i < b.i);
-+    });
-+    std::vector<int32_t> k(ns, 0);
-+    std::vector<int32_t> best(ns, 0);
-+    double e_sum  = (double) n_base;
-+    double best_v = -1.0;
-+    {
-+        const double t = cost.estimate(n_base);
-+        if (t > 0.0) {
-+            best_v = e_sum / t;
-+        }
-+    }
-+    int32_t n_rows = 0;
-+    int32_t n_best = 0;
-+    for (const row & r : rows) {
-+        if (r.i != k[r.s]) {
-+            continue; // cannot happen with non-increasing survival; keeps prefixes if it ever does
-+        }
-+        k[r.s]++;
-+        n_rows++;
-+        e_sum += r.p;
-+        const double t = cost.estimate(n_base + n_rows);
-+        if (t <= 0.0) {
-+            continue;
-+        }
-+        const double v = e_sum / t;
-+        if (v > best_v * (1.0 + 1e-9)) {
-+            best_v = v;
-+            best   = k;
-+            n_best = n_rows;
-+        }
-+    }
-+    if (explore && n_best < n_rows && !cost.measured(n_base + n_best + 1)) {
-+        // the next row in likeliness order
-+        std::vector<int32_t> kk(ns, 0);
-+        int32_t taken = 0;
-+        for (const row & r : rows) {
-+            if (r.i != kk[r.s]) {
-+                continue;
-+            }
-+            kk[r.s]++;
-+            if (++taken == n_best + 1) {
-+                best[r.s] = std::max(best[r.s], r.i + 1);
-+                break;
-+            }
-+        }
-+    }
-+    return best;
-+}
-diff --git a/common/spec-adaptive.h b/common/spec-adaptive.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..51e4f3a93b31b1cc8746963ae98ce722f6afcaf1
---- /dev/null
-+++ b/common/spec-adaptive.h
-@@ -0,0 +1,83 @@
-+#pragma once
-+
-+#include <cstdint>
-+#include <vector>
-+
-+// Draft-length control for speculative decoding, shared by every drafter of a common_speculative (--spec-adaptive).
-+//
-+//   accept: the draft-model drafters (MTP, draft-simple, EAGLE3, ...) start at --spec-draft-n-max and step their length down by one
-+//           after a draft that missed before its last token and up by one (back to n_max at most) after a fully accepted draft.
-+//   cost:   every drafter, the n-gram ones included, drafts the length k that maximises the expected accepted tokens per second:
-+//             E(k) / (T(n_other + 1 + k) + k * t_draft)
-+//           E(k) from the drafter's per-position acceptance, T(n) the measured time of a target decode of a generation batch of n
-+//           tokens (the server reports it), t_draft the drafter's own time per drafted token. k = 0 skips the drafter for this step
-+//           (the next drafter in the chain may still draft). With experts on the CPU (MoE offload / hybrid) T grows with the
-+//           distinct experts the batch selects, so long drafts become expensive and k shrinks there by itself.
-+
-+enum common_spec_adaptive_mode {
-+    COMMON_SPEC_ADAPTIVE_NONE   = 0,
-+    COMMON_SPEC_ADAPTIVE_ACCEPT = 1,
-+    COMMON_SPEC_ADAPTIVE_COST   = 2,
-+    COMMON_SPEC_ADAPTIVE_JOINT  = 3, // cost, with acceptance per sequence and the draft rows of all sequences chosen together
-+    COMMON_SPEC_ADAPTIVE_BUDGET = 4, // joint, then every drafter's drafts (n-gram ones included) cut together after drafting
-+};
-+
-+// time of a target decode by the number of tokens of the batch (generation batches only: sampled tokens + drafts)
-+struct common_spec_cost_table {
-+    explicit common_spec_cost_table(int32_t n_max_tokens = 512);
-+
-+    void observe(int32_t n_tokens, double t_us);
-+
-+    // estimated time of a batch of n tokens: measured, else interpolated between the nearest measured sizes, else extrapolated from
-+    // the largest ones with a slope of at least 0 (an unmeasured larger size is estimated optimistically, so it gets tried);
-+    // < 0 when nothing is measured yet
-+    double estimate(int32_t n_tokens) const;
-+
-+    bool measured(int32_t n_tokens) const;
-+
-+    std::vector<double>  t_us; // exponential moving average per size
-+    std::vector<int32_t> n;    // observations per size
-+};
-+
-+// acceptance of one drafter by draft position: P(token i accepted | the tokens before it were), with decaying counts
-+struct common_spec_accept_stats {
-+    void observe(int32_t n_drafted, int32_t n_accepted);
-+
-+    // conditional acceptance of position i, with a prior of 0.6 worth two observations
-+    double rate(int32_t i) const;
-+
-+    // the same with another prior: p worth w observations (a sequence's own rate over its drafter's)
-+    double rate_prior(int32_t i, double p, double w) const;
-+
-+    std::vector<double> reached; // drafts in which position i was checked
-+    std::vector<double> acc;     // ... and accepted
-+};
-+
-+// expected tokens per verify step (the bonus token included) with a draft of k tokens
-+double common_spec_expected_tokens(const common_spec_accept_stats & st, int32_t k);
-+
-+// the draft length in [0, k_max] with the most expected tokens per microsecond; with explore, one longer than the best when that
-+// batch size has not been measured yet. Returns k_max when no time is measured at all
-+int32_t common_spec_best_len(const common_spec_accept_stats & st, const common_spec_cost_table & cost, int32_t k_max,
-+        int32_t n_other, double t_draft_us_per_tok, bool explore);
-+
-+// --spec-adaptive joint: the draft length of each sequence of one step, chosen together (Basalt's draft row shares): rows go one at a
-+// time to the sequence whose next draft token is the likeliest to be accepted while the expected tokens per microsecond of the whole
-+// step, sum E_s(k_s) / (T(n_other + sum(1 + k_s)) + sum(k_s) * t_draft), keeps rising. seq[s]: the sequence's own acceptance,
-+// drafter: the drafter's over all sequences (the prior of a sequence with few drafts). n_other: tokens of the batch outside these
-+// sequences. With explore, one row more than the best when that batch size has not been measured yet
-+std::vector<int32_t> common_spec_joint_lens(const std::vector<const common_spec_accept_stats *> & seq, const common_spec_accept_stats & drafter,
-+        const common_spec_cost_table & cost, int32_t k_max, int32_t n_other, double t_draft_us_per_tok, bool explore);
-+
-+// --spec-adaptive budget: the verify budget of one step over the drafts every sequence already has (any drafter: an n-gram draft is free
-+// to make but not to verify, and with experts on the CPU a long one makes every sequence of the batch wait). surv[s][i]: the chance that
-+// draft token i of sequence s is accepted, the tokens before it included (non-increasing in i). Rows are taken likeliest first
-+// (TETRIS), as long as the expected tokens per microsecond of the whole step, (n_base + sum surv) / T(n_base + rows), keeps rising
-+// (Hybrid Spark's goodput). n_base: the batch's tokens without drafts (one sampled token per sequence). cap > 0: at most cap rows per
-+// sequence. With explore, one row more than the best when that batch size has not been measured yet. Returns the rows to keep per
-+// sequence; the full lengths when no time is measured yet
-+std::vector<int32_t> common_spec_budget_lens(const std::vector<std::vector<double>> & surv, const common_spec_cost_table & cost,
-+        int32_t n_base, int32_t cap, bool explore);
-+
-+// --spec-adaptive accept: the next length after a draft of n_drafted tokens of which n_accepted were accepted
-+int32_t common_spec_accept_step(int32_t cur, int32_t n_drafted, int32_t n_accepted, int32_t n_lo, int32_t n_hi);
 diff --git a/common/spec-block.cpp b/common/spec-block.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..280f04175ee5baf2807213ae4a87ecd96553f20a
@@ -2000,20 +1525,19 @@ index 0000000000000000000000000000000000000000..011d3b48a4e11e4cf6cc3f5b808fdf9d
 +    void commit_global(llama_seq_id seq, const std::vector<llama_token> & prompt);
 +};
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd751c0e031b 100644
+index 6c3536279086c754786af717a98d83a2ce1ca1ff..ce17ba36f1fd9d8382f593257e80200c6ac617af 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -9,6 +9,9 @@
+@@ -9,6 +9,8 @@
  #include "ngram-map.h"
  #include "ngram-mod.h"
  #include "sampling.h"
-+#include "spec-adaptive.h"
 +#include "spec-farpage.h"
 +#include "spec-suffix.h"
  
  #include <algorithm>
  #include <cassert>
-@@ -82,7 +85,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
+@@ -82,7 +84,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
      {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
      {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
      {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
@@ -2023,7 +1547,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
  };
  
  static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
-@@ -884,7 +888,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -884,7 +887,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
  
                  result.push_back(id);
  
@@ -2032,7 +1556,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -1014,6 +1018,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+@@ -1014,6 +1017,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
      // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
      int32_t swa_bound = 0;
  
@@ -2042,7 +1566,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
      common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
          : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
      {
-@@ -1150,6 +1157,11 @@ protected:
+@@ -1150,6 +1156,11 @@ protected:
              LOG_INF("%s: DFlash target features via %s\n", __func__, use_dev_features ? "device buffer" : "host copies");
          }
  
@@ -2054,7 +1578,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
          llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
          llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
      }
-@@ -1158,6 +1170,18 @@ protected:
+@@ -1158,6 +1169,18 @@ protected:
      // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
      virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
  
@@ -2073,7 +1597,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
  public:
      ~common_speculative_impl_draft_dflash() override {
          auto * ctx_dft = this->params.ctx_dft;
-@@ -1177,6 +1201,9 @@ public:
+@@ -1177,6 +1200,9 @@ public:
          if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
              return;
          }
@@ -2083,7 +1607,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
  
          const int32_t N = (int32_t) prompt.size();
          if (N <= 0) {
-@@ -1232,6 +1259,9 @@ public:
+@@ -1232,6 +1258,9 @@ public:
                  continue;
              }
              const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
@@ -2093,7 +1617,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
  
              // an M-RoPE image pins all its rows to one position, so a windowed draft
              // cache cannot free cells for it - skip it, the draft can jump over the gap
-@@ -1347,6 +1377,7 @@ public:
+@@ -1347,6 +1376,7 @@ public:
          }
  
          // decode all sequence's noise block in a single batch
@@ -2101,7 +1625,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
          int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
          if (ret != 0) {
              LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
-@@ -1395,8 +1426,10 @@ public:
+@@ -1395,8 +1425,10 @@ public:
          }
      }
  
@@ -2114,7 +1638,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
      }
  };
  
-@@ -1736,6 +1769,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1736,6 +1768,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
          }
  
          // decode all sequence's noise block in a single batch
@@ -2122,7 +1646,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
          int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
          if (ret != 0) {
              LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
-@@ -2397,7 +2431,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2397,7 +2430,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  
@@ -2131,7 +1655,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2919,6 +2953,160 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2919,6 +2952,150 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
@@ -2279,33 +1803,15 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
 +    }
 +};
 +
-+// --spec-adaptive: per drafter (index into impls) and sequence
-+struct common_speculative_ctl {
-+    common_spec_accept_stats acc;
-+    std::vector<common_spec_accept_stats> acc_seq;  // joint mode: per sequence
-+    std::vector<int32_t>     joint;            // joint mode: this step's length per seq, -1 = not chosen
-+    std::vector<int32_t>     cur;              // accept mode: current length per seq
-+    double                   t_draft_tok = 0.0; // EMA of the drafter's time per drafted token (us)
-+    int64_t                  n_steps     = 0;
-+};
-+
  struct common_speculative {
      common_speculative_draft_params_vec dparams;
  
-@@ -2929,8 +3117,59 @@ struct common_speculative {
+@@ -2929,8 +3106,25 @@ struct common_speculative {
      std::vector<common_speculative_impl *> impl_last;
  
      std::vector<double> synth_probs;
 +
-+    int32_t                             adaptive = COMMON_SPEC_ADAPTIVE_NONE;
-+    std::vector<common_speculative_ctl> ctl;      // [impl]
-+    std::vector<int32_t>                last_len; // [seq] length of the last draft, for the acceptance stats
-+    std::vector<int32_t>                last_impl;
-+    common_spec_cost_table              cost{512};
-+    int32_t                             budget_cap   = 0; // --spec-budget-cap
-+    int64_t                             budget_steps = 0;
-+    int64_t                             budget_cut   = 0; // draft rows cut / kept, for the log
-+    int64_t                             budget_kept  = 0;
++    std::vector<int32_t> last_len; // [seq] length of the last draft, for the ngram-suffix request stats
  };
  
 +static bool common_speculative_is_model_drafter(common_speculative_type type) {
@@ -2323,36 +1829,10 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
 +    }
 +}
 +
-+// --spec-adaptive: the longest draft drafter ii may make for seq now, -1 = no limit, 0 = skip the drafter for this step
-+static int32_t common_speculative_cap(common_speculative * spec, size_t ii, llama_seq_id seq, int32_t n_drafting) {
-+    if (spec->adaptive == COMMON_SPEC_ADAPTIVE_NONE) {
-+        return -1;
-+    }
-+    const auto & impl = spec->impls[ii];
-+    auto & c = spec->ctl[ii];
-+    if (spec->adaptive == COMMON_SPEC_ADAPTIVE_ACCEPT) {
-+        return common_speculative_is_model_drafter(impl->type) ? c.cur[seq] : -1;
-+    }
-+    if (spec->adaptive == COMMON_SPEC_ADAPTIVE_JOINT || spec->adaptive == COMMON_SPEC_ADAPTIVE_BUDGET) {
-+        if (!common_speculative_is_model_drafter(impl->type)) {
-+            return -1;
-+        }
-+        return seq < (llama_seq_id) c.joint.size() && c.joint[seq] >= 0 ? c.joint[seq] : -1;
-+    }
-+    // cost: the drafters that run the model only. An n-gram draft costs nothing to make and is long when it is right; capped at the
-+    // best measured length it grew by one token per 16 steps and never reached its own n_max
-+    if (!common_speculative_is_model_drafter(impl->type)) {
-+        return -1;
-+    }
-+    // one step in 16 may try one token more than the best when that batch size has not been measured
-+    c.n_steps++;
-+    return common_spec_best_len(c.acc, spec->cost, impl->n_max, std::max(n_drafting - 1, 0), c.t_draft_tok, c.n_steps % 16 == 0);
-+}
-+
  static common_ngram_map get_common_ngram_map(
          common_speculative_type type,
          const common_params_speculative_ngram_map & config) {
-@@ -2989,6 +3228,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+@@ -2989,6 +3183,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
          case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
@@ -2360,7 +1840,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
          default:                                     return "unknown";
      }
  }
-@@ -3092,6 +3332,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+@@ -3092,6 +3287,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                  n_max = std::max(n_max, (int32_t) 8);
                  break;
@@ -2370,7 +1850,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
              case COMMON_SPECULATIVE_TYPE_NONE:
              case COMMON_SPECULATIVE_TYPE_COUNT:
                  break;
-@@ -3380,10 +3623,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3380,10 +3578,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
@@ -2383,7 +1863,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
-@@ -3495,6 +3739,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3495,6 +3694,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  impls.push_back(create_state_ngram_cache(config, n_seq));
                  break;
              }
@@ -2394,7 +1874,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
              default:
                  break;
          }
-@@ -3514,6 +3762,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3514,6 +3717,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
              case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
              case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
@@ -2402,18 +1882,11 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
                  return false;
              default:
                  return true;
-@@ -3532,6 +3781,43 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3532,6 +3736,31 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          /* .synth_probs = */ {},
      });
  
-+    result->adaptive = params.adaptive;
-+    result->budget_cap = params.budget_cap;
-+    result->ctl.resize(result->impls.size());
-+    for (size_t ii = 0; ii < result->impls.size(); ++ii) {
-+        result->ctl[ii].cur.assign(n_seq, std::max(result->impls[ii]->n_max, 1));
-+    }
 +    result->last_len.assign(n_seq, 0);
-+    result->last_impl.assign(n_seq, -1);
 +
 +    // ngram-suffix hybrid gating: only when a model drafter comes after it (a dropped draft must have someone to draft instead)
 +    {
@@ -2437,195 +1910,36 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
 +            }
 +        }
 +    }
-+    if (params.adaptive != COMMON_SPEC_ADAPTIVE_NONE) {
-+        SPC_INF("adaptive draft length: %s\n", params.adaptive == COMMON_SPEC_ADAPTIVE_ACCEPT ? "accept (+1 after a full accept, -1 after an early miss)" :
-+                params.adaptive == COMMON_SPEC_ADAPTIVE_BUDGET ? "budget (joint, then the drafts of every drafter cut together by verify cost)" :
-+                "cost (best expected tokens per second from measured verify times)");
-+    }
 +
      const int32_t n_max_configured = common_speculative_n_max(&params);
      const int32_t n_max_effective  = common_speculative_n_max(result.get());
      const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
-@@ -3610,28 +3896,75 @@ void common_speculative_draft(common_speculative * spec) {
- 
-     auto & dparams = spec->dparams;
- 
--    {
--        int n_drafting = 0;
-+    int n_drafting0 = 0;
+@@ -3613,11 +3842,14 @@ void common_speculative_draft(common_speculative * spec) {
+     {
+         int n_drafting = 0;
  
 -        for (auto & dp : dparams) {
--            GGML_ASSERT(!dp.drafting || dp.result->empty());
-+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
-+        auto & dp = dparams[seq_id];
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
++            auto & dp = dparams[seq_id];
++
+             GGML_ASSERT(!dp.drafting || dp.result->empty());
  
--            if (dp.drafting) {
--                n_drafting++;
-+        GGML_ASSERT(!dp.drafting || dp.result->empty());
-+
-+        if (dp.drafting) {
-+            n_drafting0++;
-+            spec->last_len[seq_id]  = 0;
-+            spec->last_impl[seq_id] = -1;
-+        }
-+    }
-+
-+    if (n_drafting0 == 0) {
-+        return;
-+    }
-+
-+    std::vector<int32_t> n_max_saved(dparams.size());
-+    std::vector<uint8_t> paused(dparams.size());
-+
-+    for (size_t ii = 0; ii < spec->impls.size(); ++ii) {
-+        auto & impl = spec->impls[ii];
-+
-+        // --spec-adaptive joint: the lengths of every drafting sequence at once
-+        if ((spec->adaptive == COMMON_SPEC_ADAPTIVE_JOINT || spec->adaptive == COMMON_SPEC_ADAPTIVE_BUDGET) && common_speculative_is_model_drafter(impl->type)) {
-+            auto & c = spec->ctl[ii];
-+            c.joint.assign(dparams.size(), -1);
-+            c.acc_seq.resize(dparams.size());
-+            std::vector<const common_spec_accept_stats *> st;
-+            std::vector<llama_seq_id> ids;
-+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
-+                if (dparams[seq_id].drafting) {
-+                    st.push_back(&c.acc_seq[seq_id]);
-+                    ids.push_back(seq_id);
-+                }
-+            }
-+            c.n_steps++;
-+            const std::vector<int32_t> lens = common_spec_joint_lens(st, c.acc, spec->cost, impl->n_max, 0, c.t_draft_tok, c.n_steps % 16 == 0);
-+            for (size_t j = 0; j < ids.size(); ++j) {
-+                c.joint[ids[j]] = lens[j];
+             if (dp.drafting) {
+                 n_drafting++;
++                spec->last_len[seq_id] = 0;
              }
          }
  
--        if (n_drafting == 0) {
--            return;
-+        // --spec-adaptive: cap this drafter's length per sequence (0 = leave the sequence to the next drafter)
-+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
-+            auto & dp = dparams[seq_id];
-+            n_max_saved[seq_id] = dp.n_max;
-+            paused[seq_id] = 0;
-+            if (!dp.drafting) {
-+                continue;
-+            }
-+            const int32_t cap = common_speculative_cap(spec, ii, seq_id, n_drafting0);
-+            if (cap == 0) {
-+                dp.drafting = false;
-+                paused[seq_id] = 1;
-+            } else if (cap > 0) {
-+                dp.n_max = dp.n_max > 0 ? std::min(dp.n_max, cap) : cap;
-+            }
-         }
--    }
- 
--    for (auto & impl : spec->impls) {
-+        const int64_t t_start_us = ggml_time_us();
-         {
-             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
-             impl->draft(dparams);
-             impl->n_call_draft++;
-         }
-+        const int64_t t_draft_us = ggml_time_us() - t_start_us;
-+        size_t n_tokens_drafted = 0;
- 
-         int n_drafting = 0;
- 
-@@ -3670,6 +4003,10 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3670,6 +3902,8 @@ void common_speculative_draft(common_speculative * spec) {
  
                      impl->n_gen_drafts++;
                      impl->n_gen_tokens += result.size();
 +
-+                    spec->last_len[seq_id]  = (int32_t) result.size();
-+                    spec->last_impl[seq_id] = (int32_t) ii;
-+                    n_tokens_drafted += result.size();
++                    spec->last_len[seq_id] = (int32_t) result.size();
                  }
              }
  
-@@ -3678,6 +4015,21 @@ void common_speculative_draft(common_speculative * spec) {
-             }
-         }
- 
-+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
-+            auto & dp = dparams[seq_id];
-+            dp.n_max = n_max_saved[seq_id];
-+            if (paused[seq_id]) {
-+                dp.drafting = true;
-+                n_drafting++;
-+            }
-+        }
-+
-+        if (n_tokens_drafted > 0) {
-+            auto & c = spec->ctl[ii];
-+            const double t_tok = (double) t_draft_us / (double) n_tokens_drafted;
-+            c.t_draft_tok = c.t_draft_tok == 0.0 ? t_tok : c.t_draft_tok + 0.1*(t_tok - c.t_draft_tok);
-+        }
-+
-         if (n_drafting == 0) {
-             break;
-         }
-@@ -3691,6 +4043,59 @@ void common_speculative_draft(common_speculative * spec) {
-             dp.drafting = false;
-         }
-     }
-+
-+    // --spec-adaptive budget: cut the drafts of all sequences together (n-gram drafts included) by expected tokens per verify time
-+    if (spec->adaptive == COMMON_SPEC_ADAPTIVE_BUDGET) {
-+        std::vector<llama_seq_id>        ids;
-+        std::vector<std::vector<double>> surv;
-+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
-+            const int32_t ii = spec->last_impl[seq_id];
-+            auto & dp = dparams[seq_id];
-+            if (ii < 0 || dp.result == nullptr || dp.result->empty()) {
-+                continue;
-+            }
-+            auto & c = spec->ctl[ii];
-+            if ((size_t) seq_id >= c.acc_seq.size()) {
-+                c.acc_seq.resize(seq_id + 1);
-+            }
-+            // calibrated: the sequence's own acceptance by position for this drafter, the drafter's over all sequences as prior
-+            std::vector<double> sv(dp.result->size());
-+            double p = 1.0;
-+            for (size_t i = 0; i < sv.size(); ++i) {
-+                p *= c.acc_seq[seq_id].rate_prior((int32_t) i, c.acc.rate((int32_t) i), 4.0);
-+                sv[i] = p;
-+            }
-+            ids.push_back(seq_id);
-+            surv.push_back(std::move(sv));
-+        }
-+        if (!ids.empty()) {
-+            spec->budget_steps++;
-+            const std::vector<int32_t> keep = common_spec_budget_lens(surv, spec->cost, std::max(n_drafting0, 1), spec->budget_cap,
-+                    spec->budget_steps % 16 == 0);
-+            for (size_t j = 0; j < ids.size(); ++j) {
-+                auto & dp = dparams[ids[j]];
-+                const int32_t n_old = (int32_t) dp.result->size();
-+                const int32_t n_new = std::min(keep[j], n_old);
-+                spec->budget_kept += n_new;
-+                spec->budget_cut  += n_old - n_new;
-+                if (n_new < n_old) {
-+                    dp.result->resize(n_new);
-+                    if (dp.result_q && (int32_t) dp.result_q->size() > n_new) {
-+                        dp.result_q->resize(n_new);
-+                    }
-+                    spec->last_len[ids[j]] = n_new;
-+                    if (n_new == 0) {
-+                        spec->last_impl[ids[j]] = -1;
-+                    }
-+                }
-+            }
-+            if (spec->budget_steps % 256 == 0) {
-+                SPC_INF("draft budget: %lld steps, %.1f%% of the drafted rows cut (%lld kept, %lld cut)\n", (long long) spec->budget_steps,
-+                        100.0*(double) spec->budget_cut/(double) std::max<int64_t>(spec->budget_cut + spec->budget_kept, 1),
-+                        (long long) spec->budget_kept, (long long) spec->budget_cut);
-+            }
-+        }
-+    }
- }
- 
- void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
-@@ -3721,6 +4126,33 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3721,6 +3955,15 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
          impl->n_call_accept++;
      }
  
@@ -2636,41 +1950,15 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
 +        }
 +    }
 +
-+    {
-+        const int32_t ii = spec->last_impl[seq_id];
-+        const int32_t n_drafted = spec->last_len[seq_id];
-+        if (ii >= 0 && n_drafted > 0) {
-+            auto & c = spec->ctl[ii];
-+            c.acc.observe(n_drafted, n_accepted);
-+            if (spec->adaptive == COMMON_SPEC_ADAPTIVE_JOINT || spec->adaptive == COMMON_SPEC_ADAPTIVE_BUDGET) {
-+                if ((size_t) seq_id >= c.acc_seq.size()) {
-+                    c.acc_seq.resize(seq_id + 1);
-+                }
-+                c.acc_seq[seq_id].observe(n_drafted, n_accepted);
-+            }
-+            if (spec->adaptive == COMMON_SPEC_ADAPTIVE_ACCEPT && common_speculative_is_model_drafter(spec->impls[ii]->type)) {
-+                c.cur[seq_id] = common_spec_accept_step(c.cur[seq_id], n_drafted, n_accepted, 1, spec->impls[ii]->n_max);
-+            }
-+        }
-+        spec->last_len[seq_id]  = 0;
-+        spec->last_impl[seq_id] = -1;
-+    }
++    spec->last_len[seq_id] = 0;
 +
      // accept with the rest of the implementations, using is_other == true
      for (auto & impl_other : spec->impls) {
          if (impl_other.get() != impl) {
-@@ -3729,6 +4161,26 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3729,6 +3972,18 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
      }
  }
  
-+void common_speculative_observe_batch(common_speculative * spec, int32_t n_tokens, int64_t t_us) {
-+    if (spec == nullptr || (spec->adaptive != COMMON_SPEC_ADAPTIVE_COST && spec->adaptive != COMMON_SPEC_ADAPTIVE_JOINT &&
-+                            spec->adaptive != COMMON_SPEC_ADAPTIVE_BUDGET)) {
-+        return;
-+    }
-+    spec->cost.observe(n_tokens, (double) t_us);
-+}
-+
 +std::string common_speculative_seq_stats(const common_speculative * spec, llama_seq_id seq_id) {
 +    if (spec == nullptr) {
 +        return "";
@@ -2687,16 +1975,13 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..bfd3a71c415802368054f14e791efd75
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
      if (spec == nullptr) {
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f356096c5e54352783ad279ed3fba96819..c61ea44cd2d9ee7bdff2fb75db9302b32078a460 100644
+index 949114f356096c5e54352783ad279ed3fba96819..cf5cb911f1a7db57bf82472355ddff98839aa3ab 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
-@@ -95,6 +95,12 @@ void common_speculative_draft(common_speculative * spec);
+@@ -95,6 +95,9 @@ void common_speculative_draft(common_speculative * spec);
  // informs the speculative context that n_accepted tokens were accepted by the target model
  void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
  
-+// --spec-adaptive cost: the time of a target decode of a generation batch (sampled tokens + drafts) of n_tokens tokens
-+void common_speculative_observe_batch(common_speculative * spec, int32_t n_tokens, int64_t t_us);
-+
 +// ngram-suffix: one log line on the current request of seq_id (suffix vs other drafts and their acceptance), empty = nothing to say
 +std::string common_speculative_seq_stats(const common_speculative * spec, llama_seq_id seq_id);
 +
@@ -3968,42 +3253,35 @@ index 547640ff38b822360e532df2ddc2d7dc579b5f82..b73a074b309879233885374502d0f6c0
              : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
          if (layer.wqkv_gate) {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..135f491c4a8f0258660b9b4dc88b981667defbfc 100644
+index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..6ac012098fbbb9013d2c62751bdc7aabe8e07d5d 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -531,6 +531,22 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -531,6 +531,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  il);
          ggml_tensor * cur = attn_mix.cur;
  
 +        // DFlash2 drafts for Qwen4 were trained on the stream this layer's attention reads, the gated mix above, not on the
-+        // plain mean of the residual streams taken at the top of the loop (in vLLM 3.26 against 2.36 tokens per step);
-+        // LLAMA_QWEN4_DFLASH_TAP=mean keeps the mean
++        // plain mean of the residual streams taken at the top of the loop (in vLLM 3.26 against 2.36 tokens per step)
 +        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
-+            static const bool tap_mean = [] {
-+                const char * e = getenv("LLAMA_QWEN4_DFLASH_TAP");
-+                return e != nullptr && std::string(e) == "mean";
-+            }();
-+            if (!tap_mean) {
-+                res->t_layer_inp[il] = cur;
-+                cb(res->t_layer_inp[il], "layer_inp", il);
-+                // written into layer_inp_dev here, not at the end of the graph: the tapped stream is not kept alive past this layer
-+                build_layer_inp_dev_tap(il);
-+            }
++            res->t_layer_inp[il] = cur;
++            cb(res->t_layer_inp[il], "layer_inp", il);
++            // written into layer_inp_dev here, not at the end of the graph: the tapped stream is not kept alive past this layer
++            build_layer_inp_dev_tap(il);
 +        }
 +
          ggml_build_forward_expand(gf, cur);
  
          if (hparams.is_recr(il)) {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 263e20b62d2c977d83f17c0024a28f1140bf5d60..540acfc2cb7560ce104db94249139b1dd2828de3 100644
+index 263e20b62d2c977d83f17c0024a28f1140bf5d60..118bc262182690ea95c5eeab07316ede59958312 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -181,6 +181,15 @@ set(LLAMA_CONTEXT_TEST_SRC
  )
  llama_build(${LLAMA_CONTEXT_TEST_SRC})
  
-+# --spec-adaptive draft length control and the ngram-suffix drafter (no model)
-+llama_build_and_test(test-spec-adaptive.cpp     LABEL behavior)
++# the ngram-suffix drafter (no model)
++llama_build_and_test(test-spec-suffix.cpp       LABEL behavior)
 +# --spec-verify block: exact output distribution, never fewer tokens per step than token rejection (no model)
 +llama_build_and_test(test-spec-block.cpp        LABEL behavior)
 +# --spec-suffix-global: one ngram-suffix store shared by all sequences, bounded by eviction (no model)
@@ -4014,228 +3292,6 @@ index 263e20b62d2c977d83f17c0024a28f1140bf5d60..540acfc2cb7560ce104db94249139b1d
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
-diff --git a/tests/test-spec-adaptive.cpp b/tests/test-spec-adaptive.cpp
-new file mode 100644
-index 0000000000000000000000000000000000000000..69e757b4905fbd6828eb8ef2d7016d5ac4b3c103
---- /dev/null
-+++ b/tests/test-spec-adaptive.cpp
-@@ -0,0 +1,216 @@
-+// draft length control (--spec-adaptive) and the ngram-suffix drafter, no model needed
-+
-+#include "spec-adaptive.h"
-+#include "spec-suffix.h"
-+
-+#include <cmath>
-+#include <cstdio>
-+#include <cstdlib>
-+#include <vector>
-+
-+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
-+
-+static void test_accept_step() {
-+    // full accept of a full-length draft: +1 up to n_hi
-+    CHECK(common_spec_accept_step(2, 2, 2, 1, 4) == 3);
-+    CHECK(common_spec_accept_step(4, 4, 4, 1, 4) == 4);
-+    // a shorter draft (p_min stop) fully accepted: no change
-+    CHECK(common_spec_accept_step(3, 2, 2, 1, 4) == 3);
-+    // miss at the last token: no change; earlier miss: -1, not below n_lo
-+    CHECK(common_spec_accept_step(3, 3, 2, 1, 4) == 3);
-+    CHECK(common_spec_accept_step(3, 3, 0, 1, 4) == 2);
-+    CHECK(common_spec_accept_step(1, 3, 0, 1, 4) == 1);
-+}
-+
-+static void test_accept_stats() {
-+    common_spec_accept_stats st;
-+    // prior only
-+    CHECK(std::fabs(st.rate(0) - 0.6) < 1e-9);
-+    for (int i = 0; i < 200; ++i) {
-+        st.observe(3, 3);
-+    }
-+    CHECK(st.rate(0) > 0.95 && st.rate(2) > 0.95);
-+    CHECK(common_spec_expected_tokens(st, 3) > 3.8);
-+    common_spec_accept_stats bad;
-+    for (int i = 0; i < 200; ++i) {
-+        bad.observe(3, 0);
-+    }
-+    CHECK(bad.rate(0) < 0.05);
-+    // positions after the first miss are not checked, so they keep the prior
-+    CHECK(std::fabs(bad.rate(2) - 0.6) < 1e-9);
-+}
-+
-+static void test_cost_table() {
-+    common_spec_cost_table c(64);
-+    CHECK(c.estimate(1) < 0.0);
-+    c.observe(1, 1000.0);
-+    CHECK(std::fabs(c.estimate(1) - 1000.0) < 1e-9);
-+    // one size measured: optimistic +1% per token
-+    CHECK(std::fabs(c.estimate(5) - 1040.0) < 1e-6);
-+    c.observe(5, 2000.0);
-+    // interpolated, then extrapolated with the measured slope
-+    CHECK(std::fabs(c.estimate(3) - 1500.0) < 1e-6);
-+    CHECK(std::fabs(c.estimate(7) - 2500.0) < 1e-6);
-+}
-+
-+static void test_best_len() {
-+    common_spec_accept_stats good;
-+    for (int i = 0; i < 200; ++i) {
-+        good.observe(4, 4);
-+    }
-+    common_spec_accept_stats bad;
-+    for (int i = 0; i < 200; ++i) {
-+        bad.observe(4, 0);
-+    }
-+    // nothing measured: full length
-+    common_spec_cost_table none(64);
-+    CHECK(common_spec_best_len(good, none, 4, 0, 0.0, false) == 4);
-+
-+    // dense model: verifying 5 tokens costs about as much as 1
-+    common_spec_cost_table flat(64);
-+    for (int n = 1; n <= 9; ++n) {
-+        flat.observe(n, 20000.0 + 300.0*n);
-+    }
-+    CHECK(common_spec_best_len(good, flat, 4, 0, 500.0, false) == 4);
-+    CHECK(common_spec_best_len(bad,  flat, 4, 0, 500.0, false) == 0);
-+
-+    // experts on the CPU: each extra token costs 60% of a step, a 50% acceptance does not pay
-+    common_spec_cost_table steep(64);
-+    for (int n = 1; n <= 9; ++n) {
-+        steep.observe(n, 15000.0 * (1.0 + 0.6*(n - 1)));
-+    }
-+    common_spec_accept_stats half;
-+    for (int i = 0; i < 400; ++i) {
-+        half.observe(1, i % 2);
-+    }
-+    CHECK(common_spec_best_len(half, steep, 8, 0, 0.0, false) == 0);
-+    CHECK(common_spec_best_len(good, steep, 8, 0, 0.0, false) >= 3);
-+
-+    // explore one past the best when that size is not measured
-+    common_spec_cost_table partial(64);
-+    partial.observe(1, 20000.0);
-+    partial.observe(2, 20100.0);
-+    CHECK(common_spec_best_len(good, partial, 4, 0, 0.0, true) >= 1);
-+}
-+
-+static void test_suffix_request() {
-+    common_spec_suffix_params p;
-+    p.key_min = 3;
-+    p.n_min   = 1;
-+    p.history = 0;
-+    common_spec_suffix sfx(p, 1);
-+
-+    // the prompt holds "1 2 3 4 5 6 7 8"; the output repeats "1 2 3" -> the draft continues "4 5 6 ..."
-+    std::vector<llama_token> prompt = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
-+    sfx.begin(0, prompt);
-+    std::vector<llama_token> ctx = prompt;
-+    ctx.push_back(1);
-+    ctx.push_back(2);
-+    const auto d = sfx.draft(0, ctx, 3, 16);
-+    CHECK(!d.empty());
-+    CHECK(d[0] == 4 && d[1] == 5);
-+    // factor 1: no longer than the match (3 tokens)
-+    CHECK(d.size() <= 3);
-+
-+    // no match: no draft
-+    const auto none = sfx.draft(0, ctx, 99, 16);
-+    CHECK(none.empty());
-+}
-+
-+static void test_suffix_history() {
-+    common_spec_suffix_params p;
-+    p.key_min = 3;
-+    p.n_min   = 1;
-+    p.factor  = 4.0f;
-+    common_spec_suffix sfx(p, 1);
-+
-+    // request 1 outputs "50 51 52 53 54 55 56"
-+    sfx.begin(0, { 1, 2, 3 });
-+    std::vector<llama_token> ctx = { 1, 2, 3, 50, 51, 52, 53, 54, 55 };
-+    (void) sfx.draft(0, ctx, 56, 8);
-+    // request 2: the history (request 1's output) gives the draft
-+    sfx.begin(0, { 7, 8, 9 });
-+    CHECK(sfx.history().tokens.size() >= 7);
-+    const auto d = sfx.draft(0, { 7, 8, 9, 50, 51 }, 52, 8);
-+    CHECK(d.size() >= 3);
-+    CHECK(d[0] == 53 && d[1] == 54 && d[2] == 55);
-+}
-+
-+static void test_suffix_vote() {
-+    common_spec_suffix_params p;
-+    p.key_min = 2;
-+    p.n_min   = 1;
-+    p.p_min   = 0.6f;
-+    p.factor  = 8.0f;
-+    p.history = 0;
-+    common_spec_suffix sfx(p, 1);
-+    // "5 6" is followed by 7 twice and by 8 once: 7 wins (2/3 >= 0.6), then the two "7" matches disagree (9 vs 10): stop
-+    sfx.begin(0, { 5, 6, 7, 9, 0, 5, 6, 7, 10, 0, 5, 6, 8, 0 });
-+    const auto d = sfx.draft(0, { 5, 6, 7, 9, 0, 5, 6, 7, 10, 0, 5, 6, 8, 0, 5 }, 6, 8);
-+    CHECK(d.size() == 1 && d[0] == 7);
-+}
-+
-+static void test_budget_lens() {
-+    // nothing measured: everything is verified (cap applies)
-+    common_spec_cost_table none;
-+    {
-+        const auto k = common_spec_budget_lens({ { 0.9, 0.8 }, { 0.5, 0.2, 0.1 } }, none, 2, 0, false);
-+        CHECK(k.size() == 2 && k[0] == 2 && k[1] == 3);
-+        const auto kc = common_spec_budget_lens({ { 0.9, 0.8 }, { 0.5, 0.2, 0.1 } }, none, 2, 1, false);
-+        CHECK(kc[0] == 1 && kc[1] == 1);
-+    }
-+    // T(n) = 1000 + 100 n: a row is worth verifying while its survival beats the step's tokens per us times 100 us
-+    common_spec_cost_table lin;
-+    for (int n = 1; n <= 64; ++n) {
-+        for (int r = 0; r < 20; ++r) {
-+            lin.observe(n, 1000.0 + 100.0*n);
-+        }
-+    }
-+    {
-+        // a good model draft and a long n-gram draft that dies off: the good rows are kept, the n-gram tail is cut
-+        std::vector<double> good = { 0.95, 0.9, 0.85, 0.8 };
-+        std::vector<double> tail;
-+        double p = 0.6;
-+        for (int i = 0; i < 40; ++i) {
-+            tail.push_back(p);
-+            p *= 0.7;
-+        }
-+        const auto k = common_spec_budget_lens({ good, tail }, lin, 2, 0, false);
-+        CHECK(k[0] == 4);
-+        CHECK(k[1] >= 1 && k[1] < 10);
-+        // a long n-gram draft that stays right is kept long
-+        std::vector<double> copy(40, 0.97);
-+        for (size_t i = 1; i < copy.size(); ++i) {
-+            copy[i] = copy[i - 1]*0.995;
-+        }
-+        const auto kk = common_spec_budget_lens({ good, copy }, lin, 2, 0, false);
-+        CHECK(kk[1] >= 30);
-+        // the cap
-+        const auto kcap = common_spec_budget_lens({ good, copy }, lin, 2, 6, false);
-+        CHECK(kcap[0] <= 4 && kcap[1] == 6);
-+    }
-+    // a steep cost (expert union on the CPU): bad drafts are dropped entirely
-+    common_spec_cost_table steep;
-+    for (int n = 1; n <= 64; ++n) {
-+        for (int r = 0; r < 20; ++r) {
-+            steep.observe(n, 1000.0 + 2000.0*n);
-+        }
-+    }
-+    {
-+        const auto k = common_spec_budget_lens({ { 0.2, 0.05 }, { 0.3 } }, steep, 2, 0, false);
-+        CHECK(k[0] == 0 && k[1] == 0);
-+    }
-+}
-+
-+int main() {
-+    test_accept_step();
-+    test_accept_stats();
-+    test_cost_table();
-+    test_best_len();
-+    test_suffix_request();
-+    test_suffix_history();
-+    test_suffix_vote();
-+    test_budget_lens();
-+    printf("test-spec-adaptive: OK\n");
-+    return 0;
-+}
 diff --git a/tests/test-spec-block.cpp b/tests/test-spec-block.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..f101e6bd56f966f6191b39e4e355d464d2248333
@@ -4815,8 +3871,88 @@ index 0000000000000000000000000000000000000000..4e6b33b5a4652a41e8cc06e49891bc90
 +    printf("test-spec-suffix-global: OK\n");
 +    return 0;
 +}
+diff --git a/tests/test-spec-suffix.cpp b/tests/test-spec-suffix.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d5965201739bd3346dea453bd38109874f5799a
+--- /dev/null
++++ b/tests/test-spec-suffix.cpp
+@@ -0,0 +1,74 @@
++// the ngram-suffix drafter, no model needed
++
++#include "spec-suffix.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
++
++static void test_suffix_request() {
++    common_spec_suffix_params p;
++    p.key_min = 3;
++    p.n_min   = 1;
++    p.history = 0;
++    common_spec_suffix sfx(p, 1);
++
++    // the prompt holds "1 2 3 4 5 6 7 8"; the output repeats "1 2 3" -> the draft continues "4 5 6 ..."
++    std::vector<llama_token> prompt = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
++    sfx.begin(0, prompt);
++    std::vector<llama_token> ctx = prompt;
++    ctx.push_back(1);
++    ctx.push_back(2);
++    const auto d = sfx.draft(0, ctx, 3, 16);
++    CHECK(!d.empty());
++    CHECK(d[0] == 4 && d[1] == 5);
++    // factor 1: no longer than the match (3 tokens)
++    CHECK(d.size() <= 3);
++
++    // no match: no draft
++    const auto none = sfx.draft(0, ctx, 99, 16);
++    CHECK(none.empty());
++}
++
++static void test_suffix_history() {
++    common_spec_suffix_params p;
++    p.key_min = 3;
++    p.n_min   = 1;
++    p.factor  = 4.0f;
++    common_spec_suffix sfx(p, 1);
++
++    // request 1 outputs "50 51 52 53 54 55 56"
++    sfx.begin(0, { 1, 2, 3 });
++    std::vector<llama_token> ctx = { 1, 2, 3, 50, 51, 52, 53, 54, 55 };
++    (void) sfx.draft(0, ctx, 56, 8);
++    // request 2: the history (request 1's output) gives the draft
++    sfx.begin(0, { 7, 8, 9 });
++    CHECK(sfx.history().tokens.size() >= 7);
++    const auto d = sfx.draft(0, { 7, 8, 9, 50, 51 }, 52, 8);
++    CHECK(d.size() >= 3);
++    CHECK(d[0] == 53 && d[1] == 54 && d[2] == 55);
++}
++
++static void test_suffix_vote() {
++    common_spec_suffix_params p;
++    p.key_min = 2;
++    p.n_min   = 1;
++    p.p_min   = 0.6f;
++    p.factor  = 8.0f;
++    p.history = 0;
++    common_spec_suffix sfx(p, 1);
++    // "5 6" is followed by 7 twice and by 8 once: 7 wins (2/3 >= 0.6), then the two "7" matches disagree (9 vs 10): stop
++    sfx.begin(0, { 5, 6, 7, 9, 0, 5, 6, 7, 10, 0, 5, 6, 8, 0 });
++    const auto d = sfx.draft(0, { 5, 6, 7, 9, 0, 5, 6, 7, 10, 0, 5, 6, 8, 0, 5 }, 6, 8);
++    CHECK(d.size() == 1 && d[0] == 7);
++}
++
++int main() {
++    test_suffix_request();
++    test_suffix_history();
++    test_suffix_vote();
++    printf("test-spec-suffix: OK\n");
++    return 0;
++}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5fddbbf48eae3efc10135ff545a0d01578a783d7..716237233e58e5be4fedaa5d32a43066c1329f85 100644
+index e04a99a95f64c622f735977512d0ebbf61eca3f1..c56d13a18a2baf11cba42ce64313619f33e5afce 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -834,6 +834,10 @@ struct server_slot {
@@ -4830,43 +3966,7 @@ index 5fddbbf48eae3efc10135ff545a0d01578a783d7..716237233e58e5be4fedaa5d32a43066
          }
  
          common_speculative_print_stats(spec);
-@@ -1150,6 +1154,8 @@ private:
- 
-     int n_empty_consecutive = 0;
- 
-+    // --spec-adaptive cost: size of the batch when it holds only generated tokens (sampled + drafts), 0 = it holds prompt tokens too
-+    int32_t n_gen_batch = 0;
-     std::unique_ptr<server_prompt_cache> prompt_cache;
- 
-     server_metrics metrics;
-@@ -3990,6 +3996,7 @@ private:
-         iterate(generating, [&](server_slot & slot) {
-             slot.handle_last_sampled_token(batch);
-         });
-+        n_gen_batch = batch.size();
- 
-         // process in chunks of params.n_batch
-         int32_t n_batch  = llama_n_batch(ctx_tgt);
-@@ -4692,11 +4699,18 @@ private:
-         // yield to the queue, so we can still handle metrics tasks while decoding
-         // note: the sync is done here too, so that the wait is also covered by the yield
-         int ret = 0;
-+        // only a whole batch of generated tokens is timed for --spec-adaptive cost
-+        const bool time_gen = spec && off == 0 && n_gen_batch > 0 && batch.size() == n_gen_batch && (int32_t) batch.view.size() == n_gen_batch;
-         queue_tasks.yield_to_queue([&]() {
-+            const int64_t t_start_us = ggml_time_us();
-             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-             if (ret == 0 && has_output) {
-                 llama_synchronize(ctx_tgt);
-             }
-+            if (time_gen && ret == 0 && has_output) {
-+                llama_synchronize(ctx_tgt); // returns at once unless the sync above was deferred (LLAMA_SERVER_ASYNC_DECODE)
-+                common_speculative_observe_batch(spec.get(), n_gen_batch, ggml_time_us() - t_start_us);
-+            }
-         });
- 
-         if (ret != 0) {
-@@ -4951,6 +4965,8 @@ private:
+@@ -4998,6 +5002,8 @@ private:
                              synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                  } else if (slot.spec_is_replay) {
                      accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);

@@ -413,8 +413,6 @@ Each layer's experts are copied whole to the GPU (double-buffered on a second st
 | `--moe-hybrid-max-tokens N` | 16 | Largest batch that uses the hybrid form, 1..31. Decoding (1 row) and speculative verify windows use it; prompts don't. |
 | `--moe-hybrid-swap-every N` | 16 | Generated tokens between two rebalances. |
 | `--moe-hybrid-swap-max N` | 32 | Experts moved per rebalance while generating (over all layers). After a prompt (a batch of 32+ tokens) up to 2048 move once. |
-| `--moe-hybrid-skip-weight F` | 0.05 | Skip CPU computation of non-resident experts whose router weight is below F, 0 = off (Strata/PolyStrata tail skip). |
-| `--moe-hybrid-tail-skip N` | 5 | Skip CPU computation of non-resident experts ranked N or higher, 0 = off (Strata/PolyStrata rank skip). |
 
 The MoE cache (`--moe-cache-mib`) and the hybrid mode exclude each other; with both set, the hybrid mode wins. The MTP draft context never
 gets the hybrid mode (its MTP block runs on the CPU, about 8 experts per draft step).
@@ -604,15 +602,15 @@ Research: inferzero (github.com/rizagp/inferzero, Intel iGPU engine with an SSD 
 
 | Setting (model page, MoE Hybrid card) | Flag | What it does | From |
 |---|---|---|---|
-| Fill on Miss | `--moe-hybrid-fill N` | after each generated token, up to N missed experts (highest router weight first) take a slot at once: victim = the layer's lowest-score expert the last token did not use, admitted only if the miss scores at least as high | inferzero (its hit rate fell 90% -> 38% without fill) |
-| Short Prompts in Hybrid | `--moe-hybrid-prompt-max N` | batches above Max Batch up to N tokens (tool results) run hybrid, exact (no tail skip), each branch weighs + sums its own experts | inferzero QUEUE.md, FreeToken q* |
+| ~~Fill on Miss~~ | `--moe-hybrid-fill N` | removed 2026-12-16 (fill 8 much worse 2026-12-05; fill 2 + fill-spec 0.5 hit an assert 2026-12-16): see CAT "Tried and rejected" | inferzero |
+| Short Prompts in Hybrid | `--moe-hybrid-prompt-max N` | batches above Max Batch up to N tokens (tool results) run hybrid, exact, each branch weighs + sums its own experts | inferzero QUEUE.md, FreeToken q* |
 | Prefetch Prompt Experts | `--moe-hybrid-prefetch N` | prompt batches of N+ tokens: a second CUDA stream copies the next expert tensor into one staging buffer while the current split computes; routing read back asynchronously (no per-layer GPU drain); staging (~220 MiB on the 35B) is taken out of Slot Memory | FreeToken `offload_cache.py` |
 | Fused CPU Experts | `--moe-hybrid-fused-cpu` | the CPU branch of a generated token as two ops (gate+up+SiLU-GLU, down+weights+sum), ggml-cpu's own quantization and dot products; 2 barriers instead of a chain | FreeToken `cpu_moe_ext.cpp` |
 | Remember Slots | `--moe-hybrid-state data/moe-hybrid/<model>.state` | slot contents + scores saved after rebalances (at most every 30 s; telecode kills the server on Windows, so not only at exit) and loaded at start | inferzero (first prompt 3.4 -> ~1 s) |
 | ~~Prompt Matmul Tile Map~~ | upstream since b12723 | upstream's MMQ now builds the MoE tile list itself (rows/J + n_expert tiles, `mmq.cu`); our `GGML_CUDA_MMQ_TILE_MAP` patch and the `mmq_tile_map` setting were removed in the rebase | FreeToken `mmid.cu` |
 | Agent Turn Checkpoints (llama.cpp page, patch 0009) | `--ctx-checkpoint-tool-call` | a context checkpoint while generating, before `</think>` and the first tool-call token, so the next agent request resumes after the reply instead of re-processing it (Qwen3.x DeltaNet / SWA; RAM only). Works for the dense 27B too | FreeToken agent checkpoints |
 
-New log lines: `llama_moe_hybrid: last tokens, N generated tokens: X% of the selected experts resident; per token Y on the CPU, Z skipped`
+New log lines: `llama_moe_hybrid: last tokens, N generated tokens: X% of the selected experts resident; per token Y on the CPU` (until 2026-12-16 also `, Z skipped`)
 (every 4096 tokens and at exit), `prefetch: N expert tensors copied ahead, M not` (at exit), `created generation checkpoint before the
 tool-call token`.
 
@@ -629,7 +627,7 @@ tool-call token`.
 ### Still to measure on the real models (needs a free machine: 35B load = ~23 GB RAM + the GPU)
 
 1. A dump of one real 35B session (`LLAMA_MOE_HYBRID_DUMP=...`), then `python tools/moe_route_sim.py dump --slots <from the log>` to pick
-   Fill on Miss / Rebalance Every / Moves per Rebalance.
+   Rebalance Every / Moves per Rebalance (Fill on Miss was removed 2026-12-16; the simulator still models it).
 2. Decode tok/s with Fused CPU Experts on/off (same config, same session).
 3. Prefill of a 4096-token prompt with Prefetch Prompt Experts 1024 on/off; 300 / 1000 / 2000-token prompts with Short Prompts in Hybrid
    0 / 2048 (moe_cache_bench.py `--pad`).
@@ -659,5 +657,5 @@ plus the stream wait cost more than the CPU work saved.
 
 **Exact mode costs nothing now.** Same session, 4,400 generated tokens per run: skip weight 0.04 / tail skip 6 61.4-66.6 tok/s, no
 skipping at all 62.0-62.9 tok/s (118 experts per token on the CPU instead of 82). With the four-row CPU kernels and the 8-token rebalance
-the CPU branch is no longer what a token waits for, so the profile runs the 35B exact: `moe_hybrid_skip_weight` 0, `moe_hybrid_tail_skip` 0.
+the CPU branch is no longer what a token waits for, so the profile runs the 35B exact: `moe_hybrid_skip_weight` 0, `moe_hybrid_tail_skip` 0 (both options removed 2026-12-16).
 Measured with one request at a time; several concurrent slots put more work on the CPU and were not re-measured.

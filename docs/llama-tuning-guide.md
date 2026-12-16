@@ -267,9 +267,9 @@ made the big steps faster (377-491 vs 600+ ms) but prefill fell to 510 and agent
 - The 5 x 4k test spreads ~35 % run to run (58.5 and 38.2 for one config in one session): needs ABABAB medians before it decides.
   The round-1 A/B of 2026-12-12..14 is in CAT [Written 2026-12-12..14](llama-feature-catalog.md#written-2026-12-1214-built-on-b13258-rebased-2026-12-14-no-conflicts-model-ab-pending).
 
-**Adaptive and budget modes.** `--spec-adaptive accept` / `cost` were worse on the Qwen4 profile (2026-12-04; 5 x 4k 38.3 / 26.2
-on 2026-12-12). `joint` cost CPU (0.45 vs 0.34 s per token). `budget` is built, A/B pending: round 1 27.2 vs 54.2 tok/s per slot,
-one run. Cutting n-gram drafts lost before (cost mode had cut them to 3).
+**Adaptive and budget modes (removed 2026-12-16).** `--spec-adaptive accept` / `cost` were worse on the Qwen4 profile (2026-12-04; 5 x 4k 38.3 / 26.2
+on 2026-12-12). `joint` cost CPU (0.45 vs 0.34 s per token). `budget` at 5 x 150k: 25.0 vs 38.8 / 39.7 t/s (-36 %), prefill and GPU
+energy worse too (2026-12-16). All modes and `--spec-budget-cap` are gone from the patch; draft length is the fixed `draft_n`.
 
 **Draft head subset.** `--spec-draft-head-subset` gave the dense 27B with MTP +48 % (date not given). On the 35B drafting is ~3 of
 ~43 ms per step, so low value there. Worth a check on a dense model whose output head sits on the CPU.
@@ -452,14 +452,14 @@ shape, new hardware, new upstream code).
 - Router lookahead (2026-11-26, again 2026-12-09): residency up to 88 %, decode 3-8 % slower; no gain on b13043.
 - Fill on Miss 8, swap 2 / 64 and 4 / 96 (2026-12-05): worse hits than 4 / 48.
 - Swap 32 / 32 (2026-11-26): 43.9 vs 47.5 tok/s for 8 / 32.
-- `moe_swap_steps 4` (2026-12-11/12): prefill 508 vs 574.
+- `moe_swap_steps 4` (2026-12-11/12): prefill 508 vs 574 (the `LLAMA_MOE_SWAP_*` knobs were removed 2026-12-16).
 - Per-layer slot shares from routing, half-life on prompt counts, counts per output phase (2026-12-05): no hit-rate gain.
 - First dedup with copy-out on the device stream (2026-12-08): 3-5 % slower.
 - Doorbell, one device graph per step (2026-12-11/12): +1 % prefill (noise), RAM +3.5 GB, CPU 0.42 s per token (code removed 2026-12-16).
 - No host wait before the prompt expert copy (2026-12-09): within noise.
 - Old MoE cache modes: CPU-miss, promotion, foresight, PCIe share, tail skip, route bias, prewarm (dropped ~2026-10-19): 35.6-38.2
   vs static 54.6 tok/s.
-- Lossy tail skip on the hybrid: no faster than exact (61.4-66.6 vs 62.0-62.9 tok/s, 2026-11-26).
+- Lossy tail skip on the hybrid: no faster than exact (61.4-66.6 vs 62.0-62.9 tok/s, 2026-11-26; code removed 2026-12-16).
 
 **Batch and scheduling**
 - `ubatch 4096` (2026-12-11/12): prefill 559 vs 574; at 600k / 3 slots it does not fit.

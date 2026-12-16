@@ -332,7 +332,7 @@ def test_windows_disables_the_vmm_pool_unless_set(monkeypatch):
     assert "GGML_CUDA_DISABLE_VMM" not in extra_env("m")
 
 
-def test_spec_budget_suffix_hidraft_prefix_argv(monkeypatch):
+def test_spec_suffix_hidraft_prefix_argv(monkeypatch):
     from llamacpp.argv import build_argv
     from llamacpp import config as lcfg
 
@@ -346,15 +346,12 @@ def test_spec_budget_suffix_hidraft_prefix_argv(monkeypatch):
                 "spec": {
                     "path": "models/m.gguf",
                     "spec_type": "ngram-suffix,draft-dflash2",
-                    "spec_adaptive": "budget",
-                    "spec_budget_cap": 12,
                     "spec_suffix_global": 1048576,
                     "spec_suffix_tau": -1.5,
                     "spec_dflash_far_pages": 4,
                 },
                 "plain": {
                     "path": "models/p.gguf",
-                    "spec_budget_cap": 12,
                     "spec_suffix_global": 1048576,
                 },
             },
@@ -372,8 +369,6 @@ def test_spec_budget_suffix_hidraft_prefix_argv(monkeypatch):
     a = build_argv("spec")
     def val(flag):
         return a[a.index(flag) + 1]
-    assert val("--spec-adaptive") == "budget"
-    assert val("--spec-budget-cap") == "12"
     assert val("--spec-suffix-global") == "1048576"
     assert float(val("--spec-suffix-tau")) == -1.5
     assert val("--spec-dflash-far-pages") == "4"
@@ -383,5 +378,4 @@ def test_spec_budget_suffix_hidraft_prefix_argv(monkeypatch):
 
     # no drafter / no suffix drafter: the knobs that only mean something with one are left out
     b = build_argv("plain")
-    assert "--spec-budget-cap" not in b
     assert "--spec-suffix-global" not in b

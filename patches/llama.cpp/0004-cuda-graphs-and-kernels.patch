@@ -978,10 +978,10 @@ index e39c625e47fc5f3ee5685e5dd23cffcc30d98832..099abd19a8a1b7692f743ba1d1c3c4fb
          constexpr int cols_per_block = 1;
          if (logit_softcap == 0.0f) {
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 1a7b15f40777d0b8df3aa1fbcd757a12f2162370..4df6a7c09e1de5dfef0946a8b52281dd3873d7f2 100644
+index 450c4f0f2acf8c03a04be7dd9a8dd07b2e6975b1..13f4f80fd303ea2e8326c5a528ab316182792225 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
-@@ -1992,12 +1992,69 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+@@ -2008,12 +2008,69 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
      return idxs[3] - i;
  }
  
@@ -1052,7 +1052,7 @@ index 1a7b15f40777d0b8df3aa1fbcd757a12f2162370..4df6a7c09e1de5dfef0946a8b52281dd
  
      if (node->op == GGML_OP_GET_ROWS) {
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 37b4133803967a314d49336091f915097d578960..03c6a490863ec9ccb29ec39f743fa6d27c69a497 100644
+index bb8bbac86eaefdf4434939f5c46d38826d343a44..00ee2f0bb4a18bff0892dffd8ed661c9acc637f2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -412,7 +412,16 @@ static ggml_cuda_device_info ggml_cuda_init() {
@@ -1428,10 +1428,10 @@ index 4a5ea0e38c32d07773fc581abe96b0f853833e36..272f9e61ce2681e85794a89069f4cfc1
      ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params,
          (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 47c15794636b56b372a7354648290671fca7c1e1..efa94848f739922cc191d8a639c434d91a59e216 100644
+index 292aa143f1f463c935b5dfe6c3a9e070813066b0..6930284ad11b0ef4f9d9a7efa3d7f7e3433bf233 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -535,6 +535,166 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
+@@ -546,6 +546,166 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
  }
  #endif // !defined(GGML_USE_HIP)
  
@@ -1598,7 +1598,7 @@ index 47c15794636b56b372a7354648290671fca7c1e1..efa94848f739922cc191d8a639c434d9
  template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
      typename T_dst = float>
  static void mul_mat_vec_f_switch_fusion(
-@@ -627,7 +787,21 @@ void launch_mul_mat_vec_f_cuda(
+@@ -638,7 +798,21 @@ void launch_mul_mat_vec_f_cuda(
      }
  #endif // !defined(GGML_USE_HIP)
  
@@ -1622,7 +1622,7 @@ index 47c15794636b56b372a7354648290671fca7c1e1..efa94848f739922cc191d8a639c434d9
      const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
      const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 6271e851580b1dc7b42a2b904b269d1c813c465c..a5b3d2d352ec5fbf7be1942fbe4324cba8fff6cc 100644
+index e27db826d80c6cf6a142fb2961423e5e1571e0fe..0bb60636774ecf1eb5f8623924003c77984daf31 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -109,7 +109,8 @@ enum mmvq_parameter_table_id {
@@ -2153,7 +2153,7 @@ index 6b2f8e410e0115a64d8125a176e2f709b2c7b79c..cdda81834cbf0326f5f9e24f43460903
      // a single row always uses DeviceTopK if available
      const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index c556c7f4c19e8f271f7771b117e8ffa50c9b8d10..d497dbd530abdf9f85108c74106b7717305b28fc 100644
+index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..4050ce3059c35e328875dc0d9ef9f67d9199f279 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -2066,7 +2066,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
@@ -2172,10 +2172,10 @@ index c556c7f4c19e8f271f7771b117e8ffa50c9b8d10..d497dbd530abdf9f85108c74106b7717
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
              if (moe_cache) {
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 83973eb1939d1b6ee41c67effd715a4b53ada784..277971f37b300969fcee8cfc2a18c9d730604dac 100644
+index bbc1fd47d50a87eb10ef995a10cc7a6744a584a4..df0b2b4ad1d71cdfc2a570bb67d1fd4b992287ee 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -13342,6 +13342,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13382,6 +13382,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
      test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
      test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
@@ -2185,7 +2185,7 @@ index 83973eb1939d1b6ee41c67effd715a4b53ada784..277971f37b300969fcee8cfc2a18c9d7
      test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
      test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
      test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false));   // sigmoid -> scale gate chain
-@@ -16469,6 +16472,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16518,6 +16521,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
  
      test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
  
@@ -2208,7 +2208,7 @@ index 83973eb1939d1b6ee41c67effd715a4b53ada784..277971f37b300969fcee8cfc2a18c9d7
      // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
      test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-@@ -17373,6 +17392,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -17452,6 +17471,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
          test_cases.emplace_back(new test_dsv4_hc_post(2048, n_tokens, true, true, false)); // Qwen4-35B-A3B, sigmoid -> scale gate chain
          test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain

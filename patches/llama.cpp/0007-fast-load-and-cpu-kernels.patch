@@ -14280,7 +14280,7 @@ index 72a75191f21e4dbc6c9ccdf1f4b471193621930e..607752ee9de088b2c80dae04e1a24730
 +// multi-token kernels (one weight row, several activation vectors) for every type with an AVX2 single-row kernel, and their dispatch
 +#include "quants-xn.inc"
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 0f919217b35667e834ba04038e682b4cb41032f2..4e18b08509267bad5294229c266d3c3e4d1fffc6 100644
+index 425aaf318e581a1e8ed679b1cf4f977669fdc325..7465c4fed990d171ab121e2d4f67490f49df5074 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1602,6 +1602,156 @@ struct mmid_row_mapping {
@@ -14566,7 +14566,7 @@ index a3059af2acb0cb58064d28de95240514f107bdbe..f8618b04a2cdbbbfb1d411540ae78bec
  void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 37b4133803967a314d49336091f915097d578960..1ed4b81e04b123482fea19fbac8c660666292804 100644
+index bb8bbac86eaefdf4434939f5c46d38826d343a44..b09adbc8f46321f0732d917f7fc606b201a48ae2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -91,7 +91,12 @@
