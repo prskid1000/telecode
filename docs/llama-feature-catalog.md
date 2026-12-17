@@ -253,6 +253,7 @@ Every experiment that was measured and dropped, removed, or kept off by default 
 | Old MoE cache modes: CPU-miss, promotion, foresight, PCIe share, tail skip, route bias, prewarm | old `0003` | dropped ~2026-10-19 | 35.6-38.2 tok/s vs static 54.6 (2026-10-14); none measured faster | SP "Revision after reading our base", MH 3 |
 | Draft KV out of checkpoints (upstream PR #29509) | old `0004` | dropped ~2026-10-19 | no MTP in use then (no number) | MH 3 |
 | Basalt: int8 K/V, elastic K/V, next-layer router warm-up, cumulative draft rule | ideas | 2026-12-05 | lossy / moot with kv_host / equivalents measured slower | PS "Benchmarks here are not deterministic" |
+| Warm-up request at model load (one internal ~3k-token prompt + decode before clients) | telecode | measured 2026-12-17, not built | only the first prompt after a load is slow (1.10 vs ~0.42 ms/token, ~2.4 s once); graphs already warm (111 reused, 0 reallocs), decode full speed from the first token. Telecode loads lazily on the first request, so a warm-up (~4-5 s) would add more to that wait than it saves; it would only pay with a preloaded model. The slow first minutes of real runs came from a cold boot and the shared first prompt | PS "2026-12-17 voxel with the full toolset" |
 | NVIDIA driver profile settings (max performance, Force P2 off) | environment | 2026-11-24..26 | no measurable effect; the power budget matters | [PWR](laptop-power-tuning.md#the-finding) |
 
 ---
