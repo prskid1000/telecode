@@ -457,7 +457,19 @@ def tool_flags(key: str) -> list[str]:
     return list(tool_cfg(key).get("flags", []))
 
 def tool_env(key: str) -> dict[str, str]:
-    return {k: v for k, v in tool_cfg(key).get("env", {}).items() if v}
+    env = {k: v for k, v in tool_cfg(key).get("env", {}).items() if v}
+    # A Claude Code tool pointed at this proxy (claude-local) compacts at the server's per-conversation room,
+    # not at the window Claude Code assumes for the model name; a value set in the tool's env wins.
+    base = str(env.get("ANTHROPIC_BASE_URL", "")).rstrip("/")
+    if base.endswith(f":{proxy_port()}") and "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env:
+        try:
+            import llamacpp.config as llama_cfg
+            w = llama_cfg.conversation_window(str(env.get("ANTHROPIC_MODEL", "")))
+            if w > 0:
+                env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(w)
+        except Exception:
+            pass
+    return env
 
 def tool_session_args(key: str) -> dict[str, str]:
     return dict(tool_cfg(key).get("session", {}))

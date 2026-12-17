@@ -2750,7 +2750,7 @@ async def handle_gemini_generate(request: web.Request) -> web.StreamResponse:
 def _gemini_models_payload() -> dict[str, Any]:
     return xlate.build_gemini_models(
         list(llama_cfg.models().keys()), proxy_config.model_mapping() or {},
-        ctx_for=lambda n: llama_cfg.effective_ctx_size(llama_cfg.resolve_model(n)))
+        ctx_for=lambda n: llama_cfg.conversation_window(n))  # per conversation: the slots share one cache
 
 
 async def handle_gemini_models(request: web.Request) -> web.Response:

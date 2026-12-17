@@ -7,6 +7,8 @@ set -u
 export ANTHROPIC_BASE_URL=http://127.0.0.1:1235
 export ANTHROPIC_API_KEY=sk-local-test
 TC=$(cd "$(dirname "$0")/../.." && pwd -W 2>/dev/null || pwd)
+# local Claude Code compacts at the server's per-conversation room (it would assume 1M for its model name)
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-$("$TC/telecode-venv/Scripts/python.exe" -c "import sys; sys.path.insert(0, sys.argv[1]); import llamacpp.config as c; print(c.conversation_window())" "$TC")}
 R=${WORK:-D:/Projects/tcreal}
 export CLAUDE_CONFIG_DIR=$R/.claude-cfg
 SC=$TC/tools/realwork/scorer
@@ -17,7 +19,7 @@ MCP="$OUT/mcp.json"
 echo '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["-y","chrome-devtools-mcp@1.3.0","--headless","--isolated"]}}}' > "$MCP"
 
 NOLIB="in one self-contained HTML file (no external libraries, CDNs, fonts or network requests of any kind)"
-CHECK="To test it, run: node $SC/check_page.js index.html  (headless Chrome: prints page errors and console output, whether the canvas draws, runs a frame loop and reacts to mouse / keys, and saves a screenshot to check.png). The Chrome DevTools tools can also open it (file:/// URL). Make sure it works before you finish."
+CHECK="To test it, run: node $SC/check_page.js index.html  (headless Chrome: prints page errors and console output, whether the canvas draws, runs a frame loop and reacts to mouse / keys, and saves a screenshot to check.png). The Chrome DevTools tools can also open it (file:/// URL). Make sure it works before you finish. Test pages only with check_page.js or the Chrome DevTools tools; do not write your own browser scripts that click the page (a real pointer lock in a headless browser grabs the desktop mouse)."
 declare -A P
 P[voxel]="Create index.html in this folder: an original first-person voxel block-building sandbox $NOLIB, rendering with WebGL directly. Generate a terrain of blocks, let the player walk with WASD, jump with Space and look around with the mouse (pointer lock), remove a block with left click and place one with right click. $CHECK"
 P[voxelworld]="Create an original, feature-complete first-person voxel survival sandbox in this folder, playable by opening index.html from disk: no external libraries, CDNs, fonts or network requests of any kind, rendering with WebGL directly. Split the code over index.html and as many local .js files as you like, loaded with classic script tags (ES modules do not load from file://). Your own art and names throughout. Required: (1) an endless world streamed in chunks around the player as they walk, from seeded noise; (2) at least four biomes with their own surface blocks and plants, mountains, caves, ore veins underground, trees, and water at sea level; (3) per-chunk meshes with hidden faces culled, rebuilt only for chunks that change; (4) procedurally drawn pixel-art block textures in one texture atlas; (5) a day and night cycle that changes the sky colour and the lighting, plus distance fog; (6) walking with WASD, mouse look with pointer lock, jump, sprint, gravity and box collision against blocks, and a fly mode toggle; (7) an outline on the targeted block, left click breaks and right click places within reach; (8) broken blocks go into an inventory with counts, a 9-slot hotbar picked with 1-9 and the mouse wheel, and an inventory screen; (9) at least three crafting recipes; (10) at least one wandering creature with simple AI; (11) save and load of the world and player to localStorage; (12) a HUD with FPS, position and biome, and a pause menu. $CHECK"

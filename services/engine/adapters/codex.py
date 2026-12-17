@@ -35,11 +35,14 @@ _TOOL_ITEMS = ("command_execution", "command_executed", "file_change", "mcp_tool
                "web_search", "tool_use", "patch")
 
 
-def local_provider_overrides(proxy_port: int) -> List[str]:
+def local_provider_overrides(proxy_port: int, window: int = 0) -> List[str]:
     """``-c`` overrides pointing Codex at telecode's /v1/responses (values
-    unquoted on purpose: ``-c`` falls back to the literal string)."""
+    unquoted on purpose: ``-c`` falls back to the literal string). ``window`` = tokens one conversation may
+    hold on the server: Codex gets it as its context window and compacts at 90 % of it."""
     p = f"model_providers.{LOCAL_PROVIDER_ID}"
-    return [
+    extra = ["-c", f"model_context_window={window}",
+             "-c", f"model_auto_compact_token_limit={window * 9 // 10}"] if window > 0 else []
+    return extra + [
         "-c", f"model_provider={LOCAL_PROVIDER_ID}",
         "-c", f"{p}.name={LOCAL_PROVIDER_ID}",
         "-c", f"{p}.base_url=http://localhost:{proxy_port}/v1",
@@ -206,7 +209,8 @@ class CodexAdapter(Adapter):
         if req.is_local:
             import llamacpp.state as llama_state
             model = model or llama_state.last_active_model() or "local"
-            overrides = local_provider_overrides(app_config.proxy_port())
+            import llamacpp.config as llama_cfg
+            overrides = local_provider_overrides(app_config.proxy_port(), llama_cfg.conversation_window(model))
             env = local_env()
             logger.info(f"Local mode: codex provider '{LOCAL_PROVIDER_ID}' -> "
                         f"http://localhost:{app_config.proxy_port()}/v1/responses (model={model})")

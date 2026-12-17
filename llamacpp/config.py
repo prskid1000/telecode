@@ -264,6 +264,25 @@ def effective_ctx_size(name: str) -> int:
     return ctx
 
 
+def conversation_window(name: str = "") -> int:
+    """Tokens one conversation may hold on the server for `name` (default model when blank).
+
+    The CLIs are told this so they compact before the server runs out: Claude Code via
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW, Codex via model_context_window / model_auto_compact_token_limit,
+    Antigravity via the Gemini model list's inputTokenLimit. `conversation_ctx` sets it per model; otherwise
+    the server context split over its slots (1M / 5 = 200k), since the slots share one cache. 0 = unknown."""
+    key = resolve_model(name) if name else default_model()
+    if not key:
+        return 0
+    m = model_cfg(key)
+    explicit = as_int(m.get("conversation_ctx"))
+    if explicit > 0:
+        return explicit
+    ctx = effective_ctx_size(key)
+    slots = max(1, as_int(m.get("parallel")) or 1)
+    return ctx // slots if ctx > 0 else 0
+
+
 def resolve_model(name: str) -> str:
     """Resolve a requested model name to a registered model key.
 

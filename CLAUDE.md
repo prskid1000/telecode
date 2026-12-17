@@ -176,7 +176,7 @@ Claude Code / Codex / Antigravity (`claude_code` / `codex` / `antigravity` -> ta
 the same handler signature. Every CLI run, TeleDesign included, goes through `services.engine.run_engine(EngineRequest)`: no shell
 (`shutil.which` + direct spawn), Job-bound on Windows before its first instruction, **prompt on stdin** (Windows argv limits), stderr
 drained on a thread, normalised events, raw logs unchanged in `data/task_logs/`. Engine specifics live only in
-`services/engine/adapters/*`. Resume ids are scoped per (workspace, agent, engine[, local]). Permission modes and effort are mapped
+`services/engine/adapters/*`. Resume ids are scoped per (workspace, agent, engine[, local]). Local runs are told the server's per-conversation window (`conversation_window`) so they compact in time. Permission modes and effort are mapped
 per engine (table in the doc). Claude's cost on a resumed conversation is cumulative; the runner makes it per-run. `data/telecode.db`
 (`core.MIGRATIONS` append-only) holds tasks, events, runs, steps, session lineage, approvals, triggers and telemetry; nothing is
 exported off-box. Read the doc before changing an adapter or adding an engine (checklist there).

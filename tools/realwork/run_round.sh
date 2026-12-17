@@ -7,6 +7,8 @@ set -u
 export ANTHROPIC_BASE_URL=http://127.0.0.1:1235
 export ANTHROPIC_API_KEY=sk-local-test
 TC=$(cd "$(dirname "$0")/../.." && pwd -W 2>/dev/null || pwd)
+# local Claude Code compacts at the server's per-conversation room (it would assume 1M for its model name)
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-$("$TC/telecode-venv/Scripts/python.exe" -c "import sys; sys.path.insert(0, sys.argv[1]); import llamacpp.config as c; print(c.conversation_window())" "$TC")}
 R=${WORK:-D:/Projects/tcreal}
 export CLAUDE_CONFIG_DIR=$R/.claude-cfg
 OUT=${OUT:?set OUT}

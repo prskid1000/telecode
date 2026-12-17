@@ -3405,6 +3405,12 @@ def _llama(window) -> QWidget:
                                          "Normal is what Strata uses; a process started from Task Scheduler can inherit a low class "
                                          "and load models far slower."))
     yield
+    spawn_body.addWidget(_toggle_row("llamacpp.ram_floor", "Windows: Keep Server Memory Resident",
+                                      "After each load, llama-server's private memory (weights kept in RAM, KV in RAM, buffers) becomes "
+                                      "its minimum working set, raised as it grows, so Windows does not trim it and the server does not "
+                                      "fault it back in. Follows the loaded model; memory-mapped files (the n-gram shard) stay pageable. "
+                                      "A soft floor: Windows can still reclaim it when RAM truly runs out. Off by default; Windows only."))
+    yield
     tmo.addWidget(_number_row("llamacpp.watchdog_sec", "Watchdog: Restart After", 0, 3600, 10, 0, "s",
                                       "Restart llama-server when its /health has not answered for this many seconds (checked every 5 s). A server that is busy "
                                       "loading or generating still answers; one hung in the driver does not, and without this every request would wait on it. "
@@ -5564,6 +5570,12 @@ def _models(window) -> QWidget:
         _sl.addWidget(_number_row(f"{p}.parallel",     "Parallel Slots",     1,   32,      1,   0, "",
                                   "--parallel: concurrent request slots for this model. Each slot adds its own recurrent state "
                                   "(and, without Unified KV, its own KV cache), so check the VRAM plan before raising it.", default=1))
+        yield
+        _sl.addWidget(_number_row(f"{p}.conversation_ctx", "Conversation Window", 0, 4194304, 1024, 0, "tok",
+                                  "Tokens one conversation may hold on this server. Local-mode Claude Code, Codex and Antigravity "
+                                  "started by Telecode are told this so they compact before the server runs out (Claude Code would "
+                                  "otherwise assume its own window for the model name, up to 1M). 0 = context size / parallel slots. "
+                                  "Not a llama-server flag.", default=0))
         yield
         # Unified KV only matters with multiple slots.
         _sl.addWidget(_dependent(

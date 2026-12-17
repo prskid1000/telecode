@@ -108,8 +108,8 @@ def build_argv(*, resume_id: Optional[str], model: Optional[str], is_local: bool
 
 
 def local_env(model: str, proxy_port: int, max_output_tokens: int,
-              base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    return {
+              base: Optional[Dict[str, str]] = None, window: int = 0) -> Dict[str, str]:
+    env = {
         **(os.environ if base is None else base),
         "ANTHROPIC_BASE_URL": f"http://localhost:{proxy_port}",
         "ANTHROPIC_AUTH_TOKEN": "local",
@@ -125,6 +125,11 @@ def local_env(model: str, proxy_port: int, max_output_tokens: int,
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(max_output_tokens),
         "ENABLE_TOOL_SEARCH": "false",
     }
+    # Compact before the server's per-conversation room runs out (Claude Code would assume its own window
+    # for the model name); a value already in the environment wins.
+    if window > 0 and not env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"):
+        env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(window)
+    return env
 
 
 _LIVE_USAGE = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
@@ -154,7 +159,9 @@ class ClaudeAdapter(Adapter):
             import config as app_config
             import llamacpp.state as llama_state
             model = req.model or llama_state.last_active_model() or "local"
-            env = local_env(model, app_config.proxy_port(), app_config.tasks_local_max_output_tokens())
+            import llamacpp.config as llama_cfg
+            env = local_env(model, app_config.proxy_port(), app_config.tasks_local_max_output_tokens(),
+                            window=llama_cfg.conversation_window(model))
             logger.info(f"Local mode: using model {model} at http://localhost:{app_config.proxy_port()}")
         if req.env_extra:
             env = {**(env or os.environ), **req.env_extra}
