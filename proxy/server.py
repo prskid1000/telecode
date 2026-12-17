@@ -321,7 +321,8 @@ class AnthropicAdapter(ClientAdapter):
         return self.state._close_current()
 
     def end_stream(self) -> bytes:
-        return b""  # message_stop emitted by state on finish_reason
+        # message_delta / message_stop if the usage chunk never came (normally sent when it arrives)
+        return self.state.finish() if self.state is not None else b""
 
 
 class OpenAIAdapter(ClientAdapter):
@@ -1860,6 +1861,10 @@ async def _run_upstream_round(
                                         hallucinated=(entry["name"] not in intercept_names),
                                     )
                         # else decided is None: still pre-decision, keep reading
+                # stream closed without [DONE]: still finish the client's message
+                if decided == "passthrough":
+                    async with write_lock:
+                        await resp.write(adapter.end_stream())
     finally:
         try:
             await supervisor.end_request()

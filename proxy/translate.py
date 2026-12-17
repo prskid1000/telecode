@@ -1264,6 +1264,10 @@ class AnthropicStreamState:
     _tool_index_map: dict[int, int] = field(default_factory=dict)
     # Closed/open tracking for tool_use blocks
     _tool_closed: set = field(default_factory=set)
+    # finish_reason seen; message_delta / message_stop held until the usage chunk llama.cpp sends AFTER the finish chunk
+    # (or the end of the stream). Sent with zeros, Claude Code saw no context use and never auto-compacted.
+    _finished: bool = False
+    _stopped: bool = False
 
     def start_message(self) -> bytes:
         """Return the message_start frame. Call exactly once per stream."""
@@ -1350,6 +1354,8 @@ class AnthropicStreamState:
 
         # Always capture usage if present in any chunk
         usage = chunk.get("usage")
+        if self._stopped:
+            return bytes(out)
         if usage:
             prompt_total = int(usage.get("prompt_tokens", 0) or 0)
             completion_total = int(usage.get("completion_tokens", 0) or 0)
@@ -1375,6 +1381,8 @@ class AnthropicStreamState:
 
         choices = chunk.get("choices", [])
         if not choices:
+            if usage and self._finished:
+                out += self.finish()
             return bytes(out)
 
         choice = choices[0]
@@ -1463,25 +1471,37 @@ class AnthropicStreamState:
             # (None should remain since we always close on kind-switch.)
 
             self._stop_reason = _finish_reason_to_anthropic(finish)
+            self._finished = True
+            if usage:  # usage in the finish chunk itself: nothing to wait for
+                out += self.finish()
 
-            # message_delta with stop info + usage + extra metadata.
-            delta_payload: dict[str, Any] = {
-                "type": "message_delta",
-                "delta": {"stop_reason": self._stop_reason, "stop_sequence": None},
-                "usage": {
-                    "input_tokens":  self._usage["input_tokens"],
-                    "output_tokens": self._usage["output_tokens"],
-                    "cache_read_input_tokens": self._usage["cache_read_input_tokens"],
-                    "cache_creation_input_tokens": self._usage["cache_creation_input_tokens"],
-                    "thinking_tokens": self._usage["thinking_tokens"],
-                    "audio_tokens": self._usage["audio_tokens"],
-                },
-            }
-            # Spread timings, id_slot, generation_settings etc. into the payload
-            delta_payload.update(self._extra_meta)
-            
-            out += _sse_event("message_delta", delta_payload)
-            out += _sse_event("message_stop", {"type": "message_stop"})
+        return bytes(out)
+
+    def finish(self) -> bytes:
+        """message_delta (stop reason + usage + llama.cpp metadata) and message_stop, once.
+
+        Sent when the usage chunk arrives after finish_reason, or at the end of the stream (`[DONE]`) if it never does.
+        """
+        if self._stopped or not self._finished:
+            return b""
+        self._stopped = True
+        out = bytearray()
+        delta_payload: dict[str, Any] = {
+            "type": "message_delta",
+            "delta": {"stop_reason": self._stop_reason, "stop_sequence": None},
+            "usage": {
+                "input_tokens":  self._usage["input_tokens"],
+                "output_tokens": self._usage["output_tokens"],
+                "cache_read_input_tokens": self._usage["cache_read_input_tokens"],
+                "cache_creation_input_tokens": self._usage["cache_creation_input_tokens"],
+                "thinking_tokens": self._usage["thinking_tokens"],
+                "audio_tokens": self._usage["audio_tokens"],
+            },
+        }
+        # Spread timings, id_slot, generation_settings etc. into the payload
+        delta_payload.update(self._extra_meta)
+        out += _sse_event("message_delta", delta_payload)
+        out += _sse_event("message_stop", {"type": "message_stop"})
 
         return bytes(out)
 
