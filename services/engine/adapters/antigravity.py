@@ -62,7 +62,8 @@ def ensure_local_home(home: Optional[Path] = None) -> Path:
     return home
 
 
-def local_env(proxy_port: int, home: Path, base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+def local_env(proxy_port: int, home: Path, base: Optional[Dict[str, str]] = None,
+              window: int = 0) -> Dict[str, str]:
     env = dict(os.environ if base is None else base)
     for k in LOCAL_ENV_STRIP:
         env.pop(k, None)
@@ -73,6 +74,11 @@ def local_env(proxy_port: int, home: Path, base: Optional[Dict[str, str]] = None
         # No /v1 — the genai SDK appends /v1beta/models/... itself.
         "GOOGLE_GEMINI_BASE_URL": f"http://localhost:{proxy_port}",
     })
+    # agy does not compact at the model's inputTokenLimit on its own (measured:
+    # a 60k window grew to 116k); its override sets the ceiling, at 90% of the
+    # server's per-conversation window like Codex.
+    if window > 0 and not env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"):
+        env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(window * 9 // 10)
     return env
 
 
@@ -229,7 +235,9 @@ class AntigravityAdapter(Adapter):
             import llamacpp.state as llama_state
             model = req.model or llama_state.last_active_model() or "local"
             home = ensure_local_home()
-            env = local_env(app_config.proxy_port(), home)
+            import llamacpp.config as llama_cfg
+            env = local_env(app_config.proxy_port(), home,
+                            window=llama_cfg.conversation_window(model))
             model_arg = local_model_arg(model)
             logger.info(f"Local mode: agy home={home} base_url={env['GOOGLE_GEMINI_BASE_URL']} model={model_arg}")
         if req.env_extra:

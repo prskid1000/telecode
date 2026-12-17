@@ -54,3 +54,12 @@ def test_terminal_tool_pointed_at_proxy_gets_window(monkeypatch):
     assert config.tool_env("local")["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "200000"
     assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in config.tool_env("cloud")
     assert config.tool_env("own")["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "50000"
+
+
+def test_agy_env_sets_compact_override_unless_already_set(tmp_path):
+    from services.engine.adapters import antigravity
+    env = antigravity.local_env(1235, tmp_path, base={}, window=60000)
+    assert env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "54000"
+    env = antigravity.local_env(1235, tmp_path, base={"AGY_CLI_AUTO_COMPACT_OVERRIDE": "80%"}, window=60000)
+    assert env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "80%"
+    assert "AGY_CLI_AUTO_COMPACT_OVERRIDE" not in antigravity.local_env(1235, tmp_path, base={})

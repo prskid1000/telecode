@@ -16,9 +16,10 @@ import sys
 import time
 
 PS = ("$p=Get-Process llama-server -EA SilentlyContinue; if($p){"
-      "$c=(Get-Counter '\\Process(llama-server)\\Working Set - Private').CounterSamples[0].CookedValue;"
+      "$cs=(Get-Counter '\\Process(llama-server)\\Working Set - Private','\\Process(llama-server)\\Page Faults/sec').CounterSamples;"
       "$f=(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory;"
-      "[string]([math]::Round($p.WorkingSet64/1MB))+' '+[math]::Round($c/1MB)+' '+[math]::Round($f/1KB)}else{'0 0 0'}")
+      "[string]([math]::Round($p.WorkingSet64/1MB))+' '+[math]::Round($cs[0].CookedValue/1MB)+' '+[math]::Round($f/1KB)"
+      "+' '+[math]::Round($cs[1].CookedValue)}else{'0 0 0 0'}")
 
 RE_TOK = [re.compile(r"id +(\d+) \| task \d+ \|.*?n_tokens = +(\d+)"),
           re.compile(r"release: id +(\d+) .*n_tokens = (\d+)")]
@@ -30,9 +31,10 @@ def mem():
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command", PS], capture_output=True, text=True,
                              timeout=25).stdout.split()
-        return [int(x) for x in out[:3]]
+        v = [int(x) for x in out[:4]]
+        return v + [0] * (4 - len(v))
     except Exception:
-        return [0, 0, 0]
+        return [0, 0, 0, 0]
 
 
 def main():
@@ -67,9 +69,9 @@ def main():
                     share += 1
         except OSError:
             pass
-        ws, priv, free = mem()
+        ws, priv, free, faults = mem()
         rec = {"t": time.strftime("%H:%M:%S"), "ws_mib": ws, "private_mib": priv, "mapped_mib": ws - priv,
-               "free_mib": free, "tokens": dict(sorted(tokens.items())), "tokens_total": sum(tokens.values()),
+               "free_mib": free, "page_faults_per_s": faults, "tokens": dict(sorted(tokens.items())), "tokens_total": sum(tokens.values()),
                "lmcache_saves": lmc_n, "lmcache_saved_mib": round(lmc_mib, 1), "ckpt_evictions": evict,
                "prompt_shares": share}
         with open(out, "a", encoding="utf-8") as fh:
