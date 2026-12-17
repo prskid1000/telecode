@@ -58,7 +58,9 @@ Windows routed the GPU's one MSI interrupt (MessageNumberLimit 1) to logical CPU
 - Needs a reboot. Apply / revert scripts and a `.reg` backup of the original key: `data/irq/` (untracked).
 
 The setting is per device, not per application: every GPU interrupt (llama-server, the desktop compositor, browsers,
-games) is now handled on E-cores 2-3. Other devices (NVMe, network) were already spread off core 0 and were left alone.
+games) is now handled on E-cores 2-3. The Intel iGPU (both its device instances) got the same policy the same day
+(`data/irq/apply_igpu_irq.cmd` / `revert_igpu_irq.cmd`): in discrete-GPU mode it raises no interrupts, in hybrid (Optimus)
+mode it draws the desktop and would otherwise land on core 0. Other devices (NVMe, network) were already spread off core 0 and were left alone.
 
 | | before | after |
 |---|---|---|
