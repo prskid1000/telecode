@@ -35,6 +35,8 @@ one() {  # $1 = session number
   [ -z "$sc" ] && sc=$(node "$SC/score_page.js" "$d/index.html" "$TASK" 2>/dev/null | tail -1)
   local turns=$(python -X utf8 -c "import json,sys; d=json.load(open(sys.argv[1],encoding='utf-8')); print(d.get('num_turns'), d.get('subtype'))" "$OUT/s${i}.json" 2>/dev/null)
   echo "{\"session\": $i, \"task\": \"$TASK\", \"exit\": $rc, \"s\": $s, \"turns\": \"$turns\", \"result\": ${sc:-null}}" >> "$OUT/scores.jsonl"
+  # keep what the session built: the next round starts by emptying $d
+  mkdir -p "$OUT/work/$i"; cp -r "$d/." "$OUT/work/$i/" 2>/dev/null
 }
 
 echo "start $(date +%T) task=$TASK n=$N turns=$TURNS limit=$LIMIT llama_log_bytes=$(stat -c %s "$TC/data/logs/llama.log" 2>/dev/null || echo 0)" >> "$OUT/rounds.txt"
