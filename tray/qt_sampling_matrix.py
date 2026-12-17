@@ -35,7 +35,7 @@ from tray.qt_proxy_matrix import (
     _MONO, _OVR_BG, _ROW_A, _ROW_B, _dialog_style, _elide, _label, _no_wheel,
 )
 from tray.qt_theme import ACCENT, BG_ELEV, BORDER, BORDER_SOFT, FG, FG_DIM, FG_MUTE
-from tray.qt_widgets import Toggle, WrapLabel
+from tray.qt_widgets import Toggle, WrapLabel, tag_badges
 
 KEY_W = 260
 COL_W = 190
@@ -566,7 +566,15 @@ class SamplingMatrix(QWidget):
                 kv = QVBoxLayout(kc)
                 kv.setContentsMargins(14, 4, 8, 4)
                 kv.setSpacing(0)
-                kv.addWidget(_label(r.label, size=12))
+                _badges = tag_badges(r.key)
+                if _badges is None:
+                    kv.addWidget(_label(r.label, size=12))
+                else:
+                    _top = QHBoxLayout()
+                    _top.setSpacing(6)
+                    _top.addWidget(_label(r.label, size=12))
+                    _top.addWidget(_badges, 1)
+                    kv.addLayout(_top)
                 kv.addWidget(_label(r.key, size=9.5, color=FG_MUTE, mono=True))
                 kc.setToolTip(f"<b>{r.label}</b><br>{r.help}<br><br><span style='font-family:Consolas'>"
                               f"{self.spec.tip_paths(r.key)}</span>")

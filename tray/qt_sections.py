@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 log = logging.getLogger("telecode.tray.qt_sections")
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QObject, QEvent
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame,
     QScrollArea, QGridLayout, QComboBox, QTableWidget, QTableWidgetItem,
@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (
     QToolButton,
 )
 
-from tray.qt_widgets import Toggle, NumberEditor, WrapLabel, row_label
+from tray.qt_widgets import Toggle, NumberEditor, WrapLabel, row_label, tag_badge
+from tray import setting_tags
 from tray.qt_bg import run_in_bg, is_running, BgValue, drive, submit
 from tray.qt_helpers import (
     read_settings, get_path, patch_settings, remove_path, schedule,
@@ -256,6 +257,7 @@ def _card(title: str, sub: str = "", patched: bool = False, patch: str = "") -> 
         title_row.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
     title_row.addStretch(1)
     head_l.addLayout(title_row)
+    card._title_row = title_row     # _lossy_card_badge adds a LOSSY OPTIONS badge here while a lossy row shows
     if sub:
         s = WrapLabel(sub)
         s.setProperty("class", "card_sub")
@@ -383,6 +385,136 @@ def _row(left: QWidget, right: QWidget) -> QWidget:
             if c is not None and c.property("class") in ("row_help", "key_path"):
                 ll.removeWidget(c)
                 outer.insertWidget(1, c)
+    lossy_path = left.property("lossy_setting")
+    if lossy_path:
+        _lossy_row(w, str(lossy_path))
+    return w
+
+
+# -- lossy settings: "Hide lossy settings" filter + a header badge on their card ----------------------------------------
+
+_HIDE_LOSSY = "tray.hide_lossy"
+
+
+def _lossy_active(v: Any) -> bool:
+    """A lossy setting is in use when it holds anything but off / zero / empty."""
+    if isinstance(v, str):
+        return v.strip() not in ("", "0", "0.0")
+    return bool(v)
+
+
+class _VisWatch(QObject):
+    """Calls `fn` (once per event-loop turn) when a watched widget is shown or hidden."""
+    def __init__(self, fn: Callable[[], None], parent: QObject) -> None:
+        super().__init__(parent)
+        self._fn = fn
+        self._queued = False
+
+    def eventFilter(self, obj, ev) -> bool:
+        if ev.type() in (QEvent.Type.Show, QEvent.Type.Hide) and not self._queued:
+            self._queued = True
+            QTimer.singleShot(0, self._run)
+        return False
+
+    def _run(self) -> None:
+        self._queued = False
+        try:
+            self._fn()
+        except RuntimeError:
+            pass
+
+
+def _lossy_row(row: QWidget, path: str) -> None:
+    """Hide `row` while "Hide lossy settings" is on, unless the setting is in use (a hidden active lossy setting would
+    change answers out of sight). Once the row sits in a card, that card's header shows LOSSY OPTIONS while it shows."""
+    def _evaluate() -> None:
+        snap = read_settings()
+        hide = bool(get_path(snap, _HIDE_LOSSY, False)) and not _lossy_active(get_path(snap, path))
+        _set_vis(row, "lossy_filter", not hide)
+
+    bus = settings_bus()
+
+    def _on(changed: str) -> None:
+        if changed in (_HIDE_LOSSY, path) or _HIDE_LOSSY.startswith(changed + ".") or path.startswith(changed + "."):
+            try:
+                _evaluate()
+            except RuntimeError:
+                _gone()
+
+    def _gone(*_a) -> None:
+        try:
+            bus.settingChanged.disconnect(_on)
+        except (RuntimeError, TypeError, SystemError):
+            pass
+    bus.settingChanged.connect(_on)
+    row.destroyed.connect(_gone)
+    _evaluate()
+    QTimer.singleShot(0, lambda: _attach_lossy_card(row))
+
+
+def _attach_lossy_card(row: QWidget) -> None:
+    try:
+        card = row.parentWidget()
+        while card is not None and getattr(card, "_title_row", None) is None:
+            card = card.parentWidget()
+    except RuntimeError:
+        return
+    if card is None:
+        return
+    st = getattr(card, "_lossy_state", None)
+    if st is None:
+        badge = tag_badge(setting_tags.LOSSY)
+        badge.setText("LOSSY OPTIONS")
+        badge.hide()
+        card._title_row.insertWidget(card._title_row.count() - 1, badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        rows: list = []
+
+        def _refresh() -> None:
+            alive = []
+            for r in rows:
+                try:
+                    r.isVisibleTo(card)
+                    alive.append(r)
+                except RuntimeError:
+                    pass
+            rows[:] = alive
+            shown = [r for r in rows if r.isVisibleTo(card)]
+            badge.setVisible(bool(shown))
+            badge.setToolTip("Some settings in this card can change the model's answers (LOSSY badge on the row). "
+                             "Hide them with \"Hide lossy settings\" on the Models page; one that is switched on "
+                             "stays visible.")
+        st = card._lossy_state = (rows, _VisWatch(_refresh, card), _refresh)
+    rows, watch, refresh = st
+    rows.append(row)
+    row.installEventFilter(watch)
+    refresh()
+
+
+def _tag_legend(with_filter: bool = False) -> QWidget:
+    """One line: every badge (hover for its meaning) and, on the Models page, the "Hide lossy settings" switch."""
+    w = QWidget()
+    h = QHBoxLayout(w)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(6)
+    lbl = QLabel("Badges (hover):")
+    lbl.setStyleSheet(f"color: {FG_MUTE}; font-size: 11px;")
+    h.addWidget(lbl)
+    for tag in setting_tags.ALL_TAGS:
+        h.addWidget(tag_badge(tag), 0, Qt.AlignmentFlag.AlignVCenter)
+    note = QLabel("none = exact, every model, applies at the next load")
+    note.setStyleSheet(f"color: {FG_MUTE}; font-size: 11px;")
+    h.addWidget(note)
+    h.addStretch(1)
+    if with_filter:
+        t = Toggle()
+        t.setChecked(bool(get_path(read_settings(), _HIDE_LOSSY, False)))
+        t.stateChanged.connect(lambda _s: patch_settings(_HIDE_LOSSY, t.isChecked()))
+        _follow_setting(_HIDE_LOSSY, t, lambda v: t.isChecked() != bool(v) and t.setChecked(bool(v)))
+        t.setToolTip("Hide the settings that can change the model's answers. One that is switched on stays visible.")
+        fl = QLabel("Hide lossy settings")
+        fl.setStyleSheet(f"color: {FG_DIM}; font-size: 11px;")
+        h.addWidget(fl)
+        h.addWidget(t)
     return w
 
 
@@ -2990,6 +3122,7 @@ def _llama(window) -> QWidget:
 
     # Master card: Enabled + active model + actions
     master, body = _card("llama.cpp", "Local model supervisor")
+    body.addWidget(_tag_legend())
     yield
     # Enabled toggle
     body.addWidget(_toggle_row("llamacpp.enabled",
@@ -5257,6 +5390,7 @@ def _models(window) -> QWidget:
     top.addWidget(picker); top.addWidget(default_lbl); top.addStretch(1)
     top.addWidget(set_default_btn); top.addWidget(rename_btn); top.addWidget(add_btn); top.addWidget(remove_btn)
     body.addLayout(top)
+    body.addWidget(_tag_legend(with_filter=True))
 
     # ── Form container ──────────────────────────────────────────────
     # Sits at PAGE level, not inside the Models card, so the per-section cards
@@ -5771,8 +5905,9 @@ def _models(window) -> QWidget:
         yield
         _sl_hy.addWidget(_dependent(
             _toggle_row(f"{p}.moe_hybrid_gpu_only", "GPU-Only Resident MoE",
-                        "--moe-hybrid-gpu-only: only compute resident experts on GPU and skip host CPU fallback entirely. "
-                        "Eliminates CPU OpenMP thread bottleneck and achieves 45+ tok/s throughput during parallel generation.", default=False),
+                        "--moe-hybrid-gpu-only: compute only the experts resident in the GPU slots and skip the others (no CPU "
+                        "branch). The skipped experts change the answer (lossy): a timing tool to see the GPU side alone, "
+                        "not for real use.", default=False),
             [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_patch_dep(

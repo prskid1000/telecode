@@ -52,7 +52,8 @@ class WrapLabel(QLabel):
         h = super().heightForWidth(w) if w > 0 else super().sizeHint().height()
         return QSize(0, h)
 
-from tray.qt_theme import ACCENT, BG_CARD, FG, FG_DIM, FG_MUTE, BORDER
+from tray.qt_theme import ACCENT, BG, BG_CARD, FG, FG_DIM, FG_MUTE, BORDER
+from tray.setting_tags import Tag, is_lossy, tags_for, tooltip as tag_tooltip
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -223,6 +224,31 @@ class NumberEditor(QWidget):
 # Small helpers
 # ══════════════════════════════════════════════════════════════════════
 
+def tag_badge(tag: Tag, note: str = "") -> QLabel:
+    """One coloured pill, the PATCHED BUILD badge's shape (tray/qt_theme.py QLabel.patched_badge) in the tag's colour."""
+    b = QLabel(tag.text)
+    b.setStyleSheet(f"QLabel {{ font-size: 9px; font-weight: 700; color: {BG}; background: {tag.color};"
+                    f" border-radius: 3px; padding: 1px 6px; letter-spacing: 0.04em; }}")
+    b.setToolTip(tag_tooltip(tag, note))
+    b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    return b
+
+
+def tag_badges(path: str) -> Optional[QWidget]:
+    """The badges of a llama.cpp setting (tray/setting_tags.py) on one line, or None when it has none."""
+    tags = tags_for(path) if path else ()
+    if not tags:
+        return None
+    line = QWidget()
+    h = QHBoxLayout(line)
+    h.setContentsMargins(0, 1, 0, 1)
+    h.setSpacing(4)
+    for tag, note in tags:
+        h.addWidget(tag_badge(tag, note), 0, Qt.AlignmentFlag.AlignVCenter)
+    h.addStretch(1)
+    return line
+
+
 def row_label(text: str, help_text: str = "", path: str = "",
               cli: str = "") -> QWidget:
     """Multi-line row label: human name + (optional) help text + key path
@@ -236,6 +262,10 @@ def row_label(text: str, help_text: str = "", path: str = "",
     lbl = QLabel(text)
     lbl.setProperty("class", "row_label")
     v.addWidget(lbl)
+    badges = tag_badges(path)
+    if badges is not None:
+        v.addWidget(badges)
+        w.setProperty("lossy_setting", path if is_lossy(path) else "")
     if help_text:
         hl = WrapLabel(help_text)
         hl.setProperty("class", "row_help")

@@ -9,6 +9,8 @@ measured, what was tried and dropped, and what is still only an idea. It is an i
   If a row exists, read its Details link first. Many ideas were already measured and dropped.
 - When a feature is added, measured, changed or removed, update its row in the same commit. A new measurement goes into
   the Measured result cell with its date, and the full record still goes into llama-patch-series.md.
+- A setting found lossy, or one that costs memory, risks GPU memory or clashes with another, gets its badge in
+  `tray/setting_tags.py` in the same commit (the tray shows it next to the setting; a test checks LOSSY against this file).
 - Numbers come from the linked sources. "not measured" means no source gives a number.
 - Speeds only compare inside one session and power mode (see PS "Measuring a tweak" below). Round-2 decode numbers of runs
   hours apart do not compare.
@@ -48,7 +50,7 @@ branches `g-A` .. `g-G`. Rules for writing a group patch and for measuring: PS
 
 | Feature | Flag / setting / env | Status | Measured result (with date) | Details |
 |---|---|---|---|---|
-| Output-head subset in VRAM (dense models) | `--head-subset N`, `--head-subset-ids` / `head_subset`, `head_subset_ids` | off (default) | not measured | 0001 header |
+| Output-head subset in VRAM (dense models; lossy: tokens outside the subset can never be produced) | `--head-subset N`, `--head-subset-ids` / `head_subset`, `head_subset_ids` | off (default) | not measured (lossy) | 0001 header |
 | Output-head subset for MTP / draft steps | `--spec-draft-head-subset N`, `-ids` / `spec_draft_head_subset*` | off (default) | dense 27B with MTP +48 % (date not given) | [MH 3](moe-hybrid.md#3-what-was-dropped-and-why), MH 7 row 11 |
 | Layer prune at run time (never PLE layers or the last one) | `LLAMA_PRUNE_LAYERS` / `prune_layers`, `layer_drop_range` | off (default) | not measured (lossy) | 0001 header, PS "Earlier base b13043" |
 | Keep ratio of layers | `LLAMA_KEEP_RATIO` / `layer_prune_ratio`, `keep_ratio` | off (default) | not measured (lossy) | 0001 header |
@@ -69,7 +71,7 @@ branches `g-A` .. `g-G`. Rules for writing a group patch and for measuring: PS
 | Rebalance cadence | `--moe-hybrid-swap-every`, `--moe-hybrid-swap-max` (4 / 48) | on (profile) | 4/48: hits 94/93/95/93 % vs 8/32 93/92/85/74 % (2026-12-05); 8/32 vs 32/32 43.9 -> 47.5 tok/s (2026-11-26) | PS "Same day, second pass", MH slot policy |
 | Rebalance constants (score decay 0.7, candidate floor 2.0, margin 1.5) | none (constants in `llama-moe-hybrid.cpp`; the `LLAMA_MOE_SWAP_*` env knobs were removed 2026-12-16, see Tried and rejected) | on (default) | `moe_swap_steps 4`: prefill 508 vs base 573.8 t/s (2026-12-11/12) | [PS: Knob batch 2026-12-11 / 12](llama-patch-series.md), PS "`0011`" |
 | Prefer GPU experts in routing (+F on their logit, lossy) | `--moe-hybrid-cache-bias F` | off (default) | not measured | PS "`0010`-`0013`" |
-| GPU-only timing mode (no CPU branch) | `--moe-hybrid-gpu-only` | off (default) | diagnostic | PS "Benchmarks here are not deterministic" |
+| GPU-only timing mode (no CPU branch; lossy: experts outside the GPU slots are skipped) | `--moe-hybrid-gpu-only` / `moe_hybrid_gpu_only` | off (default) | diagnostic (lossy) | PS "Benchmarks here are not deterministic" |
 | Short prompts run hybrid | `--moe-hybrid-prompt-max N` | on (profile, 1024, 2026-12-17) | short A/B 2026-12-16 (5 x 30k, data/bench/d1216/rbs; base: chunk 1626-1631 ms, decode 4.71-4.78 ms/token): 1024: chunk 1624 ms, decode 4.34 ms/token, VRAM -54 MiB; low power 2026-12-16 (45 W cap, data/bench/d1216/lp, base 7.84-7.89 ms/token): 8.42 ms/token (+7 %): the two runs disagree, the full-power gain is likely noise; 5 x 150k decides; full power 5 x 150k 2026-12-17 (slot cache, data/bench/d1217/fp, fp2, fp3; two pairs, the second reversed and with the heavier background load on pmax1k): decode step p50 39.5 / 46.8 vs base 44.0 / 51.1 ms (1-24 tokens), 236 / 221 vs 256 / 239 ms (49-80), same VRAM, RAM and prompt chunk (2150 vs 2117-2138 ms): -8 to -10 %, live. 256 / 512 not measured | MH 8 |
 | Prefetch prompt experts on a second stream | `--moe-hybrid-prefetch N` (1024) | on (profile) | short A/B 2026-12-16 (5 x 30k, data/bench/d1216/rbs; base: chunk 1626-1631 ms, decode 4.71-4.78 ms/token): off loses: chunk 1805 ms (+11 %), decode 5.65 ms/token (+19 %) | MH 8 |
 | Fused CPU experts (two ops) | `--moe-hybrid-fused-cpu` | off (default) | bit-exact 48/48 tests (2026-11-24); speed: short A/B 2026-12-16 (5 x 30k, data/bench/d1216/rbs; base: chunk 1626-1631 ms, decode 4.71-4.78 ms/token): chunk 1621 ms, decode 4.58 ms/token (-3.5 %), same VRAM; low power 2026-12-16 (45 W cap, data/bench/d1216/lp, base 7.84-7.89 ms/token): 7.36 ms/token (-6 %), round 2 90.6 s (base 96-107), same RAM and VRAM: faster in both power modes; to confirm at 5 x 150k; full power 5 x 150k 2026-12-17 (data/bench/d1217/fp vs fp2): step p50 44.1 vs 44.0 ms, ms/token 5.36 vs 5.15: no gain at full power, stays off | [MH verified](moe-hybrid.md#verified-without-a-model-2026-11-24) |
