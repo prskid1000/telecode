@@ -79,6 +79,8 @@ Each patch keeps its own copy of what it shares (the server's generated-batch si
 - *ngram-suffix drafter* (same workload, back to back): decode 138.5 vs 104.8 ms per token, acceptance 49.4 vs 57.8 %, same scores: it loses on real traffic too. Kept in the code, off (owner, 2026-12-17).
 - *Investigation answer quality* (a read-only copy of another repo, one question, a follow-up, one listing task): the first answer was right, including that the code had already been changed past the version the question described; the follow-up's headline claim was wrong (it said an auto-created reference is saved without its `system_part`, but the DTO defaults it), so follow-ups that ask for "more causes" invite invented ones.
 
+**2026-12-17 follow-ups (items from the open list).** Bench slot cache (`moe_cache_bench --slot-cache`, knob_bench `SLOTCACHE`): restore bit-exact, ~6 min less per 5 x 150k run. Watchdog stall snapshot (`llamacpp/stall_diag.py`). Proxy: the compact environment block and Claude Code's memory folder now go to the end of their message, so a new conversation reuses another session's cache further: first-request reuse 9,495 of ~12.5k tokens (76 %) before, 10,321-10,646 (83-85 %) after, on the same build workload. Researched and not built (catalogue rows): SSD expert tier, CPU share of short prompt batches (measure `--moe-hybrid-prompt-max` first), MTP window, lazy / elastic KV. The incompatible-graph item was already closed on 2026-12-14 (`GGML_CUDA_MMID_CHUNK`).
+
 
 **2026-12-16 removed: `--spec-adaptive` (all modes) and `--moe-hybrid-fill` / `--moe-hybrid-fill-spec`.** `--spec-adaptive budget`
 at 5 x 150k (`data/bench/d1216/bf`, `base budget base`): generation 25.0 t/s vs base 38.8 / 39.7 (-36 %), prefill 1,328 vs 1,346 /

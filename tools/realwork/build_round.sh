@@ -10,7 +10,7 @@ export CLAUDE_CONFIG_DIR=$R/.claude-cfg
 SC=$TC/tools/realwork/scorer
 OUT=${OUT:?set OUT}
 REPS=${REPS:-3}
-mkdir -p "$OUT"
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd -W 2>/dev/null || pwd)   # absolute: the sessions run in other folders
 PY=$TC/telecode-venv/Scripts/python.exe
 NOLIB="in one self-contained HTML file (no external libraries, CDNs, fonts or network requests of any kind)"
 
@@ -37,6 +37,7 @@ one() {  # $1 rep, $2 task
     sc=$(python -X utf8 -c "import re,sys; t=sys.argv[1]; p=int((re.search(r'(\d+) passed',t) or [0,0])[1]); f=int((re.search(r'(\d+) failed',t) or [0,0])[1]); e=int((re.search(r'(\d+) error',t) or [0,0])[1]); n=p+f+e or 18; import json; print(json.dumps({'score': round(10*p/18,1), 'passed': p, 'of': 18, 'raw': t}))" "$sc")
   else
     sc=$(node "$SC/score_page.js" "$d/index.html" "$t" 2>/dev/null | tail -1)
+    [ -z "$sc" ] && sc=$(node "$SC/score_page.js" "$d/index.html" "$t" 2>/dev/null | tail -1)   # Chrome once gave no output
   fi
   echo "{\"rep\": $rep, \"task\": \"$t\", \"exit\": $rc, \"s\": $s, \"result\": ${sc:-null}}" >> "$OUT/scores.jsonl"
 }
@@ -49,4 +50,4 @@ for rep in $(seq 1 $REPS); do
 done
 echo DONE >> "$OUT/rounds.txt"
 # llama.log starts again at every server start: keep this run's copy (the rounds.txt offsets refer to it)
-cp "$TC/data/logs/llama.log" "$OUT/llama.log"
+[ -f "$TC/data/logs/llama.log" ] && cp "$TC/data/logs/llama.log" "$OUT/llama.log"

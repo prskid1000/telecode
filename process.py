@@ -755,6 +755,15 @@ class LlamaSupervisor:
             return
         self._watchdog_task = loop.create_task(self._watchdog_loop())
 
+    async def _log_stall_snapshot(self, pid: int, when: str) -> None:
+        """Log what the machine was doing (llamacpp/stall_diag.py); never raises."""
+        try:
+            from llamacpp import stall_diag
+            text = await asyncio.get_running_loop().run_in_executor(None, stall_diag.snapshot, pid or None)
+            _LLAMA_LOG.warning("llama.cpp: machine at the stall (%s):\n%s", when, text)
+        except Exception as exc:  # noqa: BLE001 — a diagnostic, never a reason to fail
+            _LLAMA_LOG.debug("stall snapshot failed: %s", exc)
+
     async def _watchdog_loop(self) -> None:
         """Stop a llama-server whose /health stops answering; the next request starts a fresh one."""
         url = f"{cfg.upstream_url()}/health"
@@ -783,9 +792,12 @@ class LlamaSupervisor:
                 if ok:
                     failing_since = None
                     continue
-                failing_since = failing_since or now
+                if failing_since is None:
+                    failing_since = now
+                    await self._log_stall_snapshot(pid, "first missed /health")
                 if now - failing_since >= limit:
                     _LLAMA_LOG.error("llama.cpp: /health has not answered for %.0fs, restarting llama-server", now - failing_since)
+                    await self._log_stall_snapshot(pid, "before the restart")
                     try:
                         async with self._lock:
                             # a swap or spawn may have held the lock meanwhile: only stop the very server that stopped answering

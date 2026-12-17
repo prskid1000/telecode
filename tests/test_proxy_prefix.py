@@ -303,12 +303,12 @@ _REAL_ENV = ("# Environment\nYou have been invoked in the following environment:
 def test_env_block_keeps_working_directory_and_shell():
     text = _REAL_ENV + "\nAvailable agent types for the Agent tool:\n- a\n\nToday's date is 2026-12-16."
     out = strip_turn_context(text, agents=True)
-    assert out == ("# Environment\n"
+    assert out == ("Today's date is 2026-12-16.\n\n"
+                   "# Environment\n"
                    " - Primary working directory: D:\\Projects\\tcreal\\build\\1\\dungeon\n"
                    " - Is a git repository: false\n"
                    " - Additional working directories:\n  - D:/Projects/tcreal/build/1/dungeon\n"
-                   " - Platform: win32\n - Shell: bash\n\n"
-                   "Today's date is 2026-12-16.")
+                   " - Platform: win32\n - Shell: bash")
     assert strip_turn_context(out, agents=True) == out  # stable: a second pass changes nothing
 
 
@@ -318,7 +318,25 @@ def test_env_block_in_the_leading_system_message_keeps_working_directory():
     out = strip_client_system_noise(text)
     assert "Primary working directory: D:\\Projects\\tcreal\\build\\1\\dungeon" in out
     assert "OS Version" not in out and "powered by" not in out and "You have been invoked" not in out
-    assert out.startswith("You are an agent.\n\n# Environment\n") and out.endswith("\n\n# Memory\nM")
+    # the per-workspace block goes last, after the text every workspace shares
+    assert out.startswith("You are an agent.\n\n# Memory\nM\n\n# Environment\n") and out.endswith(" - Shell: bash")
+
+
+def _system(ws: str) -> str:
+    return ("Intro.\n\n" + _REAL_ENV.replace("build\\\\1\\\\dungeon", ws) + "\n# Memory\n\nYou have a persistent "
+            f"file-based memory at `D:\\\\cfg\\\\projects\\\\D--{ws}\\\\memory\\\\`. This directory already exists.\n"
+            "Long shared memory instructions.\n\n# Tone\nShared tail.")
+
+
+def test_memory_folder_moves_to_the_end_and_workspaces_share_the_rest():
+    from proxy.tool_registry import strip_client_system_noise
+    a, b = strip_client_system_noise(_system("ws1")), strip_client_system_noise(_system("ws2"))
+    assert "memory at the folder named under `# Memory folder` at the end of this prompt." in a
+    assert a.endswith("Shell: bash") and "# Memory folder\n`D:\\\\cfg\\\\projects\\\\D--ws1\\\\memory\\\\`" in a
+    n = next(i for i in range(min(len(a), len(b))) if a[i] != b[i])
+    assert a[:n].endswith("# Memory folder\n`D:\\\\cfg\\\\projects\\\\D--ws")  # shared up to the per-workspace tail
+    assert "Shared tail." in a[:n]
+    assert strip_client_system_noise(a) == a  # stable on a second pass
 
 
 def test_conditionals_follow_the_profile_drop_list():

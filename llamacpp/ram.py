@@ -89,6 +89,48 @@ def process_mib(pid: int) -> Optional[int]:
     return None
 
 
+def memory_status() -> Optional[dict]:
+    """RAM and commit (RAM + page file) now, in MiB, or None. Windows only."""
+    if sys.platform != "win32":
+        return None
+    try:
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(st)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None
+        m = 1024 * 1024
+        return {"total_mib": int(st.ullTotalPhys // m), "avail_mib": int(st.ullAvailPhys // m),
+                "load": int(st.dwMemoryLoad), "commit_limit_mib": int(st.ullTotalPageFile // m),
+                "commit_used_mib": int((st.ullTotalPageFile - st.ullAvailPageFile) // m)}
+    except Exception as exc:  # noqa: BLE001
+        _LOG.debug("memory status unreadable: %s", exc)
+        return None
+
+
+def process_counters(pid: int) -> Optional[dict]:
+    """Working set, private bytes (MiB) and page faults of one process, or None. Windows only."""
+    if sys.platform != "win32":
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            pmc = _PROCESS_MEMORY_COUNTERS_EX()
+            pmc.cb = ctypes.sizeof(pmc)
+            if not ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                return None
+            m = 1024 * 1024
+            return {"ws_mib": int(pmc.WorkingSetSize // m), "private_mib": int(pmc.PrivateUsage // m),
+                    "faults": int(pmc.PageFaultCount)}
+        finally:
+            k32.CloseHandle(h)
+    except Exception as exc:  # noqa: BLE001
+        _LOG.debug("process %s counters unreadable: %s", pid, exc)
+        return None
+
+
 def describe_release(held_mib: Optional[int], avail_before: Optional[int], avail_after: Optional[int]) -> tuple[str, bool]:
     """(text for the unload line, whether RAM looks still held). Held RAM counts as returned when available RAM
     rose by at least half of what the process held; other programs allocating meanwhile make it noisy, so the

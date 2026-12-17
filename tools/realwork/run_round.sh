@@ -10,7 +10,7 @@ TC=$(cd "$(dirname "$0")/../.." && pwd -W 2>/dev/null || pwd)
 R=${WORK:-D:/Projects/tcreal}
 export CLAUDE_CONFIG_DIR=$R/.claude-cfg
 OUT=${OUT:?set OUT}
-mkdir -p "$OUT"
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd -W 2>/dev/null || pwd)   # absolute: the sessions run in other folders
 PY=$TC/telecode-venv/Scripts/python.exe
 TOOLS_TC="Read,Grep,Glob,Edit,Write,Bash(git diff:*),Bash(git status:*),Bash($PY -m pytest:*),Bash($PY -m py_compile:*)"
 TOOLS_HM="Read,Grep,Glob,Write"
@@ -76,4 +76,4 @@ round C \
  ${HM:+"c5|hm|hm|$HMQ2|"}
 
 echo DONE >> "$OUT/rounds.txt"
-cp "$TC/data/logs/llama.log" "$OUT/llama.log"
+[ -f "$TC/data/logs/llama.log" ] && cp "$TC/data/logs/llama.log" "$OUT/llama.log"

@@ -2,6 +2,8 @@
 # usage: OUT=data/bench/<dir> [VARIANTS="base pd pd+sprof ... base"] [NPRED=768] [SAMPLING=greedy|agent] [SLOTS=5] [PAD=150000]
 #        [PROMPTS=2] [EXE=llama/llama-server.exe] [EXTRA="--set k=v ..."] [QUIET=1] [AB=N ABV=<env variant>] bash tools/knob_bench.sh
 #        (each run writes run.json with its own GPU / CPU samples; tools/bench_sampler.ps1 is only for older runs)
+# SLOTCACHE=<dir>: each slot's 150k state is read once, saved there and restored by every later run (~6 min less per run at
+# 5 x 150k; round 1 then reads the 4096-token chunk at depth). Compare such runs only with runs that also used SLOTCACHE.
 # AB=N ABV=v: each listed variant is A, and N pairs of extra rounds (A B B A ...) run in the same loaded server with v's environment
 # variables as variant B (GGML_AB, needs a build with ggml-ab.h and a knob that reads it). Rounds after the first prefill only the
 # new suffix, so a pair costs two decode rounds. step_times.py splits the steps of such a run into A and B.
@@ -99,7 +101,7 @@ for V in ${VARIANTS:-base bell kvpool inpl nopack nox4 ub4096 defer16 base}; do
     --pad-tokens ${PAD:-150000} --cache-prompt --pad-file proxy/server.py --pad-file proxy/translate.py --pad-file tray/qt_sections.py \
     --prompts ${PROMPTS:-2} --n-predict ${NPRED:-768} --sampling ${SAMPLING:-greedy} --vram-limit 11650 --ready-timeout 300 \
     --exe ${EXE:-llama/llama-server.exe} --out $D/r${i}_$L --set moe_hybrid_auto=false --set moe_hybrid_mib=5952 --set trace_steps=true \
-    ${EXTRA:-} $ABA $(vsets $V) --label $L > $D/r${i}_$L.txt 2>&1
+    ${SLOTCACHE:+--slot-cache $SLOTCACHE} ${EXTRA:-} $ABA $(vsets $V) --label $L > $D/r${i}_$L.txt 2>&1
   rc=$?; echo "run $i $L exit $rc [$st] env [$E]: $(tail -1 $D/r${i}_$L.txt | cut -c1-160)"
   # the batch index: one line per run, its record is $D/r${i}_$L/run.json (docs/dev/bench-record.md)
   printf '{"i": %d, "variant": "%s", "label": "%s", "dir": "r%d_%s", "exit": %d, "state": "%s"}\n' $i "$V" "$L" $i "$L" $rc "$st" >> $D/batch.jsonl

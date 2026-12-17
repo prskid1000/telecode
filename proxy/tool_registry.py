@@ -269,12 +269,35 @@ def _splice(out: str, start: int, end: int, repl: str) -> str:
     return (head + tail).strip()
 
 
+# Claude Code names a memory folder per workspace inside its system prompt (`# Memory`, ~70 % of the way in). The text
+# after it is the same for every workspace, so a new conversation could reuse ~3.5k more characters from another
+# session's cache if the path came last. It moves to the end of the same message: fixed per conversation, so nothing
+# changes for the cache within one.
+_MEMORY_FOLDER_RE = re.compile(r"(persistent file-based memory at )`([^`\n]+)`")
+
+
+def _move_memory_path(text: str) -> tuple[str, str]:
+    m = _MEMORY_FOLDER_RE.search(text)
+    if not m:
+        return text, ""
+    text = text[:m.start()] + m.group(1) + "the folder named under `# Memory folder` at the end of this prompt" + text[m.end():]
+    return text, f"# Memory folder\n`{m.group(2)}`"
+
+
+def _at_end(text: str, tail: list[str]) -> str:
+    tail = [t for t in tail if t]
+    return "\n\n".join([text.rstrip(), *tail]).strip() if tail else text
+
+
 def strip_client_system_noise(text: str) -> str:
-    """Drop the billing header and the `gitStatus:` block; cut `# Environment` down to the working directory and shell."""
+    """Drop the billing header and the `gitStatus:` block; cut `# Environment` down to the working directory and shell.
+    The per-workspace parts (that environment, the memory folder) go to the end, after the text every workspace shares."""
     text = _BILLING_HEADER_RE.sub("", text)
-    text = _cut_to_next_heading(text, _ENV_BLOCK_RE, keep=_compact_env)
+    env: list[str] = []
+    text = _cut_to_next_heading(text, _ENV_BLOCK_RE, keep=lambda b: env.append(_compact_env(b)) or "")
     text = _cut_to_next_heading(text, _GIT_STATUS_RE)
-    return text.strip()
+    text, mem = _move_memory_path(text.strip())
+    return _at_end(text, [mem, *env])
 
 
 # ── Per-turn context blocks ────────────────────────────────────────────────
@@ -371,7 +394,8 @@ def strip_turn_context(text: str, *, agents: bool = True, skills: bool = False,
     Always: Claude Code's `gitStatus:` block, and `# Environment` cut to the working directory and shell. Newer builds send them in a
     mid-conversation system message (messages[1]) instead of the leading system block; they are the same
     noise strip_client_system_noise removes there (anchored on Claude Code's exact wording)."""
-    text = _cut_env_block(text, _ENV_BLOCK_RE, keep=_compact_env)
+    env: list[str] = []
+    text = _cut_env_block(text, _ENV_BLOCK_RE, keep=lambda b: env.append(_compact_env(b)) or "")
     text = _cut_env_block(text, _GIT_STATUS_RE)
     if client_tool_search:
         text = _cut_to_boundary(text, _CLIENT_DEFERRED_RE)
@@ -382,7 +406,8 @@ def strip_turn_context(text: str, *, agents: bool = True, skills: bool = False,
         text = _cut_to_boundary(text, _SKILLS_LISTING_RE)
     if mcp:
         text = _cut_to_boundary(text, _MCP_INSTRUCTIONS_RE)
-    return text.strip()
+    # the working directory differs per workspace, the listings after it do not: it goes last (see _MEMORY_FOLDER_RE)
+    return _at_end(text.strip(), env)
 
 
 # ── CLAUDE.md document limiter ─────────────────────────────────────────────

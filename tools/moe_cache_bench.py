@@ -123,6 +123,34 @@ def _post(port: int, path: str, body: dict, timeout: int = 900) -> dict:
     return json.load(urllib.request.urlopen(req, timeout=timeout))
 
 
+# the argv values a saved slot depends on: another model, context or K/V layout cannot restore it
+_STATE_FLAGS = ("--model", "-m", "--ctx-size", "-c", "--cache-type-k", "-ctk", "--cache-type-v", "-ctv", "--parallel", "-np",
+                "--model-draft", "-md", "--spec-type")
+
+
+def _slot_key(cmd: list[str], text: str) -> str:
+    vals = [(a, cmd[i + 1]) for i, a in enumerate(cmd[:-1]) if a in _STATE_FLAGS]
+    vals += [(a, "") for a in cmd if a in ("--kv-unified", "-kvu", "--swa-full")]
+    return hashlib.sha256(json.dumps([vals, text]).encode("utf-8")).hexdigest()[:16]
+
+
+def _slot_prime(port: int, cache_dir: str, cmd: list[str], slot: int, text: str, tail: int) -> dict:
+    """Restore slot `slot` from the cache, or read the filler into it once (no token generated) and save it.
+    The saved state stops `tail` tokens short of the filler's end, cut on token ids (so it is an exact prefix of every
+    measured prompt): the first round still reads a `tail`-token chunk at depth, as a run without the cache does when
+    it reads its second prompt, and every prompt only appends to the restored state."""
+    fn = f"{_slot_key(cmd, text + f'|tail={tail}')}_s{slot}.bin"
+    t = time.time()
+    if os.path.exists(os.path.join(cache_dir, fn)):
+        r = _post(port, f"/slots/{slot}?action=restore", {"filename": fn}, timeout=1800)
+        return {"slot": slot, "restored": True, "n": r.get("n_restored"), "s": round(time.time() - t, 1)}
+    toks = _post(port, "/tokenize", {"content": text})["tokens"]
+    toks = toks[:max(1, len(toks) - tail)]
+    _post(port, "/completion", {"prompt": toks, "n_predict": 0, "temperature": 0, "cache_prompt": True, "id_slot": slot}, 7200)
+    r = _post(port, f"/slots/{slot}?action=save", {"filename": fn}, timeout=1800)
+    return {"slot": slot, "restored": False, "n": r.get("n_saved"), "s": round(time.time() - t, 1)}
+
+
 class _VramPeak(threading.Thread):
     """Polls GPU memory in use four times a second, keeps the maximum, and kills the server above the limit."""
 
@@ -185,6 +213,15 @@ def main() -> int:
                     help="with --slots > 1: after the --prompts rounds, N pairs of rounds in one loaded server, A B B A ..., every request of a "
                          "round sending \"ab\": 0 / 1 (variant B = the environment in GGML_AB, ggml-ab.h of the patched build). The prefix "
                          "stays cached (--cache-prompt), so a pair costs two decode rounds, not two loads and prefills. Adds ab_rounds / ab")
+    ap.add_argument("--slot-cache", default="", metavar="DIR",
+                    help="save every slot's state after its first prefill of the filler (llama-server --slot-save-path DIR) and "
+                         "restore it in later runs instead of reading the filler again: a 5 x 150k run skips its ~6 min prefill. "
+                         "The key covers the filler, model, context, K/V settings and --slot-cache-tail. The long first prefill is not "
+                         "measured in a restored run, and its rounds differ from a run without the cache (round 1 reads the tail chunk, "
+                         "later rounds almost nothing): compare cache runs only with cache runs")
+    ap.add_argument("--slot-cache-tail", type=int, default=4096, metavar="TOKENS",
+                    help="with --slot-cache: the saved state stops this many tokens before the filler's end, so the first round "
+                         "reads a chunk of that size at depth (the prompt-chunk figure knob_bench reports); 0 = save at the end")
     ap.add_argument("--n-predict", type=int, default=192)
     ap.add_argument("--sampling", choices=("greedy", "agent"), default="greedy",
                     help="every measured request (one slot, --slots, --chat): greedy (temperature 0, top_k 1: repeatable output, drafts almost always accepted) or agent "
@@ -220,6 +257,10 @@ def main() -> int:
     cmd[0] = shutil.which(cmd[0]) or cmd[0]
     if args.extra:
         cmd += [a.strip('"') for a in shlex.split(args.extra, posix=(os.name != "nt"))]
+
+    if args.slot_cache:
+        os.makedirs(args.slot_cache, exist_ok=True)
+        cmd += ["--slot-save-path", os.path.abspath(args.slot_cache)]
 
     if os.environ.get("BENCH_PRINT_CMD"):
         print(json.dumps(cmd))
@@ -288,7 +329,7 @@ def main() -> int:
         if args.pad_tokens > 0:
             n_tok = len(_post(args.port, "/tokenize", {"content": filler})["tokens"])
             filler = filler[:int(len(filler) * min(1.0, args.pad_tokens / max(1, n_tok)))] + "\n\n"
-        outs, tg, pp, probs = [], [], [], []
+        outs, tg, pp, probs, pn = [], [], [], [], []
         if args.gen_during_prefill:
             # slot 0 answers a short prompt; once it is generating, slot 1 sends the long filler prompt: how fast does slot 0 keep
             # generating while slot 1's prompt is read (--prompt-defer-steps), and how fast is that prompt read
@@ -325,6 +366,7 @@ def main() -> int:
             cut = [len(filler) * k // args.slots for k in range(args.slots)]
             fills = [f"Conversation {k + 1}.\n" + filler[cut[k]:] + filler[:cut[k]] for k in range(args.slots)]
             slot_runs, wall = [], []
+            primed = [_slot_prime(args.port, args.slot_cache, cmd, k, fills[k], args.slot_cache_tail) for k in range(args.slots)] if args.slot_cache else []
 
             def one(k: int, i: int, ab: int = 0) -> dict:
                 return _post(args.port, "/completion",
@@ -362,14 +404,18 @@ def main() -> int:
                     w = [r["wall_tok_s"] for r in ab_rounds if r["v"] == v]
                     ab[v] = {"wall_tok_s_median": statistics.median(w), "rounds": w}
             _emit(({"label": args.label, "pp_tok_s": round(sum(pp) / len(pp), 1), "tg_tok_s": round(sum(tg) / len(tg), 2),
-                              "slot_runs": slot_runs, "rounds": wall, "peak_vram_mib": peak.peak, "ready_s": ready_s,
+                              "slot_runs": slot_runs, "rounds": wall, **({"slot_cache": primed} if primed else {}), "peak_vram_mib": peak.peak, "ready_s": ready_s,
                               # several slots decode in batches whose make-up follows timing, so equal hashes are likely only
                               # with one slot; compare per slot in tc_<label>.json
                               "outputs_sha256": hashlib.sha256(json.dumps(outs).encode("utf-8")).hexdigest(),
                               "server_ram_mib": ram.process_mib(proc.pid), "ram_free_mib": ram.available_mib(),
                               **({"ab_rounds": ab_rounds, "ab": ab} if args.ab else {})}))
             return 0
-        _post(args.port, "/completion", {"prompt": filler + PROMPTS[0], "n_predict": 16, "temperature": 0, "cache_prompt": bool(args.cache_prompt)})
+        primed = []
+        if args.slot_cache:
+            primed = [_slot_prime(args.port, args.slot_cache, cmd, 0, filler, args.slot_cache_tail)]
+        else:
+            _post(args.port, "/completion", {"prompt": filler + PROMPTS[0], "n_predict": 16, "temperature": 0, "cache_prompt": bool(args.cache_prompt)})
         for i in range(max(1, args.prompts)):
             if args.chat:
                 r = _post(args.port, "/v1/chat/completions",
@@ -384,6 +430,7 @@ def main() -> int:
             r = _post(args.port, "/completion",
                       {"prompt": filler + PROMPTS[i % len(PROMPTS)], "n_predict": args.n_predict, **samp, "seed": 1, "cache_prompt": bool(args.cache_prompt), **({"n_probs": args.probs} if args.probs else {})})
             outs.append(r["content"])
+            pn.append(r["timings"].get("prompt_n"))
             probs.append(r.get("completion_probabilities"))
             tg.append(r["timings"]["predicted_per_second"])
             pp.append(r["timings"]["prompt_per_second"])
@@ -398,6 +445,8 @@ def main() -> int:
             "tg_tok_s": round(sum(tg) / len(tg), 2),
             "runs": [round(x, 1) for x in tg],
             "outputs_sha256": hashlib.sha256(json.dumps(outs).encode("utf-8")).hexdigest(),
+            "prompt_n": pn,
+            **({"slot_cache": primed} if primed else {}),
             "peak_vram_mib": peak.peak,
             "ready_s": ready_s,
             "server_ram_mib": ram.process_mib(proc.pid),
