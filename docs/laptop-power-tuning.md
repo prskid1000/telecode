@@ -47,6 +47,28 @@ had no measurable effect; the power budget is what matters.
 GPU OC (Legion Space): +200 MHz core / +400 MHz VRAM is within Lenovo's range; the VRAM offset only applies in
 P0, so it matters only once the power budget above keeps the GPU there.
 
+## GPU interrupt affinity (OS, 2026-12-17)
+
+Windows routed the GPU's one MSI interrupt (MessageNumberLimit 1) to logical CPU 0, a P-core inside llama-server's
+`--cpu-mask c03c03`. Under 5 slots core 0 spent 12.9 % in the dxgkrnl ISR and ~4.5 % in nvlddmkm / dxgkrnl DPCs
+(~12,500 interrupts/s), stalling one of the 8 decode threads every step. The fix pins the GPU's interrupts to two E-cores:
+
+- Key: `HKLM\SYSTEM\CurrentControlSet\Enum\PCI\VEN_10DE&DEV_2F58&...\<instance>\Device Parameters\Interrupt Management\Affinity Policy`
+- `DevicePolicy` = 4 (IrqPolicySpecifiedProcessors), `AssignmentSetOverride` = REG_BINARY `0C 00 00 00 00 00 00 00` (CPUs 2-3, E-cores)
+- Needs a reboot. Apply / revert scripts and a `.reg` backup of the original key: `data/irq/` (untracked).
+
+The setting is per device, not per application: every GPU interrupt (llama-server, the desktop compositor, browsers,
+games) is now handled on E-cores 2-3. Other devices (NVMe, network) were already spread off core 0 and were left alone.
+
+| | before | after |
+|---|---|---|
+| core 0 interrupts/s (5 slots) | ~12,500 | ~4,900 |
+| core 0 ISR + DPC | 12.9 % + ~4.5 % | 1.9 % + 1.6 % |
+| E-core 2 ISR + DPC | ~0 | 7.2 % + 5.9 % |
+| decode on real work (steady state) | 21.9 tok/s | 29.0 tok/s (machine also quieter: other load 2.4 vs 4.8 cores) |
+
+A driver reinstall can create a new device instance without the policy: re-check the key after GPU driver updates.
+
 ## Measured effect
 
 | | GPU capped (~95 W) | Tuned Custom (134-141 W) |

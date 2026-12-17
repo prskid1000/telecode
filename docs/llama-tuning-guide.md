@@ -23,6 +23,7 @@ RD / RX / RM = the research docs (dense offload / expert offload / MoE engines, 
 | PCIe | listed 5.0 x16, ~63 GB/s per direction theoretical; negotiated link never measured | RD; PS 2026-12-09 says "PCIe 5 x16" |
 | Mapped host memory read by a kernel | 25-40 GB/s in 16-byte words, ~3 GB/s byte by byte | PS 2026-12-05 |
 | Model drive | D: Micron 2450, ~2.6 GiB/s | PS "`0007` fast model load" |
+| GPU interrupts | one MSI vector, pinned to E-cores 2-3 by the OS (Interrupt Affinity Policy, since 2026-12-17); Windows put it on core 0, a P-core in llama's mask | PS 2026-12-17; `docs/laptop-power-tuning.md` |
 
 **VRAM: stay at or below 11,650 MiB for the whole GPU** (desktop, the Android emulator and the server together).
 - Why: dedicated GPU memory near 11.7 GB (Task Manager GiB, = 11,981 MiB in nvidia-smi) hard-crashes the machine (bugcheck
@@ -356,6 +357,8 @@ Method that held up:
 
 Real traffic as the last check: a change that passes the synthetic benches still goes through `tools/realwork/` (5 real Claude Code sessions at once, scored build tasks) before it is called done. It catches what synthetic prompts cannot: proxy bugs that only show with a real client (2026-12-17: the working directory stripped from the prompt), stalls under a full machine, and drafters that win on padded text but lose on real code (ngram-suffix, +32 % ms per token).
 
+Real work with the full toolset: `tools/realwork/full_round.sh` runs N sessions with every tool a normal Claude Code session has plus headless Chrome (chrome-devtools MCP and `scorer/check_page.js`), so the model can look at its own page; voxel went from ~6 with file tools only to 9, 9, 9, 8, 9 (2026-12-17). Its speed on that traffic comes from `tools/realwork/speed_report.py LABEL=llama.log@BYTE:MIN`: prompt ms per token by prompt size (1-16 up to >4096 tokens, mean / p90), decode in 3 s windows and per request. Compare rounds over the same minutes, skip the first 3 minutes after a cold boot or a fresh load (first long prompt 1.10 ms per token vs ~0.42 later: cold file cache and first-use kernels), and log the other load (`load.txt`): a shared CPU moved decode between 21.9 and 29.0 tok/s across rounds of the same settings. A/B rounds on a shared CPU only show large effects; `moe_hybrid_prompt_max` 256 vs 1024 was inside the noise and stayed at 1024.
+
 ## 5. Procedure for a new model
 
 Each step: what to do, the tool, what to record, the catalogue rows to read first. Search the catalogue for the knob before
@@ -417,6 +420,7 @@ building or retrying anything (CLAUDE.md rule).
   build that allocated ~100-300 MiB more on the device was killed by the 30 GB RAM guard (30.1-30.2 GB) before the VRAM guard,
   likely WDDM demoting device memory to system memory. Test anything that allocates device memory at a smaller slot pool.
 - **`kv_index_vram=pooled` before 2026-12-14** allocated one VRAM row per cache cell (720 MiB at 1M), 4x what the pools use.
+- **Interrupts on llama's cores.** Windows placed the GPU's single MSI interrupt on core 0, a P-core inside `--cpu-mask`; under 5 slots core 0 took ~12,500 interrupts/s, 12.9 % in the dxgkrnl ISR plus ~4.5 % in GPU DPCs, and the 8 decode threads wait for the slowest one every step. Check with an elevated `xperf -on PROC_THREAD+LOADER+INTERRUPT+DPC` trace (`xperf -i ... -a dpcisr` per CPU) or `typeperf "\Processor(0)\Interrupts/sec"`. Fixed at OS level (2026-12-17, `docs/laptop-power-tuning.md`): core 0 down to ~4,900 /s, 1.9 % ISR + 1.6 % DPC; decode on real work 21.9 -> 29.0 tok/s, partly a quieter machine. A new driver or GPU device instance can drop the setting: re-check after driver updates.
 - **Old runs** lack power (before 12-08), CPU load (before 12-11) and argv: the index marks them, do not compare blindly.
 
 ---

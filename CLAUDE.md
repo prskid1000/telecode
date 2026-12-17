@@ -206,6 +206,7 @@ candidate next to a `base` run).
 (including the desktop and the Android emulator), one server at a time; `llamacpp.vram_ceiling_mib` kills llama-server above a level;
 the 27B with MTP needs a ceiling below 10.8 GB in tests. **One conversation cache per model:** the prompt cache (`cache_ram`) or
 LMCache (works with MTP / a draft model since 2026-12-08); `cache_idle_slots` off when several slots share one large KV cache.
+GPU interrupts are pinned to E-cores 2-3 at OS level (2026-12-17, `docs/laptop-power-tuning.md`), off llama's P-cores; re-check after driver updates.
 Reasoning is two layers (body `thinking_budget_tokens` vs per-model template effort map); `context_overflow` is done by the proxy.
 
 ---
