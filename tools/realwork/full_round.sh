@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# N parallel sessions of ONE build task through the Telecode proxy with the full Claude Code toolset (every tool, no
+# permission prompts) and a headless page check the model may run itself. Scored by scorer/score_page.js afterwards, so
+# the scores compare with build_round.sh (which gives the games only Read / Write / Edit / Glob / Grep).
+# usage: OUT=data/realtest/<name> [TASK=voxel] [N=5] [TURNS=100] [WORK=D:/Projects/tcreal] bash tools/realwork/full_round.sh
+set -u
+export ANTHROPIC_BASE_URL=http://127.0.0.1:1235
+export ANTHROPIC_API_KEY=sk-local-test
+TC=$(cd "$(dirname "$0")/../.." && pwd -W 2>/dev/null || pwd)
+R=${WORK:-D:/Projects/tcreal}
+export CLAUDE_CONFIG_DIR=$R/.claude-cfg
+SC=$TC/tools/realwork/scorer
+OUT=${OUT:?set OUT}; TASK=${TASK:-voxel}; N=${N:-5}; TURNS=${TURNS:-100}; LIMIT=${LIMIT:-3000}   # LIMIT: seconds per session (900 for a speed A/B)
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd -W 2>/dev/null || pwd)
+# the Chrome DevTools MCP of a normal session (the chrome-devtools-mcp plugin), headless with its own profile per session
+MCP="$OUT/mcp.json"
+echo '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["-y","chrome-devtools-mcp@1.3.0","--headless","--isolated"]}}}' > "$MCP"
+
+NOLIB="in one self-contained HTML file (no external libraries, CDNs, fonts or network requests of any kind)"
+CHECK="To test it, run: node $SC/check_page.js index.html  (headless Chrome: prints page errors and console output, whether the canvas draws, runs a frame loop and reacts to mouse / keys, and saves a screenshot to check.png). The Chrome DevTools tools can also open it (file:/// URL). Make sure it works before you finish."
+declare -A P
+P[voxel]="Create index.html in this folder: an original first-person voxel block-building sandbox $NOLIB, rendering with WebGL directly. Generate a terrain of blocks, let the player walk with WASD, jump with Space and look around with the mouse (pointer lock), remove a block with left click and place one with right click. $CHECK"
+P[sand]="Create index.html in this folder: a falling-sand physics toy $NOLIB with a canvas. Materials: sand, water, stone and at least one more of your choice. The user draws the selected material with the mouse; sand piles up and slides off slopes, water flows sideways and settles, stone stays put. Keys 1-4 switch material and the selected one is shown on screen. $CHECK"
+P[dungeon]="Create index.html in this folder: an original turn-based dungeon crawler $NOLIB with a canvas. Random rooms joined by corridors, arrow keys move the player, monsters chase and fight the player, the player's HP is shown on screen, and stairs lead to the next level with the level number shown. $CHECK"
+P[particles]="Create index.html in this folder: a particle physics simulation $NOLIB with a canvas. At least 500 particles with gravity, elastic collisions with the walls and with each other (use a spatial grid so it stays fast), and a mouse click applies an explosion impulse around the cursor. Show the particle count and the FPS on screen. $CHECK"
+
+one() {  # $1 = session number
+  local i=$1 d="$R/full/$TASK/$1"
+  rm -rf "$d"; mkdir -p "$d"
+  local t0=$(date +%s)
+  ( cd "$d" && timeout "$LIMIT" claude -p "${P[$TASK]}" --max-turns "$TURNS" --output-format json \
+      --permission-mode bypassPermissions --mcp-config "$MCP" > "$OUT/s${i}.json" 2> "$OUT/s${i}.err" )
+  local rc=$? s=$(( $(date +%s) - t0 ))
+  local sc=$(node "$SC/score_page.js" "$d/index.html" "$TASK" 2>/dev/null | tail -1)
+  [ -z "$sc" ] && sc=$(node "$SC/score_page.js" "$d/index.html" "$TASK" 2>/dev/null | tail -1)
+  local turns=$(python -X utf8 -c "import json,sys; d=json.load(open(sys.argv[1],encoding='utf-8')); print(d.get('num_turns'), d.get('subtype'))" "$OUT/s${i}.json" 2>/dev/null)
+  echo "{\"session\": $i, \"task\": \"$TASK\", \"exit\": $rc, \"s\": $s, \"turns\": \"$turns\", \"result\": ${sc:-null}}" >> "$OUT/scores.jsonl"
+}
+
+echo "start $(date +%T) task=$TASK n=$N turns=$TURNS limit=$LIMIT llama_log_bytes=$(stat -c %s "$TC/data/logs/llama.log" 2>/dev/null || echo 0)" >> "$OUT/rounds.txt"
+# machine load every 30 s (real work shares the machine: the load is logged, not waited out)
+( while [ ! -f "$OUT/.stop" ]; do
+    powershell -NoProfile -Command "\$s=(Get-Counter '\Process(*)\% Processor Time' -ErrorAction SilentlyContinue).CounterSamples | ? { \$_.InstanceName -notin '_total','idle' }; \$t=(Get-Date).ToString('HH:mm:ss'); (\$s | Group-Object { \$_.InstanceName -replace '#\d+\$','' } | % { [pscustomobject]@{n=\$_.Name; c=[math]::Round((\$_.Group | Measure-Object CookedValue -Sum).Sum/100,1)} } | Sort-Object c -Descending | Select-Object -First 6 | % { \$_.n + '=' + \$_.c }) -join ' ' | % { \$t + ' ' + \$_ }" >> "$OUT/load.txt" 2>/dev/null
+    sleep 30
+  done ) &
+LOADPID=$!
+for i in $(seq 1 "$N"); do one "$i" & done
+wait $(jobs -p | grep -v "^$LOADPID\$")
+touch "$OUT/.stop"; wait "$LOADPID" 2>/dev/null; rm -f "$OUT/.stop"
+echo "end $(date +%T)" >> "$OUT/rounds.txt"
+[ -f "$TC/data/logs/llama.log" ] && cp "$TC/data/logs/llama.log" "$OUT/llama.log"
+echo DONE >> "$OUT/rounds.txt"
