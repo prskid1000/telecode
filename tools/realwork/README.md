@@ -1,0 +1,26 @@
+# Real-work tests: Claude Code sessions through the proxy
+
+Synthetic benches (knob_bench, cache_scenario) measure one thing at a time. These scripts run real `claude -p`
+sessions, 5 at once, through the running Telecode (proxy on :1235, llama-server loaded on demand), to find what only
+real traffic shows: cache breaks, proxy bugs, server stalls, and the model's actual accuracy. Not a speed bench: the
+sessions differ run to run, so compare speed only between back-to-back runs in the same power mode.
+
+Setup (once): a scratch dir `WORK` (default `D:/Projects/tcreal`) with `ws1`..`ws5` (git clones of this repo, origin
+removed), optionally `hm/` (another repo, used read-only) with its prompts in `hm_task.txt`, `hm_followup.txt` and
+`hm_task2.txt` (kept out of this repo), and `.claude-cfg/settings.json` (an isolated `CLAUDE_CONFIG_DIR`:
+acceptEdits, telemetry off). `npm install` in `scorer/` (puppeteer-core; Chrome at the default path).
+
+| Script | What it does |
+|---|---|
+| `run_round.sh` | rounds A (5 new tasks), B (each resumed with a follow-up: `--resume`), C (5 new tasks) on the clones; writes `<OUT>/<label>.json`, `sessions.jsonl`, `rounds.txt` (log byte offsets per round), and a copy of `llama.log` |
+| `build_round.sh` | `REPS` reps of 5 parallel build tasks in `WORK/build/<rep>/<task>`: falling sand, an original voxel sandbox (WebGL), a dungeon crawler, a particle simulation, and an `IntervalSet` class; each scored 0-10 into `<OUT>/scores.jsonl` |
+| `scorer/score_page.js <index.html> <task>` | headless Chrome, network blocked: 2 no page errors, 2 something drawn, 2 alive (moves on its own, or runs a frame loop for sand / voxel / particles, or keeps responding turn after turn for the dungeon), 2 reacts to mouse / keys, 2 task check. About +-1 point of timing noise |
+| `scorer/hidden_test_intervals.py` | 18 hidden pytest cases for the generated `intervals.py` (`INTERVALS_PY=...`); `ref/intervals.py` passes all 18 |
+| `analyze.py <OUT>` | per round: conversations, requests, cached %, tokens re-read after a pure append (should be 0), break kinds, prompt-share copies, LMCache restores, asserts. Run it right after the run: it reads the live proxy / prefix logs by offset |
+
+Usage: `OUT=data/realtest/<name> REPS=3 bash tools/realwork/build_round.sh`, then
+`python -X utf8 tools/realwork/analyze.py data/realtest/<name>`. For a drafter / knob A/B: change the setting,
+restart Telecode (settings are cached in memory, an unload alone keeps the old value), run, restore, restart, run the
+base straight after. Stop a run by killing `build_round.sh` and its `claude -p` children, not only the wrapper shell.
+
+Results: docs/llama-patch-series.md "2026-12-17 real-work tests".

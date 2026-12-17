@@ -352,6 +352,9 @@ Method that held up:
 
 ---
 
+
+Real traffic as the last check: a change that passes the synthetic benches still goes through `tools/realwork/` (5 real Claude Code sessions at once, scored build tasks) before it is called done. It catches what synthetic prompts cannot: proxy bugs that only show with a real client (2026-12-17: the working directory stripped from the prompt), stalls under a full machine, and drafters that win on padded text but lose on real code (ngram-suffix, +32 % ms per token).
+
 ## 5. Procedure for a new model
 
 Each step: what to do, the tool, what to record, the catalogue rows to read first. Search the catalogue for the knob before
