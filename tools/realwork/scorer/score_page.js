@@ -2,6 +2,7 @@
 // 0-10: 2 no page errors, 2 something drawn, 2 alive (moves on its own, or runs a frame loop (sand / voxel / particles),
 // or a turn-based game keeps responding turn after turn (dungeon)), 2 reacts to input, 2 task-specific check.
 const puppeteer = require('puppeteer-core');
+const { fakePointerLock } = require('./fake_pointer_lock');
 const path = require('path');
 const fs = require('fs');
 
@@ -54,17 +55,11 @@ async function drawnFraction(page) {
     await page.setRequestInterception(true);
     page.on('request', (r) => (r.url().startsWith('file:') || r.url().startsWith('data:') || r.url().startsWith('blob:')) ? r.continue() : (res.errors.push('network: ' + r.url().slice(0, 80)), r.abort()));
     // count animation frames: a falling-sand or voxel page runs its loop even when the picture is still
+    await page.evaluateOnNewDocument(fakePointerLock);  // a real pointer lock grabs the desktop cursor
     await page.evaluateOnNewDocument(() => {
       window.__raf = 0;
       const r = window.requestAnimationFrame.bind(window);
       window.requestAnimationFrame = (cb) => r((t) => { window.__raf++; cb(t); });
-      // Fake pointer lock: real pointer lock in headless Chrome on Windows moves the desktop's cursor to the hidden
-      // window (2026-12-17). The page sees itself locked; mouse moves still carry movementX / movementY.
-      let __locked = null;
-      Object.defineProperty(Document.prototype, 'pointerLockElement', { configurable: true, get: () => __locked });
-      const __fire = () => setTimeout(() => document.dispatchEvent(new Event('pointerlockchange')), 0);
-      Element.prototype.requestPointerLock = function () { __locked = this; __fire(); return Promise.resolve(); };
-      Document.prototype.exitPointerLock = function () { __locked = null; __fire(); };
     });
     page.on('pageerror', (e) => res.errors.push('pageerror: ' + String(e.message).slice(0, 160)));
     page.on('console', (m) => { if (m.type() === 'error') res.errors.push('console: ' + m.text().slice(0, 160)); });

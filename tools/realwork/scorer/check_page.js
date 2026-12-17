@@ -3,6 +3,7 @@
 // Prints page errors, console output, whether the canvas draws, runs a frame loop, and changes on mouse / key input,
 // and saves a screenshot (default check.png next to the page). No score: score_page.js stays the judge.
 const puppeteer = require('puppeteer-core');
+const { fakePointerLock } = require('./fake_pointer_lock');
 const path = require('path');
 const fs = require('fs');
 
@@ -20,17 +21,11 @@ const diff = (a, b) => { let d = Math.abs(a.length - b.length); const n = Math.m
   try {
     const page = await browser.newPage();
     await page.setViewport({ width: 1000, height: 700 });
+    await page.evaluateOnNewDocument(fakePointerLock);  // a real pointer lock grabs the desktop cursor
     await page.evaluateOnNewDocument(() => {
       window.__raf = 0;
       const r = window.requestAnimationFrame.bind(window);
       window.requestAnimationFrame = (cb) => r((t) => { window.__raf++; cb(t); });
-      // Fake pointer lock: real pointer lock in headless Chrome on Windows moves the desktop's cursor to the hidden
-      // window (2026-12-17). The page sees itself locked; mouse moves still carry movementX / movementY.
-      let __locked = null;
-      Object.defineProperty(Document.prototype, 'pointerLockElement', { configurable: true, get: () => __locked });
-      const __fire = () => setTimeout(() => document.dispatchEvent(new Event('pointerlockchange')), 0);
-      Element.prototype.requestPointerLock = function () { __locked = this; __fire(); return Promise.resolve(); };
-      Document.prototype.exitPointerLock = function () { __locked = null; __fire(); };
     });
     page.on('pageerror', (e) => log.push('PAGE ERROR: ' + String(e.stack || e.message).slice(0, 600)));
     page.on('console', (m) => log.push(`console.${m.type()}: ${m.text().slice(0, 300)}`));

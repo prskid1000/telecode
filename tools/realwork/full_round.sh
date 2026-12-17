@@ -14,9 +14,22 @@ export CLAUDE_CONFIG_DIR=$R/.claude-cfg
 SC=$TC/tools/realwork/scorer
 OUT=${OUT:?set OUT}; TASK=${TASK:-voxel}; N=${N:-5}; TURNS=${TURNS:-100}; LIMIT=${LIMIT:-3000}   # LIMIT: seconds per session (900 for a speed A/B)
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd -W 2>/dev/null || pwd)
-# the Chrome DevTools MCP of a normal session (the chrome-devtools-mcp plugin), headless with its own profile per session
-MCP="$OUT/mcp.json"
-echo '{"mcpServers":{"chrome-devtools":{"command":"npx","args":["-y","chrome-devtools-mcp@1.3.0","--headless","--isolated"]}}}' > "$MCP"
+# the Chrome DevTools MCP of a normal session (the chrome-devtools-mcp plugin). Each session gets its own headless Chrome
+# from scorer/devtools_chrome.js, with the fake pointer lock in every page (a real one grabs the desktop cursor), and the
+# MCP connects to it instead of launching its own.
+mcp_for() {  # $1 = session number; prints the MCP config path, leaves the helper's pid in $OUT/chrome$1/pid
+  local c="$OUT/chrome$1"; rm -rf "$c"; mkdir -p "$c"
+  node "$SC/devtools_chrome.js" "$c/endpoint" "$c/profile" > /dev/null 2> "$c/err" &
+  cat /proc/$!/winpid > "$c/pid" 2>/dev/null || echo $! > "$c/pid"
+  for _ in $(seq 1 100); do [ -s "$c/endpoint" ] && break; sleep 0.2; done
+  echo "{\"mcpServers\":{\"chrome-devtools\":{\"command\":\"npx\",\"args\":[\"-y\",\"chrome-devtools-mcp@1.3.0\",\"--wsEndpoint\",\"$(cat "$c/endpoint")\"]}}}" > "$c/mcp.json"
+  echo "$c/mcp.json"
+}
+mcp_stop() {  # $1 = session number: the helper and its Chrome, then the profile
+  local c="$OUT/chrome$1"
+  taskkill //PID "$(cat "$c/pid")" //T //F > /dev/null 2>&1
+  sleep 1; rm -rf "$c/profile"
+}
 
 NOLIB="in one self-contained HTML file (no external libraries, CDNs, fonts or network requests of any kind)"
 CHECK="To test it, run: node $SC/check_page.js index.html  (headless Chrome: prints page errors and console output, whether the canvas draws, runs a frame loop and reacts to mouse / keys, and saves a screenshot to check.png). The Chrome DevTools tools can also open it (file:/// URL). Make sure it works before you finish. Test pages only with check_page.js or the Chrome DevTools tools; do not write your own browser scripts that click the page (a real pointer lock in a headless browser grabs the desktop mouse)."
@@ -30,10 +43,12 @@ P[particles]="Create index.html in this folder: a particle physics simulation $N
 one() {  # $1 = session number
   local i=$1 d="$R/full/$TASK/$1"
   rm -rf "$d"; mkdir -p "$d"
+  local mcp=$(mcp_for "$i")
   local t0=$(date +%s)
   ( cd "$d" && timeout "$LIMIT" claude -p "${P[$TASK]}" --max-turns "$TURNS" --output-format json \
-      --permission-mode bypassPermissions --mcp-config "$MCP" > "$OUT/s${i}.json" 2> "$OUT/s${i}.err" )
+      --permission-mode bypassPermissions --mcp-config "$mcp" > "$OUT/s${i}.json" 2> "$OUT/s${i}.err" )
   local rc=$? s=$(( $(date +%s) - t0 ))
+  mcp_stop "$i"
   local sc=$(node "$SC/score_page.js" "$d/index.html" "$TASK" 2>/dev/null | tail -1)
   [ -z "$sc" ] && sc=$(node "$SC/score_page.js" "$d/index.html" "$TASK" 2>/dev/null | tail -1)
   local turns=$(python -X utf8 -c "import json,sys; d=json.load(open(sys.argv[1],encoding='utf-8')); print(d.get('num_turns'), d.get('subtype'))" "$OUT/s${i}.json" 2>/dev/null)
