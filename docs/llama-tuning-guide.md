@@ -38,10 +38,11 @@ RD / RX / RM = the research docs (dense offload / expert offload / MoE engines, 
 
 **One server at a time.** Never two llama-servers (TR, CLAUDE.md). `LlamaSupervisor` owns it (rule 4).
 
-**Server RAM: 30 GB ceiling.** `vram_guard.py --ram-limit-mib` enforces it in tests (TR). Owner's rule: below 30 GB, never
+**Server RAM: 25 GB ceiling** (owner, 2026-12-17; was 30 GB). `vram_guard.py --ram-limit-mib` enforces it in tests (TR). Owner's rule: below 25 GB, never
 trade speed for RAM (a RAM saving is only a win at equal speed; see the measuring rules in PS
 [Measuring a tweak](llama-patch-series.md#measuring-a-tweak-rules-owner-2026-12-11)). Reference points: the profile at 5 x 150k
-ran at 28.3 GB with DFlash2 vs 30.0 GB with MTP (2026-12-12); 5 slots without dedup needed 32.3 GB (2026-12-08).
+ran at 28.3 GB with DFlash2 vs 30.0 GB with MTP (2026-12-12); 5 slots without dedup needed 32.3 GB (2026-12-08); after the cache
+settings of 2026-12-16 the profile peaks at 22.3 GB (5 x 150k, full power, 2026-12-17), under the 25 GB ceiling by ~2.7 GB.
 
 **CPU threads.** `threads` 8, `threads_batch` 8, `cpu_mask` c03c03, `cpu_strict` on, `prio` 3, `poll` 100 (settings.json).
 Mask 0xc03c03 = logical CPUs 0, 1, 10, 11, 12, 13, 22, 23. PS (2026-12-08) calls them the P-cores; RD (2026-10-14) could not
@@ -214,7 +215,7 @@ K/V pass 320 MiB: whole run 574 vs 481 t/s with it off (+19 %); mode 2 537 t/s (
 
 **Chunked f16 conversion trade-off** (`GGML_CUDA_FA_CHUNK_ROWS`, CAT 0003). Set to 147456 it shrinks the arena 2,629 -> 964 MiB
 and saves 1.65-1.85 GB RAM (lent layers 13 -> 2), but prefill drops: 417 -> 403 tok/s at 8k, 636 vs 725 tok/s at 5 x 170k (-12 %).
-Off by default. Under the 30 GB rule it stays off unless RAM goes over the ceiling.
+Off by default. Under the 25 GB rule it stays off unless RAM goes over the ceiling.
 
 **Prefill beside generation.** `prompt_defer_steps` 8: a slot generating while another reads 193k went 20.9 -> 33.3 tok/s, that
 prompt 1,685 -> 1,654 tok/s (2026-12-07). 16 cost CPU and energy for no gain. Tails of 64 tokens or less are never deferred.
@@ -331,7 +332,7 @@ per run (~65 J per 1k tokens). Before 2026-12-16: prefill 993-1,145, n=20 ~94 ms
 | `tools/step_times.py DIR` | ms per step at equal batch size, A vs B rows, power and CPU per token from `run.json` |
 | `tools/bench_record.py` | the `run.json` every tool writes: conditions (power, battery, CPU load, top processes), build (DLL hashes, commit), env, argv, fingerprint, samples every 2 s, parsed log |
 | `tools/bench_index.py` | indexes every `run.json` and legacy run into `data/bench/index.jsonl` / `.csv`; look a fingerprint up before repeating a run |
-| `tools/vram_guard.py` | kills llama-server above `--limit-mib 11650` / `--ram-limit-mib 30000` |
+| `tools/vram_guard.py` | kills llama-server above `--limit-mib 11650` / `--ram-limit-mib 25000` |
 | `tools/vram_plan.py` | the server's own memory plan without loading weights (does not read with `moe_hybrid` off-auto: then measure with the guard) |
 | `tools/spec_bench.py`, `ocr_bench.py`, `vec_dot_xn_bench.py`, `bench_matrix.py` | drafting, OCR, CPU kernel and matrix runs, same record |
 
@@ -365,7 +366,7 @@ building or retrying anything (CLAUDE.md rule).
    (RD section 0), MoE goes hybrid.
 2. **Power and room.** Full power (130-141 W in `nvidia-smi`), emulator closed, no second server. Note the desktop's VRAM.
 3. **Fit plan.** `vram_plan.py` at the full context and slot count the owner wants, with the drafter on. Plan + ~450 MiB must sit
-   under 11,650 MiB with the desktop. Run every load with `vram_guard.py --limit-mib 11650 --ram-limit-mib 30000` or the
+   under 11,650 MiB with the desktop. Run every load with `vram_guard.py --limit-mib 11650 --ram-limit-mib 25000` or the
    bench's own `--vram-limit`.
 4. **Memory placement, MoE.** `moe_hybrid` + `moe_hybrid_auto` with a ceiling; `kv_host`, `moe_hybrid_lend`, `moe_hybrid_dedup`;
    q4_0 K/V; `kv_unified` for several slots. For a QSA / indexer model also `kv_index_unshared`, `kv_rows_per_token` 258,
@@ -385,7 +386,7 @@ building or retrying anything (CLAUDE.md rule).
    kernel switches (`cpu_vec_dot_x4`, xn kernels), then anything experimental. Record prefill t/s, ms per step at equal batch
    size (`step_times.py`), peak VRAM, server RAM, Wh, CPU s per generated token, slot spread.
 10. **Decide.** A win is any of those better with none worse. Generation may drop at most 5 % and only for a clear gain elsewhere;
-    prefill must not drop (PS measuring rules). RAM savings below 30 GB do not buy speed losses.
+    prefill must not drop (PS measuring rules). RAM savings below 25 GB do not buy speed losses.
 11. **Real workload.** `tools/agent_load_test.sh` (five Claude Code agents through the proxy) on the tuned profile.
 12. **Stop** when the last two sweeps found nothing outside the run-to-run spread, or when the remaining ideas are in the
     rejected list below. Write the results into the catalogue rows and PS in the same commit.

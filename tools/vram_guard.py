@@ -2,10 +2,10 @@
 
 A GPU whose dedicated memory runs full can hard-crash a machine (Windows WDDM), killing a model server costs only a reload.
 Run it next to any test that loads a model; it counts the WHOLE GPU (other programs included), like nvidia-smi.
---ram-limit-mib watches the working set of every process named --kill instead (or as well): the owner's 30 GB ceiling for the
+--ram-limit-mib watches the working set of every process named --kill instead (or as well): the owner's 25 GB ceiling for the
 server's RAM is a hard limit for tests (e.g. HiDraft's far pages), so a run that passes it is killed, not left to page.
 
-usage: python tools/vram_guard.py --limit-mib 11750 [--ram-limit-mib 30000] [--kill llama-server.exe] [--log guard.log] [--interval 1.0]
+usage: python tools/vram_guard.py --limit-mib 11750 [--ram-limit-mib 25000] [--kill llama-server.exe] [--log guard.log] [--interval 1.0]
                                   [--stop-file guard.stop]
   --limit-mib       kill above this many MiB of GPU memory in use (nvidia-smi MiB; Task Manager shows GiB: 11.5 GiB = 11776 MiB)
   --ram-limit-mib   kill a --kill process whose working set passes this many MiB (Windows: tasklist "Mem Usage")
