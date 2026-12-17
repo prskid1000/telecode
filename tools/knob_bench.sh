@@ -60,6 +60,9 @@ sets() {
     place)  echo "--set ctx_checkpoint_place=true" ;;
     fused)  echo "--set moe_hybrid_fused_cpu=true" ;;    # CPU experts in two fused ops
     pmax1k) echo "--set moe_hybrid_prompt_max=1024" ;;   # batches of 65..1024 tokens run hybrid too
+    pmax256) echo "--set moe_hybrid_prompt_max=256" ;;   # batches of 65..256 tokens run hybrid too
+    pmax512) echo "--set moe_hybrid_prompt_max=512" ;;   # batches of 65..512 tokens run hybrid too
+    noinpl) echo "--set indexer_inplace=false" ;;        # the in-place indexer off (it is on in the profile)
     nopf)   echo "--set moe_hybrid_prefetch=0" ;;        # no second-stream expert prefetch
     mt32)   echo "--set moe_hybrid_max_tokens=32" ;;     # largest batch run hybrid (live 64)
     mt128)  echo "--set moe_hybrid_max_tokens=128" ;;

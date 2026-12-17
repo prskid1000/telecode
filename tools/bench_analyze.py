@@ -11,6 +11,8 @@ import json, re, glob, statistics as st, sys
 runs = [tuple(a.split('=', 1)) for a in sys.argv[1:]]
 if not runs:
     sys.exit(__doc__)
+def med(xs):
+    return st.median(xs) if xs else float('nan')  # a run restored from a slot cache has no long first prefill
 def q(xs, p):
     xs = sorted(xs); return xs[min(len(xs)-1, int(p*len(xs)))] if xs else float('nan')
 step_re = re.compile(r'decode: step: (\d+) tokens \((\d+) generated\), (\d+) slots busy, draft ([\d.]+) ms, target ([\d.]+) ms, draft ctx ([\d.]+) ms')
@@ -30,7 +32,7 @@ for name, d in runs:
         for (n0, p0, t0), (n1, p1, t1) in zip(pts, pts[1:]):
             if t1 > t0:
                 (early if p1 <= 0.25 else late if p0 >= 0.75 else full).append((n1 - n0) / (t1 - t0))
-    print(f'  prefill  overall {res["pp_tok_s"]:.0f} t/s | per-slot chunk rate early {st.median(early):.0f}  mid {st.median(full):.0f}  late {st.median(late):.0f} t/s  ({len(tasks)} prompts)')
+    print(f'  prefill  overall {res["pp_tok_s"]:.0f} t/s | per-slot chunk rate early {med(early):.0f}  mid {med(full):.0f}  late {med(late):.0f} t/s  ({len(tasks)} prompts)')
     # decode: generation-only steps (all busy slots generating, no prompt tokens)
     gen = [tuple(map(float, m.groups())) for m in step_re.finditer(log)]
     g = [s for s in gen if s[1] == s[0] and s[1] > 0]
