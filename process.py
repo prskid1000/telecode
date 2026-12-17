@@ -400,6 +400,72 @@ def _free_vram_short(minimum: int) -> Optional[str]:
     return f"{free} MiB free < min_free_vram_mib {minimum} MiB"
 
 
+def _private_ws_bytes(pid: int) -> int:
+    """Private working set of a process in bytes (Windows; 0 when unknown)."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC2(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS_EX2
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                        ("PrivateUsage", ctypes.c_size_t), ("PrivateWorkingSetSize", ctypes.c_size_t),
+                        ("SharedCommitUsage", ctypes.c_ulonglong)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return 0
+        try:
+            c = _PMC2()
+            c.cb = ctypes.sizeof(c)
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            psapi.GetProcessMemoryInfo.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD)
+            if not psapi.GetProcessMemoryInfo(h, ctypes.byref(c), c.cb):
+                return 0
+            return int(c.PrivateWorkingSetSize)
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return 0
+
+
+def _set_ws_min(pid: int, min_bytes: int) -> bool:
+    """Soft minimum working set for a process (Windows): the trimmer leaves this much resident; the maximum is not
+    enforced. Returns True when applied."""
+    if sys.platform != "win32" or min_bytes <= 0:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        h = k32.OpenProcess(0x0100 | 0x0400, False, pid)  # PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION
+        if not h:
+            return False
+        try:
+            k32.SetProcessWorkingSetSizeEx.argtypes = (wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD)
+            # QUOTA_LIMITS_HARDWS_MIN_DISABLE (0x2) | QUOTA_LIMITS_HARDWS_MAX_DISABLE (0x8): a soft floor, no cap
+            ok = bool(k32.SetProcessWorkingSetSizeEx(h, min_bytes, min_bytes + (1 << 30), 0x2 | 0x8))
+            if not ok:
+                _LLAMA_LOG.warning("llama.cpp: working-set floor for pid %d failed (error %d)", pid, ctypes.get_last_error())
+            return ok
+        finally:
+            k32.CloseHandle(h)
+    except Exception as exc:
+        _LLAMA_LOG.warning("llama.cpp: working-set floor skipped: %s", exc)
+        return False
+
+
 def _apply_win_process_tuning(pid: int) -> None:
     """Windows only: optional EcoQoS opt-out and process priority class for a freshly spawned llama-server.
 
@@ -476,6 +542,7 @@ class LlamaSupervisor:
         self._inflight: int = 0
         self._idle_task: Optional[asyncio.Task] = None
         self._watchdog_task: Optional[asyncio.Task] = None
+        self._ram_floor_task: Optional[asyncio.Task] = None
         self._loaded_at: float = 0.0
         self._vram_task: Optional[asyncio.Task] = None
         self._spawn_logged = False  # the current spawn attempt wrote its marker to llama.log
@@ -744,6 +811,39 @@ class LlamaSupervisor:
                 kill_process_tree(proc.pid, force=True)
                 return
 
+    def _ensure_ram_floor(self) -> None:
+        if not cfg.ram_floor() or sys.platform != "win32":
+            return
+        if self._ram_floor_task is not None and not self._ram_floor_task.done():
+            self._ram_floor_task.cancel()  # a new server: start over from its own size
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._ram_floor_task = loop.create_task(self._ram_floor_loop())
+
+    async def _ram_floor_loop(self) -> None:
+        """Keep llama-server's private memory resident (llamacpp.ram_floor): its private working set becomes the
+        process's minimum working set, raised whenever it grows (KV in RAM, caches). Checked every 30 s."""
+        proc = self._proc
+        if proc is None:
+            return
+        floor = 0
+        while self._proc is proc and proc.poll() is None:
+            if not cfg.ram_floor():
+                if floor:
+                    _set_ws_min(proc.pid, 1 << 20)  # back to a token minimum: Windows may trim again
+                    _LLAMA_LOG.info("llama.cpp: working-set floor removed (pid %d)", proc.pid)
+                return
+            priv = await asyncio.to_thread(_private_ws_bytes, proc.pid)
+            want = priv + (256 << 20)
+            if priv and want > floor + (128 << 20):
+                if await asyncio.to_thread(_set_ws_min, proc.pid, want):
+                    _LLAMA_LOG.info("llama.cpp: working-set floor %d MiB for pid %d (private %d MiB)",
+                                    want >> 20, proc.pid, priv >> 20)
+                    floor = want
+            await asyncio.sleep(30.0)
+
     def _ensure_watchdog(self) -> None:
         if self._watchdog_task is not None and not self._watchdog_task.done():
             return
@@ -1008,6 +1108,7 @@ class LlamaSupervisor:
             _LLAMA_LOG.debug("llama_caps.invalidate failed: %s", exc)
 
         _LLAMA_LOG.info("llama.cpp: '%s' ready (pid %d)", model_name, self._proc.pid)
+        self._ensure_ram_floor()
 
     def _record_load(self, model_name: str, log_pos: int, ready_s: float) -> None:
         """Keep what this load achieved (data/load-bench.json, shown on the tray's model page) and log it."""

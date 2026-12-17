@@ -116,6 +116,17 @@ def win_process_priority() -> str:
     return v if v in ("idle", "below_normal", "normal", "above_normal", "high") else ""
 
 
+def ram_floor() -> bool:
+    """Windows: keep llama-server's private memory resident (a working-set minimum, not a lock).
+
+    After each load Telecode reads the server's private working set (weights kept in RAM, KV in RAM, buffers) and
+    sets that as the process's minimum working set, raising it if the server grows; so it follows the model, no
+    per-model number. Windows trimmed ~6.4 GB of it with 19 GB free (2026-12-17) and the server then took ~12,500
+    page faults a second. Memory-mapped files (the n-gram shard, read on demand) stay pageable; `--mlock` would pin
+    those whole. Not a llama-server flag, so it never reaches argv."""
+    return bool(app_config.get_nested("llamacpp.ram_floor", False))
+
+
 def prevent_sleep() -> bool:
     """Keep Windows awake while llama-server has a request in flight.
 
