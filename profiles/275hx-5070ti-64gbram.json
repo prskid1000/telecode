@@ -290,9 +290,6 @@
           "contains": "telecode-e2e"
         },
         "tool_search": false,
-        "inject_date_location": false,
-        "strip_reminders": false,
-        "auto_load_tools": false,
         "inject_managed": [
           "code_execution",
           "docgraph_call_graph",
@@ -314,8 +311,7 @@
         ],
         "core_tools": [
           "StructuredOutput"
-        ],
-        "keep_claude_md": -1
+        ]
       },
       {
         "name": "office",
@@ -325,21 +321,19 @@
         },
         "system_instruction": "office.md",
         "tool_search": true,
-        "inject_date_location": true,
         "inject_managed": [
           "code_execution",
           "web_search"
         ],
-        "auto_load_tools": true,
-        "strip_reminders": false,
         "core_tools": [
           "StructuredOutput"
         ],
-        "sort_tools": true,
-        "strip_skills": true,
-        "strip_mcp_instructions": true,
-        "keep_claude_md": -1,
-        "keep_memory": 0
+        "drop_client_context": [
+          "agent_types",
+          "skills",
+          "mcp_instructions",
+          "memory"
+        ]
       },
       {
         "name": "claude-code",
@@ -349,9 +343,6 @@
         },
         "system_instruction": "system.md",
         "tool_search": true,
-        "strip_reminders": false,
-        "auto_load_tools": true,
-        "inject_date_location": true,
         "inject_managed": [
           "web_search",
           "docgraph_list_roots",
@@ -391,27 +382,16 @@
           "mcp__magic-db__list_targets",
           "WebFetch"
         ],
-        "sort_tools": true,
-        "keep_claude_md": -1,
-        "strip_agent_types": false,
-        "strip_skills": false,
-        "strip_mcp_instructions": false,
-        "strip_client_system_prompt": false
+        "drop_client_context": []
       }
     ],
     "debug": true,
     "tool_search": true,
-    "auto_load_tools": true,
-    "strip_reminders": false,
-    "mid_system_messages": "demote",
     "max_roundtrips": 15,
-    "sort_tools": true,
-    "keep_claude_md": -1,
-    "strip_client_system_prompt": false,
-    "strip_agent_types": true,
-    "strip_skills": false,
-    "strip_mcp_instructions": false,
-    "claude_alias_to_loaded": true
+    "claude_alias_to_loaded": true,
+    "drop_client_context": [
+      "agent_types"
+    ]
   },
   "tools": {
     "claude": {
