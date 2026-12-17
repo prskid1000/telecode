@@ -6,7 +6,8 @@ const path = require('path');
 const fs = require('fs');
 
 const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
-const [file, task] = process.argv.slice(2);
+const [file, taskArg] = process.argv.slice(2);
+const task = taskArg === 'voxelworld' ? 'voxel' : taskArg;   // the big voxel task gets the same automatic checks; its features are graded by hand
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function shot(page) {
