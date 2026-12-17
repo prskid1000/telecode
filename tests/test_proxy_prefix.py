@@ -399,3 +399,13 @@ def test_startup_clear_removes_upstream_bodies_too(tmp_path, monkeypatch):
         (tmp_path / n).write_text("{}")
     assert request_log.clear_disk_dumps() == 2
     assert [p.name for p in tmp_path.iterdir()] == ["keep.txt"]
+
+
+def test_note_event_ignores_non_dict_events():
+    """A null stream chunk once failed the whole request (AttributeError in a logging helper)."""
+    from proxy import prefix_report
+    stats: dict = {}
+    for ev in (None, [], "x"):
+        prefix_report.note_event(stats, ev)
+    prefix_report.note_event(stats, {"timings": {"cache_n": 5, "prompt_n": 7}})
+    assert stats == {"cache_n": 5, "prompt_n": 7}

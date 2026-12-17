@@ -73,7 +73,10 @@ def begin(conv_key: str | None, body: dict[str, Any], round_no: int = 1, rid: st
 
 
 def note_event(stats: dict[str, Any], event: dict[str, Any]) -> None:
-    """Pick llama.cpp's cache numbers out of a response or stream event (timings and / or usage)."""
+    """Pick llama.cpp's cache numbers out of a response or stream event (timings and / or usage). Logging only: an event
+    that is not a dict (an empty / `null` stream chunk) is ignored, never an error in the request."""
+    if not isinstance(event, dict):
+        return
     t = event.get("timings")
     if isinstance(t, dict):
         if "cache_n" in t:
