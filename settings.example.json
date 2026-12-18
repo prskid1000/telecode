@@ -225,6 +225,8 @@
     "lmcache_disk_max_mb": 65536,
     "lmcache_disk_idle_sec": 30,
     "lmcache_min_tokens": 0,
+    "lmcache_disk_min_tokens": 0,
+    "lmcache_disk_min_delta": 0,
     "lmcache_disk_spill": false,
 
     "_comment_spec_type":

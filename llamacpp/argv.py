@@ -158,6 +158,8 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("lmcache_disk_max_mb",         "--lmcache-disk-max-mb",       "value_nz"),
     ("lmcache_disk_idle_sec",       "--lmcache-disk-idle-sec",     "value"),
     ("lmcache_min_tokens",          "--lmcache-min-tokens",        "value_nz"),
+    ("lmcache_disk_min_tokens",     "--lmcache-disk-min-tokens",   "value_nz"),
+    ("lmcache_disk_min_delta",      "--lmcache-disk-min-delta",    "value_nz"),
     ("lmcache_disk_spill",          "--lmcache-disk-spill",        "flag"),
 
     # Speculative decoding:
@@ -752,9 +754,11 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     if not gcfg.get("lmcache"):
         suppressed_global.update({"lmcache", "lmcache_chunk_size", "lmcache_ram_mb", "lmcache_checkpoints", "lmcache_disk",
                                   "lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec", "lmcache_lazy",
-                                  "lmcache_no_previous", "lmcache_min_tokens", "lmcache_disk_spill"})
+                                  "lmcache_no_previous", "lmcache_min_tokens", "lmcache_disk_min_tokens",
+                                  "lmcache_disk_min_delta", "lmcache_disk_spill"})
     elif not gcfg.get("lmcache_disk"):
-        suppressed_global.update({"lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec", "lmcache_disk_spill"})
+        suppressed_global.update({"lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec",
+                                  "lmcache_disk_min_tokens", "lmcache_disk_min_delta", "lmcache_disk_spill"})
     for k, flag, kind in _GLOBAL_FLAG_SPECS:
         if k in mcfg and k not in _GLOBAL_ONLY_KEYS:
             suppressed_global.add(k)      # the model table emits it

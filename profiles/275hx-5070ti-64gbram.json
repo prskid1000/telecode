@@ -176,6 +176,8 @@
         "lmcache_disk": true,
         "lmcache_disk_max_mb": 8192,
         "lmcache_min_tokens": 8192,
+        "lmcache_disk_min_tokens": 24576,
+        "lmcache_disk_min_delta": 8192,
         "lmcache_disk_spill": true,
         "moe_hybrid_dedup": true,
         "draft_model": "D:\\.models\\qwen4-35B\\dflash2-incoai\\incoai-dflash2-Qwen4-35B-A3B-Q8_0.gguf",

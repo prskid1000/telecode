@@ -3,7 +3,7 @@ Add-on: llama-server: --lmcache keeps finished conversations in RAM / on disk an
 Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index fba9105..6377163 100644
+index fba9105..00bd97c 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1703,6 +1703,43 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -50,7 +50,7 @@ index fba9105..6377163 100644
      add_opt(common_arg(
          {"-cram", "--cache-ram"}, "N",
          string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
-@@ -1742,6 +1779,116 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1742,6 +1779,138 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cache_disk_min_tokens = value;
          }
      ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
@@ -157,6 +157,28 @@ index fba9105..6377163 100644
 +        }
 +    ).set_env("LLAMA_ARG_LMCACHE_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
 +    add_opt(common_arg(
++        {"--lmcache-disk-min-tokens"}, "N",
++        string_format("LMCache: skip writing entries shorter than N tokens to the disk tier while still caching >= --lmcache-min-tokens in RAM "
++                      "(default: %d, 0 = use --lmcache-min-tokens)", params.lmcache.disk_min_tokens),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid lmcache disk min tokens");
++            }
++            params.lmcache.disk_min_tokens = value;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-disk-min-delta"}, "N",
++        string_format("LMCache: skip writing an entry to disk if an existing on-disk entry already resumes within N tokens of it "
++                      "(default: %d, 0 = off)", params.lmcache.disk_min_delta),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("invalid lmcache disk min delta");
++            }
++            params.lmcache.disk_min_delta = value;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_DISK_MIN_DELTA").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
 +        {"--lmcache-disk-spill"},
 +        "LMCache: when RAM is full during active load, spill evicted entries to the disk tier instead of discarding them "
 +        "(requires --lmcache-disk; default: off)",
@@ -167,7 +189,7 @@ index fba9105..6377163 100644
      add_opt(common_arg(
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
-@@ -2591,6 +2738,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2591,6 +2760,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cont_batching = value;
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
@@ -368,10 +390,10 @@ index e4e4aaf..d9806d9 100644
  // The parameters schema of a function tool. A tool without parameters, or with an empty {}, takes zero arguments.
  common_json common_chat_tool_parameters(const common_json & function);
 diff --git a/common/common.h b/common/common.h
-index ae99a08..73e2dcb 100644
+index ae99a08..b4c5ab6 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -396,6 +396,22 @@ struct common_params_speculative_ngram_cache {
+@@ -396,6 +396,24 @@ struct common_params_speculative_ngram_cache {
      std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
  };
  
@@ -387,14 +409,16 @@ index ae99a08..73e2dcb 100644
 +    int32_t     max_checkpoints = 4;  // context checkpoints kept with each saved state (half the earliest, half the latest)
 +    bool        lazy_save     = false; // save a conversation only when its slot is about to drop it; idle slots lend their state to others
 +    bool        keep_previous = true;  // keep the previous turn of a conversation as a second entry (a regenerated answer)
-+    int32_t     min_tokens    = 0;     // skip saving conversations shorter than this many tokens (0 = save all >= chunk_size)
-+    bool        disk_spill    = false; // spill entries evicted from RAM to disk immediately instead of dropping them
++    int32_t     min_tokens      = 0;     // skip saving conversations shorter than this many tokens (0 = save all >= chunk_size)
++    int32_t     disk_min_tokens = 0;     // skip writing to disk shorter than this many tokens (0 = use min_tokens)
++    int32_t     disk_min_delta  = 0;     // skip writing to disk if an on-disk entry already resumes within this many tokens (0 = off)
++    bool        disk_spill      = false; // spill entries evicted from RAM to disk immediately instead of dropping them
 +};
 +
  struct common_params_speculative {
      std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
  
-@@ -600,6 +616,8 @@ struct common_params {
+@@ -600,6 +618,8 @@ struct common_params {
      bool multiline_input   = false; // reverse the usage of `\`
      bool simple_io         = false; // improves compatibility with subprocesses and limited consoles
      bool cont_batching     = true;  // insert new sequences for decoding on-the-fly
@@ -403,7 +427,7 @@ index ae99a08..73e2dcb 100644
      bool no_perf           = false; // disable performance metrics
      bool show_timings      = true;  // show timing information on CLI
      bool ctx_shift         = false; // context shift on infinite text generation
-@@ -667,7 +685,12 @@ struct common_params {
+@@ -667,7 +687,12 @@ struct common_params {
      int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
      int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
      int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
@@ -830,21 +854,22 @@ index 6ccf520..2c0c088 100644
  }
  
 diff --git a/tools/server/server-common.h b/tools/server/server-common.h
-index 146beba..55609c0 100644
+index 146beba..58174a1 100644
 --- a/tools/server/server-common.h
 +++ b/tools/server/server-common.h
-@@ -245,6 +245,9 @@ public:
+@@ -244,6 +244,10 @@ public:
+ 
      // for compatibility with speculative decoding, ctx shift
      const llama_tokens & get_tokens() const;
- 
++    const llama_tokens & raw_tokens() const { return tokens; } // includes LLAMA_TOKEN_NULL media spans when has_media() is true
++
 +    // true when the tokens hold media chunks (has_mtmd only says the server can take media)
 +    bool has_media() const { return !map_idx_to_media.empty(); }
-+
+ 
      llama_tokens get_text_tokens() const;
  
-     std::vector<char> serialize() const;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index e04a99a..e619a59 100644
+index e04a99a..936314b 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,9 @@
@@ -928,7 +953,7 @@ index e04a99a..e619a59 100644
 +        if (ctx_dft != nullptr && spec != nullptr) {
 +            common_speculative_get_state(spec, id, spec_state);
 +        }
-+        lmcache->save(ctx_tgt, ctx_dft, id, prompt.tokens.get_tokens(), prompt.checkpoints, spec_state, slot_keeps, extract_media_spans(prompt.tokens));
++        lmcache->save(ctx_tgt, ctx_dft, id, prompt.tokens.raw_tokens(), prompt.checkpoints, spec_state, slot_keeps, extract_media_spans(prompt.tokens));
 +    }
 +
 +    // --lmcache-lazy: save the conversation before the slot drops or changes it
@@ -1300,7 +1325,7 @@ index e04a99a..e619a59 100644
 +                                        }
 +                                    }
 +                                    server_lmcache::restored r;
-+                                    if (lmcache->restore(ctx_tgt, slot.ctx_dft, slot.id, input_tokens.get_tokens(), prompt_media, (size_t) n_have, r)) {
++                                    if (lmcache->restore(ctx_tgt, slot.ctx_dft, slot.id, input_tokens.raw_tokens(), prompt_media, (size_t) n_have, r)) {
 +                                        if (!r.spec_state.empty() && slot.spec != nullptr) {
 +                                            common_speculative_set_state(slot.spec, slot.id, r.spec_state);
 +                                        }
@@ -1553,10 +1578,10 @@ index e04a99a..e619a59 100644
                  SRV_ERR("%s", "failed to process speculative batch\n");
 diff --git a/tools/server/server-lmcache.cpp b/tools/server/server-lmcache.cpp
 new file mode 100644
-index 0000000..375f736
+index 0000000..d331986
 --- /dev/null
 +++ b/tools/server/server-lmcache.cpp
-@@ -0,0 +1,822 @@
+@@ -0,0 +1,894 @@
 +#include "server-lmcache.h"
 +
 +#include "log.h"
@@ -1667,6 +1692,19 @@ index 0000000..375f736
 +        ++i;
 +    }
 +    return i;
++}
++
++// true when 'a' is an earlier/superseded turn of 'b' (strict prefix, or same long conversation differing only at its tail <= 1536 tokens)
++bool is_superseded_turn(const llama_tokens & a, const std::vector<server_lmcache::media_span> & am,
++                        const llama_tokens & b, const std::vector<server_lmcache::media_span> & bm) {
++    if (a.size() > b.size()) {
++        return false;
++    }
++    if (is_prefix(a, am, b, bm)) {
++        return true;
++    }
++    const size_t n_common = common_prefix_media(a, am, b, bm);
++    return n_common >= 16384 && (a.size() - n_common) <= 1536 && (a.size() < b.size() || a != b);
 +}
 +
 +template <typename T> void put(std::ofstream & out, const T & v) {
@@ -2079,18 +2117,53 @@ index 0000000..375f736
 +    entries.erase(it);
 +}
 +
-+void server_lmcache::drop_earlier_turns(entry_it newest) {
-+    // the earlier turns of this conversation are the entries whose tokens start it; keep the longest (the previous turn)
-+    std::vector<entry_it> earlier;
-+    for (auto it = entries.begin(); it != entries.end(); ++it) {
-+        if (it != newest && is_prefix(it->tokens, it->media, newest->tokens, newest->media)) {
-+            earlier.push_back(it);
++bool server_lmcache::disk_eligible(size_t n_tokens) const {
++    if (!disk()) {
++        return false;
++    }
++    const int64_t dmin = params.disk_min_tokens > 0 ? params.disk_min_tokens : params.min_tokens;
++    return dmin <= 0 || (int64_t) n_tokens >= dmin;
++}
++
++bool server_lmcache::has_disk_cover(const llama_tokens & tokens, const std::vector<media_span> & media) const {
++    if (params.disk_min_delta <= 0) {
++        return false;
++    }
++    for (const auto & e : entries) {
++        if (!e.on_disk) {
++            continue;
++        }
++        const size_t n_common = common_prefix_media(e.tokens, e.media, tokens, media);
++        const size_t resume   = resume_point(e, n_common);
++        if (resume + (size_t) params.disk_min_delta >= tokens.size()) {
++            return true;
 +        }
 +    }
-+    std::sort(earlier.begin(), earlier.end(), [](entry_it a, entry_it b) { return a->tokens.size() > b->tokens.size(); });
-+    // --lmcache-no-previous: not even the previous turn
-+    for (size_t i = params.keep_previous ? 1 : 0; i < earlier.size(); ++i) {
-+        erase(earlier[i], true);
++    return false;
++}
++
++void server_lmcache::drop_earlier_turns(entry_it newest) {
++    // Earlier / near-prefix turns of this conversation in RAM (not yet on disk): keep at most 1 if keep_previous.
++    // On-disk siblings stay until newest is actually written to disk (so disk_min_delta can safely skip rewriting small deltas).
++    std::vector<entry_it> ram_earlier;
++    for (auto it = entries.begin(); it != entries.end(); ++it) {
++        if (it == newest || !is_superseded_turn(it->tokens, it->media, newest->tokens, newest->media)) {
++            continue;
++        }
++        if (it->on_disk) {
++            if (it->data) {
++                ram_bytes -= std::min(ram_bytes, it->bytes);
++                it->data.reset();
++                it->pending = false;
++                it->slot_keeps = false;
++            }
++        } else {
++            ram_earlier.push_back(it);
++        }
++    }
++    std::sort(ram_earlier.begin(), ram_earlier.end(), [](entry_it a, entry_it b) { return a->tokens.size() > b->tokens.size(); });
++    for (size_t i = params.keep_previous ? 1 : 0; i < ram_earlier.size(); ++i) {
++        erase(ram_earlier[i], false);
 +    }
 +}
 +
@@ -2098,7 +2171,7 @@ index 0000000..375f736
 +    const size_t max_bytes = (size_t) std::max(params.ram_mb, 0)*1024*1024;
 +    bool notify_spill = false;
 +    // the oldest entries give up their state: an entry that is on disk stays restorable from there, the others are dropped
-+    // (or queued to spill to disk immediately when --lmcache-disk-spill is on)
++    // (or queued to spill to disk immediately when --lmcache-disk-spill is on, unless below disk_min_tokens or already covered on disk)
 +    for (auto it = entries.end(); ram_bytes > max_bytes && it != entries.begin(); ) {
 +        --it;
 +        if (!it->data) {
@@ -2108,7 +2181,7 @@ index 0000000..375f736
 +            ram_bytes -= std::min(ram_bytes, it->bytes);
 +            it->data.reset();
 +            it->pending = false;
-+        } else if (disk() && params.disk_spill && spill_queue.size() < 4) {
++        } else if (disk_eligible(it->tokens.size()) && params.disk_spill && spill_queue.size() < 4 && !has_disk_cover(it->tokens, it->media)) {
 +            ram_bytes -= std::min(ram_bytes, it->bytes);
 +            spill_queue.push_back({it->hash, it->tokens, it->media, std::move(it->data)});
 +            it->pending = false;
@@ -2303,8 +2376,13 @@ index 0000000..375f736
 +                        continue;
 +                    }
 +                    e.pending = false;
-+                    // an earlier turn of a conversation that a longer entry continues is not worth a write
-+                    const bool superseded = std::any_of(entries.begin(), entries.end(), [&](const entry & f) { return is_prefix(e.tokens, e.media, f.tokens, f.media); });
++                    if (!disk_eligible(e.tokens.size()) || has_disk_cover(e.tokens, e.media)) {
++                        continue;
++                    }
++                    // an earlier/near-prefix turn of a conversation that a longer entry supersedes is not worth a write
++                    const bool superseded = std::any_of(entries.begin(), entries.end(), [&](const entry & f) {
++                        return &f != &e && is_superseded_turn(e.tokens, e.media, f.tokens, f.media);
++                    });
 +                    if (!superseded) {
 +                        todo.push_back(e); // shares the payload
 +                    }
@@ -2325,34 +2403,53 @@ index 0000000..375f736
 +            }
 +            n_written++;
 +            std::lock_guard<std::mutex> lock(mutex);
-+            bool alive = false;
-+            for (auto & x : entries) {
-+                if (x.hash == hash && x.tokens == tokens) {
-+                    x.on_disk = true;
-+                    alive = true;
-+                    if (check_slot_keeps && x.slot_keeps && x.data) {
++            entry_it written_it = entries.end();
++            for (auto it = entries.begin(); it != entries.end(); ++it) {
++                if (it->hash == hash && it->tokens == tokens) {
++                    it->on_disk = true;
++                    written_it = it;
++                    if (check_slot_keeps && it->slot_keeps && it->data) {
 +                        // --lmcache-lazy: a slot still holds it, the disk copy is enough
-+                        ram_bytes -= std::min(ram_bytes, x.bytes);
-+                        x.data.reset();
++                        ram_bytes -= std::min(ram_bytes, it->bytes);
++                        it->data.reset();
 +                    }
++                    break;
 +                }
 +            }
-+            if (!alive) {
++            if (written_it == entries.end()) {
 +                // the entry was dropped while it was written (a later turn replaced it)
 +                std::error_code ec;
 +                fs::remove(path_of(hash), ec);
++                return;
++            }
++            // Now that this newer turn is safely on disk, remove superseded on-disk siblings so only 1 .bin stays per conversation
++            for (auto it = entries.begin(); it != entries.end(); ) {
++                auto cur = it++;
++                if (cur != written_it && cur->on_disk && is_superseded_turn(cur->tokens, cur->media, written_it->tokens, written_it->media)) {
++                    if (cur->data) {
++                        std::error_code ec;
++                        fs::remove(path_of(cur->hash), ec);
++                        cur->on_disk = false;
++                    } else {
++                        erase(cur, true);
++                    }
++                }
 +            }
 +        };
 +        for (const spill_item & s : spills) {
 +            bool need_write = false;
 +            {
 +                std::lock_guard<std::mutex> lock(mutex);
-+                const bool superseded = std::any_of(entries.begin(), entries.end(), [&](const entry & f) { return is_prefix(s.tokens, s.media, f.tokens, f.media); });
-+                if (!superseded) {
-+                    for (const auto & x : entries) {
-+                        if (x.hash == s.hash && x.tokens == s.tokens && x.media == s.media && !x.on_disk) {
-+                            need_write = true;
-+                            break;
++                if (disk_eligible(s.tokens.size()) && !has_disk_cover(s.tokens, s.media)) {
++                    const bool superseded = std::any_of(entries.begin(), entries.end(), [&](const entry & f) {
++                        return !(f.hash == s.hash && f.tokens == s.tokens) && is_superseded_turn(s.tokens, s.media, f.tokens, f.media);
++                    });
++                    if (!superseded) {
++                        for (const auto & x : entries) {
++                            if (x.hash == s.hash && x.tokens == s.tokens && x.media == s.media && !x.on_disk) {
++                                need_write = true;
++                                break;
++                            }
 +                        }
 +                    }
 +                }
@@ -2381,10 +2478,10 @@ index 0000000..375f736
 +}
 diff --git a/tools/server/server-lmcache.h b/tools/server/server-lmcache.h
 new file mode 100644
-index 0000000..5ca795f
+index 0000000..7961a97
 --- /dev/null
 +++ b/tools/server/server-lmcache.h
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,139 @@
 +#pragma once
 +
 +#include "common.h"
@@ -2512,6 +2609,8 @@ index 0000000..5ca795f
 +
 +    std::vector<uint64_t> chunk_keys(const llama_tokens & tokens, const std::vector<media_span> & media) const;
 +    size_t resume_point(const entry & e, size_t n_common) const;
++    bool disk_eligible(size_t n_tokens) const;
++    bool has_disk_cover(const llama_tokens & tokens, const std::vector<media_span> & media) const;
 +    void erase(entry_it it, bool remove_file);
 +    void drop_earlier_turns(entry_it newest);
 +    void evict_ram();
