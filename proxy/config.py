@@ -75,6 +75,18 @@ def max_roundtrips() -> int:
     return int(app_config.get_nested("proxy.max_roundtrips", 15))
 
 
+def max_concurrent_upstream() -> int:
+    """Max concurrent upstream llama-server requests from the proxy.
+
+    0 = auto (match the active model's `parallel` slot count when >= 2; unlimited otherwise).
+    -1 = disabled (unlimited). Positive int = explicit cap.
+    """
+    try:
+        return int(app_config.get_nested("proxy.max_concurrent_upstream", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def max_request_mb() -> int:
     """Largest request body the proxy accepts, in MiB (read when the proxy starts).
 

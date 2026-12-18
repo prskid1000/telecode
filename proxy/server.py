@@ -14,11 +14,13 @@ confined to the `ClientAdapter` subclasses at the top of this file.
 from __future__ import annotations
 
 import asyncio
+import heapq
 import json
 import logging
 import re
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -977,18 +979,132 @@ _SIDE_MODEL_RE = re.compile(r"haiku|flash-lite|nano", re.I)
 _SIDE_MAX_TOKENS = 1024
 
 
-def _pin_side_request(internal: dict[str, Any], active_model: str, requested_model: str) -> None:
-    if internal.get("tools") or "id_slot" in internal:
-        return
+def _pin_side_request(
+    internal: dict[str, Any],
+    active_model: str,
+    requested_model: str,
+    *,
+    client_has_tools: bool | None = None,
+) -> None:
+    """Keep short 1-shot side requests (titles, summaries, suggestions) from polluting
+    LMCache or evicting warm conversation slots.
+
+    Multi-turn tool-using agents (even Haiku subagents) retain `cache_prompt = True`.
+    """
+    has_tools = bool(internal.get("tools")) if client_has_tools is None else client_has_tools
+    non_sys = sum(
+        1 for m in (internal.get("messages") or [])
+        if isinstance(m, dict) and m.get("role") != "system"
+    )
     try:
         mt = int(internal.get("max_tokens") or 0)
     except (TypeError, ValueError):
         mt = 0
-    if not (0 < mt <= _SIDE_MAX_TOKENS or _SIDE_MODEL_RE.search(requested_model or "")):
+
+    is_small_limit = 0 < mt <= _SIDE_MAX_TOKENS
+    is_side_model = bool(_SIDE_MODEL_RE.search(requested_model or ""))
+    is_one_shot_no_tools = not has_tools and (non_sys <= 1 or is_small_limit or is_side_model)
+    is_one_shot_small = non_sys <= 1 and is_small_limit
+    if not (is_one_shot_no_tools or is_one_shot_small):
+        return
+
+    internal["cache_prompt"] = False
+    if "id_slot" in internal:
         return
     n = llama_cfg.as_int(llama_cfg.model_cfg(active_model).get("parallel"), 1)
     if n >= 3:
         internal["id_slot"] = n - 1
+
+
+def _upstream_priority(internal_body: dict[str, Any]) -> int:
+    """Lower runs sooner when the upstream queue is busy: warm turns > cold starts > 1-shot side calls."""
+    if not internal_body.get("cache_prompt", True):
+        return 2
+    non_sys = sum(
+        1 for m in (internal_body.get("messages") or [])
+        if isinstance(m, dict) and m.get("role") != "system"
+    )
+    return 0 if non_sys > 1 else 1
+
+
+class _UpstreamGate:
+    """Priority-ordered concurrency limiter per asyncio loop so burst traffic queues
+    cleanly in the proxy without stalling warm agent turns behind 1-shot side calls.
+    """
+
+    def __init__(self) -> None:
+        self.in_flight = 0
+        self.seq = 0
+        self.waiters: list[tuple[int, int, asyncio.Future[None]]] = []
+
+    def _wake_next(self, limit: int) -> None:
+        while self.in_flight < limit and self.waiters:
+            _prio, _seq, fut = heapq.heappop(self.waiters)
+            if fut.done():
+                continue
+            self.in_flight += 1
+            fut.set_result(None)
+
+    @asynccontextmanager
+    async def slot(self, limit: int, priority: int):
+        if limit <= 0:
+            yield
+            return
+        if self.in_flight < limit:
+            self.in_flight += 1
+            try:
+                yield
+            finally:
+                self.in_flight -= 1
+                self._wake_next(limit)
+            return
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        self.seq += 1
+        heapq.heappush(self.waiters, (priority, self.seq, fut))
+        acquired = False
+        try:
+            await fut
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                self.in_flight -= 1
+                self._wake_next(limit)
+            elif not fut.done():
+                fut.cancel()
+
+
+_UPSTREAM_GATES: dict[int, _UpstreamGate] = {}
+
+
+def _upstream_limit(active_model: str) -> int:
+    cfg_limit = proxy_config.max_concurrent_upstream()
+    if cfg_limit < 0:
+        return 0
+    if cfg_limit > 0:
+        return cfg_limit
+    if not active_model:
+        return 0
+    n = llama_cfg.as_int(llama_cfg.model_cfg(active_model).get("parallel"), 0)
+    return n if n >= 2 else 0
+
+
+@asynccontextmanager
+async def _acquire_upstream_slot(internal_body: dict[str, Any]):
+    model = str(internal_body.get("model") or "")
+    limit = _upstream_limit(model)
+    if limit <= 0:
+        yield
+        return
+    loop_id = id(asyncio.get_running_loop())
+    gate = _UPSTREAM_GATES.get(loop_id)
+    if gate is None:
+        gate = _UpstreamGate()
+        _UPSTREAM_GATES[loop_id] = gate
+    async with gate.slot(limit, _upstream_priority(internal_body)):
+        yield
 
 
 async def _prepare_internal_body(
@@ -1057,7 +1173,8 @@ async def _prepare_internal_body(
     state = conv_state.STORE.get(conv_key)
     _freeze_effort(internal, inference, state)
     _freeze_tool_descriptions(internal, state)
-    _pin_side_request(internal, active_model, requested_model)
+    _client_has_tools = bool(internal.get("tools"))
+    _pin_side_request(internal, active_model, requested_model, client_has_tools=_client_has_tools)
 
     # 3b. Always-on system-prompt cleanup — billing header, `# Environment`
     #     and the `gitStatus:` snapshot. No setting: none of the three is
@@ -1682,189 +1799,192 @@ async def _run_upstream_round(
     # used to skip end_request and pin the inflight count (and with it the
     # idle-unload watcher) forever.
     try:
-        async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
-            async with session.post(url, json=internal_body, headers=headers) as upstream_resp:
-                if upstream_resp.status != 200:
-                    errtext = await upstream_resp.text()
-                    log.warning("upstream %d: %s", upstream_resp.status, errtext[:500])
-                    async with write_lock:
-                        await _ensure_prepared(resp, request)
-                        err = {
-                            "type": "error",
-                            "error": {
-                                "type": "upstream_error",
-                                "status": upstream_resp.status,
-                                "body": errtext[:500],
-                            },
-                        }
-                        if adapter.protocol == "anthropic":
-                            await resp.write(b"event: error\n")
-                            await resp.write(f"data: {json.dumps(err)}\n\n".encode())
-                        elif adapter.protocol == "gemini":
-                            # google.rpc.Status shape; no [DONE] (not JSON).
-                            gerr = {"error": {"code": upstream_resp.status,
-                                              "message": errtext[:500],
-                                              "status": "INTERNAL"}}
-                            await resp.write(f"data: {json.dumps(gerr)}\n\n".encode())
-                        else:
-                            await resp.write(f"data: {json.dumps(err)}\n\n".encode())
-                            await resp.write(b"data: [DONE]\n\n")
-                    return None
+        async with _acquire_upstream_slot(internal_body):
+            async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
+                async with session.post(url, json=internal_body, headers=headers) as upstream_resp:
+                    if upstream_resp.status != 200:
+                        errtext = await upstream_resp.text()
+                        log.warning("upstream %d: %s", upstream_resp.status, errtext[:500])
+                        async with write_lock:
+                            await _ensure_prepared(resp, request)
+                            err = {
+                                "type": "error",
+                                "error": {
+                                    "type": "upstream_error",
+                                    "status": upstream_resp.status,
+                                    "body": errtext[:500],
+                                },
+                            }
+                            if adapter.protocol == "anthropic":
+                                await resp.write(b"event: error\n")
+                                await resp.write(f"data: {json.dumps(err)}\n\n".encode())
+                            elif adapter.protocol == "gemini":
+                                # google.rpc.Status shape; no [DONE] (not JSON).
+                                gerr = {"error": {"code": upstream_resp.status,
+                                                  "message": errtext[:500],
+                                                  "status": "INTERNAL"}}
+                                await resp.write(f"data: {json.dumps(gerr)}\n\n".encode())
+                            else:
+                                await resp.write(f"data: {json.dumps(err)}\n\n".encode())
+                                await resp.write(b"data: [DONE]\n\n")
+                        return None
 
-                async for chunk in upstream_resp.content.iter_any():
-                    text = chunk.decode("utf-8", errors="replace")
-                    buf += text
+                    async for chunk in upstream_resp.content.iter_any():
+                        text = chunk.decode("utf-8", errors="replace")
+                        buf += text
 
-                    while "\n\n" in buf:
-                        event_block, buf = buf.split("\n\n", 1)
-                        data_line = None
-                        for line in event_block.split("\n"):
-                            if line.startswith("data: "):
-                                data_line = line[6:]
-                                break
-                        if data_line is None:
-                            continue
-                        if data_line.strip() == "[DONE]":
-                            # End of stream
-                            if decided == "passthrough":
-                                async with write_lock:
-                                    await resp.write(adapter.end_stream())
-                            return None
+                        while "\n\n" in buf:
+                            event_block, buf = buf.split("\n\n", 1)
+                            data_line = None
+                            for line in event_block.split("\n"):
+                                if line.startswith("data: "):
+                                    data_line = line[6:]
+                                    break
+                            if data_line is None:
+                                continue
+                            if data_line.strip() == "[DONE]":
+                                # End of stream
+                                if decided == "passthrough":
+                                    async with write_lock:
+                                        await resp.write(adapter.end_stream())
+                                return None
 
-                        try:
-                            event = json.loads(data_line)
-                        except json.JSONDecodeError:
-                            continue
-                        prefix_report.note_event(stats, event)
-                        _ch = event.get("choices") or []
-                        if _ch and isinstance(_ch[0], dict):
-                            _dl = _ch[0].get("delta") or {}
-                            if isinstance(_dl.get("reasoning_content"), str):
-                                stats.setdefault("reasoning", []).append(_dl["reasoning_content"])
-                            if isinstance(_dl.get("content"), str):
-                                stats.setdefault("content", []).append(_dl["content"])
+                            try:
+                                event = json.loads(data_line)
+                            except json.JSONDecodeError:
+                                continue
+                            prefix_report.note_event(stats, event)
+                            if not isinstance(event, dict):
+                                continue
+                            _ch = event.get("choices") or []
+                            if _ch and isinstance(_ch[0], dict):
+                                _dl = _ch[0].get("delta") or {}
+                                if isinstance(_dl.get("reasoning_content"), str):
+                                    stats.setdefault("reasoning", []).append(_dl["reasoning_content"])
+                                if isinstance(_dl.get("content"), str):
+                                    stats.setdefault("content", []).append(_dl["content"])
 
-                        # ── Pre-decision: watch first content signal ────────
-                        just_decided = False
-                        if decided is None:
-                            choices = event.get("choices", [])
-                            if choices:
-                                delta = choices[0].get("delta", {}) or {}
-                                tcs = delta.get("tool_calls", []) or []
-                                content = delta.get("content")
+                            # ── Pre-decision: watch first content signal ────────
+                            just_decided = False
+                            if decided is None:
+                                choices = event.get("choices", [])
+                                if choices:
+                                    delta = choices[0].get("delta", {}) or {}
+                                    tcs = delta.get("tool_calls", []) or []
+                                    content = delta.get("content")
 
-                                if tcs:
-                                    # First tool_call — assemble until we know the name,
-                                    # then decide intercept/passthrough.
-                                    for tc in tcs:
-                                        idx = tc.get("index", 0)
-                                        entry = tool_parts.setdefault(idx, {
-                                            "id": tc.get("id", ""),
-                                            "name": "",
-                                            "arguments": "",
-                                        })
-                                        if tc.get("id"):
-                                            entry["id"] = tc["id"]
-                                        fn = tc.get("function", {}) or {}
-                                        if fn.get("name"):
-                                            entry["name"] += fn["name"]
-                                        if "arguments" in fn:
-                                            entry["arguments"] += fn["arguments"] or ""
-                                        if idx not in tool_order:
-                                            tool_order.append(idx)
+                                    if tcs:
+                                        # First tool_call — assemble until we know the name,
+                                        # then decide intercept/passthrough.
+                                        for tc in tcs:
+                                            idx = tc.get("index", 0)
+                                            entry = tool_parts.setdefault(idx, {
+                                                "id": tc.get("id", ""),
+                                                "name": "",
+                                                "arguments": "",
+                                            })
+                                            if tc.get("id"):
+                                                entry["id"] = tc["id"]
+                                            fn = tc.get("function", {}) or {}
+                                            if fn.get("name"):
+                                                entry["name"] += fn["name"]
+                                            if "arguments" in fn:
+                                                entry["arguments"] += fn["arguments"] or ""
+                                            if idx not in tool_order:
+                                                tool_order.append(idx)
 
-                                    first_idx = tool_order[0]
-                                    first_name = tool_parts[first_idx]["name"]
-                                    if first_name:
-                                        if first_name in intercept_names:
-                                            decided = "intercept"
-                                        elif known_names and first_name not in known_names:
-                                            decided = "intercept"  # hallucinated
-                                        else:
-                                            decided = "passthrough"
-                                        just_decided = True
-                                    # else still waiting for full name
-                                elif choices[0].get("finish_reason"):
-                                    decided = "passthrough"
-                                    just_decided = True
-                                elif content:
-                                    # Only NON-BLANK text outside a think block
-                                    # settles the round. llama.cpp emits a bare
-                                    # "\n\n" between </think> and the first
-                                    # tool_call delta; counting that as an answer
-                                    # committed the round to passthrough, so every
-                                    # tool call after it escaped to the client
-                                    # ("No such tool available: ToolSearch").
-                                    # Whitespace is not an answer — keep watching.
-                                    if any(k == "text" and t.strip()
-                                           for k, t in decide_think.push(content)):
+                                        first_idx = tool_order[0]
+                                        first_name = tool_parts[first_idx]["name"]
+                                        if first_name:
+                                            if first_name in intercept_names:
+                                                decided = "intercept"
+                                            elif known_names and first_name not in known_names:
+                                                decided = "intercept"  # hallucinated
+                                            else:
+                                                decided = "passthrough"
+                                            just_decided = True
+                                        # else still waiting for full name
+                                    elif choices[0].get("finish_reason"):
                                         decided = "passthrough"
                                         just_decided = True
+                                    elif content:
+                                        # Only NON-BLANK text outside a think block
+                                        # settles the round. llama.cpp emits a bare
+                                        # "\n\n" between </think> and the first
+                                        # tool_call delta; counting that as an answer
+                                        # committed the round to passthrough, so every
+                                        # tool call after it escaped to the client
+                                        # ("No such tool available: ToolSearch").
+                                        # Whitespace is not an answer — keep watching.
+                                        if any(k == "text" and t.strip()
+                                               for k, t in decide_think.push(content)):
+                                            decided = "passthrough"
+                                            just_decided = True
 
-                        # ── Post-decision handling ──────────────────────────
-                        # If decision flipped THIS event, we already consumed the
-                        # tool-call fragment in the pre-decision branch; don't
-                        # re-append name/arguments below.
-                        if decided is None:
-                            # Still undecided ⇒ what we have so far is thinking.
-                            # Write it now rather than buffering: on a long think
-                            # it is the only thing the user has to look at, and it
-                            # belongs to the message whichever way the round goes.
-                            # If this turns out to be an intercept, the block is
-                            # closed below and the next round appends to the same
-                            # message.
-                            #
-                            # Except a tool-call fragment: undecided here means the
-                            # name is still arriving in pieces, and a tool_use block
-                            # opened on half a name cannot be taken back.
-                            _d = (event.get("choices") or [{}])[0].get("delta", {}) or {}
-                            if not _d.get("tool_calls"):
+                            # ── Post-decision handling ──────────────────────────
+                            # If decision flipped THIS event, we already consumed the
+                            # tool-call fragment in the pre-decision branch; don't
+                            # re-append name/arguments below.
+                            if decided is None:
+                                # Still undecided ⇒ what we have so far is thinking.
+                                # Write it now rather than buffering: on a long think
+                                # it is the only thing the user has to look at, and it
+                                # belongs to the message whichever way the round goes.
+                                # If this turns out to be an intercept, the block is
+                                # closed below and the next round appends to the same
+                                # message.
+                                #
+                                # Except a tool-call fragment: undecided here means the
+                                # name is still arriving in pieces, and a tool_use block
+                                # opened on half a name cannot be taken back.
+                                _d = (event.get("choices") or [{}])[0].get("delta", {}) or {}
+                                if not _d.get("tool_calls"):
+                                    async with write_lock:
+                                        await _ensure_prepared(resp, request)
+                                        await resp.write(adapter.translate_openai_chunk(event))
+                            elif decided == "passthrough":
                                 async with write_lock:
                                     await _ensure_prepared(resp, request)
                                     await resp.write(adapter.translate_openai_chunk(event))
-                        elif decided == "passthrough":
-                            async with write_lock:
-                                await _ensure_prepared(resp, request)
-                                await resp.write(adapter.translate_openai_chunk(event))
-                        elif decided == "intercept":
-                            # Keep assembling the first tool_call's arguments.
-                            # Skip assembly on the decision tick — already done.
-                            choices = event.get("choices", [])
-                            if choices:
-                                delta = choices[0].get("delta", {}) or {}
-                                if not just_decided:
-                                    for tc in delta.get("tool_calls", []) or []:
-                                        idx = tc.get("index", 0)
-                                        if idx not in tool_parts:
-                                            continue
-                                        fn = tc.get("function", {}) or {}
-                                        if fn.get("name"):
-                                            tool_parts[idx]["name"] += fn["name"]
-                                        if "arguments" in fn:
-                                            tool_parts[idx]["arguments"] += fn["arguments"] or ""
-                                if choices[0].get("finish_reason"):
-                                    # Stream ended — return the captured call
-                                    first_idx = tool_order[0]
-                                    entry = tool_parts[first_idx]
-                                    # This chunk never reaches the stream state, so
-                                    # any thinking block opened above would be left
-                                    # without its content_block_stop.
-                                    tail = adapter.close_open_block()
-                                    if tail:
-                                        async with write_lock:
-                                            await _ensure_prepared(resp, request)
-                                            await resp.write(tail)
-                                    return InterceptedToolCall(
-                                        id=entry["id"] or f"call_{uuid.uuid4().hex[:12]}",
-                                        name=entry["name"],
-                                        arguments=entry["arguments"],
-                                        hallucinated=(entry["name"] not in intercept_names),
-                                    )
-                        # else decided is None: still pre-decision, keep reading
-                # stream closed without [DONE]: still finish the client's message
-                if decided == "passthrough":
-                    async with write_lock:
-                        await resp.write(adapter.end_stream())
+                            elif decided == "intercept":
+                                # Keep assembling the first tool_call's arguments.
+                                # Skip assembly on the decision tick — already done.
+                                choices = event.get("choices", [])
+                                if choices:
+                                    delta = choices[0].get("delta", {}) or {}
+                                    if not just_decided:
+                                        for tc in delta.get("tool_calls", []) or []:
+                                            idx = tc.get("index", 0)
+                                            if idx not in tool_parts:
+                                                continue
+                                            fn = tc.get("function", {}) or {}
+                                            if fn.get("name"):
+                                                tool_parts[idx]["name"] += fn["name"]
+                                            if "arguments" in fn:
+                                                tool_parts[idx]["arguments"] += fn["arguments"] or ""
+                                    if choices[0].get("finish_reason"):
+                                        # Stream ended — return the captured call
+                                        first_idx = tool_order[0]
+                                        entry = tool_parts[first_idx]
+                                        # This chunk never reaches the stream state, so
+                                        # any thinking block opened above would be left
+                                        # without its content_block_stop.
+                                        tail = adapter.close_open_block()
+                                        if tail:
+                                            async with write_lock:
+                                                await _ensure_prepared(resp, request)
+                                                await resp.write(tail)
+                                        return InterceptedToolCall(
+                                            id=entry["id"] or f"call_{uuid.uuid4().hex[:12]}",
+                                            name=entry["name"],
+                                            arguments=entry["arguments"],
+                                            hallucinated=(entry["name"] not in intercept_names),
+                                        )
+                            # else decided is None: still pre-decision, keep reading
+                    # stream closed without [DONE]: still finish the client's message
+                    if decided == "passthrough":
+                        async with write_lock:
+                            await resp.write(adapter.end_stream())
     finally:
         try:
             await supervisor.end_request()

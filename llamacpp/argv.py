@@ -157,6 +157,8 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("lmcache_disk_dir",            "--lmcache-disk-dir",          "path"),
     ("lmcache_disk_max_mb",         "--lmcache-disk-max-mb",       "value_nz"),
     ("lmcache_disk_idle_sec",       "--lmcache-disk-idle-sec",     "value"),
+    ("lmcache_min_tokens",          "--lmcache-min-tokens",        "value_nz"),
+    ("lmcache_disk_spill",          "--lmcache-disk-spill",        "flag"),
 
     # Speculative decoding:
     # - spec_type is dispatched in _emit_spec_type() so the "none" sentinel
@@ -389,6 +391,7 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("kv_index_unshared", "--kv-index-unshared",           "flag"),
     ("kv_rows_per_token", "--kv-rows-per-token",           "value_nz"),
     ("prompt_defer_steps", "--prompt-defer-steps",         "value_nz"),
+    ("prompt_defer_batch", "--prompt-defer-batch",         "value_nz"),
 
     # Attention
     ("flash_attn",    "--flash-attn",      "value"),
@@ -749,9 +752,9 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     if not gcfg.get("lmcache"):
         suppressed_global.update({"lmcache", "lmcache_chunk_size", "lmcache_ram_mb", "lmcache_checkpoints", "lmcache_disk",
                                   "lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec", "lmcache_lazy",
-                                  "lmcache_no_previous"})
+                                  "lmcache_no_previous", "lmcache_min_tokens", "lmcache_disk_spill"})
     elif not gcfg.get("lmcache_disk"):
-        suppressed_global.update({"lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec"})
+        suppressed_global.update({"lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec", "lmcache_disk_spill"})
     for k, flag, kind in _GLOBAL_FLAG_SPECS:
         if k in mcfg and k not in _GLOBAL_ONLY_KEYS:
             suppressed_global.add(k)      # the model table emits it
@@ -840,7 +843,7 @@ def moe_hybrid_state_path(model_name: str):
 
 
 # flags that only a patched llama.cpp (llamacpp/patcher.py) or a recent build has: a binary that does not list them in --help refuses to start
-_PATCHED_PREFIXES = ("--kv-host", "--kv-index-unshared", "--kv-rows-per-token", "--prompt-defer-steps", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
+_PATCHED_PREFIXES = ("--kv-host", "--kv-index-unshared", "--kv-rows-per-token", "--prompt-defer-", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
                      "--ctx-checkpoint-tool-call", "--spec-suffix-", "--spec-verify",
                      "--ctx-checkpoint-place", "--prefix-log", "--prompt-share-min", "--spec-dflash-far-pages")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}

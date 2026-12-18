@@ -4002,6 +4002,12 @@ def _proxy(window) -> QWidget:
                                 "limit, enough for any Claude Code request; 200k tokens of text is ~1 MB). "
                                 "Raise it for clients sending base64 video. Applies on restart."))
     yield
+    body.addWidget(_number_row("proxy.max_concurrent_upstream", "Max Concurrent Upstream",
+                                -1, 64, 1, 0, "",
+                                "Max concurrent requests sent to llama-server (0 = auto-match the active "
+                                "model's parallel slots; -1 = unlimited). Excess requests queue in priority "
+                                "order (warm turns > cold starts > 1-shot side calls).", default=0))
+    yield
 
     body = _sec("Model Mapping", "proxy.model_mapping — rewrite body.model on each request")
     yield
@@ -5658,6 +5664,13 @@ def _models(window) -> QWidget:
                         "only every N+1 steps. A step with a prompt chunk takes seconds at long context, and every generating "
                         "slot waits for it (1-2 tok/s while a 190k prompt was read). Higher = smoother replies, slower prompt "
                         "reading. 0 = every step (upstream).", default=0),
+            [f"{p}.parallel"], lambda n: int(n or 1) != 1))
+        yield
+        _sl.addWidget(_dependent(
+            _number_row(f"{p}.prompt_defer_batch", "Max Prompt Tokens per Mixed Step", 0, 8192, 128, 0, "tok",
+                        "--prompt-defer-batch (patch 0005): while some slots generate, cap prompt tokens added to a mixed step "
+                        "at N (full batch size still applies when no slot generates). Keeps mixed steps fast and within "
+                        "moe_hybrid_prompt_max. 0 = no cap.", default=0),
             [f"{p}.parallel"], lambda n: int(n or 1) != 1))
         yield
         _sl.addWidget(_number_row(f"{p}.cuda_pool_trim_mib", "Trim CUDA Pool above", 0, 4096, 16, 0, "MiB",

@@ -379,3 +379,43 @@ def test_spec_suffix_hidraft_prefix_argv(monkeypatch):
     # no drafter / no suffix drafter: the knobs that only mean something with one are left out
     b = build_argv("plain")
     assert "--spec-suffix-global" not in b
+
+
+def test_lmcache_spill_min_tokens_and_defer_batch_argv(monkeypatch):
+    from llamacpp.argv import build_argv
+    from llamacpp import config as lcfg
+    import llamacpp.argv as largv
+
+    test_settings = {
+        "llamacpp": {
+            "lmcache": True,
+            "lmcache_disk": True,
+            "lmcache_min_tokens": 8192,
+            "lmcache_disk_spill": True,
+            "models": {
+                "m": {
+                    "path": "models/m.gguf",
+                    "prompt_defer_steps": 12,
+                    "prompt_defer_batch": 512,
+                },
+            },
+        }
+    }
+    monkeypatch.setattr(app_config, "get_nested", lambda path, default=None: (
+        test_settings["llamacpp"]["models"] if path == "llamacpp.models"
+        else test_settings.get("llamacpp") if path == "llamacpp"
+        else default
+    ))
+    monkeypatch.setattr(lcfg, "binary", lambda: "llama-server")
+    monkeypatch.setattr(largv, "_binary_flags", lambda binary: None)
+
+    a = build_argv("m")
+    assert a[a.index("--lmcache-min-tokens") + 1] == "8192"
+    assert "--lmcache-disk-spill" in a
+    assert a[a.index("--prompt-defer-steps") + 1] == "12"
+    assert a[a.index("--prompt-defer-batch") + 1] == "512"
+
+    test_settings["llamacpp"]["lmcache_disk"] = False
+    b = build_argv("m")
+    assert "--lmcache-disk-spill" not in b
+    assert "--lmcache-min-tokens" in b

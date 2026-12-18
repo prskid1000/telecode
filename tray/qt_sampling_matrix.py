@@ -655,6 +655,12 @@ CACHE_ROWS: list[_Row] = [
     _Row("lmcache_disk_idle_sec", "LMCache Disk Delay", "int",
          "--lmcache-disk-idle-sec: write new conversations to disk only after this many seconds without requests "
          "(and at shutdown). Saves SSD wear.", 0, 3600, 5, 0),
+    _Row("lmcache_min_tokens", "LMCache Min Tokens", "int",
+         "--lmcache-min-tokens (patch 0005): skip saving conversations shorter than this many tokens, so one-shot "
+         "helper prompts never evict long agent sessions. 0 = off.", 0, 131072, 1024, 0),
+    _Row("lmcache_disk_spill", "LMCache Spill on RAM Eviction", "bool",
+         "--lmcache-disk-spill (patch 0005): when RAM is full during active load, write evicted conversations to the "
+         "disk tier instead of discarding them."),
     _Row("lmcache_lazy", "LMCache Saves on Eviction", "bool",
          "--lmcache-lazy (patch 0005): save a conversation only when its slot is about to drop it, not after every request. "
          "A conversation still in its slot costs no LMCache RAM and no copy (5 x 150k: ~4 GB less), and an idle slot lends "
@@ -683,7 +689,8 @@ CACHE_ROWS: list[_Row] = [
 CACHE_DEFAULTS = {"cache_ram": 8192, "cache_idle_slots": True, "ctx_checkpoints": 32, "checkpoint_min_step": 8192,
                   "swa_full": False, "lmcache": False, "lmcache_ram_mb": 8192,
                   "lmcache_chunk_size": 256, "lmcache_checkpoints": 4, "lmcache_disk": False,
-                  "lmcache_disk_max_mb": 65536, "lmcache_disk_idle_sec": 30, "lmcache_lazy": False,
+                  "lmcache_disk_max_mb": 65536, "lmcache_disk_idle_sec": 30, "lmcache_min_tokens": 0,
+                  "lmcache_disk_spill": False, "lmcache_lazy": False,
                   "lmcache_no_previous": False, "ctx_checkpoint_tool_call": False,
                   "ctx_checkpoint_place": False, "prompt_share_min": 0}
 

@@ -409,3 +409,49 @@ def test_note_event_ignores_non_dict_events():
         prefix_report.note_event(stats, ev)
     prefix_report.note_event(stats, {"timings": {"cache_n": 5, "prompt_n": 7}})
     assert stats == {"cache_n": 5, "prompt_n": 7}
+
+
+def test_one_shot_side_request_disables_cache_prompt(monkeypatch):
+    monkeypatch.setattr(srv.llama_cfg, "model_cfg", lambda m: {"parallel": 5})
+    one_shot = {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+                "max_tokens": 2108, "cache_prompt": True}
+    srv._pin_side_request(one_shot, "m", "claude-sonnet-5-5", client_has_tools=False)
+    assert one_shot["cache_prompt"] is False
+    assert one_shot["id_slot"] == 4
+
+    haiku_multi = {"messages": [{"role": "system", "content": "s"},
+                                {"role": "user", "content": "u1"},
+                                {"role": "assistant", "content": "a1"},
+                                {"role": "user", "content": "u2"}],
+                   "max_tokens": 16384, "tools": [_tool("Read")], "cache_prompt": True}
+    srv._pin_side_request(haiku_multi, "m", "claude-haiku-5-5", client_has_tools=True)
+    assert haiku_multi["cache_prompt"] is True
+    assert "id_slot" not in haiku_multi
+
+
+def test_upstream_gate_priority_ordering():
+    async def _run():
+        gate = srv._UpstreamGate()
+        order: list[str] = []
+        entered = asyncio.Event()
+
+        async def hold():
+            async with gate.slot(1, 0):
+                order.append("holder_in")
+                entered.set()
+                await asyncio.sleep(0.05)
+
+        async def waiter(name: str, prio: int):
+            await entered.wait()
+            async with gate.slot(1, prio):
+                order.append(name)
+
+        await asyncio.gather(
+            hold(),
+            waiter("side", 2),
+            waiter("cold", 1),
+            waiter("warm", 0),
+        )
+        assert order == ["holder_in", "warm", "cold", "side"]
+
+    asyncio.run(_run())
