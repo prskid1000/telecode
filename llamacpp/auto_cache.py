@@ -187,7 +187,7 @@ def _fit_to_server_plan(model_name: str, key: str, mib: int, room: int, cap: int
         return mib
     # what a run uses beyond the plan (runtime, draft context, allocator slack): the largest gap any measured setup of
     # this model showed, so a new context size or slot count starts from what the model really did, not from constants
-    unplanned = cfg.preflight_overhead_mib() + (_DRAFT_UNPLANNED_MIB if p.get("draft") else 0)
+    unplanned = cfg.preflight_overhead_mib() + (_DRAFT_UNPLANNED_MIB if (p.get("draft") or preflight._expects_draft(argv)) else 0)
     seen = _plan_gap_mib(model_name)
     if seen is not None:
         unplanned = max(unplanned, seen)

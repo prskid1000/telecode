@@ -24,7 +24,9 @@ _LOG = logging.getLogger("telecode.llamacpp.preflight")
 
 _MMPROJ = re.compile(r"estimated worst-case memory usage of mmproj is ([\d.]+) MiB")
 _ROW = re.compile(r"CUDA0 \(.*?\)\s*\|\s*(\d+)\s*=\s*(\d+)\s*\+\s*\(\s*(\d+)\s*=\s*(\d+)\s*\+\s*(\d+)\s*\+\s*(\d+)\)")
-# more than this on the GPU while only the plan is being made means the weights are being loaded: stop at once
+# llama.cpp's --fit skips measuring extra models (e.g. dflash2) that require ctx_other during dry run
+_EXTRA_MEAS_FAIL = "failed to measure the memory of the extra model"
+# more than this added on the GPU while only the plan is being made means the weights are being loaded: stop at once
 _LOAD_GUARD_MIB = 3000
 
 
@@ -121,6 +123,7 @@ def planned_mib_uncached(argv: list[str], env: Optional[dict] = None, timeout: f
     for i in range(len(cmd) - 1):
         if cmd[i] == "--fit" and cmd[i + 1] == "off":
             cmd[i + 1] = "on"
+    base_used = vram.used_vram_mib()
     creation = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
@@ -139,10 +142,12 @@ def planned_mib_uncached(argv: list[str], env: Optional[dict] = None, timeout: f
     try:
         while time.time() - t0 < timeout and proc.poll() is None:
             text = "".join(lines)
-            if len(_ROW.findall(text)) >= need:
+            n_rows = len(_ROW.findall(text))
+            if n_rows >= need or (need > 1 and n_rows >= 1 and _EXTRA_MEAS_FAIL in text):
                 break
             used = vram.used_vram_mib()
-            if used is not None and used > _LOAD_GUARD_MIB:
+            added = (used - base_used) if (used is not None and base_used is not None) else used
+            if added is not None and added > _LOAD_GUARD_MIB:
                 _LOG.warning("preflight: the server started loading the weights (%d MiB in use), stopped", used)
                 break
             time.sleep(0.2)
@@ -155,13 +160,14 @@ def planned_mib_uncached(argv: list[str], env: Optional[dict] = None, timeout: f
             proc.wait(timeout=5)
         except Exception:
             pass
-    rows = [tuple(int(x) for x in m) for m in _ROW.findall("".join(lines))]
-    if len(rows) < need:
+    full_text = "".join(lines)
+    rows = [tuple(int(x) for x in m) for m in _ROW.findall(full_text)]
+    if len(rows) < need and not (need > 1 and len(rows) >= 1 and _EXTRA_MEAS_FAIL in full_text):
         return None
     target = rows[0][2]  # what the server plans to use on the GPU
     # the draft context shares the weights: only its own context and compute buffers come on top
     draft = sum(r[4] + r[5] for r in rows[1:need])
-    mm = _MMPROJ.search("".join(lines))
+    mm = _MMPROJ.search(full_text)
     offloaded = ("--mmproj" in argv or "-mm" in argv or "--mmproj-url" in argv) and "--no-mmproj-offload" not in argv
     mmproj = int(float(mm.group(1))) if (mm and offloaded) else 0
     return {"target": target, "draft": draft, "mmproj": mmproj, "total": target + draft + mmproj}
