@@ -976,7 +976,27 @@ def _freeze_tool_descriptions(internal: dict[str, Any], state: dict[str, Any] | 
 # max_tokens or a small-model name. Pinned to the last llama slot so it never takes over a slot that holds a
 # long conversation's cache.
 _SIDE_MODEL_RE = re.compile(r"haiku|flash-lite|nano", re.I)
+_EPHEMERAL_TAIL_RE = re.compile(r"Describe your most recent action in 3-5 words", re.I)
 _SIDE_MAX_TOKENS = 1024
+
+
+def _trailing_user_text(messages: Any) -> str:
+    if not isinstance(messages, list):
+        return ""
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") == "system":
+            continue
+        if msg.get("role") != "user":
+            return ""
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            for blk in reversed(content):
+                if isinstance(blk, dict) and blk.get("type") == "text":
+                    return str(blk.get("text") or "")
+        return ""
+    return ""
 
 
 def _pin_side_request(
@@ -990,10 +1010,14 @@ def _pin_side_request(
     LMCache or evicting warm conversation slots.
 
     Multi-turn tool-using agents (even Haiku subagents) retain `cache_prompt = True`.
+    Piggybacked ephemeral status calls (e.g. "Describe your most recent action ...")
+    keep `cache_prompt = True` so they reuse the parent conversation's prefix, but set
+    `cache_save = False` so they never overwrite LMCache or evict clean checkpoints.
     """
     has_tools = bool(internal.get("tools")) if client_has_tools is None else client_has_tools
+    msgs = internal.get("messages") or []
     non_sys = sum(
-        1 for m in (internal.get("messages") or [])
+        1 for m in msgs
         if isinstance(m, dict) and m.get("role") != "system"
     )
     try:
@@ -1005,20 +1029,22 @@ def _pin_side_request(
     is_side_model = bool(_SIDE_MODEL_RE.search(requested_model or ""))
     is_one_shot_no_tools = not has_tools and (non_sys <= 1 or is_small_limit or is_side_model)
     is_one_shot_small = non_sys <= 1 and is_small_limit
-    if not (is_one_shot_no_tools or is_one_shot_small):
+    if is_one_shot_no_tools or is_one_shot_small:
+        internal["cache_prompt"] = False
+        if "id_slot" in internal:
+            return
+        n = llama_cfg.as_int(llama_cfg.model_cfg(active_model).get("parallel"), 1)
+        if n >= 3:
+            internal["id_slot"] = n - 1
         return
 
-    internal["cache_prompt"] = False
-    if "id_slot" in internal:
-        return
-    n = llama_cfg.as_int(llama_cfg.model_cfg(active_model).get("parallel"), 1)
-    if n >= 3:
-        internal["id_slot"] = n - 1
+    if non_sys >= 2 and _EPHEMERAL_TAIL_RE.search(_trailing_user_text(msgs)):
+        internal["cache_save"] = False
 
 
 def _upstream_priority(internal_body: dict[str, Any]) -> int:
-    """Lower runs sooner when the upstream queue is busy: warm turns > cold starts > 1-shot side calls."""
-    if not internal_body.get("cache_prompt", True):
+    """Lower runs sooner when the upstream queue is busy: warm turns > cold starts > 1-shot/ephemeral side calls."""
+    if not internal_body.get("cache_prompt", True) or not internal_body.get("cache_save", True):
         return 2
     non_sys = sum(
         1 for m in (internal_body.get("messages") or [])

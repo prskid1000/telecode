@@ -162,7 +162,7 @@
         "backend_sampling": true,
         "lmcache": true,
         "cache_ram": 0,
-        "ctx_checkpoints": 4,
+        "ctx_checkpoints": 12,
         "cache_idle_slots": false,
         "moe_hybrid_prompt_all": true,
         "mmproj": "D:\\.models\\qwen4-35B\\mmproj-F16.gguf",
@@ -190,7 +190,7 @@
         "prefix_log": "data/logs/llama_prefix.jsonl",
         "lmcache_lazy": true,
         "lmcache_no_previous": true,
-        "ctx_checkpoint_place": true,
+        "ctx_checkpoint_place": false,
         "prompt_share_min": 4096
       }
     },
@@ -257,7 +257,7 @@
     "vram_ceiling_mib": 11700,
     "preflight_vram": true,
     "preflight_overhead_mib": 450,
-    "lmcache_checkpoints": 2,
+    "lmcache_checkpoints": 4,
     "lmcache_disk_idle_sec": 300,
     "win_power_throttle_off": true,
     "prevent_sleep": true,

@@ -455,3 +455,24 @@ def test_upstream_gate_priority_ordering():
         assert order == ["holder_in", "warm", "cold", "side"]
 
     asyncio.run(_run())
+
+
+def test_ephemeral_side_request_sets_cache_save_false(monkeypatch):
+    monkeypatch.setattr(srv.llama_cfg, "model_cfg", lambda m: {"parallel": 5})
+    req = {
+        "messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "Describe your most recent action in 3-5 words using present tense (-ing). Do not use tools."},
+        ],
+        "max_tokens": 16384,
+        "tools": [_tool("Read")],
+        "cache_prompt": True,
+    }
+    srv._pin_side_request(req, "m", "claude-sonnet-5-5", client_has_tools=True)
+    assert req["cache_prompt"] is True
+    assert req["cache_save"] is False
+    assert "id_slot" not in req
+    assert srv._upstream_priority(req) == 2
+
