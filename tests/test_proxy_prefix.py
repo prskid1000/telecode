@@ -474,5 +474,529 @@ def test_ephemeral_side_request_sets_cache_save_false(monkeypatch):
     assert req["cache_prompt"] is True
     assert req["cache_save"] is False
     assert "id_slot" not in req
-    assert srv._upstream_priority(req) == 2
+    assert srv._upstream_priority(req) == 3
+
+
+def test_tools_stability_tier_keeps_shared_core_first():
+    read_core = ["Bash", "Glob", "Grep", "Monitor", "Read", "TaskStop", "ToolSearch"]
+    write_web = ["Edit", "Write", "web_search"]
+    core = read_core + write_web
+    parent_tools = [_tool("Agent")] + [_tool(n) for n in reversed(core)]
+    sub_tools = [_tool(n) for n in read_core] + [_tool("StructuredOutput")]
+    mcp_tools = [_tool("Agent"), _tool("mcp__magic-db__run_sql")] + [_tool(n) for n in core]
+
+    p_out, _ = srv._apply_tool_transforms({"tools": parent_tools}, {}, False, [])
+    s_out, _ = srv._apply_tool_transforms({"tools": sub_tools}, {}, False, [])
+    m_out, _ = srv._apply_tool_transforms({"tools": mcp_tools}, {}, False, [])
+
+    p_names = [t["function"]["name"] for t in p_out["tools"]]
+    s_names = [t["function"]["name"] for t in s_out["tools"]]
+    m_names = [t["function"]["name"] for t in m_out["tools"]]
+    # Read-only subagent shares entire read_core prefix identically with coding & MCP sessions
+    assert p_names[:7] == read_core
+    assert s_names[:7] == read_core
+    assert m_names[:7] == read_core
+    assert p_names[7:10] == write_web
+    assert s_names[7:] == ["StructuredOutput"]
+    assert p_names[10:] == ["Agent"]
+    assert m_names[10:] == ["Agent", "mcp__magic-db__run_sql"]
+
+
+def test_upstream_priority_warm_vs_cold():
+    req = {
+        "messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+        ],
+        "cache_prompt": True,
+    }
+    assert srv._upstream_priority(req, warm=False) == 2
+    assert srv._upstream_priority(req, warm=True, delta_chars=20000) == 1
+    assert srv._upstream_priority(req, warm=True, delta_chars=500) == 0
+
+
+def test_cold_pp_gate_releases_on_first_token(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 5)
+        srv._COLD_PP_GATES.clear()
+        srv._HEAVY_PP_GATES.clear()
+        srv._UPSTREAM_GATES.clear()
+        big_msg = "x" * 13000
+        cold_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": big_msg}]}
+        warm_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "ok"}]}
+
+        events: list[str] = []
+        two_cold_in = asyncio.Event()
+        release_evt = asyncio.Event()
+        cold_entered = 0
+
+        async def cold_task(idx: int):
+            nonlocal cold_entered
+            async with srv._acquire_upstream_slot(cold_req, warm=False) as rel:
+                cold_entered += 1
+                events.append(f"cold_in_{idx}")
+                if cold_entered == srv._lane_limits(5)[2]:
+                    two_cold_in.set()
+                await release_evt.wait()
+                rel()
+                await asyncio.sleep(0.02)
+                events.append(f"cold_done_{idx}")
+
+        async def warm_task():
+            await two_cold_in.wait()
+            async with srv._acquire_upstream_slot(warm_req, warm=True, delta_chars=100):
+                events.append("warm_ran_immediately")
+
+        t1 = asyncio.create_task(cold_task(1))
+        t2 = asyncio.create_task(cold_task(2))
+        t3 = asyncio.create_task(cold_task(3))
+        tw = asyncio.create_task(warm_task())
+        await two_cold_in.wait()
+        await asyncio.sleep(0.02)
+        assert "warm_ran_immediately" in events  # warm was NOT blocked by 2 cold PPs
+        assert "cold_in_3" not in events        # 3rd cold PP waited for token 1 release
+        release_evt.set()
+        await asyncio.gather(t1, t2, t3, tw)
+        assert "cold_in_3" in events
+
+    asyncio.run(_run())
+
+
+def test_upstream_winerror64_emits_clean_sse_error(monkeypatch):
+    import aiohttp
+
+    class _FakeSupervisor:
+        async def begin_request(self):
+            pass
+
+        async def end_request(self):
+            pass
+
+    class _FailSession:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            raise aiohttp.ClientOSError(64, "The specified network name is no longer available")
+
+    class _DummyResp:
+        prepared = True
+
+        def __init__(self):
+            self.chunks: list[bytes] = []
+
+        async def write(self, data: bytes):
+            self.chunks.append(data)
+
+    async def _run():
+        async def _sup():
+            return _FakeSupervisor()
+
+        monkeypatch.setattr(srv, "get_supervisor", _sup)
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 0)
+        monkeypatch.setattr(srv.llama_cfg, "upstream_url", lambda: "http://127.0.0.1:1234")
+        monkeypatch.setattr(srv.aiohttp, "ClientSession", _FailSession)
+
+        resp = _DummyResp()
+        adapter = srv.AnthropicAdapter("claude-sonnet-5-5")
+        res = await srv._run_upstream_round(
+            {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+            {},
+            resp,
+            object(),
+            adapter,
+            {},
+            intercept_names=set(),
+            known_names=set(),
+            write_lock=asyncio.Lock(),
+        )
+        assert res is None
+        payload = b"".join(resp.chunks).decode("utf-8")
+        assert "event: error" in payload
+        assert "upstream_error" in payload
+        assert "no longer available" in payload
+
+    asyncio.run(_run())
+
+
+def test_prepare_compaction_drops_trailing_env_and_disables_cache_save():
+    internal = {
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "assistant", "content": "No response requested."},
+            {"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n</system-reminder>"},
+                {"type": "text", "text": "CRITICAL: Respond with TEXT ONLY. Your task is to create a detailed summary of the conversation so far. Respond with plain text only — a <summary> block."},
+            ]},
+            {"role": "user", "content": "# Environment\n - Primary working directory: D:\\Codebase\n - Shell: PowerShell"},
+        ],
+        "cache_prompt": True,
+        "cache_save": True,
+    }
+    assert srv._prepare_compaction(internal) is True
+    assert internal["cache_prompt"] is True
+    assert internal["cache_save"] is False
+    assert len(internal["messages"]) == 3  # trailing # Environment popped
+    last_text = internal["messages"][-1]["content"][-1]["text"]
+    assert "[COMPACTION REQUIRED:" in last_text
+    assert srv._upstream_priority(internal, warm=True, compaction=True) == 0
+
+
+def test_compaction_retries_when_first_reply_is_empty_or_no_response(monkeypatch):
+    class _FakeSupervisor:
+        async def begin_request(self):
+            pass
+
+        async def end_request(self):
+            pass
+
+    class _FakeContent:
+        def __init__(self, chunks: list[bytes]):
+            self._chunks = chunks
+
+        async def iter_any(self):
+            for c in self._chunks:
+                yield c
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self, chunks: list[bytes]):
+            self.content = _FakeContent(chunks)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    call_no = 0
+    sse_attempt_0 = [
+        b'data: {"choices":[{"delta":{"content":"<think>skip</think>No response requested."}}]}\n\n',
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        b'data: [DONE]\n\n',
+    ]
+    sse_attempt_1 = [
+        b'data: {"choices":[{"delta":{"content":"<summary>Detailed summary of the work and verification results.</summary>"}}]}\n\n',
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        b'data: [DONE]\n\n',
+    ]
+
+    class _MockSession:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            nonlocal call_no
+            call_no += 1
+            return _FakeResp(sse_attempt_0 if call_no == 1 else sse_attempt_1)
+
+    class _DummyResp:
+        prepared = True
+
+        def __init__(self):
+            self.chunks: list[bytes] = []
+
+        async def write(self, data: bytes):
+            self.chunks.append(data)
+
+    async def _run():
+        async def _sup():
+            return _FakeSupervisor()
+
+        monkeypatch.setattr(srv, "get_supervisor", _sup)
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 0)
+        monkeypatch.setattr(srv.llama_cfg, "upstream_url", lambda: "http://127.0.0.1:1234")
+        monkeypatch.setattr(srv.aiohttp, "ClientSession", _MockSession)
+
+        resp = _DummyResp()
+        adapter = srv.AnthropicAdapter("claude-sonnet-5-5")
+        lock = asyncio.Lock()
+        stats0: dict = {}
+        res0 = await srv._run_upstream_round(
+            {"model": "m", "messages": [{"role": "user", "content": "summarize"}]},
+            {}, resp, object(), adapter, {},
+            intercept_names=set(), known_names=set(), write_lock=lock,
+            stats=stats0, require_text=True, compaction=True,
+        )
+        assert res0 is None
+        assert stats0.get("retry_empty") is True
+        assert resp.chunks == []  # empty junk was buffered and dropped
+
+        stats1: dict = {}
+        res1 = await srv._run_upstream_round(
+            {"model": "m", "messages": [{"role": "user", "content": "retry"}]},
+            {}, resp, object(), adapter, {},
+            intercept_names=set(), known_names=set(), write_lock=lock,
+            stats=stats1, require_text=False, compaction=True,
+        )
+        assert res1 is None
+        out = b"".join(resp.chunks).decode("utf-8")
+        assert "Detailed summary of the work" in out
+        assert "No response requested" not in out
+
+    asyncio.run(_run())
+
+
+def test_responses_priority_and_chars_hint():
+    cold = {"model": "m", "instructions": "sys prompt", "input": [{"role": "user", "content": "hi" * 7000}]}
+    warm = {
+        "model": "m",
+        "instructions": "sys prompt",
+        "input": [
+            {"role": "developer", "content": "dev"},
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "turn 2"},
+        ],
+    }
+    assert srv._upstream_priority(cold) == 2
+    assert srv._upstream_priority(warm) == 0
+    assert srv._body_chars_hint(cold) == len("sys prompt") + len(str(cold["input"][0]))
+
+
+def test_responses_upstream_handles_winerror64_stream_and_nonstream(monkeypatch):
+    calls: list[str] = []
+
+    class _FakeSupervisor:
+        async def begin_request(self):
+            calls.append("begin")
+
+        async def end_request(self):
+            calls.append("end")
+
+    class _FailSession:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            raise srv.aiohttp.ClientOSError(64, "The specified network name is no longer available")
+
+    class _DummyStreamResp:
+        def __init__(self):
+            self.prepared = False
+            self.headers: dict[str, str] = {}
+            self.chunks: list[bytes] = []
+            self.eof = False
+
+        async def prepare(self, _req):
+            self.prepared = True
+
+        async def write(self, data: bytes):
+            self.chunks.append(data)
+
+        async def write_eof(self):
+            self.eof = True
+
+    async def _run():
+        async def _sup():
+            return _FakeSupervisor()
+
+        finished: list[tuple[object, int, str | None]] = []
+        monkeypatch.setattr(srv, "get_supervisor", _sup)
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 0)
+        monkeypatch.setattr(srv.llama_cfg, "upstream_url", lambda: "http://127.0.0.1:1234")
+        monkeypatch.setattr(srv.aiohttp, "ClientSession", _FailSession)
+        monkeypatch.setattr(srv.request_log, "finish", lambda rid, status, error=None: finished.append((rid, status, error)))
+
+        non_stream = await srv._responses_upstream(
+            object(), "rid1", {"model": "m", "input": "hi", "stream": False}, "gpt-5"
+        )
+        assert non_stream.status == 502
+        assert b"no longer available" in non_stream.body
+        assert calls == ["begin", "end"]
+        assert finished[-1][1] == 502
+
+        created_streams: list[_DummyStreamResp] = []
+
+        def _make_stream_resp():
+            r = _DummyStreamResp()
+            created_streams.append(r)
+            return r
+
+        async def _fake_heartbeat(resp, req, lock, *, protocol):
+            await srv._ensure_prepared(resp, req)
+            return None
+
+        monkeypatch.setattr(srv.web, "StreamResponse", _make_stream_resp)
+        monkeypatch.setattr(srv, "_apply_cors_to_stream", lambda *_a, **_kw: None)
+        monkeypatch.setattr(srv, "_start_heartbeat", _fake_heartbeat)
+
+        stream_resp = await srv._responses_upstream(
+            object(), "rid2", {"model": "m", "input": "hi", "stream": True}, "gpt-5"
+        )
+        assert stream_resp is created_streams[0]
+        assert stream_resp.eof is True
+        payload = b"".join(stream_resp.chunks).decode("utf-8")
+        assert "event: error" in payload
+        assert "upstream_error" in payload
+        assert "no longer available" in payload
+        assert calls == ["begin", "end", "begin", "end"]
+        assert finished[-1][1] == 502
+
+    asyncio.run(_run())
+
+
+def test_downstream_client_reset_not_logged_as_upstream_error(monkeypatch, caplog):
+    class _FakeSupervisor:
+        async def begin_request(self):
+            pass
+
+        async def end_request(self):
+            pass
+
+    class _FakeContent:
+        async def iter_any(self):
+            yield b'data: {"choices":[{"delta":{"content":"hello world this is enough visible text to passthrough"}}]}\n\n'
+            yield b'data: [DONE]\n\n'
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self):
+            self.content = _FakeContent()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _MockSession:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            return _FakeResp()
+
+    class _ClosingResp:
+        prepared = True
+
+        async def write(self, _data: bytes):
+            raise srv.aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+
+    async def _run():
+        async def _sup():
+            return _FakeSupervisor()
+
+        monkeypatch.setattr(srv, "get_supervisor", _sup)
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 0)
+        monkeypatch.setattr(srv.llama_cfg, "upstream_url", lambda: "http://127.0.0.1:1234")
+        monkeypatch.setattr(srv.aiohttp, "ClientSession", _MockSession)
+
+        caplog.clear()
+        adapter = srv.AnthropicAdapter("claude-sonnet-5-5")
+        try:
+            await srv._run_upstream_round(
+                {"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                {},
+                _ClosingResp(),
+                object(),
+                adapter,
+                {},
+                intercept_names=set(),
+                known_names=set(),
+                write_lock=asyncio.Lock(),
+            )
+            raise AssertionError("expected ConnectionResetError")
+        except ConnectionResetError as exc:
+            assert type(exc) is ConnectionResetError
+            assert not isinstance(exc, srv.aiohttp.ClientError)
+        assert "upstream connection error" not in caplog.text
+
+    asyncio.run(_run())
+
+
+def test_lane_limits_auto_scale_from_parallel_and_reserve_fast_slot(monkeypatch):
+    assert srv._lane_limits(2) == (0, 2, 2)
+    assert srv._lane_limits(3) == (1, 2, 1)
+    assert srv._lane_limits(4) == (1, 3, 1)
+    assert srv._lane_limits(5) == (1, 4, 2)
+    assert srv._lane_limits(8) == (2, 6, 3)
+
+    async def _run():
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 4)
+        srv._COLD_PP_GATES.clear()
+        srv._HEAVY_PP_GATES.clear()
+        srv._UPSTREAM_GATES.clear()
+        heavy_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "x" * 15000}]}
+        fast_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "ok"}]}
+
+        events: list[str] = []
+        three_heavy_in = asyncio.Event()
+        release_evt = asyncio.Event()
+        heavy_count = 0
+
+        async def heavy_task(idx: int):
+            nonlocal heavy_count
+            async with srv._acquire_upstream_slot(heavy_req, warm=True, delta_chars=15000) as rel:
+                heavy_count += 1
+                events.append(f"heavy_{idx}")
+                if heavy_count == 3:
+                    three_heavy_in.set()
+                await release_evt.wait()
+                rel()
+
+        async def fast_task():
+            await three_heavy_in.wait()
+            async with srv._acquire_upstream_slot(fast_req, warm=True, delta_chars=100):
+                events.append("fast_ran")
+
+        tasks = [asyncio.create_task(heavy_task(i)) for i in range(4)]
+        tf = asyncio.create_task(fast_task())
+        await three_heavy_in.wait()
+        await asyncio.sleep(0.02)
+        assert "fast_ran" in events
+        assert "heavy_3" not in events
+        release_evt.set()
+        await asyncio.gather(*tasks, tf)
+        assert "heavy_3" in events
+
+    asyncio.run(_run())
+
+
+def test_effort_unified_across_subagents_on_same_model(_store):
+    srv._MODEL_EFFORT.clear()
+    st_main = _store.get("main_conv")
+    st_sub = _store.get("sub_conv")
+    b_main = {"chat_template_kwargs": {"reasoning_effort": "low"}, "thinking_budget_tokens": 1024}
+    b_sub = {"chat_template_kwargs": {"reasoning_effort": "high"}, "thinking_budget_tokens": 4096}
+
+    srv._freeze_effort(b_main, INF, st_main, model_key="qwen4-test")
+    srv._freeze_effort(b_sub, INF, st_sub, model_key="qwen4-test")
+
+    assert b_sub["chat_template_kwargs"]["reasoning_effort"] == "low"
+    assert b_sub["thinking_budget_tokens"] == 4096
+
+
+
+
+
+
 

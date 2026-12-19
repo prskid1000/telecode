@@ -392,6 +392,8 @@ def test_lmcache_spill_min_tokens_and_defer_batch_argv(monkeypatch):
             "lmcache_disk": True,
             "lmcache_min_tokens": 8192,
             "lmcache_disk_spill": True,
+            "lmcache_disk_preload_pct": 50,
+            "lmcache_idle_flush_sec": 15,
             "models": {
                 "m": {
                     "path": "models/m.gguf",
@@ -412,10 +414,14 @@ def test_lmcache_spill_min_tokens_and_defer_batch_argv(monkeypatch):
     a = build_argv("m")
     assert a[a.index("--lmcache-min-tokens") + 1] == "8192"
     assert "--lmcache-disk-spill" in a
+    assert a[a.index("--lmcache-disk-preload-pct") + 1] == "50"
+    assert a[a.index("--lmcache-idle-flush-sec") + 1] == "15"
     assert a[a.index("--prompt-defer-steps") + 1] == "12"
     assert a[a.index("--prompt-defer-batch") + 1] == "512"
 
     test_settings["llamacpp"]["lmcache_disk"] = False
     b = build_argv("m")
     assert "--lmcache-disk-spill" not in b
+    assert "--lmcache-disk-preload-pct" not in b
+    assert "--lmcache-idle-flush-sec" not in b
     assert "--lmcache-min-tokens" in b

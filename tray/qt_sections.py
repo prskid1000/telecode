@@ -4006,7 +4006,17 @@ def _proxy(window) -> QWidget:
                                 -1, 64, 1, 0, "",
                                 "Max concurrent requests sent to llama-server (0 = auto-match the active "
                                 "model's parallel slots; -1 = unlimited). Excess requests queue in priority "
-                                "order (warm turns > cold starts > 1-shot side calls).", default=0))
+                                "order (fast warm turns > heavy PP > cold starts > 1-shot side calls).", default=0))
+    yield
+    body.addWidget(_number_row("proxy.heavy_delta_chars", "Heavy PP Delta Threshold",
+                                0, 262144, 1000, 0, "chars",
+                                "Warm turns adding at least this many chars queue in the heavy-PP lane so "
+                                "small fast turns keep reserved slot headroom (0 = off).", default=12000))
+    yield
+    body.addWidget(_toggle_row("proxy.uniform_template_effort", "Uniform Subagent Template Effort",
+                                "Share one chat-template effort line across all sessions/subagents of the same "
+                                "model (stopping token-9 prefix breaks; per-turn thinking budget still applies).",
+                                default=True))
     yield
 
     body = _sec("Model Mapping", "proxy.model_mapping — rewrite body.model on each request")

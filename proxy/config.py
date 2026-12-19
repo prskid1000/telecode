@@ -87,6 +87,22 @@ def max_concurrent_upstream() -> int:
         return 0
 
 
+def uniform_template_effort() -> bool:
+    """Share one template effort line across all sessions/subagents on the same model."""
+    val = app_config.get_nested("proxy.uniform_template_effort", True)
+    return True if val is None else bool(val)
+
+
+def heavy_delta_chars() -> int:
+    """Delta-char threshold separating fast warm turns (priority 0) from heavy-PP warm turns (priority 1).
+    0 = disable heavy/fast split."""
+    try:
+        val = app_config.get_nested("proxy.heavy_delta_chars", 12000)
+        return max(0, int(12000 if val is None else val))
+    except (TypeError, ValueError):
+        return 12000
+
+
 def max_request_mb() -> int:
     """Largest request body the proxy accepts, in MiB (read when the proxy starts).
 

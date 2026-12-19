@@ -20,6 +20,7 @@ import logging
 import re
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -72,7 +73,7 @@ _HEARTBEAT_INTERVAL = 2.0
 # (asyncio.TimeoutError stringifies to ""). Cap the wall clock at 1 hour and
 # rely on sock_read to catch a genuinely hung upstream: during streaming,
 # tokens arrive continuously so the read timer never trips.
-_UPSTREAM_TIMEOUT = aiohttp.ClientTimeout(total=3600, sock_connect=10, sock_read=300)
+_UPSTREAM_TIMEOUT = aiohttp.ClientTimeout(total=3600, sock_connect=10, sock_read=600)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -87,6 +88,18 @@ async def _ensure_prepared(resp: web.StreamResponse, request: web.Request) -> No
     resp.headers["Connection"] = "keep-alive"
     _apply_cors_to_stream(resp, request)
     await resp.prepare(request)
+
+
+async def _write_sse(resp: web.StreamResponse, data: bytes) -> None:
+    """Write downstream SSE bytes, normalizing aiohttp's ClientConnectionResetError
+    (which subclasses aiohttp.ClientError) to bare ConnectionResetError so client
+    disconnects are never mislogged as upstream connection errors."""
+    try:
+        await resp.write(data)
+    except ConnectionResetError as exc:
+        if type(exc) is ConnectionResetError:
+            raise
+        raise ConnectionResetError(str(exc)) from exc
 
 
 async def _start_heartbeat(
@@ -521,6 +534,33 @@ def _date_note(state: dict[str, Any] | None, pending_notes: list[str]) -> None:
         conv_state.STORE.dirty()
 
 
+# Invariant core tools shared across main agents, subagents, and MCP variants render first so optional tools
+# (Agent, StructuredOutput, mcp__*) append afterward instead of shifting token 63 on subagent forks.
+_CORE_READ_TOOLS: frozenset[str] = frozenset({
+    "Bash", "Glob", "Grep", "Monitor", "Read", "TaskStop", "ToolSearch",
+})
+_CORE_EDIT_WEB_TOOLS: frozenset[str] = frozenset({
+    "Edit", "WebFetch", "WebSearch", "Write", "web_search",
+})
+_OPTIONAL_AGENT_TOOLS: frozenset[str] = frozenset({
+    "Agent", "StructuredOutput",
+})
+
+
+def _tool_sort_key(tool: dict[str, Any]) -> tuple[int, str]:
+    fn = tool.get("function") if isinstance(tool.get("function"), dict) else None
+    name = str((fn.get("name", "") if fn else tool.get("name", "")) or "")
+    if name in _CORE_READ_TOOLS:
+        return (0, name)
+    if name in _CORE_EDIT_WEB_TOOLS:
+        return (1, name)
+    if name in _OPTIONAL_AGENT_TOOLS:
+        return (3, name)
+    if name.startswith("mcp__"):
+        return (4, name)
+    return (2, name)
+
+
 def _apply_tool_transforms(
     body: dict[str, Any],
     profile: dict | None,
@@ -666,7 +706,7 @@ def _apply_tool_transforms(
     else:
         tools = managed_oa + tools
 
-    tools.sort(key=_fn_name)
+    tools.sort(key=_tool_sort_key)
 
     if tools:
         body["tools"] = tools
@@ -910,28 +950,62 @@ async def _inline_media_urls(body: dict[str, Any], inbound_protocol: str) -> Non
                                    "data": data}
 
 
-def _freeze_effort(internal: dict[str, Any], inference: dict[str, Any], state: dict[str, Any] | None) -> None:
-    """Keep the template's effort value of the conversation's first request.
+_MODEL_EFFORT: dict[str, tuple[str, Any]] = {}
 
-    The value renders in the template's very first line (Qwen4: `Reasoning effort is set to <effort>.`), so a
-    client changing effort mid-session (Claude Code does) would re-prefill the whole prompt. Later changes
-    still reach the thinking budget (`thinking_budget_tokens`, a body field, not part of the prompt)."""
-    if state is None:
-        return
+
+def _freeze_effort(
+    internal: dict[str, Any],
+    inference: dict[str, Any],
+    state: dict[str, Any] | None,
+    *,
+    model_key: str = "",
+) -> None:
+    """Keep one template effort value so the opening system line never moves.
+
+    When `model_key` is given, all conversations on that model share the same template
+    effort (eliminating token-9 prefix breaks between `low`/`high` subagents while per-turn
+    `thinking_budget_tokens` still controls reasoning length independently).
+    """
     cfg = inference.get("reasoning_effort")
     key = str(cfg.get("template_key") or "").strip() if isinstance(cfg, dict) else ""
     if not key:
         return
     ctk = dict(internal.get("chat_template_kwargs") or {})
     cur = ctk.get(key)
-    if "effort" not in state:
-        state["effort"] = cur
-        conv_state.STORE.dirty()
+
+    frozen: Any = None
+    has_frozen = False
+    if model_key:
+        mk_entry = _MODEL_EFFORT.get(model_key)
+        if mk_entry is not None and mk_entry[0] == key:
+            frozen = mk_entry[1]
+            has_frozen = True
+        else:
+            if state is not None and "effort" in state:
+                default_eff = state["effort"]
+            elif isinstance(cfg, dict) and "default" in cfg:
+                default_eff = cfg.get("default")
+            else:
+                default_eff = cur
+            _MODEL_EFFORT[model_key] = (key, default_eff)
+            frozen = default_eff
+            has_frozen = True
+
+    if state is not None:
+        if "effort" not in state:
+            state["effort"] = frozen if has_frozen else cur
+            conv_state.STORE.dirty()
+            if not has_frozen:
+                return
+        elif not has_frozen:
+            frozen = state["effort"]
+            has_frozen = True
+    elif not has_frozen:
         return
-    frozen = state["effort"]
+
     if cur == frozen:
         return
-    log.info("effort: this conversation keeps %s=%r (the request asked %r; only its thinking budget applies)",
+    log.info("effort: keeping template %s=%r (request asked %r; thinking_budget_tokens still applies)",
              key, frozen, cur)
     if frozen is None:
         ctk.pop(key, None)
@@ -977,6 +1051,15 @@ def _freeze_tool_descriptions(internal: dict[str, Any], state: dict[str, Any] | 
 # long conversation's cache.
 _SIDE_MODEL_RE = re.compile(r"haiku|flash-lite|nano", re.I)
 _EPHEMERAL_TAIL_RE = re.compile(r"Describe your most recent action in 3-5 words", re.I)
+_COMPACTION_RE = re.compile(
+    r"Respond with plain text only\s*[—-]\s*a <summary> block|Your task is to create a detailed summary of the conversation so far",
+    re.I,
+)
+_COMPACTION_DIRECTIVE = (
+    "\n\n[COMPACTION REQUIRED: Write the full <summary>...</summary> of the conversation now. "
+    "Ignore earlier '[SYSTEM NOTIFICATION - NOT USER INPUT]' and 'No response requested.' lines — "
+    "never output 'No response requested.' or an empty reply.]"
+)
 _SIDE_MAX_TOKENS = 1024
 
 
@@ -1042,15 +1125,89 @@ def _pin_side_request(
         internal["cache_save"] = False
 
 
-def _upstream_priority(internal_body: dict[str, Any]) -> int:
-    """Lower runs sooner when the upstream queue is busy: warm turns > cold starts > 1-shot/ephemeral side calls."""
-    if not internal_body.get("cache_prompt", True) or not internal_body.get("cache_save", True):
+def _msg_text(msg: dict[str, Any]) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def _prepare_compaction(internal: dict[str, Any]) -> bool:
+    """Detect Claude Code automatic/manual compaction requests and prevent empty / 'No response requested.' replies.
+
+    Drops any trailing demoted `# Environment` block sitting after the compaction instructions, appends a brief
+    anchor telling Qwen4 to ignore preceding background-task notifications, and sets `cache_save = False` so a
+    dead-end compaction branch does not evict live conversations from LMCache while still reusing `cache_prompt = True`.
+    """
+    msgs = internal.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return False
+    tail_idx = None
+    for idx in range(len(msgs) - 1, max(-1, len(msgs) - 3), -1):
+        m = msgs[idx]
+        if isinstance(m, dict) and m.get("role") == "user" and _COMPACTION_RE.search(_msg_text(m)):
+            tail_idx = idx
+            break
+    if tail_idx is None:
+        return False
+    if tail_idx < len(msgs) - 1 and isinstance(msgs[-1], dict) and msgs[-1].get("role") == "user":
+        if _msg_text(msgs[-1]).lstrip().startswith("# Environment\n"):
+            msgs.pop()
+    target = msgs[tail_idx]
+    c = target.get("content")
+    if isinstance(c, str) and "[COMPACTION REQUIRED:" not in c:
+        msgs[tail_idx] = {**target, "content": c + _COMPACTION_DIRECTIVE}
+    elif isinstance(c, list):
+        new_blocks = list(c)
+        last_txt = next(
+            (i for i in range(len(new_blocks) - 1, -1, -1)
+             if isinstance(new_blocks[i], dict) and new_blocks[i].get("type") == "text"),
+            None,
+        )
+        if last_txt is not None:
+            txt = str(new_blocks[last_txt].get("text") or "")
+            if "[COMPACTION REQUIRED:" not in txt:
+                new_blocks[last_txt] = {**new_blocks[last_txt], "text": txt + _COMPACTION_DIRECTIVE}
+                msgs[tail_idx] = {**target, "content": new_blocks}
+    internal["cache_save"] = False
+    return True
+
+
+def _upstream_priority(
+    internal_body: dict[str, Any],
+    *,
+    warm: bool | None = None,
+    compaction: bool = False,
+    delta_chars: int | None = None,
+) -> int:
+    """Lower runs sooner: 0=fast warm/compaction, 1=heavy-PP warm, 2=cold start, 3=ephemeral 1-shot."""
+    if not compaction and (not internal_body.get("cache_prompt", True) or not internal_body.get("cache_save", True)):
+        return 3
+    msgs = internal_body.get("messages")
+    if msgs is not None:
+        non_sys = sum(
+            1 for m in msgs
+            if isinstance(m, dict) and m.get("role") != "system"
+        )
+    else:
+        inp = internal_body.get("input")
+        if isinstance(inp, list):
+            non_sys = sum(
+                1 for m in inp
+                if not (isinstance(m, dict) and m.get("role") in ("system", "developer"))
+            )
+        elif isinstance(inp, str) and inp:
+            non_sys = 1
+        else:
+            non_sys = 0
+    if non_sys <= 1 or (warm is False and not compaction):
         return 2
-    non_sys = sum(
-        1 for m in (internal_body.get("messages") or [])
-        if isinstance(m, dict) and m.get("role") != "system"
-    )
-    return 0 if non_sys > 1 else 1
+    heavy_thr = proxy_config.heavy_delta_chars()
+    if not compaction and heavy_thr > 0 and delta_chars is not None and delta_chars >= heavy_thr:
+        return 1
+    return 0
 
 
 class _UpstreamGate:
@@ -1103,6 +1260,92 @@ class _UpstreamGate:
 
 
 _UPSTREAM_GATES: dict[int, _UpstreamGate] = {}
+_COLD_PP_GATES: dict[tuple[int, int], asyncio.Semaphore] = {}
+_HEAVY_PP_GATES: dict[tuple[int, int], asyncio.Semaphore] = {}
+_COLD_PP_MAX = 2
+_COLD_PP_MIN_BYTES = 12000
+_HEAVY_DELTA_CHARS = 12000
+_WARM_CONVS: OrderedDict[str, float] = OrderedDict()
+_WARM_MAX = 256
+
+
+def _lane_limits(limit: int) -> tuple[int, int, int]:
+    """Auto-partition `(fast_reserve, heavy_max, cold_max)` from `N = parallel`."""
+    if limit <= 0:
+        return (0, 0, 0)
+    if limit <= 2:
+        return (0, limit, limit)
+    fast_reserve = 1 if limit <= 5 else max(1, limit // 4)
+    heavy_max = max(1, limit - fast_reserve)
+    cold_max = max(1, heavy_max // 2)
+    return (fast_reserve, heavy_max, cold_max)
+
+
+def _is_conv_warm(conv_key: str | None, state: dict[str, Any] | None = None) -> bool:
+    if not conv_key:
+        return False
+    if conv_key in _WARM_CONVS:
+        _WARM_CONVS.move_to_end(conv_key)
+        return True
+    if state and state.get("warm"):
+        _WARM_CONVS[conv_key] = time.time()
+        while len(_WARM_CONVS) > _WARM_MAX:
+            _WARM_CONVS.popitem(last=False)
+        return True
+    return False
+
+
+def _mark_conv_warm(conv_key: str | None) -> None:
+    if not conv_key:
+        return
+    _WARM_CONVS[conv_key] = time.time()
+    _WARM_CONVS.move_to_end(conv_key)
+    while len(_WARM_CONVS) > _WARM_MAX:
+        _WARM_CONVS.popitem(last=False)
+    st = conv_state.STORE.get(conv_key)
+    if st is not None and not st.get("warm"):
+        st["warm"] = True
+        conv_state.STORE.dirty()
+        conv_state.STORE.save()
+
+
+def _body_chars_hint(internal_body: dict[str, Any]) -> int:
+    total = 0
+    msgs = internal_body.get("messages")
+    if msgs is not None:
+        for m in msgs or []:
+            if isinstance(m, dict):
+                c = m.get("content")
+                total += len(c) if isinstance(c, str) else len(str(c or ""))
+        return total
+    inst = internal_body.get("instructions")
+    if isinstance(inst, str):
+        total += len(inst)
+    inp = internal_body.get("input")
+    if isinstance(inp, str):
+        total += len(inp)
+    elif isinstance(inp, list):
+        for item in inp:
+            total += len(item) if isinstance(item, str) else len(str(item or ""))
+    return total
+
+
+def _cold_pp_semaphore(loop_id: int, cap: int = _COLD_PP_MAX) -> asyncio.Semaphore:
+    key = (loop_id, cap)
+    sem = _COLD_PP_GATES.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(cap)
+        _COLD_PP_GATES[key] = sem
+    return sem
+
+
+def _heavy_pp_semaphore(loop_id: int, cap: int) -> asyncio.Semaphore:
+    key = (loop_id, cap)
+    sem = _HEAVY_PP_GATES.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(cap)
+        _HEAVY_PP_GATES[key] = sem
+    return sem
 
 
 def _upstream_limit(active_model: str) -> int:
@@ -1118,19 +1361,64 @@ def _upstream_limit(active_model: str) -> int:
 
 
 @asynccontextmanager
-async def _acquire_upstream_slot(internal_body: dict[str, Any]):
+async def _acquire_upstream_slot(
+    internal_body: dict[str, Any],
+    *,
+    warm: bool | None = None,
+    compaction: bool = False,
+    delta_chars: int | None = None,
+):
     model = str(internal_body.get("model") or "")
     limit = _upstream_limit(model)
+    prio = _upstream_priority(internal_body, warm=warm, compaction=compaction, delta_chars=delta_chars)
     if limit <= 0:
-        yield
+        yield lambda: None
         return
     loop_id = id(asyncio.get_running_loop())
+    _fast_res, heavy_max, cold_max = _lane_limits(limit)
+    heavy_sem = (
+        _heavy_pp_semaphore(loop_id, heavy_max)
+        if (prio in (1, 2) and limit > heavy_max)
+        else None
+    )
+    cold_sem = (
+        _cold_pp_semaphore(loop_id, cold_max)
+        if (prio == 2 and limit > cold_max and _body_chars_hint(internal_body) >= _COLD_PP_MIN_BYTES)
+        else None
+    )
+    heavy_held = False
+    cold_held = False
+    if cold_sem is not None:
+        await cold_sem.acquire()
+        cold_held = True
+    try:
+        if heavy_sem is not None:
+            await heavy_sem.acquire()
+            heavy_held = True
+    except BaseException:
+        if cold_held and cold_sem is not None:
+            cold_held = False
+            cold_sem.release()
+        raise
+
+    def release_cold() -> None:
+        nonlocal cold_held, heavy_held
+        if cold_held and cold_sem is not None:
+            cold_held = False
+            cold_sem.release()
+        if heavy_held and heavy_sem is not None:
+            heavy_held = False
+            heavy_sem.release()
+
     gate = _UPSTREAM_GATES.get(loop_id)
     if gate is None:
         gate = _UpstreamGate()
         _UPSTREAM_GATES[loop_id] = gate
-    async with gate.slot(limit, _upstream_priority(internal_body)):
-        yield
+    try:
+        async with gate.slot(limit, prio):
+            yield release_cold
+    finally:
+        release_cold()
 
 
 async def _prepare_internal_body(
@@ -1197,7 +1485,7 @@ async def _prepare_internal_body(
     #     transforms, so settings and injections never change the key.
     conv_key = conv_state.conversation_key(body, internal.get("messages") or [])
     state = conv_state.STORE.get(conv_key)
-    _freeze_effort(internal, inference, state)
+    _freeze_effort(internal, inference, state, model_key=(active_model if proxy_config.uniform_template_effort() else ""))
     _freeze_tool_descriptions(internal, state)
     _client_has_tools = bool(internal.get("tools"))
     _pin_side_request(internal, active_model, requested_model, client_has_tools=_client_has_tools)
@@ -1337,6 +1625,19 @@ async def _prepare_internal_body(
         str(_pget("context_overflow", inference.get("context_overflow", "error")) or "error"),
         state=state,
     )
+    is_compaction = _prepare_compaction(internal)
+    total_chars = _body_chars_hint(internal)
+    delta_chars = total_chars
+    heavy_thr = proxy_config.heavy_delta_chars() or _HEAVY_DELTA_CHARS
+    if state is not None:
+        prev_chars = int(state.get("last_chars") or 0)
+        if prev_chars > 0:
+            diff = abs(total_chars - prev_chars)
+            if total_chars >= prev_chars or diff < heavy_thr:
+                delta_chars = diff
+        state["last_chars"] = total_chars
+        conv_state.STORE.dirty()
+        conv_state.STORE.save()
 
     managed_intercept = {
         _MGR[n].name for n in managed_inject if n in _MGR
@@ -1360,6 +1661,9 @@ async def _prepare_internal_body(
         "profile": profile,
         "conv_key": conv_key,
         "defer_supported": defer_supported,
+        "warm": _is_conv_warm(conv_key, state),
+        "is_compaction": is_compaction,
+        "delta_chars": delta_chars,
     }
 
 
@@ -1751,8 +2055,37 @@ def _load_matched_tools(body: dict[str, Any], prep: dict[str, Any], names: set[s
     have = {_name(t) for t in body.get("tools", [])}
     tools = body.setdefault("tools", [])
     tools.extend(_anth_tool_to_openai_tool(m) for m in matched if m.get("name") not in have)
-    tools.sort(key=_name)
+    tools.sort(key=_tool_sort_key)
     _sticky_add(prep.get("conv_key"), names)
+
+
+async def _write_stream_error(
+    resp: web.StreamResponse,
+    request: web.Request,
+    write_lock: asyncio.Lock,
+    adapter: ClientAdapter,
+    status: int,
+    errtext: str,
+) -> None:
+    async with write_lock:
+        await _ensure_prepared(resp, request)
+        err = {
+            "type": "error",
+            "error": {
+                "type": "upstream_error",
+                "status": status,
+                "body": errtext[:500],
+            },
+        }
+        if adapter.protocol == "anthropic":
+            await _write_sse(resp, b"event: error\n")
+            await _write_sse(resp, f"data: {json.dumps(err)}\n\n".encode())
+        elif adapter.protocol == "gemini":
+            gerr = {"error": {"code": status, "message": errtext[:500], "status": "INTERNAL"}}
+            await _write_sse(resp, f"data: {json.dumps(gerr)}\n\n".encode())
+        else:
+            await _write_sse(resp, f"data: {json.dumps(err)}\n\n".encode())
+            await _write_sse(resp, b"data: [DONE]\n\n")
 
 
 class InterceptedToolCall:
@@ -1777,6 +2110,10 @@ async def _run_upstream_round(
     known_names: set[str],
     write_lock: asyncio.Lock,
     stats: dict[str, Any] | None = None,
+    warm: bool | None = None,
+    compaction: bool = False,
+    require_text: bool = False,
+    delta_chars: int | None = None,
 ) -> Optional[InterceptedToolCall]:
     """One upstream round-trip. Returns InterceptedToolCall if the first
     content block is an intercepted tool_call (nothing written to client);
@@ -1794,6 +2131,9 @@ async def _run_upstream_round(
     # OpenAI stream SSE parser state
     buf = ""
     decided: str | None = None  # None | "intercept" | "passthrough"
+    pending_events: list[dict[str, Any]] = []
+    visible_buf: list[str] = []
+    flushed_buffered = False
     # Tool-call assembly (per-call-index)
     tool_parts: dict[int, dict[str, Any]] = {}
     tool_order: list[int] = []
@@ -1825,37 +2165,17 @@ async def _run_upstream_round(
     # used to skip end_request and pin the inflight count (and with it the
     # idle-unload watcher) forever.
     try:
-        async with _acquire_upstream_slot(internal_body):
+        async with _acquire_upstream_slot(internal_body, warm=warm, compaction=compaction, delta_chars=delta_chars) as release_cold:
             async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
                 async with session.post(url, json=internal_body, headers=headers) as upstream_resp:
                     if upstream_resp.status != 200:
                         errtext = await upstream_resp.text()
                         log.warning("upstream %d: %s", upstream_resp.status, errtext[:500])
-                        async with write_lock:
-                            await _ensure_prepared(resp, request)
-                            err = {
-                                "type": "error",
-                                "error": {
-                                    "type": "upstream_error",
-                                    "status": upstream_resp.status,
-                                    "body": errtext[:500],
-                                },
-                            }
-                            if adapter.protocol == "anthropic":
-                                await resp.write(b"event: error\n")
-                                await resp.write(f"data: {json.dumps(err)}\n\n".encode())
-                            elif adapter.protocol == "gemini":
-                                # google.rpc.Status shape; no [DONE] (not JSON).
-                                gerr = {"error": {"code": upstream_resp.status,
-                                                  "message": errtext[:500],
-                                                  "status": "INTERNAL"}}
-                                await resp.write(f"data: {json.dumps(gerr)}\n\n".encode())
-                            else:
-                                await resp.write(f"data: {json.dumps(err)}\n\n".encode())
-                                await resp.write(b"data: [DONE]\n\n")
+                        await _write_stream_error(resp, request, write_lock, adapter, upstream_resp.status, errtext)
                         return None
 
                     async for chunk in upstream_resp.content.iter_any():
+                        release_cold()
                         text = chunk.decode("utf-8", errors="replace")
                         buf += text
 
@@ -1870,9 +2190,21 @@ async def _run_upstream_round(
                                 continue
                             if data_line.strip() == "[DONE]":
                                 # End of stream
+                                if require_text and not flushed_buffered:
+                                    vis_txt = "".join(visible_buf).strip()
+                                    if len(vis_txt) < 30 or "no response requested" in vis_txt.lower():
+                                        stats["retry_empty"] = True
+                                        return None
+                                    if pending_events:
+                                        async with write_lock:
+                                            await _ensure_prepared(resp, request)
+                                            for ev in pending_events:
+                                                await _write_sse(resp, adapter.translate_openai_chunk(ev))
+                                        pending_events.clear()
+                                        flushed_buffered = True
                                 if decided == "passthrough":
                                     async with write_lock:
-                                        await resp.write(adapter.end_stream())
+                                        await _write_sse(resp, adapter.end_stream())
                                 return None
 
                             try:
@@ -1931,8 +2263,9 @@ async def _run_upstream_round(
                                             just_decided = True
                                         # else still waiting for full name
                                     elif choices[0].get("finish_reason"):
-                                        decided = "passthrough"
-                                        just_decided = True
+                                        if not require_text:
+                                            decided = "passthrough"
+                                            just_decided = True
                                     elif content:
                                         # Only NON-BLANK text outside a think block
                                         # settles the round. llama.cpp emits a bare
@@ -1942,10 +2275,33 @@ async def _run_upstream_round(
                                         # tool call after it escaped to the client
                                         # ("No such tool available: ToolSearch").
                                         # Whitespace is not an answer — keep watching.
-                                        if any(k == "text" and t.strip()
-                                               for k, t in decide_think.push(content)):
+                                        pushed = decide_think.push(content)
+                                        for k, t in pushed:
+                                            if k == "text":
+                                                visible_buf.append(t)
+                                        if require_text:
+                                            vis_len = sum(len(x.strip()) for x in visible_buf)
+                                            if vis_len >= 30 and "no response requested" not in "".join(visible_buf).lower():
+                                                decided = "passthrough"
+                                                just_decided = True
+                                        elif any(k == "text" and t.strip() for k, t in pushed):
                                             decided = "passthrough"
                                             just_decided = True
+
+                            if require_text and not flushed_buffered and decided != "intercept":
+                                if decided == "passthrough":
+                                    pending_events.append(event)
+                                    async with write_lock:
+                                        await _ensure_prepared(resp, request)
+                                        for ev in pending_events:
+                                            await _write_sse(resp, adapter.translate_openai_chunk(ev))
+                                    pending_events.clear()
+                                    flushed_buffered = True
+                                    continue
+                                _d = (event.get("choices") or [{}])[0].get("delta", {}) or {}
+                                if not _d.get("tool_calls"):
+                                    pending_events.append(event)
+                                continue
 
                             # ── Post-decision handling ──────────────────────────
                             # If decision flipped THIS event, we already consumed the
@@ -1967,11 +2323,11 @@ async def _run_upstream_round(
                                 if not _d.get("tool_calls"):
                                     async with write_lock:
                                         await _ensure_prepared(resp, request)
-                                        await resp.write(adapter.translate_openai_chunk(event))
+                                        await _write_sse(resp, adapter.translate_openai_chunk(event))
                             elif decided == "passthrough":
                                 async with write_lock:
                                     await _ensure_prepared(resp, request)
-                                    await resp.write(adapter.translate_openai_chunk(event))
+                                    await _write_sse(resp, adapter.translate_openai_chunk(event))
                             elif decided == "intercept":
                                 # Keep assembling the first tool_call's arguments.
                                 # Skip assembly on the decision tick — already done.
@@ -1999,7 +2355,7 @@ async def _run_upstream_round(
                                         if tail:
                                             async with write_lock:
                                                 await _ensure_prepared(resp, request)
-                                                await resp.write(tail)
+                                                await _write_sse(resp, tail)
                                         return InterceptedToolCall(
                                             id=entry["id"] or f"call_{uuid.uuid4().hex[:12]}",
                                             name=entry["name"],
@@ -2008,9 +2364,27 @@ async def _run_upstream_round(
                                         )
                             # else decided is None: still pre-decision, keep reading
                     # stream closed without [DONE]: still finish the client's message
+                    if require_text and not flushed_buffered:
+                        vis_txt = "".join(visible_buf).strip()
+                        if len(vis_txt) < 30 or "no response requested" in vis_txt.lower():
+                            stats["retry_empty"] = True
+                            return None
+                        if pending_events:
+                            async with write_lock:
+                                await _ensure_prepared(resp, request)
+                                for ev in pending_events:
+                                    await _write_sse(resp, adapter.translate_openai_chunk(ev))
+                            pending_events.clear()
+                            flushed_buffered = True
+                            decided = "passthrough"
                     if decided == "passthrough":
                         async with write_lock:
-                            await resp.write(adapter.end_stream())
+                            await _write_sse(resp, adapter.end_stream())
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        err_desc = str(exc) or type(exc).__name__
+        log.warning("upstream connection error: %s", err_desc)
+        await _write_stream_error(resp, request, write_lock, adapter, 502, f"upstream connection failed: {err_desc}")
+        return None
     finally:
         try:
             await supervisor.end_request()
@@ -2120,6 +2494,8 @@ async def _run_streaming_leased(
         max_roundtrips = proxy_config.max_roundtrips()
         rounds_completed = 0
         client_gone = False
+        is_compaction = bool(prep.get("is_compaction"))
+        compact_retried = False
         for _rt in range(max_roundtrips):
             rounds_completed = _rt + 1
             # Rebuild intercept set each round (tools joined core_visible_names
@@ -2132,28 +2508,48 @@ async def _run_streaming_leased(
 
             known_names = core_visible_names | deferred_names | intercept_names
 
-            rep_ctx = prefix_report.begin(prep.get("conv_key"), body, _rt + 1, request.get("_rid"))
-            round_stats: dict[str, Any] = {}
-            try:
-                tool_call = await _run_upstream_round(
-                    body, headers, resp, request, adapter, reasoning_cfg,
-                    intercept_names=intercept_names,
-                    known_names=known_names,
-                    write_lock=write_lock,
-                    stats=round_stats,
-                )
-                prefix_report.finish(rep_ctx, round_stats)
-            except ConnectionResetError:
-                # (aiohttp >= 3.10's ClientConnectionResetError subclasses it.)
-                # The client hung up mid-stream (agy cancels its background
-                # title call when the turn ends, for one). Leaving the `async
-                # with` already cancelled the upstream request, so llama.cpp
-                # frees the slot; nothing is left to write to.
-                log.info("client disconnected mid-stream (%s %s)", request.method, request.path)
-                client_gone = True
+            while True:
+                rep_ctx = prefix_report.begin(prep.get("conv_key"), body, _rt + 1, request.get("_rid"))
+                round_stats: dict[str, Any] = {}
+                try:
+                    tool_call = await _run_upstream_round(
+                        body, headers, resp, request, adapter, reasoning_cfg,
+                        intercept_names=intercept_names,
+                        known_names=known_names,
+                        write_lock=write_lock,
+                        stats=round_stats,
+                        warm=True if _rt > 0 else prep.get("warm"),
+                        compaction=is_compaction,
+                        require_text=(is_compaction and _rt == 0 and not compact_retried),
+                        delta_chars=prep.get("delta_chars") if _rt == 0 else None,
+                    )
+                    prefix_report.finish(rep_ctx, round_stats)
+                    _mark_conv_warm(prep.get("conv_key"))
+                except ConnectionResetError:
+                    # (aiohttp >= 3.10's ClientConnectionResetError subclasses it.)
+                    # The client hung up mid-stream (agy cancels its background
+                    # title call when the turn ends, for one). Leaving the `async
+                    # with` already cancelled the upstream request, so llama.cpp
+                    # frees the slot; nothing is left to write to.
+                    log.info("client disconnected mid-stream (%s %s)", request.method, request.path)
+                    client_gone = True
+                    break
+                if round_stats.get("retry_empty") and is_compaction and not compact_retried:
+                    compact_retried = True
+                    log.warning("compaction produced empty/non-summary reply — retrying once with reinforced summary prompt")
+                    body["messages"] = list(body.get("messages") or []) + [{
+                        "role": "user",
+                        "content": (
+                            "Your previous attempt produced no summary text. Write the complete, detailed conversation "
+                            "summary inside <summary>...</summary> tags right now (minimum 200 words; plain text only)."
+                        ),
+                    }]
+                    body["temperature"] = 0.3
+                    body["presence_penalty"] = 0.0
+                    continue
                 break
 
-            if tool_call is None:
+            if client_gone or tool_call is None:
                 break  # passthrough complete
 
             # ── Handle intercepted tool call ────────────────────────────
@@ -2399,18 +2795,35 @@ async def _run_non_streaming_leased(
     for _rt in range(max_roundtrips):
         rep_ctx = prefix_report.begin(prep.get("conv_key"), body, _rt + 1, request.get("_rid"))
         round_stats: dict[str, Any] = {}
-        async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
-            async with session.post(url, json=body, headers=headers) as upstream_resp:
-                if upstream_resp.status != 200:
-                    errtext = await upstream_resp.text()
-                    prefix_report.finish(rep_ctx, round_stats)
-                    return web.json_response(
-                        {"type": "error", "error": {"type": "upstream_error", "status": upstream_resp.status, "body": errtext[:500]}},
-                        status=502,
-                    )
-                result = await upstream_resp.json()
+        try:
+            async with _acquire_upstream_slot(
+                body,
+                warm=True if _rt > 0 else prep.get("warm"),
+                compaction=bool(prep.get("is_compaction")),
+                delta_chars=prep.get("delta_chars") if _rt == 0 else None,
+            ) as release_cold:
+                async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
+                    async with session.post(url, json=body, headers=headers) as upstream_resp:
+                        release_cold()
+                        if upstream_resp.status != 200:
+                            errtext = await upstream_resp.text()
+                            prefix_report.finish(rep_ctx, round_stats)
+                            return web.json_response(
+                                {"type": "error", "error": {"type": "upstream_error", "status": upstream_resp.status, "body": errtext[:500]}},
+                                status=502,
+                            )
+                        result = await upstream_resp.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            err_desc = str(exc) or type(exc).__name__
+            log.warning("upstream connection error (non-stream): %s", err_desc)
+            prefix_report.finish(rep_ctx, round_stats)
+            return web.json_response(
+                {"type": "error", "error": {"type": "upstream_error", "status": 502, "body": f"upstream connection failed: {err_desc}"[:500]}},
+                status=502,
+            )
         prefix_report.note_event(round_stats, result)
         prefix_report.finish(rep_ctx, round_stats)
+        _mark_conv_warm(prep.get("conv_key"))
 
         choice = (result.get("choices") or [{}])[0]
         msg = choice.get("message", {}) or {}
@@ -2718,6 +3131,27 @@ async def handle_openai_responses(request: web.Request) -> web.StreamResponse:
                                             "type": "model_load_error"}}, status=503)
 
 
+async def _write_responses_stream_error(
+    resp: web.StreamResponse,
+    request: web.Request,
+    write_lock: asyncio.Lock,
+    status: int,
+    errtext: str,
+) -> None:
+    err = {
+        "type": "error",
+        "error": {
+            "type": "upstream_error",
+            "code": str(status),
+            "message": errtext[:500],
+            "param": None,
+        },
+    }
+    async with write_lock:
+        await _ensure_prepared(resp, request)
+        await _write_sse(resp, f"event: error\ndata: {json.dumps(err)}\n\n".encode())
+
+
 async def _responses_upstream(request: web.Request, rid: Any, fwd: dict[str, Any],
                               client_model: str) -> web.StreamResponse:
     """Forward one /v1/responses call; the caller holds the model (`use_model`)."""
@@ -2728,55 +3162,96 @@ async def _responses_upstream(request: web.Request, rid: Any, fwd: dict[str, Any
     url = f"{llama_cfg.upstream_url()}/v1/responses"
     stream = bool(fwd.get("stream"))
 
+    resp: web.StreamResponse | None = None
+    write_lock = asyncio.Lock()
     heartbeat: asyncio.Task | None = None
+    supervisor = await get_supervisor()
+    await supervisor.begin_request()
     try:
-        async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
-            async with session.post(url, json=fwd, headers=headers) as up:
-                if up.status != 200:
-                    errtext = await up.text()
-                    log.warning("responses upstream %d: %s", up.status, errtext[:500])
-                    request_log.finish(rid, up.status, error=errtext[:500])
-                    return web.Response(text=errtext, status=up.status,
-                                        content_type=up.content_type or "application/json")
-                if not stream:
-                    data = _rewrite_responses_model(await up.json(), client_model)
-                    request_log.set_response_preview(rid, data)
-                    request_log.finish(rid, 200)
-                    return web.json_response(data)
+        if stream:
+            resp = web.StreamResponse()
+            heartbeat = await _start_heartbeat(resp, request, write_lock, protocol="openai")
+        async with _acquire_upstream_slot(fwd) as release_cold:
+            async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
+                async with session.post(url, json=fwd, headers=headers) as up:
+                    if up.status != 200:
+                        errtext = await up.text()
+                        log.warning("responses upstream %d: %s", up.status, errtext[:500])
+                        request_log.finish(rid, up.status, error=errtext[:500])
+                        if not stream or resp is None:
+                            return web.Response(text=errtext, status=up.status,
+                                                content_type=up.content_type or "application/json")
+                        await _stop_heartbeat(heartbeat)
+                        heartbeat = None
+                        try:
+                            await _write_responses_stream_error(resp, request, write_lock, up.status, errtext)
+                            await resp.write_eof()
+                        except ConnectionResetError:
+                            pass
+                        return resp
+                    if not stream:
+                        release_cold()
+                        data = _rewrite_responses_model(await up.json(), client_model)
+                        request_log.set_response_preview(rid, data)
+                        request_log.finish(rid, 200)
+                        return web.json_response(data)
 
-                resp = web.StreamResponse()
-                write_lock = asyncio.Lock()
-                heartbeat = await _start_heartbeat(resp, request, write_lock, protocol="openai")
-                import codecs
-                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-                buf = ""
-                events = 0
-                async for chunk in up.content.iter_any():
-                    buf += decoder.decode(chunk).replace("\r\n", "\n")
-                    while "\n\n" in buf:
-                        event, buf = buf.split("\n\n", 1)
-                        if not event.strip():
-                            continue
-                        out = _rewrite_responses_event(event, client_model) + "\n\n"
-                        events += 1
+                    import codecs
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    buf = ""
+                    events = 0
+                    async for chunk in up.content.iter_any():
+                        release_cold()
+                        buf += decoder.decode(chunk).replace("\r\n", "\n")
+                        while "\n\n" in buf:
+                            event, buf = buf.split("\n\n", 1)
+                            if not event.strip():
+                                continue
+                            out = _rewrite_responses_event(event, client_model) + "\n\n"
+                            events += 1
+                            async with write_lock:
+                                await _write_sse(resp, out.encode("utf-8"))
+                    buf += decoder.decode(b"", final=True)
+                    if buf.strip():
                         async with write_lock:
-                            await resp.write(out.encode("utf-8"))
-                buf += decoder.decode(b"", final=True)
-                if buf.strip():
-                    async with write_lock:
-                        await resp.write((_rewrite_responses_event(buf, client_model) + "\n\n").encode())
-                await _stop_heartbeat(heartbeat)
-                heartbeat = None
-                request_log.set_response_preview(rid, {"mode": "stream", "events": events,
-                                                       "note": "passthrough from llama-server /v1/responses"})
-                request_log.finish(rid, 200)
-                await resp.write_eof()
-                return resp
+                            await _write_sse(resp, (_rewrite_responses_event(buf, client_model) + "\n\n").encode())
+                    await _stop_heartbeat(heartbeat)
+                    heartbeat = None
+                    request_log.set_response_preview(rid, {"mode": "stream", "events": events,
+                                                           "note": "passthrough from llama-server /v1/responses"})
+                    request_log.finish(rid, 200)
+                    await resp.write_eof()
+                    return resp
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        err_desc = str(exc) or type(exc).__name__
+        log.warning("responses upstream connection error: %s", err_desc)
+        request_log.finish(rid, 502, error=err_desc)
+        if not stream or resp is None:
+            return web.json_response(
+                {"error": {"message": f"upstream connection failed: {err_desc}"[:500],
+                           "type": "upstream_error"}},
+                status=502,
+            )
+        await _stop_heartbeat(heartbeat)
+        heartbeat = None
+        try:
+            await _write_responses_stream_error(
+                resp, request, write_lock, 502, f"upstream connection failed: {err_desc}"
+            )
+            await resp.write_eof()
+        except ConnectionResetError:
+            pass
+        return resp
+    except ConnectionResetError:
+        log.info("responses client disconnected mid-stream (rid=%s)", rid)
+        request_log.finish(rid, 499, error="client disconnected")
+        return resp if resp is not None else web.Response(status=499)
     except Exception as exc:
         request_log.finish(rid, 500, error=str(exc))
         raise
     finally:
         await _stop_heartbeat(heartbeat)
+        await supervisor.end_request()
 
 
 # ── Gemini (generativelanguage v1beta) ────────────────────────────────────

@@ -161,6 +161,8 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("lmcache_disk_min_tokens",     "--lmcache-disk-min-tokens",   "value_nz"),
     ("lmcache_disk_min_delta",      "--lmcache-disk-min-delta",    "value_nz"),
     ("lmcache_disk_spill",          "--lmcache-disk-spill",        "flag"),
+    ("lmcache_disk_preload_pct",    "--lmcache-disk-preload-pct",  "value_nz"),
+    ("lmcache_idle_flush_sec",      "--lmcache-idle-flush-sec",    "value"),
 
     # Speculative decoding:
     # - spec_type is dispatched in _emit_spec_type() so the "none" sentinel
@@ -755,10 +757,12 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         suppressed_global.update({"lmcache", "lmcache_chunk_size", "lmcache_ram_mb", "lmcache_checkpoints", "lmcache_disk",
                                   "lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec", "lmcache_lazy",
                                   "lmcache_no_previous", "lmcache_min_tokens", "lmcache_disk_min_tokens",
-                                  "lmcache_disk_min_delta", "lmcache_disk_spill"})
+                                  "lmcache_disk_min_delta", "lmcache_disk_spill", "lmcache_disk_preload_pct",
+                                  "lmcache_idle_flush_sec"})
     elif not gcfg.get("lmcache_disk"):
         suppressed_global.update({"lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec",
-                                  "lmcache_disk_min_tokens", "lmcache_disk_min_delta", "lmcache_disk_spill"})
+                                  "lmcache_disk_min_tokens", "lmcache_disk_min_delta", "lmcache_disk_spill",
+                                  "lmcache_disk_preload_pct", "lmcache_idle_flush_sec"})
     for k, flag, kind in _GLOBAL_FLAG_SPECS:
         if k in mcfg and k not in _GLOBAL_ONLY_KEYS:
             suppressed_global.add(k)      # the model table emits it
