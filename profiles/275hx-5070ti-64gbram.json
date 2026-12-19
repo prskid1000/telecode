@@ -162,7 +162,7 @@
         "backend_sampling": true,
         "lmcache": true,
         "cache_ram": 0,
-        "ctx_checkpoints": 12,
+        "ctx_checkpoints": 8,
         "cache_idle_slots": false,
         "moe_hybrid_prompt_all": true,
         "mmproj": "D:\\.models\\qwen4-35B\\mmproj-F16.gguf",
@@ -194,7 +194,7 @@
         "prefix_log": "data/logs/llama_prefix.jsonl",
         "lmcache_lazy": true,
         "lmcache_no_previous": true,
-        "ctx_checkpoint_place": false,
+        "ctx_checkpoint_place": true,
         "prompt_share_min": 4096
       }
     },
