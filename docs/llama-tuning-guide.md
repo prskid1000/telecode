@@ -59,12 +59,12 @@ confirm which logical CPUs are P-cores. Decode is CPU-bound on the missed expert
 - Kernel / CPU-side wins are larger at full power: re-check them there (PS measuring rules).
 
 **Settings that do not change without the owner:**
-- context is never reduced (profile: `ctx_size` 1,000,000 shared by 5 slots, 5 x 200k);
+- context is never reduced (profile: `ctx_size` 1,000,000 shared across `parallel` = 8 warm KV slots capped at `proxy.max_concurrent_upstream` = 5 active compute slots);
 - `kv_unified` on (upstream QSA row lists work only with a unified cache or one slot, PS b12973 entry; and 3 slots on a
   non-unified 200k cache overflowed, PS 2026-12-06);
 - `ubatch_size` >= 2048;
 - the sampling temperature (inference defaults 1.0 / top_p 0.95 / top_k 20);
-- LMCache disk tier off (`lmcache_disk` false).
+- LMCache tiered config (`275hx` profile since 2026-12-19): `lmcache_ram_mb` 6144, `lmcache_checkpoints` 5, `lmcache_min_tokens` 8192, `lmcache_disk` true (`disk_max_mb` 8192, `disk_idle_sec` 300, `disk_min_tokens` 24576, `disk_min_delta` 8192, `disk_spill` true, `disk_preload_pct` 50, `idle_flush_sec` 15).
 
 ---
 
@@ -218,8 +218,7 @@ K/V pass 320 MiB: whole run 574 vs 481 t/s with it off (+19 %); mode 2 537 t/s (
 and saves 1.65-1.85 GB RAM (lent layers 13 -> 2), but prefill drops: 417 -> 403 tok/s at 8k, 636 vs 725 tok/s at 5 x 170k (-12 %).
 Off by default. Under the 25 GB rule it stays off unless RAM goes over the ceiling.
 
-**Prefill beside generation.** `prompt_defer_steps` 8: a slot generating while another reads 193k went 20.9 -> 33.3 tok/s, that
-prompt 1,685 -> 1,654 tok/s (2026-12-07). 16 cost CPU and energy for no gain. Tails of 64 tokens or less are never deferred.
+**Prefill beside generation.** `prompt_defer_steps` 8 + `prompt_defer_batch` 1024 (adaptive since 2026-12-19: `2×` up to `2048` when 1–2 slots decode, `0.5×` down to `512` when 3+ slots decode): a slot generating while another reads 193k went 20.9 -> 33.3 tok/s (2026-12-07). Tails of 64 tokens or less are never deferred, and shortest-remaining-PP slots go first. In live `claude-cli` 7-conversation swarm runs (2026-12-19), this + `lmcache` / proxy lanes lifted 5-slot decode from `15.8 → 17.2–20.2 tok/s` per slot (`~86–101 tok/s` aggregate, `22.7 tok/s` at `pp=0%`), raised mixed PP from `512.9 → 796.8 tok/s` (in the 306 s window), and reached `94.54%` post-boot prefix reuse; `parallel = 8` (`+212 MiB` VRAM, `moe_hybrid_mib` 5952) paired with `proxy.max_concurrent_upstream = 5` removes the remaining `33.2 s` of cross-slot `save`/`restore` churn.
 
 **Measured prefill, for orientation** (shapes and power differ; do not compare across rows):
 
@@ -229,6 +228,7 @@ prompt 1,685 -> 1,654 tok/s (2026-12-07). 16 cost CPU and energy for no gain. Ta
 | 2026-12-06 | 3 x 193k, GPU at 46 W | 840-945 tok/s per slot; one slot alone 1,095 |
 | 2026-12-11/12 | 5 x 150k, quiet 45 W | 573.8 / 574.3 t/s whole run (repeatable to ~0.1 %) |
 | 2026-12-12 | 5 x 150k, agent sampling, DFlash2 profile vs MTP base | 601 vs 554 t/s |
+| 2026-12-19 | Live 7-conv `claude-cli` swarm (`parallel = 5`, full power) | `2,315.8 t/s` solo `113k` boot; `567.9–796.8 t/s` mixed 5-slot PP |
 
 ---
 
