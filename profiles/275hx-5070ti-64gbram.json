@@ -155,7 +155,7 @@
         "spec_ngram_mod_n_min": 16,
         "spec_ngram_mod_n_max": 48,
         "spec_ngram_mod_n_match": 24,
-        "parallel": 5,
+        "parallel": 8,
         "kv_unified": true,
         "load_readers": 8,
         "load_chunk_mb": 64,
@@ -276,8 +276,9 @@
   },
   "proxy": {
     "enabled": true,
+    "max_concurrent_upstream": 5,
     "uniform_template_effort": true,
-    "heavy_delta_chars": 12000,
+    "heavy_delta_chars": 4000,
     "host": "0.0.0.0",
     "port": 1235,
     "protocols": [
