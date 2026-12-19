@@ -995,6 +995,86 @@ def test_effort_unified_across_subagents_on_same_model(_store):
     assert b_sub["thinking_budget_tokens"] == 4096
 
 
+def test_tools_web_read_before_edit():
+    read_and_web = ["Bash", "Glob", "Grep", "Read", "WebFetch", "WebSearch"]
+    parent_tools = [_tool("Agent"), _tool("AskUserQuestion"), _tool("Write"), _tool("Edit")] + [
+        _tool(n) for n in reversed(read_and_web)
+    ]
+    sub_tools = [_tool(n) for n in read_and_web] + [_tool("StructuredOutput")]
+
+    p_out, _ = srv._apply_tool_transforms({"tools": parent_tools}, {}, False, [])
+    s_out, _ = srv._apply_tool_transforms({"tools": sub_tools}, {}, False, [])
+
+    p_names = [t["function"]["name"] for t in p_out["tools"]]
+    s_names = [t["function"]["name"] for t in s_out["tools"]]
+    assert p_names[:6] == read_and_web
+    assert s_names[:6] == read_and_web
+    assert p_names[6:8] == ["Edit", "Write"]
+    assert p_names[8:] == ["Agent", "AskUserQuestion"]
+
+
+def test_cold_pp_serializes_while_warm_slot_active(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 5)
+        srv._UPSTREAM_GATES.clear()
+        big_msg = "x" * 13000
+        warm_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "ok"}]}
+        cold_req = {"model": "m", "messages": [{"role": "user", "content": big_msg}]}
+
+        events: list[str] = []
+        warm_in = asyncio.Event()
+        cold1_in = asyncio.Event()
+        release_cold1 = asyncio.Event()
+        release_warm = asyncio.Event()
+
+        async def warm_task():
+            async with srv._acquire_upstream_slot(warm_req, warm=True, delta_chars=50):
+                events.append("warm_in")
+                warm_in.set()
+                await release_warm.wait()
+
+        async def cold_task(idx: int):
+            await warm_in.wait()
+            async with srv._acquire_upstream_slot(cold_req, warm=False) as rel:
+                events.append(f"cold_in_{idx}")
+                if idx == 1:
+                    cold1_in.set()
+                    await release_cold1.wait()
+                rel()
+
+        tw = asyncio.create_task(warm_task())
+        tc1 = asyncio.create_task(cold_task(1))
+        tc2 = asyncio.create_task(cold_task(2))
+        await cold1_in.wait()
+        await asyncio.sleep(0.02)
+        # While warm slot is active, effective cold_max drops from 2 -> 1
+        assert "cold_in_2" not in events
+        release_cold1.set()
+        release_warm.set()
+        await asyncio.gather(tw, tc1, tc2)
+        assert "cold_in_2" in events
+
+    asyncio.run(_run())
+
+
+def test_volatile_system_tags_move_to_end():
+    from proxy.tool_registry import strip_client_system_noise
+
+    raw = (
+        "Core prompt part 1.\n\n"
+        "<fast_mode_info>\nFast mode uses X.\n</fast_mode_info>\n\n"
+        "Core prompt part 2 with memory directory at `/tmp/proj-a/memory`.\n\n"
+        "<claude_background_info>\nBackground task rules.\n</claude_background_info>\n\n"
+        "Core prompt tail."
+    )
+    cleaned = strip_client_system_noise(raw)
+    idx_tail = cleaned.index("Core prompt tail.")
+    assert cleaned.index("<fast_mode_info>") > idx_tail
+    assert cleaned.index("<claude_background_info>") > idx_tail
+    assert cleaned.index("# Memory folder\n`/tmp/proj-a/memory`") > idx_tail
+
+
+
 
 
 

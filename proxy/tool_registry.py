@@ -273,7 +273,13 @@ def _splice(out: str, start: int, end: int, repl: str) -> str:
 # after it is the same for every workspace, so a new conversation could reuse ~3.5k more characters from another
 # session's cache if the path came last. It moves to the end of the same message: fixed per conversation, so nothing
 # changes for the cache within one.
-_MEMORY_FOLDER_RE = re.compile(r"(persistent file-based memory at )`([^`\n]+)`")
+_MEMORY_FOLDER_RE = re.compile(
+    r"((?:persistent[^\n`]*memory[^\n`]*(?:at|in)|memory directory at) )`([^`\n]+)`"
+)
+_VOLATILE_SYS_TAG_RE = re.compile(
+    r"<(fast_mode_info|claude_background_info)>\s*.*?\s*</\1>",
+    re.S,
+)
 
 
 def _move_memory_path(text: str) -> tuple[str, str]:
@@ -284,6 +290,18 @@ def _move_memory_path(text: str) -> tuple[str, str]:
     return text, f"# Memory folder\n`{m.group(2)}`"
 
 
+def _move_volatile_tags(text: str) -> tuple[str, list[str]]:
+    moved: list[str] = []
+    out = text
+    for _ in range(8):
+        m = _VOLATILE_SYS_TAG_RE.search(out)
+        if not m:
+            break
+        moved.append(m.group(0).strip())
+        out = _splice(out, m.start(), m.end(), "")
+    return out, moved
+
+
 def _at_end(text: str, tail: list[str]) -> str:
     tail = [t for t in tail if t]
     return "\n\n".join([text.rstrip(), *tail]).strip() if tail else text
@@ -291,13 +309,14 @@ def _at_end(text: str, tail: list[str]) -> str:
 
 def strip_client_system_noise(text: str) -> str:
     """Drop the billing header and the `gitStatus:` block; cut `# Environment` down to the working directory and shell.
-    The per-workspace parts (that environment, the memory folder) go to the end, after the text every workspace shares."""
+    The per-workspace / per-client volatile blocks go to the end, after the text every workspace shares."""
     text = _BILLING_HEADER_RE.sub("", text)
     env: list[str] = []
     text = _cut_to_next_heading(text, _ENV_BLOCK_RE, keep=lambda b: env.append(_compact_env(b)) or "")
     text = _cut_to_next_heading(text, _GIT_STATUS_RE)
+    text, vtags = _move_volatile_tags(text)
     text, mem = _move_memory_path(text.strip())
-    return _at_end(text, [mem, *env])
+    return _at_end(text, [*vtags, mem, *env])
 
 
 # ── Per-turn context blocks ────────────────────────────────────────────────

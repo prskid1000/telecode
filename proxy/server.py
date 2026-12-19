@@ -539,11 +539,14 @@ def _date_note(state: dict[str, Any] | None, pending_notes: list[str]) -> None:
 _CORE_READ_TOOLS: frozenset[str] = frozenset({
     "Bash", "Glob", "Grep", "Monitor", "Read", "TaskStop", "ToolSearch",
 })
+_CORE_WEB_READ_TOOLS: frozenset[str] = frozenset({
+    "WebFetch", "WebSearch",
+})
 _CORE_EDIT_WEB_TOOLS: frozenset[str] = frozenset({
-    "Edit", "WebFetch", "WebSearch", "Write", "web_search",
+    "Edit", "NotebookEdit", "Write", "web_search",
 })
 _OPTIONAL_AGENT_TOOLS: frozenset[str] = frozenset({
-    "Agent", "StructuredOutput",
+    "Agent", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "StructuredOutput",
 })
 
 
@@ -552,13 +555,15 @@ def _tool_sort_key(tool: dict[str, Any]) -> tuple[int, str]:
     name = str((fn.get("name", "") if fn else tool.get("name", "")) or "")
     if name in _CORE_READ_TOOLS:
         return (0, name)
-    if name in _CORE_EDIT_WEB_TOOLS:
+    if name in _CORE_WEB_READ_TOOLS:
         return (1, name)
+    if name in _CORE_EDIT_WEB_TOOLS:
+        return (2, name)
     if name in _OPTIONAL_AGENT_TOOLS:
-        return (3, name)
-    if name.startswith("mcp__"):
         return (4, name)
-    return (2, name)
+    if name.startswith("mcp__"):
+        return (5, name)
+    return (3, name)
 
 
 def _apply_tool_transforms(
@@ -1211,52 +1216,119 @@ def _upstream_priority(
 
 
 class _UpstreamGate:
-    """Priority-ordered concurrency limiter per asyncio loop so burst traffic queues
-    cleanly in the proxy without stalling warm agent turns behind 1-shot side calls.
+    """Priority-ordered concurrency & lane limiter per asyncio loop so burst traffic
+    queues cleanly in the proxy without starving warm agent turns.
     """
 
     def __init__(self) -> None:
         self.in_flight = 0
+        self.warm_active = 0
+        self.heavy_active = 0
+        self.cold_active = 0
         self.seq = 0
-        self.waiters: list[tuple[int, int, asyncio.Future[None]]] = []
+        self.waiters: list[tuple[int, int, int, int, bool, asyncio.Future[None]]] = []
+
+    def _can_admit(self, limit: int, prio: int, heavy_max: int, cold_max: int, is_cold: bool) -> bool:
+        if self.in_flight >= limit:
+            return False
+        if prio in (1, 2) and heavy_max > 0 and limit > heavy_max and self.heavy_active >= heavy_max:
+            return False
+        if is_cold and cold_max > 0 and limit > cold_max:
+            eff_cold = 1 if self.warm_active > 0 else cold_max
+            if self.cold_active >= eff_cold:
+                return False
+        return True
+
+    def _admit_counts(self, limit: int, prio: int, heavy_max: int, cold_max: int, is_cold: bool) -> tuple[bool, bool, bool]:
+        self.in_flight += 1
+        track_warm = prio == 0
+        if track_warm:
+            self.warm_active += 1
+        track_heavy = prio in (1, 2) and heavy_max > 0 and limit > heavy_max
+        if track_heavy:
+            self.heavy_active += 1
+        track_cold = is_cold and cold_max > 0 and limit > cold_max
+        if track_cold:
+            self.cold_active += 1
+        return (track_warm, track_heavy, track_cold)
 
     def _wake_next(self, limit: int) -> None:
+        if not self.waiters or self.in_flight >= limit:
+            return
+        deferred: list[tuple[int, int, int, int, bool, asyncio.Future[None]]] = []
         while self.in_flight < limit and self.waiters:
-            _prio, _seq, fut = heapq.heappop(self.waiters)
+            item = heapq.heappop(self.waiters)
+            prio, _seq, hmax, cmax, is_cold, fut = item
             if fut.done():
                 continue
-            self.in_flight += 1
-            fut.set_result(None)
+            if self._can_admit(limit, prio, hmax, cmax, is_cold):
+                self._admit_counts(limit, prio, hmax, cmax, is_cold)
+                fut.set_result(None)
+            else:
+                deferred.append(item)
+        for item in deferred:
+            heapq.heappush(self.waiters, item)
 
     @asynccontextmanager
-    async def slot(self, limit: int, priority: int):
+    async def slot(
+        self,
+        limit: int,
+        priority: int,
+        *,
+        heavy_max: int = 0,
+        cold_max: int = 0,
+        is_cold: bool = False,
+    ):
         if limit <= 0:
-            yield
+            yield (lambda: None)
             return
-        if self.in_flight < limit:
-            self.in_flight += 1
-            try:
-                yield
-            finally:
-                self.in_flight -= 1
-                self._wake_next(limit)
-            return
-
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[None] = loop.create_future()
-        self.seq += 1
-        heapq.heappush(self.waiters, (priority, self.seq, fut))
+        track_warm = False
+        track_heavy = False
+        track_cold = False
         acquired = False
-        try:
-            await fut
+        if self._can_admit(limit, priority, heavy_max, cold_max, is_cold):
+            track_warm, track_heavy, track_cold = self._admit_counts(
+                limit, priority, heavy_max, cold_max, is_cold)
             acquired = True
-            yield
+        else:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[None] = loop.create_future()
+            self.seq += 1
+            heapq.heappush(self.waiters, (priority, self.seq, heavy_max, cold_max, is_cold, fut))
+            try:
+                await fut
+                acquired = True
+                track_warm = priority == 0
+                track_heavy = priority in (1, 2) and heavy_max > 0 and limit > heavy_max
+                track_cold = is_cold and cold_max > 0 and limit > cold_max
+            except BaseException:
+                if not fut.done():
+                    fut.cancel()
+                raise
+
+        def release_cold() -> None:
+            nonlocal track_heavy, track_cold
+            changed = False
+            if track_cold:
+                track_cold = False
+                self.cold_active -= 1
+                changed = True
+            if track_heavy:
+                track_heavy = False
+                self.heavy_active -= 1
+                changed = True
+            if changed:
+                self._wake_next(limit)
+
+        try:
+            yield release_cold
         finally:
             if acquired:
+                release_cold()
+                if track_warm:
+                    self.warm_active -= 1
                 self.in_flight -= 1
                 self._wake_next(limit)
-            elif not fut.done():
-                fut.cancel()
 
 
 _UPSTREAM_GATES: dict[int, _UpstreamGate] = {}
@@ -1376,49 +1448,13 @@ async def _acquire_upstream_slot(
         return
     loop_id = id(asyncio.get_running_loop())
     _fast_res, heavy_max, cold_max = _lane_limits(limit)
-    heavy_sem = (
-        _heavy_pp_semaphore(loop_id, heavy_max)
-        if (prio in (1, 2) and limit > heavy_max)
-        else None
-    )
-    cold_sem = (
-        _cold_pp_semaphore(loop_id, cold_max)
-        if (prio == 2 and limit > cold_max and _body_chars_hint(internal_body) >= _COLD_PP_MIN_BYTES)
-        else None
-    )
-    heavy_held = False
-    cold_held = False
-    if cold_sem is not None:
-        await cold_sem.acquire()
-        cold_held = True
-    try:
-        if heavy_sem is not None:
-            await heavy_sem.acquire()
-            heavy_held = True
-    except BaseException:
-        if cold_held and cold_sem is not None:
-            cold_held = False
-            cold_sem.release()
-        raise
-
-    def release_cold() -> None:
-        nonlocal cold_held, heavy_held
-        if cold_held and cold_sem is not None:
-            cold_held = False
-            cold_sem.release()
-        if heavy_held and heavy_sem is not None:
-            heavy_held = False
-            heavy_sem.release()
-
+    is_cold = prio == 2 and _body_chars_hint(internal_body) >= _COLD_PP_MIN_BYTES
     gate = _UPSTREAM_GATES.get(loop_id)
     if gate is None:
         gate = _UpstreamGate()
         _UPSTREAM_GATES[loop_id] = gate
-    try:
-        async with gate.slot(limit, prio):
-            yield release_cold
-    finally:
-        release_cold()
+    async with gate.slot(limit, prio, heavy_max=heavy_max, cold_max=cold_max, is_cold=is_cold) as release_cold:
+        yield release_cold
 
 
 async def _prepare_internal_body(
