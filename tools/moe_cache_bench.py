@@ -235,17 +235,20 @@ def main() -> int:
     ap.add_argument("--ready-timeout", type=int, default=400, help="seconds to wait for /health")
     args = ap.parse_args()
 
-    # the previous run's server may still be exiting (back-to-back runs): give it a minute
-    for _ in range(30):
-        if not _server_running():
-            break
-        time.sleep(2)
-    if _server_running():
-        print(json.dumps({"label": args.label, "error": "a llama-server.exe is already running; stop it first"}))
-        return 2
-    if _port_in_use(args.port):
-        print(json.dumps({"label": args.label, "error": f"port {args.port} is already in use"}))
-        return 2
+    # BENCH_PRINT_CMD only builds and prints the command line (vram_plan.py uses it); it never
+    # spawns, so the "already running" guards below must not block it.
+    if not os.environ.get("BENCH_PRINT_CMD"):
+        # the previous run's server may still be exiting (back-to-back runs): give it a minute
+        for _ in range(30):
+            if not _server_running():
+                break
+            time.sleep(2)
+        if _server_running():
+            print(json.dumps({"label": args.label, "error": "a llama-server.exe is already running; stop it first"}))
+            return 2
+        if _port_in_use(args.port):
+            print(json.dumps({"label": args.label, "error": f"port {args.port} is already in use"}))
+            return 2
 
     os.environ["TELECODE_SETTINGS"] = _make_settings(args)
     sys.path.insert(0, str(ROOT))
@@ -307,7 +310,9 @@ def main() -> int:
         t0 = time.time()
         while True:
             if proc.poll() is not None:
-                _emit(({"label": args.label, "error": f"server exited ({proc.returncode}); see {log.name}"}))
+                why = "over the VRAM limit (killed by the guard); " if peak.exceeded else ""
+                _emit(({"label": args.label, "error": why + f"server exited ({proc.returncode}); see {log.name}",
+                        "peak_vram_mib": peak.peak}))
                 return 1
             if time.time() - t0 > args.ready_timeout:
                 _emit(({"label": args.label, "error": "NOT READY"}))

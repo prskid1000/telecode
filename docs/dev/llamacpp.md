@@ -49,8 +49,9 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
      `parallel` 8 warm KV slots (`kv_unified`) paired with `proxy.max_concurrent_upstream = 5` (3 slots stay warm to absorb
      multi-agent churn without shrinking `moe_hybrid_mib` below 5,952), ubatch 4096, slots auto ceiling 6,144 MiB (gate picks
      5,952–6,144 MiB), `cache_ram` 0 with tiered LMCache (`lmcache`, 6,144 MiB RAM + `lmcache_disk` 8,192 MiB spill/idle flush
-     with `lmcache_disk_min_tokens` 24576, `lmcache_disk_min_delta` 8192, `lmcache_disk_preload_pct` 50) + `ctx_checkpoints` 12
-     (`lmcache_checkpoints` 4, RAM: ~68 MiB per DeltaNet checkpoint), lend + kv_host, prompt seed 64, swap 4 / 48,
+     with `disk_ghost`, `lmcache_disk_min_tokens` 32768, `lmcache_disk_min_delta` 8192, `lmcache_disk_preload_pct` 50,
+     `lmcache_disk_strip_checkpoints` true keeping 1 trailing ckpt on disk, `idle_flush_sec` 60) + `ctx_checkpoints` 8
+     (`lmcache_checkpoints` 2, StateTier `BF16` checkpoints ~49.9 MiB, deduplicated RAM billing), `slot_tool_ttl_sec` 20, lend + kv_host, prompt seed 64, swap 4 / 48,
      prompt-all, DFlash2 (Inco Q8_0) + ngram-mod with `draft_n` 3 (since 2026-12-12; was MTP depth 2 + ngram-mod), `kv_index_unshared`, `kv_rows_per_token` 258, `cuda_pool_trim_mib` 32,
      `prompt_defer_steps` 8 (`prompt_defer_batch` 0 adaptive cap). Speeds only compare inside one session and at full GPU power.
      **The WDDM budget (11,176 MiB) is not a CUDA limit:** a no-model probe kept 11,543 MiB in VRAM at full speed; the safe
@@ -73,8 +74,8 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
    `--fit-target` from the card's total memory. The 27B with MTP hard-crashed the machine 3 times near 11.9 GB: do not run it as a test
    without a ceiling below 10.8 GB.
    **Expert-slot auto size = the memory gate** (`llamacpp/auto_cache.py`, `moe_hybrid_auto` / `moe_cache_auto`; a configured size is a
-   ceiling). Order of trust: (1) the peak this exact setup reached before (`data/moe-auto-calib.json`: whole-GPU peak - slots - other
-   programs, kept as the maximum; the key is model, ctx, ubatch, slots and, with a draft / MTP context, its type, depth and ubatch, because
+   ceiling). Order of trust: (1) the per-PID NVML peak this exact setup reached before (`data/moe-auto-calib.json`: `pid_vram_mib()` excludes external app spikes and ignores ceiling-breach / unload samples;
+   key is model, ctx, ubatch, slots and, with a draft / MTP context, its type, depth and ubatch, because
    that context costs ~1.3 GB here) held against the whole room = min(free, `vram_budget_mib` or the ceiling - other programs, WDDM budget
    + margin) - 256 MiB, so the planned peak stays at or below the WDDM budget; (2) no peak yet: llama-server's own dry-run plan of the
    command line (`preflight`, linear in the slots) + `preflight_overhead_mib` + 256 MiB for a draft context (it used 315-423 MiB more than

@@ -64,7 +64,7 @@ confirm which logical CPUs are P-cores. Decode is CPU-bound on the missed expert
   non-unified 200k cache overflowed, PS 2026-12-06);
 - `ubatch_size` >= 2048;
 - the sampling temperature (inference defaults 1.0 / top_p 0.95 / top_k 20);
-- LMCache tiered config (`275hx` profile since 2026-12-19): `lmcache_ram_mb` 6144, `lmcache_checkpoints` 5, `lmcache_min_tokens` 8192, `lmcache_disk` true (`disk_max_mb` 8192, `disk_idle_sec` 300, `disk_min_tokens` 24576, `disk_min_delta` 8192, `disk_spill` true, `disk_preload_pct` 50, `idle_flush_sec` 15).
+- LMCache tiered config (`275hx` profile since 2026-12-20): `lmcache_ram_mb` 6144, `lmcache_checkpoints` 2 (`BF16` recurrent checkpoints ~49.9 MiB, deduplicated RAM billing), `lmcache_min_tokens` 8192, `lmcache_disk` true (`disk_max_mb` 8192, `disk_idle_sec` 300, `disk_min_tokens` 32768, `disk_min_delta` 8192, `disk_spill` true with `disk_ghost`, `disk_preload_pct` 50, `disk_strip_checkpoints` true keeping only 1 trailing ckpt on disk, `idle_flush_sec` 60), `slot_tool_ttl_sec` 20.
 
 ---
 
@@ -77,10 +77,7 @@ keeps the same number of expert slots in VRAM (`--moe-hybrid-mib`); the CPU comp
   patch refuses (MH 2.1). A cache with fewer slots than experts per token thrashes (GLM-5.3-Flash 15.1 -> 3.6 tok/s, RM).
 - Scale: 5,952 MiB of slots = ~110 of 256 experts per layer on the 35B IQ3_XXS file (PS 2026-12-08).
 - Auto Slot Memory (`moe_hybrid_auto`): the configured `moe_hybrid_mib` is a ceiling (6,144 in the profile; 6,600 passed 11,650 MiB when unscaled in `d1215/live`), the gate picks the
-  size. Trust order: the peak this exact setup reached before (`data/moe-auto-calib.json`), then llama-server's dry-run plan +
-  overhead + 256 MiB for a draft context, then the GGUF estimate (DEV "Expert-slot auto size"). The gate picks 6,144 MiB on an
-  empty GPU. A changed `ctx_size` has no peak yet: the 200k profile raised to 500k grew the slots to the ceiling and did not load
-  (PS 2026-12-05). Delete the calib entry to measure again.
+  Trust order: the per-PID NVML peak this exact setup reached before (`data/moe-auto-calib.json`, `pid_vram_mib()` excludes external app spikes and ignores ceiling-breach / unload samples), then llama-server's dry-run plan + overhead + 256 MiB for a draft context, then the GGUF estimate (DEV "Expert-slot auto size"). At `parallel = 8, ubatch = 4096, moe_hybrid_mib = 5952`, clean GPU peaks `10,395 MiB` at load (`p8_5952`) and `11,423 MiB` at `5 × 190k` (`p8_5952_n5_190k`: Round 2 `12.8 s`, `99.86%` reuse, `233.3 t/s` aggregate, `22,563 MiB` RAM). Delete the calib entry to measure again.
 - Experts once in memory (`moe_hybrid_dedup`): host keeps only the experts that are not in a slot, for layers whose slots are
   never lent. RAM 32.3 -> 28.6 GB with decode 41.3 -> 45.9 tok/s (2026-12-08). Needs pinned host experts (no mmap).
 - Experts must be pinned: pageable (`--no-host`) read prompts 40 % slower (403 -> 245 tok/s, 2026-12-08).
@@ -229,6 +226,8 @@ Off by default. Under the 25 GB rule it stays off unless RAM goes over the ceili
 | 2026-12-11/12 | 5 x 150k, quiet 45 W | 573.8 / 574.3 t/s whole run (repeatable to ~0.1 %) |
 | 2026-12-12 | 5 x 150k, agent sampling, DFlash2 profile vs MTP base | 601 vs 554 t/s |
 | 2026-12-19 | Live 7-conv `claude-cli` swarm (`parallel = 5`, full power) | `2,315.8 t/s` solo `113k` boot; `567.9–796.8 t/s` mixed 5-slot PP |
+| 2026-12-20 | `p8_5952_n5_190k` (`parallel = 8`, `5,952 MiB`, full power) | `1,042.1 t/s` R1 PP (`446.7 s`); R2 `12.8 s` (`99.86%` reuse), `233.3 t/s` 5-slot TG, `11,423 MiB` VRAM, `22,563 MiB` RAM |
+| 2026-12-20 | `rot9x55k_v3` (`9 × 55k` over 5 slots) & `disk_strip_50k_v2` (`slots=1`) | `99.96%` RAM reuse (waste `89,318 → 218`, mean TTFT `10,210 ms`, ckpt `49.9 MiB`); `99.97%` SSD reuse (`waste 84,001 → 57`, `1.27–1.30 s` TTFT) |
 
 ---
 

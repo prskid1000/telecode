@@ -1,6 +1,8 @@
 # tools/knob_bench.sh: one run per variant (default 5 slots x ~150k, 2 prompts per slot: round 2 = all slots decoding at depth), step trace on.
 # usage: OUT=data/bench/<dir> [VARIANTS="base pd pd+sprof ... base"] [NPRED=768] [SAMPLING=greedy|agent] [SLOTS=5] [PAD=150000]
-#        [PROMPTS=2] [EXE=llama/llama-server.exe] [EXTRA="--set k=v ..."] [QUIET=1] [AB=N ABV=<env variant>] bash tools/knob_bench.sh
+#        [PROMPTS=2] [EXE=llama/llama-server.exe] [EXTRA="--set k=v ..."] [QUIET=1] [AB=N ABV=<env variant>] [MIB=<moe_hybrid_mib>] bash tools/knob_bench.sh
+#        MIB overrides the forced moe_hybrid_mib (default 5952). The 5952 baseline predates the current profile; on a 12 GB card with
+#        the desktop up it can push the server past the VRAM guard at startup, so size it to what fits (e.g. MIB=4096).
 #        (each run writes run.json with its own GPU / CPU samples; tools/bench_sampler.ps1 is only for older runs)
 # SLOTCACHE=<dir>: each slot's 150k state is read once, saved there and restored by every later run (~6 min less per run at
 # 5 x 150k; round 1 then reads the 4096-token chunk at depth). Compare such runs only with runs that also used SLOTCACHE.
@@ -58,6 +60,7 @@ sets() {
     pd)     echo "--set spec_draft_sampling=probabilistic --set spec_verify=block" ;;
     ps2048) echo "--set prompt_share_min=2048" ;;
     place)  echo "--set ctx_checkpoint_place=true" ;;
+    noplayce) echo "--set ctx_checkpoint_place=false" ;;  # placement off (spaced checkpoints): the A/B base for `place`
     fused)  echo "--set moe_hybrid_fused_cpu=true" ;;    # CPU experts in two fused ops
     pmax1k) echo "--set moe_hybrid_prompt_max=1024" ;;   # batches of 65..1024 tokens run hybrid too
     pmax256) echo "--set moe_hybrid_prompt_max=256" ;;   # batches of 65..256 tokens run hybrid too
@@ -103,7 +106,7 @@ for V in ${VARIANTS:-base bell kvpool inpl nopack nox4 ub4096 defer16 base}; do
   env BENCH_VARIANT=$V $E telecode-venv/Scripts/python.exe tools/moe_cache_bench.py --model qwen4-35b-a3b --no-safe --ctx 1000000 --slots ${SLOTS:-5} \
     --pad-tokens ${PAD:-150000} --cache-prompt --pad-file proxy/server.py --pad-file proxy/translate.py --pad-file tray/qt_sections.py \
     --prompts ${PROMPTS:-2} --n-predict ${NPRED:-768} --sampling ${SAMPLING:-greedy} --vram-limit 11650 --ready-timeout 300 \
-    --exe ${EXE:-llama/llama-server.exe} --out $D/r${i}_$L --set moe_hybrid_auto=false --set moe_hybrid_mib=5952 --set trace_steps=true \
+    --exe ${EXE:-llama/llama-server.exe} --out $D/r${i}_$L --set moe_hybrid_auto=false --set moe_hybrid_mib=${MIB:-5952} --set trace_steps=true \
     ${SLOTCACHE:+--slot-cache $SLOTCACHE} ${EXTRA:-} $ABA $(vsets $V) --label $L > $D/r${i}_$L.txt 2>&1
   rc=$?; echo "run $i $L exit $rc [$st] env [$E]: $(tail -1 $D/r${i}_$L.txt | cut -c1-160)"
   # the batch index: one line per run, its record is $D/r${i}_$L/run.json (docs/dev/bench-record.md)
