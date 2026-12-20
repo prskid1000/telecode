@@ -798,13 +798,22 @@ class LlamaSupervisor:
             used = await loop.run_in_executor(None, vram.used_vram_mib)
             if proc is not peak_proc:
                 peak, peak_proc = 0, proc
-            # calibrate the automatic slot size: the real peak of this server minus its slots (auto_cache.record_peak)
-            if used is not None and used > peak + 32 and self._planned_mib and self._active_model and self.alive():
-                peak = used
-                try:
-                    await loop.run_in_executor(None, auto_cache.record_peak, self._active_model, used, self._planned_mib)
-                except Exception:  # noqa: BLE001
-                    pass
+            # calibrate the automatic slot size using per-process VRAM when available and ignore samples
+            # captured while shutting down or above ceiling (e.g. external app spikes or overlapping unloads).
+            if used is not None and used <= ceiling and self._planned_mib and self._active_model and self.alive() and not self._stopping:
+                pid_used = await loop.run_in_executor(None, vram.pid_vram_mib, proc.pid)
+                sample = pid_used if pid_used is not None else used
+                if sample > peak + 32:
+                    peak = sample
+                    try:
+                        await loop.run_in_executor(
+                            None,
+                            lambda: auto_cache.record_peak(
+                                self._active_model, sample, self._planned_mib, exact_pid=(pid_used is not None)
+                            ),
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
             if used is not None and used > ceiling:
                 _LLAMA_LOG.error("llama.cpp: GPU memory in use %d MiB passed llamacpp.vram_ceiling_mib %d MiB, killing llama-server (pid %d)",
                                  used, ceiling, proc.pid)

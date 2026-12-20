@@ -1432,6 +1432,42 @@ def _upstream_limit(active_model: str) -> int:
     return n if n >= 2 else 0
 
 
+_PREFETCH_TASKS: set[asyncio.Task[Any]] = set()
+
+
+async def _fire_lmcache_prefetch(internal_body: dict[str, Any]) -> None:
+    """CacheScout pre-arrival NVMe prefetch: overlaps disk read with _UpstreamGate queue wait."""
+    upstream = llama_cfg.upstream_url()
+    payload: dict[str, Any] = {"messages": internal_body["messages"]}
+    if internal_body.get("tools"):
+        payload["tools"] = internal_body["tools"]
+    headers = {"Content-Type": "application/json"}
+    api_key = llama_cfg.api_key()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        timeout = aiohttp.ClientTimeout(total=2.0, connect=0.5)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(f"{upstream}/lmcache/prefetch", json=payload, headers=headers) as resp:
+                await resp.read()
+    except Exception:
+        pass
+
+
+def _maybe_schedule_prefetch(internal_body: dict[str, Any]) -> None:
+    if not config.get_nested("llamacpp.lmcache") or not config.get_nested("llamacpp.lmcache_disk"):
+        return
+    if internal_body.get("cache_prompt") is False or not internal_body.get("messages"):
+        return
+    if _body_chars_hint(internal_body) < _COLD_PP_MIN_BYTES:
+        return
+    if len(_PREFETCH_TASKS) >= 8:
+        return
+    task = asyncio.create_task(_fire_lmcache_prefetch(internal_body))
+    _PREFETCH_TASKS.add(task)
+    task.add_done_callback(_PREFETCH_TASKS.discard)
+
+
 @asynccontextmanager
 async def _acquire_upstream_slot(
     internal_body: dict[str, Any],
@@ -1453,6 +1489,8 @@ async def _acquire_upstream_slot(
     if gate is None:
         gate = _UpstreamGate()
         _UPSTREAM_GATES[loop_id] = gate
+    if not gate._can_admit(limit, prio, heavy_max, cold_max, is_cold):
+        _maybe_schedule_prefetch(internal_body)
     async with gate.slot(limit, prio, heavy_max=heavy_max, cold_max=cold_max, is_cold=is_cold) as release_cold:
         yield release_cold
 

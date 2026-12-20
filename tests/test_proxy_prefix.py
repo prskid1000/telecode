@@ -1074,6 +1074,62 @@ def test_volatile_system_tags_move_to_end():
     assert cleaned.index("# Memory folder\n`/tmp/proj-a/memory`") > idx_tail
 
 
+def test_queued_request_triggers_lmcache_prefetch(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 1)
+        srv._UPSTREAM_GATES.clear()
+        calls: list[dict] = []
+
+        async def fake_fire(body):
+            calls.append(dict(body))
+
+        monkeypatch.setattr(srv, "_fire_lmcache_prefetch", fake_fire)
+        monkeypatch.setattr(
+            srv.config,
+            "get_nested",
+            lambda k, default=None: True if k in ("llamacpp.lmcache", "llamacpp.lmcache_disk") else default,
+        )
+
+        big_req = {"model": "m", "messages": [{"role": "user", "content": "x" * 13000}]}
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def holder():
+            async with srv._acquire_upstream_slot(big_req, warm=True, delta_chars=50):
+                entered.set()
+                await release.wait()
+
+        async def waiter():
+            await entered.wait()
+            async with srv._acquire_upstream_slot(big_req, warm=False):
+                pass
+
+        t1 = asyncio.create_task(holder())
+        t2 = asyncio.create_task(waiter())
+        await entered.wait()
+        await asyncio.sleep(0.02)
+        assert len(calls) == 1  # only the queued second request triggered prefetch
+        release.set()
+        await asyncio.gather(t1, t2)
+
+    asyncio.run(_run())
+
+
+def test_record_peak_exact_pid_ignores_base(tmp_path, monkeypatch):
+    from llamacpp import auto_cache
+
+    calib = tmp_path / "calib.json"
+    monkeypatch.setattr(auto_cache, "_calib_path", lambda: calib)
+    monkeypatch.setattr(auto_cache, "enabled", lambda _m: True)
+    monkeypatch.setattr(auto_cache, "_calib_key", lambda _m: "m|test")
+    auto_cache._BASE["m"] = 2000
+
+    auto_cache.record_peak("m", 11000, 5952, exact_pid=True)
+    saved = auto_cache._calib_load()["m|test"]
+    assert saved["other_mib"] == 11000 - 5952
+
+
+
 
 
 

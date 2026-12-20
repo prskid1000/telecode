@@ -144,6 +144,36 @@ def _nvml_compute_pids() -> Optional[set[int]]:
         return None
 
 
+def pid_vram_mib(pid: int) -> Optional[int]:
+    """GPU VRAM (MiB) used by a specific process PID on GPU 0 via NVML, or None if unavailable."""
+    if not pid or pid <= 0:
+        return None
+    lib, dev = _nvml_handle()
+    if lib is None:
+        return None
+    try:
+        count = ctypes.c_uint(0)
+        r = lib.nvmlDeviceGetComputeRunningProcesses_v3(dev, ctypes.byref(count), None)
+        if r == 0:
+            return None
+        if r != 7:
+            return None
+        n = count.value + 8
+        arr = (_ProcessInfo * n)()
+        count = ctypes.c_uint(n)
+        if lib.nvmlDeviceGetComputeRunningProcesses_v3(dev, ctypes.byref(count), arr) != 0:
+            return None
+        for i in range(count.value):
+            if int(arr[i].pid) == int(pid):
+                used = int(arr[i].usedGpuMemory)
+                if used > 0 and used != 0xFFFFFFFFFFFFFFFF:
+                    return int((used + 512 * 1024) // (1024 * 1024))
+        return None
+    except Exception as exc:  # noqa: BLE001
+        _LOG.debug("NVML pid VRAM query failed: %s", exc)
+        return None
+
+
 def compute_app_pids(timeout: float = 3.0) -> Optional[set[int]]:
     """Pids holding a compute context on the GPU (nvidia-smi --query-compute-apps), or None when it cannot be read."""
     pids = _nvml_compute_pids()

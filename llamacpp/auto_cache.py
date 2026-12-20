@@ -296,14 +296,17 @@ def _plan_gap_mib(model_name: str) -> Optional[int]:
     return max(gaps) if gaps else None
 
 
-def record_peak(model_name: str, peak_used_mib: int, slots_mib: int) -> None:
+def record_peak(model_name: str, peak_used_mib: int, slots_mib: int, *, exact_pid: bool = False) -> None:
     """Called by the supervisor with a new peak of a running server; keeps the largest peak - slots per setup."""
     import json
     import os
     if not model_name or not enabled(model_name) or peak_used_mib <= 0 or slots_mib <= 0:
         return
-    # the peak counts the whole GPU: what other programs held at the spawn is not this server's
-    other = peak_used_mib - slots_mib - int(_BASE.get(model_name) or 0)
+    # When exact per-PID NVML memory is measured, external app VRAM is already excluded; otherwise subtract spawn base.
+    base_mib = 0 if exact_pid else int(_BASE.get(model_name) or 0)
+    other = peak_used_mib - slots_mib - base_mib
+    if other <= 0:
+        return
     data = _calib_load()
     key = _calib_key(model_name)
     old = data.get(key) if isinstance(data.get(key), dict) else {}
