@@ -175,7 +175,7 @@
         "lmcache_checkpoints": 2,
         "lmcache_ram_mb": 6144,
         "lmcache_disk": true,
-        "lmcache_disk_max_mb": 8192,
+        "lmcache_disk_max_mb": 24576,
         "lmcache_disk_idle_sec": 300,
         "lmcache_min_tokens": 8192,
         "lmcache_disk_min_tokens": 32768,
@@ -401,7 +401,7 @@
         "drop_client_context": []
       }
     ],
-    "debug": true,
+    "debug": false,
     "tool_search": true,
     "max_roundtrips": 15,
     "claude_alias_to_loaded": true,
