@@ -1336,6 +1336,7 @@ class _UpstreamGate:
 _UPSTREAM_GATES: dict[int, _UpstreamGate] = {}
 _COLD_PP_GATES: dict[tuple[int, int], asyncio.Semaphore] = {}
 _HEAVY_PP_GATES: dict[tuple[int, int], asyncio.Semaphore] = {}
+_CONV_COLD_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
 _COLD_PP_MAX = 2
 _COLD_PP_MIN_BYTES = 12000
 _HEAVY_DELTA_CHARS = 12000
@@ -1477,24 +1478,66 @@ async def _acquire_upstream_slot(
     warm: bool | None = None,
     compaction: bool = False,
     delta_chars: int | None = None,
+    conv_key: str | None = None,
 ):
     model = str(internal_body.get("model") or "")
     limit = _upstream_limit(model)
     prio = _upstream_priority(internal_body, warm=warm, compaction=compaction, delta_chars=delta_chars)
-    if limit <= 0:
-        yield lambda: None
-        return
-    loop_id = id(asyncio.get_running_loop())
-    _fast_res, heavy_max, cold_max = _lane_limits(limit)
     is_cold = prio == 2 and _body_chars_hint(internal_body) >= _COLD_PP_MIN_BYTES
-    gate = _UPSTREAM_GATES.get(loop_id)
-    if gate is None:
-        gate = _UpstreamGate()
-        _UPSTREAM_GATES[loop_id] = gate
-    if not gate._can_admit(limit, prio, heavy_max, cold_max, is_cold):
-        _maybe_schedule_prefetch(internal_body)
-    async with gate.slot(limit, prio, heavy_max=heavy_max, cold_max=cold_max, is_cold=is_cold) as release_cold:
-        yield release_cold
+    loop_id = id(asyncio.get_running_loop())
+
+    conv_lock: asyncio.Lock | None = None
+    conv_lock_held = False
+    if conv_key and _body_chars_hint(internal_body) >= _COLD_PP_MIN_BYTES:
+        ck = (loop_id, conv_key)
+        # Re-check warm state dynamically in case a parallel leader just finished warming this conversation.
+        if (is_cold or prio == 3) and not _is_conv_warm(conv_key):
+            conv_lock = _CONV_COLD_LOCKS.get(ck)
+            if conv_lock is None:
+                conv_lock = asyncio.Lock()
+                _CONV_COLD_LOCKS[ck] = conv_lock
+            await conv_lock.acquire()
+            conv_lock_held = True
+            if _is_conv_warm(conv_key):
+                if is_cold:
+                    warm = True
+                    prio = _upstream_priority(internal_body, warm=True, compaction=compaction, delta_chars=delta_chars)
+                    is_cold = False
+                elif prio == 3:
+                    # Leader already warmed this conversation; release lock so ephemeral call proceeds cleanly.
+                    conv_lock_held = False
+                    conv_lock.release()
+
+    def _release_conv_lock() -> None:
+        nonlocal conv_lock_held
+        if conv_lock_held and conv_lock is not None:
+            conv_lock_held = False
+            conv_lock.release()
+
+    try:
+        if limit <= 0:
+            def _rel_nolim() -> None:
+                if conv_key:
+                    _mark_conv_warm(conv_key)
+                _release_conv_lock()
+            yield _rel_nolim
+            return
+        _fast_res, heavy_max, cold_max = _lane_limits(limit)
+        gate = _UPSTREAM_GATES.get(loop_id)
+        if gate is None:
+            gate = _UpstreamGate()
+            _UPSTREAM_GATES[loop_id] = gate
+        if not gate._can_admit(limit, prio, heavy_max, cold_max, is_cold):
+            _maybe_schedule_prefetch(internal_body)
+        async with gate.slot(limit, prio, heavy_max=heavy_max, cold_max=cold_max, is_cold=is_cold) as release_cold:
+            def _release_all() -> None:
+                release_cold()
+                if conv_key:
+                    _mark_conv_warm(conv_key)
+                _release_conv_lock()
+            yield _release_all
+    finally:
+        _release_conv_lock()
 
 
 async def _prepare_internal_body(
@@ -1658,9 +1701,18 @@ async def _prepare_internal_body(
     # Cached after the first call per (server, model); any failure answers
     # False, which just means we keep doing the split ourselves.
     defer_supported = False
+    defer_settled = True
+    pre_tool_snapshot = None
     if use_tool_search:
         from proxy import llama_caps
+        defer_settled = llama_caps.has_settled(active_model)
         defer_supported = await llama_caps.supports_defer_loading(active_model)
+        defer_settled = llama_caps.has_settled(active_model)
+        if not defer_settled:
+            pre_tool_snapshot = [
+                {**t, **({"function": dict(t["function"])} if isinstance(t.get("function"), dict) else {})}
+                for t in (internal.get("tools") or [])
+            ]
     internal, deferred = _apply_tool_transforms(
         internal, profile, use_tool_search, managed_inject,
         sticky=_sticky_get(conv_key),
@@ -1737,6 +1789,13 @@ async def _prepare_internal_body(
         "profile": profile,
         "conv_key": conv_key,
         "defer_supported": defer_supported,
+        "defer_pending": bool(use_tool_search and not defer_settled and pre_tool_snapshot is not None),
+        "defer_refresh": ({
+            "tools_raw": pre_tool_snapshot,
+            "profile": profile,
+            "managed_inject": managed_inject,
+            "sticky": _sticky_get(conv_key),
+        } if (use_tool_search and not defer_settled and pre_tool_snapshot is not None) else None),
         "warm": _is_conv_warm(conv_key, state),
         "is_compaction": is_compaction,
         "delta_chars": delta_chars,
@@ -2190,6 +2249,7 @@ async def _run_upstream_round(
     compaction: bool = False,
     require_text: bool = False,
     delta_chars: int | None = None,
+    conv_key: str | None = None,
 ) -> Optional[InterceptedToolCall]:
     """One upstream round-trip. Returns InterceptedToolCall if the first
     content block is an intercepted tool_call (nothing written to client);
@@ -2241,7 +2301,7 @@ async def _run_upstream_round(
     # used to skip end_request and pin the inflight count (and with it the
     # idle-unload watcher) forever.
     try:
-        async with _acquire_upstream_slot(internal_body, warm=warm, compaction=compaction, delta_chars=delta_chars) as release_cold:
+        async with _acquire_upstream_slot(internal_body, warm=warm, compaction=compaction, delta_chars=delta_chars, conv_key=conv_key) as release_cold:
             async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
                 async with session.post(url, json=internal_body, headers=headers) as upstream_resp:
                     if upstream_resp.status != 200:
@@ -2529,6 +2589,22 @@ async def _run_streaming_leased(
     auto_load = prep["auto_load"]
     reasoning_cfg = prep["reasoning_cfg"]
     active_model = prep["active_model"]
+    if prep.get("defer_pending") and prep.get("defer_refresh"):
+        from proxy import llama_caps
+        if await llama_caps.supports_defer_loading(active_model, force=True):
+            info = prep["defer_refresh"]
+            tmp_body = {**body, "tools": info["tools_raw"]}
+            tmp_body, new_deferred = _apply_tool_transforms(
+                tmp_body, info["profile"], True, info["managed_inject"],
+                sticky=info["sticky"], defer_supported=True,
+            )
+            body["tools"] = tmp_body.get("tools", [])
+            if "tool_choice" in tmp_body:
+                body["tool_choice"] = tmp_body["tool_choice"]
+            deferred = new_deferred
+            prep["defer_supported"] = True
+        prep["defer_pending"] = False
+        prep["defer_refresh"] = None
 
     deferred_names = {t["name"] for t in deferred}
 
@@ -2598,6 +2674,7 @@ async def _run_streaming_leased(
                         compaction=is_compaction,
                         require_text=(is_compaction and _rt == 0 and not compact_retried),
                         delta_chars=prep.get("delta_chars") if _rt == 0 else None,
+                        conv_key=prep.get("conv_key"),
                     )
                     prefix_report.finish(rep_ctx, round_stats)
                     _mark_conv_warm(prep.get("conv_key"))

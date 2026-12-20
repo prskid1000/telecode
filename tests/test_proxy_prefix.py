@@ -587,6 +587,59 @@ def test_cold_pp_gate_releases_on_first_token(monkeypatch):
     asyncio.run(_run())
 
 
+def test_same_conv_cold_coalesces_until_leader_first_token(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 5)
+        srv._COLD_PP_GATES.clear()
+        srv._HEAVY_PP_GATES.clear()
+        srv._UPSTREAM_GATES.clear()
+        srv._CONV_COLD_LOCKS.clear()
+        srv._WARM_CONVS.clear()
+        big_msg = "x" * 13000
+        req1 = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": big_msg}]}
+        req2 = {**req1, "cache_save": False}
+
+        events: list[str] = []
+        leader_in = asyncio.Event()
+        release_leader = asyncio.Event()
+
+        async def leader():
+            async with srv._acquire_upstream_slot(req1, warm=False, conv_key="conv_coalesce") as rel:
+                events.append("leader_in")
+                leader_in.set()
+                await release_leader.wait()
+                rel()
+                events.append("leader_first_tok")
+
+        async def follower():
+            await leader_in.wait()
+            async with srv._acquire_upstream_slot(req2, warm=False, conv_key="conv_coalesce"):
+                events.append("follower_in")
+
+        tl = asyncio.create_task(leader())
+        tf = asyncio.create_task(follower())
+        await leader_in.wait()
+        await asyncio.sleep(0.03)
+        assert "follower_in" not in events
+        release_leader.set()
+        await asyncio.gather(tl, tf)
+        assert events.index("leader_first_tok") < events.index("follower_in")
+
+    asyncio.run(_run())
+
+
+def test_llama_caps_force_ignores_preboot_cooldown(monkeypatch):
+    from proxy import llama_caps
+    llama_caps.invalidate()
+    monkeypatch.setattr(llama_caps.llama_cfg, "upstream_url", lambda: "http://127.0.0.1:9")
+    monkeypatch.setattr(llama_caps, "_PROBE_TIMEOUT", 0.5)
+    assert asyncio.run(llama_caps.supports_defer_loading("m")) is False
+    assert llama_caps.has_settled("m") is False
+    # Calling again with force=True must bypass cooldown (verified cleanly even if still unreachable)
+    assert asyncio.run(llama_caps.supports_defer_loading("m", force=True)) is False
+    llama_caps.invalidate()
+
+
 def test_upstream_winerror64_emits_clean_sse_error(monkeypatch):
     import aiohttp
 

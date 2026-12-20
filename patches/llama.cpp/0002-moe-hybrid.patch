@@ -3,7 +3,7 @@ Add-on: The MoE hybrid mode (src/llama-moe-hybrid.*, --moe-hybrid-*): each MoE l
 Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index fba91052e11f7c59fde107aba9c070e80537fa13..683df970da6b781acb2b11fb1c4ff5b9a3e5bdd8 100644
+index fba91052e..683df970d 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -2811,6 +2811,147 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -155,7 +155,7 @@ index fba91052e11f7c59fde107aba9c070e80537fa13..683df970da6b781acb2b11fb1c4ff5b9
          {"-ncffn", "--n-cpu-ffn"}, "N",
          "keep the dense FFN weights of the first N layers in the CPU\n"
 diff --git a/common/common.cpp b/common/common.cpp
-index 5cd1fcbb909126651d7bc81702917ca3c1f69794..c1838d42911ea1bc9b1b52ceeaa86d9279a18fb7 100644
+index 5cd1fcbb9..c1838d429 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1784,6 +1784,20 @@ struct llama_context_params common_context_params_to_llama(const common_params &
@@ -180,7 +180,7 @@ index 5cd1fcbb909126651d7bc81702917ca3c1f69794..c1838d42911ea1bc9b1b52ceeaa86d92
  }
  
 diff --git a/common/common.h b/common/common.h
-index ae99a08097aab7e27e1c5c6a4bd5e956bfba78e3..745ca00ea0b6c9d6c01386dbdabe749219eee422 100644
+index ae99a0809..745ca00ea 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -625,6 +625,20 @@ struct common_params {
@@ -205,7 +205,7 @@ index ae99a08097aab7e27e1c5c6a4bd5e956bfba78e3..745ca00ea0b6c9d6c01386dbdabe7492
  
      // multimodal models (see tools/mtmd)
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 6c3536279086c754786af717a98d83a2ce1ca1ff..deab07f5dadf5ac4b17369aaa15b3d3d5809b0a7 100644
+index 6c3536279..deab07f5d 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -3239,6 +3239,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
@@ -217,7 +217,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..deab07f5dadf5ac4b17369aaa15b3d3d
      // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
      // TODO: refactor such properties to be announced by the speculative types
 diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
-index 00278f04aa310b80553b06170b89d51027af26ea..6d3bbd762502d02b42fdf3e79ee22b8e7246d25d 100644
+index 00278f04a..6d3bbd762 100644
 --- a/ggml/include/ggml-alloc.h
 +++ b/ggml/include/ggml-alloc.h
 @@ -71,6 +71,13 @@ GGML_API bool ggml_gallocr_reserve_n(
@@ -235,7 +235,7 @@ index 00278f04aa310b80553b06170b89d51027af26ea..6d3bbd762502d02b42fdf3e79ee22b8e
  
  // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 359314f12e655b7efb99971817b91eeb7e74953f..1d5d7ff61db2562ff48a82fa9f9346736ec92d9a 100644
+index 359314f12..1d5d7ff61 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -57,6 +57,9 @@ extern "C" {
@@ -274,7 +274,7 @@ index 359314f12e655b7efb99971817b91eeb7e74953f..1d5d7ff61db2562ff48a82fa9f934673
      GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
  
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
-index a608f38a3a38a13ff999df4ab1ac28ca34179204..1a3e4c68b510508770d9fcd409024d56f51db025 100644
+index a608f38a3..1a3e4c68b 100644
 --- a/ggml/src/ggml-alloc.c
 +++ b/ggml/src/ggml-alloc.c
 @@ -395,13 +395,14 @@ static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chu
@@ -396,7 +396,7 @@ index a608f38a3a38a13ff999df4ab1ac28ca34179204..1a3e4c68b510508770d9fcd409024d56
      for (int i = 0; i < buffer_id; i++) {
          if (galloc->buffers[i] == galloc->buffers[buffer_id]) {
 diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
-index 482d6b33cf376f3788c7d5129ff1c625df9e96ca..991deb83ecca05fc5da1ab05db53cc67102e68f1 100644
+index 482d6b33c..991deb83e 100644
 --- a/ggml/src/ggml-backend-impl.h
 +++ b/ggml/src/ggml-backend-impl.h
 @@ -85,6 +85,7 @@ extern "C" {
@@ -417,7 +417,7 @@ index 482d6b33cf376f3788c7d5129ff1c625df9e96ca..991deb83ecca05fc5da1ab05db53cc67
  
      struct ggml_backend_device {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 019f4141c80c9c2dca805f65fd2bbd372c2b9b6c..5fe6f7f661eb41e8d7d9bbd9fe110876ba4c901f 100644
+index 019f4141c..5fe6f7f66 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -20,6 +20,7 @@
@@ -878,7 +878,7 @@ index 019f4141c80c9c2dca805f65fd2bbd372c2b9b6c..5fe6f7f661eb41e8d7d9bbd9fe110876
      GGML_ASSERT(sched);
      sched->callback_realloc = callback;
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index d0213417f5d4aae2dc2d104a98f7cde1fecb107c..3ab0904a5650589912c70933868ca477d81d49db 100644
+index d0213417f..3ab0904a5 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -33,6 +33,9 @@
@@ -892,7 +892,7 @@ index d0213417f5d4aae2dc2d104a98f7cde1fecb107c..3ab0904a5650589912c70933868ca477
  #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index bb8bbac86eaefdf4434939f5c46d38826d343a44..72dac03d2c5ac38f63d6e0156d770b8e9049fb88 100644
+index bb8bbac86..72dac03d2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1952,6 +1952,160 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
@@ -1170,7 +1170,7 @@ index bb8bbac86eaefdf4434939f5c46d38826d343a44..72dac03d2c5ac38f63d6e0156d770b8e
          return (void *)ggml_backend_cuda_comm_free;
      }
 diff --git a/include/llama.h b/include/llama.h
-index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..b456078612cac3af2ef089a7c78c1abe36baae02 100644
+index 3fb2bb3cc..b45607861 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -410,6 +410,20 @@ extern "C" {
@@ -1217,7 +1217,7 @@ index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..b456078612cac3af2ef089a7c78c1abe
      LLAMA_API struct llama_perf_sampler_data llama_perf_sampler      (const struct llama_sampler * chain);
      LLAMA_API void                           llama_perf_sampler_print(const struct llama_sampler * chain);
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..7a480cfe36c20b409eb794a19e0fa13248c11471 100644
+index 426c48741..7a480cfe3 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -29,6 +29,8 @@ set(LLAMA_CORE_SOURCES
@@ -1243,7 +1243,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..7a480cfe36c20b409eb794a19e0fa132
      set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
      target_compile_definitions(llama PRIVATE LLAMA_BUILD)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..0a81c487614d18823ea053cd7f1fb603c8cd3725 100644
+index 040864f0e..0a81c4876 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -10,6 +10,7 @@
@@ -1538,7 +1538,7 @@ index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..0a81c487614d18823ea053cd7f1fb603
          /*.abort_callback_data         =*/ nullptr,
          /*.embeddings                  =*/ false,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 2fe0db37774666788da70dbeece2da6ac2cf1b5a..dad1cc798857434bbef47047f3e67baba4752d09 100644
+index 2fe0db377..dad1cc798 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -8,6 +8,7 @@
@@ -1578,7 +1578,7 @@ index 2fe0db37774666788da70dbeece2da6ac2cf1b5a..dad1cc798857434bbef47047f3e67bab
      // decode output (2-dimensional array: [n_outputs][n_vocab])
      buffer_view<float> logits = {nullptr, 0};
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 096c3d887caac8273ebf87337e3c21f794e0bcd4..0b16dcc45af8d58b844eaaa4084ffaf482804e24 100644
+index 096c3d887..0b16dcc45 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
 @@ -3,6 +3,7 @@
@@ -1611,7 +1611,7 @@ index 096c3d887caac8273ebf87337e3c21f794e0bcd4..0b16dcc45af8d58b844eaaa4084ffaf4
      bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
      bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index cb3c929603d98be512a3dd8405fa75fc0070d2ea..91d9e318a9882559443261294170622e65d93e81 100644
+index cb3c92960..91d9e318a 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -3,6 +3,7 @@
@@ -1858,7 +1858,7 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..91d9e318a9882559443261294170622e
  
      return moe_out;
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index af382cc3e315edbbcf10a7b35afd59d857b296de..3ffa24f042f6515bdfc01b24b467578b921c58b1 100644
+index af382cc3e..3ffa24f04 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -25,6 +25,7 @@ struct llama_hadamard;
@@ -1904,7 +1904,7 @@ index af382cc3e315edbbcf10a7b35afd59d857b296de..3ffa24f042f6515bdfc01b24b467578b
  
 diff --git a/src/llama-moe-hybrid-cpu.h b/src/llama-moe-hybrid-cpu.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..e892f935e535850b010721adb299d44bbd1f8380
+index 000000000..e892f935e
 --- /dev/null
 +++ b/src/llama-moe-hybrid-cpu.h
 @@ -0,0 +1,145 @@
@@ -2055,7 +2055,7 @@ index 0000000000000000000000000000000000000000..e892f935e535850b010721adb299d44b
 +} // namespace llama_moe_hybrid_cpu
 diff --git a/src/llama-moe-hybrid-ctx.cpp b/src/llama-moe-hybrid-ctx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..019198b6f34bbc73ea1f10266de5f7a3bae79b99
+index 000000000..019198b6f
 --- /dev/null
 +++ b/src/llama-moe-hybrid-ctx.cpp
 @@ -0,0 +1,270 @@
@@ -2331,10 +2331,10 @@ index 0000000000000000000000000000000000000000..019198b6f34bbc73ea1f10266de5f7a3
 +}
 diff --git a/src/llama-moe-hybrid.cpp b/src/llama-moe-hybrid.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e4a0f47d2ab8567ebd27adbbad5777867a36b769
+index 000000000..283295bcc
 --- /dev/null
 +++ b/src/llama-moe-hybrid.cpp
-@@ -0,0 +1,1634 @@
+@@ -0,0 +1,1643 @@
 +#include "llama-moe-hybrid.h"
 +
 +#include "llama-impl.h"
@@ -2510,6 +2510,7 @@ index 0000000000000000000000000000000000000000..e4a0f47d2ab8567ebd27adbbad577786
 +
 +    // rebalance state
 +    bool prompt_pending = false;
++    bool pp_saw_prior_decode = false; // HybriMoE shield: avoid prompt_all wipe when decoding was already active
 +    bool generation = false; // set_generation: the batches hold only generated tokens, none of them is a prompt
 +    int64_t since = 0;
 +    size_t n_swaps = 0;
@@ -3754,7 +3755,12 @@ index 0000000000000000000000000000000000000000..e4a0f47d2ab8567ebd27adbbad577786
 +        pf.active = params.prefetch > 0 && n_tokens >= params.prefetch && n_tokens > params.prompt_max;
 +        if (n_tokens > params.max_tokens) {
 +            // a prompt: its counts move many experts once generation starts (a batch just above max_tokens does not trigger that)
-+            prompt_pending = prompt_pending || (n_tokens >= params.prompt_min && !generation);
++            if (n_tokens >= params.prompt_min && !generation) {
++                if (!prompt_pending && tick > 0 && st_win.tokens > 0) {
++                    pp_saw_prior_decode = true;
++                }
++                prompt_pending = true;
++            }
 +            return;
 +        }
 +        // the batch about to run is generated batch number tick
@@ -3766,9 +3772,12 @@ index 0000000000000000000000000000000000000000..e4a0f47d2ab8567ebd27adbbad577786
 +            st_win = stats();
 +        }
 +        if (prompt_pending) {
++            const bool gentle = pp_saw_prior_decode;
 +            prompt_pending = false;
++            pp_saw_prior_decode = false;
 +            since = 0;
-+            rebalance(params.prompt_all ? n_expert*(int32_t) layers.size() : params.swap_prompt, params.prompt_all);
++            const bool full_all = !gentle && params.prompt_all;
++            rebalance(full_all ? n_expert*(int32_t) layers.size() : params.swap_prompt, full_all);
 +            seed_scores();
 +            maybe_save_state();
 +            return;
@@ -3971,7 +3980,7 @@ index 0000000000000000000000000000000000000000..e4a0f47d2ab8567ebd27adbbad577786
 +}
 diff --git a/src/llama-moe-hybrid.h b/src/llama-moe-hybrid.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..6960093e60a7e7e695360bc7396714677af9d8ee
+index 000000000..6960093e6
 --- /dev/null
 +++ b/src/llama-moe-hybrid.h
 @@ -0,0 +1,141 @@
@@ -4117,7 +4126,7 @@ index 0000000000000000000000000000000000000000..6960093e60a7e7e695360bc739671467
 +
 +using llama_moe_hybrid_ptr = std::unique_ptr<llama_moe_hybrid>;
 diff --git a/src/models/bailingmoe.cpp b/src/models/bailingmoe.cpp
-index dfa3add92da130540fe70dd707479f69c0ed5666..550b4e78ebf598eda24c846065e043c7208e840a 100644
+index dfa3add92..550b4e78e 100644
 --- a/src/models/bailingmoe.cpp
 +++ b/src/models/bailingmoe.cpp
 @@ -112,6 +112,17 @@ llama_model_bailingmoe::graph::graph(const llm_graph_params & params) : llm_grap
@@ -4158,7 +4167,7 @@ index dfa3add92da130540fe70dd707479f69c0ed5666..550b4e78ebf598eda24c846065e043c7
              cb(cur, "ffn_out", il);
          }
 diff --git a/src/models/bailingmoe2.cpp b/src/models/bailingmoe2.cpp
-index 6bdcded016f63e02c860c2a93f58c2cd9efdb5c7..308c0ddd9de6140e7a368aff2a25f5b2741a1f52 100644
+index 6bdcded01..308c0ddd9 100644
 --- a/src/models/bailingmoe2.cpp
 +++ b/src/models/bailingmoe2.cpp
 @@ -156,6 +156,17 @@ llama_model_bailingmoe2::graph::graph(const llm_graph_params & params) :
@@ -4198,7 +4207,7 @@ index 6bdcded016f63e02c860c2a93f58c2cd9efdb5c7..308c0ddd9de6140e7a368aff2a25f5b2
                  cb(cur, "ffn_out", il);
              }
 diff --git a/src/models/deepseek.cpp b/src/models/deepseek.cpp
-index 8b7865f244b3409edc64a27d78200fa985deedae..9d84f99f4530c7d1a438c61d11b2af8d886c3a2d 100644
+index 8b7865f24..9d84f99f4 100644
 --- a/src/models/deepseek.cpp
 +++ b/src/models/deepseek.cpp
 @@ -136,6 +136,17 @@ llama_model_deepseek::graph::graph(const llm_graph_params & params) :
@@ -4239,7 +4248,7 @@ index 8b7865f244b3409edc64a27d78200fa985deedae..9d84f99f4530c7d1a438c61d11b2af8d
                  cb(cur, "ffn_out", il);
              }
 diff --git a/src/models/deepseek2.cpp b/src/models/deepseek2.cpp
-index dff61a954d754bccb5e825a17bd8cdb77f331734..0abb52c3eb90d03f21cb3310dafe6119f67d9615 100644
+index dff61a954..0abb52c3e 100644
 --- a/src/models/deepseek2.cpp
 +++ b/src/models/deepseek2.cpp
 @@ -643,6 +643,17 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
@@ -4280,7 +4289,7 @@ index dff61a954d754bccb5e825a17bd8cdb77f331734..0abb52c3eb90d03f21cb3310dafe6119
                  cb(cur, "ffn_out", il);
              }
 diff --git a/src/models/dots1.cpp b/src/models/dots1.cpp
-index 3f4b9e51364f6bbaf621a0f31ca6b47e63c64c54..64b08c7c9bee0bf3965f43774786af61aa6a749d 100644
+index 3f4b9e513..64b08c7c9 100644
 --- a/src/models/dots1.cpp
 +++ b/src/models/dots1.cpp
 @@ -140,6 +140,17 @@ llama_model_dots1::graph::graph(const llm_graph_params & params) :
@@ -4320,7 +4329,7 @@ index 3f4b9e51364f6bbaf621a0f31ca6b47e63c64c54..64b08c7c9bee0bf3965f43774786af61
                  cb(cur, "ffn_out", il);
              }
 diff --git a/src/models/ernie4-5-moe.cpp b/src/models/ernie4-5-moe.cpp
-index c1af284a0481ad377c5017f6ab397108a0db4994..559921b1646429e043908a250d13f50bd964a074 100644
+index c1af284a0..559921b16 100644
 --- a/src/models/ernie4-5-moe.cpp
 +++ b/src/models/ernie4-5-moe.cpp
 @@ -75,6 +75,20 @@ llama_model_ernie4_5_moe::graph::graph(const llm_graph_params & params) :
@@ -4365,7 +4374,7 @@ index c1af284a0481ad377c5017f6ab397108a0db4994..559921b1646429e043908a250d13f50b
              } else {
                  cur = moe_out;
 diff --git a/src/models/exaone-moe.cpp b/src/models/exaone-moe.cpp
-index c85ca8ce673e8e9dce8862327ed3efe165dad176..30eaac3557f8d5924f1e5aeeb0a074e947cd6784 100644
+index c85ca8ce6..30eaac355 100644
 --- a/src/models/exaone-moe.cpp
 +++ b/src/models/exaone-moe.cpp
 @@ -186,6 +186,17 @@ llama_model_exaone_moe::graph::graph(const llm_graph_params & params) :
@@ -4406,7 +4415,7 @@ index c85ca8ce673e8e9dce8862327ed3efe165dad176..30eaac3557f8d5924f1e5aeeb0a074e9
                  cb(cur, "ffn_out", il);
              }
 diff --git a/src/models/glm4-moe.cpp b/src/models/glm4-moe.cpp
-index 73de9cbea9bffc2e9bd460aa8d4732ed7d46cdad..2ff38b094f52227067738d63b75a6dce77f20031 100644
+index 73de9cbea..2ff38b094 100644
 --- a/src/models/glm4-moe.cpp
 +++ b/src/models/glm4-moe.cpp
 @@ -357,6 +357,18 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -4446,7 +4455,7 @@ index 73de9cbea9bffc2e9bd460aa8d4732ed7d46cdad..2ff38b094f52227067738d63b75a6dce
              // Final output: routed_output + shared_output
              cur = ggml_add(ctx0, routed_out, shared_out);
 diff --git a/src/models/hunyuan-moe.cpp b/src/models/hunyuan-moe.cpp
-index 0bcf008104a34c47b98ff61b6e85aba93d2aa90b..667d509c39a666b09b55e54c5b05fb0167cfd0d1 100644
+index 0bcf00810..667d509c3 100644
 --- a/src/models/hunyuan-moe.cpp
 +++ b/src/models/hunyuan-moe.cpp
 @@ -139,6 +139,9 @@ llama_model_hunyuan_moe::graph::graph(const llm_graph_params & params) : llm_gra
@@ -4468,7 +4477,7 @@ index 0bcf008104a34c47b98ff61b6e85aba93d2aa90b..667d509c39a666b09b55e54c5b05fb01
          ggml_tensor * ffn_out = ggml_add(ctx0, cur_moe, cur_mlp);
          cb(ffn_out, "ffn_out", il);
 diff --git a/src/models/kimi-linear.cpp b/src/models/kimi-linear.cpp
-index 81b147152c7e2d59f8557e7ff424d03eafd48256..11b63e3a06c2661b577244724cf90bf867eb89a1 100644
+index 81b147152..11b63e3a0 100644
 --- a/src/models/kimi-linear.cpp
 +++ b/src/models/kimi-linear.cpp
 @@ -506,6 +506,16 @@ llama_model_kimi_linear::graph::graph(const llm_graph_params & params) :
@@ -4507,7 +4516,7 @@ index 81b147152c7e2d59f8557e7ff424d03eafd48256..11b63e3a06c2661b577244724cf90bf8
                  cb(cur, "ffn_out", il);
              }
 diff --git a/src/models/qwen2moe.cpp b/src/models/qwen2moe.cpp
-index abb2f5a8c510c5ad14a2a7e109b70684c10b8f32..70a7ff3f4ede90f91332137930f10bc64ee7da1e 100644
+index abb2f5a8c..70a7ff3f4 100644
 --- a/src/models/qwen2moe.cpp
 +++ b/src/models/qwen2moe.cpp
 @@ -119,21 +119,9 @@ llama_model_qwen2moe::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -4565,7 +4574,7 @@ index abb2f5a8c510c5ad14a2a7e109b70684c10b8f32..70a7ff3f4ede90f91332137930f10bc6
              cb(moe_out, "ffn_out", il);
  
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index 42c863821f2717bae26f3846624e5ba9df4ecf47..380150ad18b0ac86f59cbff33c8aa7a0e8e27d62 100644
+index 42c863821..380150ad1 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
 @@ -487,23 +487,11 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
@@ -4624,7 +4633,7 @@ index 42c863821f2717bae26f3846624e5ba9df4ecf47..380150ad18b0ac86f59cbff33c8aa7a0
          cb(cur, "ffn_out", il);
      } else {
 diff --git a/src/models/qwen3next.cpp b/src/models/qwen3next.cpp
-index 2c093cd09ff3c33e869924e166dea37bf521063f..a2f936a75f3f1c9e1be0e411766c628abb556e42 100644
+index 2c093cd09..a2f936a75 100644
 --- a/src/models/qwen3next.cpp
 +++ b/src/models/qwen3next.cpp
 @@ -549,24 +549,11 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
@@ -4685,7 +4694,7 @@ index 2c093cd09ff3c33e869924e166dea37bf521063f..a2f936a75f3f1c9e1be0e411766c628a
              cb(cur, "ffn_out", il);
          } else {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..4d654263cfdbe0b48769592f409c4de75adae6bd 100644
+index f8b5b05dc..4d654263c 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1514,23 +1514,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
@@ -4744,7 +4753,7 @@ index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..4d654263cfdbe0b48769592f409c4de7
          cb(cur, "ffn_out", il);
      } else {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 263e20b62d2c977d83f17c0024a28f1140bf5d60..2a326e1808abe681d2093207c09542f50f21f4c5 100644
+index 263e20b62..2a326e180 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -181,6 +181,11 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -4761,7 +4770,7 @@ index 263e20b62d2c977d83f17c0024a28f1140bf5d60..2a326e1808abe681d2093207c09542f5
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
 diff --git a/tests/test-moe-hybrid-fused.cpp b/tests/test-moe-hybrid-fused.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..53140d852d34c0f25ada57f12147e8c1f18f2e7a
+index 000000000..53140d852
 --- /dev/null
 +++ b/tests/test-moe-hybrid-fused.cpp
 @@ -0,0 +1,136 @@
@@ -4902,7 +4911,7 @@ index 0000000000000000000000000000000000000000..53140d852d34c0f25ada57f12147e8c1
 +    return fails ? 1 : 0;
 +}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index e04a99a95f64c622f735977512d0ebbf61eca3f1..6163c89beead887e9b88b9716cffd3855467b257 100644
+index e04a99a95..6163c89be 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -836,6 +836,24 @@ struct server_slot {

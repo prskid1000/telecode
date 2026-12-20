@@ -62,7 +62,14 @@ def invalidate(model: str = "") -> None:
         _failed_at.pop(key, None)
 
 
-async def supports_defer_loading(model: str) -> bool:
+def has_settled(model: str) -> bool:
+    """True once defer_loading has been definitively answered by a live server."""
+    key = (llama_cfg.upstream_url(), model)
+    cached = _cache.get(key)
+    return cached is not None and "defer_loading" in cached
+
+
+async def supports_defer_loading(model: str, *, force: bool = False) -> bool:
     """True when the server honours `defer_loading` on a tool definition.
 
     Probe: render a two-tool prompt where one tool is deferred. A server that
@@ -76,7 +83,7 @@ async def supports_defer_loading(model: str) -> bool:
     cached = _cache.get(key)
     if cached is not None and "defer_loading" in cached:
         return cached["defer_loading"]
-    if time.monotonic() - _failed_at.get(key, -1e9) < _RETRY_AFTER_SEC:
+    if not force and time.monotonic() - _failed_at.get(key, -1e9) < _RETRY_AFTER_SEC:
         return False
 
     ok = False

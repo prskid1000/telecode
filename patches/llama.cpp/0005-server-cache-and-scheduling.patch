@@ -1096,7 +1096,7 @@ index 146beba21..58174a14f 100644
      llama_tokens get_text_tokens() const;
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index e04a99a95..8b740e7bc 100644
+index e04a99a95..e9c0ab225 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,9 @@
@@ -1167,10 +1167,20 @@ index e04a99a95..8b740e7bc 100644
          SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
  
          mem.seq_rm(id, -1, -1);
-@@ -443,6 +470,10 @@ struct server_slot {
+@@ -437,12 +464,20 @@ struct server_slot {
+     // this is for printing timings with slot progress, not part of metrics
+     int64_t t_print_last = 0;
+     int32_t n_gen_last = 0;
++    uint32_t pp_starve = 0;
+ 
+     void reset() {
+         SLT_DBG(*this, "%s", "\n");
  
          spec_is_replay = false;
  
++        t_print_last   = 0;
++        n_gen_last     = 0;
++        pp_starve      = 0;
 +        ephemeral_ckpt.reset();
 +        ephemeral_was_cold = false;
 +        ephemeral_restore_lmcache_unsaved = false;
@@ -1178,7 +1188,7 @@ index e04a99a95..8b740e7bc 100644
          last_nl_pos    = 0;
          generated      = {};
          has_new_line   = false;
-@@ -683,16 +714,84 @@ struct server_slot {
+@@ -683,16 +718,87 @@ struct server_slot {
          prompt.tokens.insert(spec_draft);
      }
  
@@ -1253,7 +1263,10 @@ index e04a99a95..8b740e7bc 100644
 +                    SLT_WRN(*this, "%s", "failed to restore pre-ephemeral slot checkpoint, clearing prompt\n");
 +                    prompt_clear();
 +                }
-+                ephemeral_ckpt.reset();
++                t_print_last   = 0;
++        n_gen_last     = 0;
++        pp_starve      = 0;
++        ephemeral_ckpt.reset();
 +                ephemeral_was_cold = false;
 +                ephemeral_restore_lmcache_unsaved = false;
 +            } else if (ephemeral_was_cold) {
@@ -1264,7 +1277,7 @@ index e04a99a95..8b740e7bc 100644
              // do not keep context of the child slots - the parent's context is enough
              // nor of the stateless slots - no task ever reuses it
              if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
-@@ -1106,6 +1205,14 @@ public:
+@@ -1106,6 +1212,14 @@ public:
          metrics.reset_bucket();
      }
  
@@ -1279,7 +1292,7 @@ index e04a99a95..8b740e7bc 100644
  private:
      // note: accessing these fields outside of this class is not thread-safe
      // use server_context methods instead
-@@ -1151,6 +1258,15 @@ private:
+@@ -1151,6 +1265,16 @@ private:
      int n_empty_consecutive = 0;
  
      std::unique_ptr<server_prompt_cache> prompt_cache;
@@ -1290,12 +1303,13 @@ index e04a99a95..8b740e7bc 100644
 +    // --prompt-defer-steps, LLAMA_SERVER_STEP_TRACE: size of the batch when it holds only generated tokens, 0 = prompt tokens too
 +    int32_t defer_n_gen = 0;
 +    int32_t n_steps_since_prompt = 0; // --prompt-defer-steps: generation-only steps since the last prompt chunk
++    bool last_pure_pp_burst = false; // set by update_slots() when generating slots yielded to a mono-PP burst
 +    int32_t adaptive_defer_batch = 0; // Sarathi latency-bounded closed-loop mixed PP chunk target (tokens)
 +    int64_t step_trace_draft_us = 0; // LLAMA_SERVER_STEP_TRACE: time of the last common_speculative_draft
  
      server_metrics metrics;
  
-@@ -1159,6 +1275,7 @@ private:
+@@ -1159,6 +1283,7 @@ private:
      int64_t  t_decode_start  = 0; // start of the last submitted decode
      int64_t  t_prompt_start  = 0; // start of the oldest queued prompt decode
      uint64_t n_prompt_queued = 0;
@@ -1303,7 +1317,7 @@ index e04a99a95..8b740e7bc 100644
  
      json json_ui_settings = json::object();
  
-@@ -1190,6 +1307,12 @@ private:
+@@ -1190,6 +1315,12 @@ private:
      void destroy() {
          flush_prompt_cache();
  
@@ -1316,7 +1330,7 @@ index e04a99a95..8b740e7bc 100644
          spec.reset();
          spec_init.reset();
  
-@@ -1503,6 +1626,7 @@ private:
+@@ -1503,6 +1634,7 @@ private:
  
          // Necessary similarity of prompt for slot selection
          slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
@@ -1324,7 +1338,7 @@ index e04a99a95..8b740e7bc 100644
  
          const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
  
-@@ -1692,6 +1816,29 @@ private:
+@@ -1692,6 +1824,29 @@ private:
          }
          SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
  
@@ -1354,7 +1368,7 @@ index e04a99a95..8b740e7bc 100644
          if (params_base.n_ctx_checkpoints > 0) {
              SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                      params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
-@@ -1877,7 +2024,7 @@ private:
+@@ -1877,7 +2032,7 @@ private:
      std::vector<server_slot_info> get_slot_infos() const {
          std::vector<server_slot_info> res;
          for (const server_slot & slot : slots) {
@@ -1363,7 +1377,7 @@ index e04a99a95..8b740e7bc 100644
          }
          return res;
      }
-@@ -1987,6 +2134,34 @@ private:
+@@ -1987,6 +2142,34 @@ private:
      }
  
      bool launch_slot_with_task(server_slot & slot, server_task && task) {
@@ -1398,7 +1412,7 @@ index e04a99a95..8b740e7bc 100644
          auto task_loras = get_task_lora(task);
  
          // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
-@@ -2766,6 +2941,30 @@ private:
+@@ -2766,6 +2949,30 @@ private:
          return true;
      }
  
@@ -1429,7 +1443,7 @@ index e04a99a95..8b740e7bc 100644
      // n_tokens_cur: the number of tokens added to the batch for the current slot
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
-@@ -2782,7 +2981,9 @@ private:
+@@ -2782,7 +2989,9 @@ private:
  
                  const bool keep =
                      cur.id_task == id_task ||
@@ -1440,7 +1454,7 @@ index e04a99a95..8b740e7bc 100644
                      cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
                      cur.n_tokens + params_base.checkpoint_min_step <= next;
  
-@@ -2798,6 +2999,11 @@ private:
+@@ -2798,6 +3007,11 @@ private:
              }
          }
  
@@ -1452,7 +1466,7 @@ index e04a99a95..8b740e7bc 100644
          while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
              // make room for the new checkpoint, if needed
              const auto & cur = *slot.prompt.checkpoints.front();
-@@ -3092,7 +3298,11 @@ private:
+@@ -3092,7 +3306,11 @@ private:
  
                      const int id_task = task.id;
  
@@ -1465,7 +1479,7 @@ index e04a99a95..8b740e7bc 100644
  
                      server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
  
-@@ -3148,7 +3358,7 @@ private:
+@@ -3148,7 +3366,7 @@ private:
                      // release slot linked with the task id
                      for (auto & slot : slots) {
                          if (slot.task && slot.task->id == task.id_target) {
@@ -1474,7 +1488,7 @@ index e04a99a95..8b740e7bc 100644
                              break;
                          }
                      }
-@@ -3636,11 +3846,38 @@ private:
+@@ -3636,11 +3854,38 @@ private:
              if (all_idle) {
                  SRV_TRC("%s", "all slots are idle\n");
  
@@ -1513,7 +1527,7 @@ index e04a99a95..8b740e7bc 100644
                  SRV_DBG("%s", "posting NEXT_RESPONSE\n");
  
                  server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
-@@ -3676,6 +3913,11 @@ private:
+@@ -3676,6 +3921,11 @@ private:
              abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
          }
  
@@ -1525,7 +1539,7 @@ index e04a99a95..8b740e7bc 100644
          GGML_ASSERT(batch.slot_batched || batch.size() == 0);
  
          if (batch.slot_batched) {
-@@ -3697,6 +3939,12 @@ private:
+@@ -3697,6 +3947,12 @@ private:
              llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
          }
  
@@ -1538,7 +1552,52 @@ index e04a99a95..8b740e7bc 100644
          int32_t off_next = 0;
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
-@@ -3980,9 +4228,11 @@ private:
+@@ -3903,6 +4159,32 @@ private:
+         // track if given slot can be batched with slots already in the batch
+         auto & slot_batched = batch.slot_batched;
+ 
++        // Equal-seq hybrid models (Gated DeltaNet) must split unequal sequences into separate ubatches anyway.
++        // Decouple heavy PP (>256 tok) into pure single-slot mono-ubatches when prompt_defer fires so neither
++        // decode verification nor 4096-wide PP pays a split_equal() double-pass.
++        const bool equal_seqs_pp = (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) || !llama_get_causal_attn(ctx_tgt);
++        bool any_gen_ready = false;
++        int32_t gen_ready_count = 0;
++        bool any_heavy_pp_ready = false;
++        for (const auto & s : slots) {
++            if (s.state == SLOT_STATE_GENERATING && s.task->type != SERVER_TASK_TYPE_TTS && s.task->type != SERVER_TASK_TYPE_REALTIME) {
++                if (!s.audio_stream) {
++                    any_gen_ready = true;
++                    ++gen_ready_count;
++                }
++            } else if (s.state == SLOT_STATE_PROCESSING_PROMPT &&
++                       s.task && s.task->type != SERVER_TASK_TYPE_TTS && s.task->type != SERVER_TASK_TYPE_REALTIME) {
++                const int64_t left = std::max<int64_t>(0, (int64_t) s.task->n_tokens() - (int64_t) s.prompt.n_tokens());
++                if (left > 256) {
++                    any_heavy_pp_ready = true;
++                }
++            }
++        }
++        const bool pure_pp_burst = equal_seqs_pp && any_gen_ready && any_heavy_pp_ready &&
++            params_base.cont_batching && params_base.prompt_defer_steps > 0 &&
++            params_base.prompt_defer_batch > 0 && n_steps_since_prompt >= params_base.prompt_defer_steps;
++        last_pure_pp_burst = pure_pp_burst;
++
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+ 
+@@ -3911,6 +4193,11 @@ private:
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                 return;
+             }
++            if (pure_pp_burst) {
++                slot.i_batch = -1;
++                slot.spec_i_batch.clear();
++                return;
++            }
+ 
+             if (slot.audio_stream && !slot_audio_step(slot)) {
+                 return; // waiting for audio, or the stream ended
+@@ -3980,9 +4267,11 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -1550,7 +1609,7 @@ index e04a99a95..8b740e7bc 100644
          }
  
          // make checkpoints if needed
-@@ -4033,50 +4283,155 @@ private:
+@@ -4033,50 +4322,170 @@ private:
              }
          });
  
@@ -1600,15 +1659,18 @@ index e04a99a95..8b740e7bc 100644
          int32_t n_batch  = llama_n_batch(ctx_tgt);
          int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 +        int32_t n_batch_pp = n_batch;
-+        if (defer_n_gen > 0 && params_base.prompt_defer_batch > 0) {
++        const int32_t active_gen_slots = pure_pp_burst ? gen_ready_count : defer_n_gen_slots;
++        if ((defer_n_gen > 0 || pure_pp_burst) && params_base.prompt_defer_batch > 0) {
 +            const int32_t base = params_base.prompt_defer_batch;
-+            const int32_t cap  = defer_n_gen_slots <= 1
-+                ? std::min<int32_t>(n_batch, base * 4)
-+                : (defer_n_gen_slots == 2 ? std::min<int32_t>(n_batch, base * 2) : std::min<int32_t>(n_batch, base));
-+            const int32_t floor_tok = defer_n_gen_slots >= 3 ? 512 : 1024;
++            const int32_t cap  = pure_pp_burst
++                ? (active_gen_slots <= 2 ? std::min<int32_t>(n_batch, base * 2) : std::min<int32_t>(n_batch, base))
++                : (defer_n_gen_slots <= 1
++                    ? std::min<int32_t>(n_batch, base * 4)
++                    : (defer_n_gen_slots == 2 ? std::min<int32_t>(n_batch, base * 2) : std::min<int32_t>(n_batch, base)));
++            const int32_t floor_tok = active_gen_slots >= 3 ? 512 : 1024;
 +            if (adaptive_defer_batch <= 0) {
 +                adaptive_defer_batch = cap;
-+            } else if (defer_n_gen_slots <= 2 && adaptive_defer_batch < base) {
++            } else if (active_gen_slots <= 2 && adaptive_defer_batch < base) {
 +                adaptive_defer_batch = base;
 +            }
 +            const int32_t target    = std::max<int32_t>(floor_tok, std::min<int32_t>(cap, adaptive_defer_batch));
@@ -1620,9 +1682,9 @@ index e04a99a95..8b740e7bc 100644
  
          // next, batch any pending prompts without exceeding n_batch
 -        if (params_base.cont_batching || batch.size() == 0) {
-+        // --prompt-defer-steps: while slots generate, a prompt chunk joins only every (N+1)-th step; small prompt tails or warm
-+        // short appends (<= 64 tokens per-slot remaining) bypass the defer gate so huge cold prompts never starve tiny follow-ups.
-+        bool prompt_deferred = defer_n_gen > 0 && params_base.prompt_defer_steps > 0 &&
++        // --prompt-defer-steps: while slots generate, a prompt chunk joins only every (N+1)-th step; warm
++        // short appends (<= 256 tokens remaining) bypass the defer gate so huge cold prompts never starve follow-ups.
++        bool prompt_deferred = !pure_pp_burst && defer_n_gen > 0 && params_base.prompt_defer_steps > 0 &&
 +                               n_steps_since_prompt < params_base.prompt_defer_steps;
 +        bool small_pp_only = false;
 +        if (prompt_deferred) {
@@ -1630,7 +1692,7 @@ index e04a99a95..8b740e7bc 100644
 +            for (const auto & s : slots) {
 +                if (s.state == SLOT_STATE_PROCESSING_PROMPT && s.task) {
 +                    const int64_t left = std::max<int64_t>(0, (int64_t) s.task->n_tokens() - (int64_t) s.prompt.n_tokens());
-+                    if (left > 0 && (int64_t) defer_n_gen + left <= 64) {
++                    if (left > 0 && (int64_t) defer_n_gen + left <= 256) {
 +                        any_small_pp = true;
 +                        break;
 +                    }
@@ -1650,29 +1712,41 @@ index e04a99a95..8b740e7bc 100644
 -            iterate(slots, [&](server_slot & slot) {
 -                if (!add_ok || batch.size() >= n_batch) {
 -                    return; // batch is full, skip remaining slots
-+            // process shortest remaining prompts first so short warm appends never sit behind large cold prefills
++            // Skip-join SRPT + starvation-free quantum sort:
++            //   rem <= 8192 (short warm turns / prompt tails) run strictly shortest-first;
++            //   large cold prefills (> 8192) subtract pp_starve * 8192 so concurrent 90k slots alternate full-ubatch quanta fairly.
 +            std::vector<server_slot *> pp_slots;
 +            pp_slots.reserve(slots.size());
 +            for (auto & s : slots) {
 +                pp_slots.push_back(&s);
 +            }
 +            std::stable_sort(pp_slots.begin(), pp_slots.end(), [](const server_slot * a, const server_slot * b) {
-+                const auto rem = [](const server_slot * s) -> int64_t {
++                const auto eff_rem = [](const server_slot * s) -> int64_t {
 +                    if (!s->task || (s->state != SLOT_STATE_PROCESSING_PROMPT && s->state != SLOT_STATE_STARTED)) {
 +                        return INT64_MAX;
 +                    }
-+                    if (s->state == SLOT_STATE_STARTED) {
-+                        return std::max<int64_t>(0, (int64_t) s->task->n_tokens() - (int64_t) s->prompt.tokens.get_common_prefix(s->task->tokens));
++                    const int64_t r = s->state == SLOT_STATE_STARTED
++                        ? std::max<int64_t>(0, (int64_t) s->task->n_tokens() - (int64_t) s->prompt.tokens.get_common_prefix(s->task->tokens))
++                        : std::max<int64_t>(0, (int64_t) s->task->n_tokens() - (int64_t) s->prompt.n_tokens());
++                    if (r <= 8192) {
++                        return r;
 +                    }
-+                    return std::max<int64_t>(0, (int64_t) s->task->n_tokens() - (int64_t) s->prompt.n_tokens());
++                    return std::max<int64_t>(8193, r - (int64_t) s->pp_starve * 8192);
 +                };
-+                return rem(a) < rem(b);
++                return eff_rem(a) < eff_rem(b);
 +            });
 +
++            server_slot * mono_pp_slot = nullptr;
++            int32_t mono_pp_tokens = 0;
 +            for (server_slot * slot_ptr : pp_slots) {
 +                server_slot & slot = *slot_ptr;
 +                if (!add_ok || batch.size() >= n_batch_pp) {
 +                    break; // batch is full, skip remaining slots
++                }
++                // Mono-ubatch PP enforcement on equal_seqs hybrid models: adding a second PP slot of unequal length
++                // triggers split_equal() double forward passes across all layers. Give one slot a full ubatch at a time.
++                if (equal_seqs_pp && mono_pp_slot != nullptr && mono_pp_tokens > 64) {
++                    continue;
                  }
  
                  if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -1704,7 +1778,7 @@ index e04a99a95..8b740e7bc 100644
                  if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
 +                    if (small_pp_only && slot.state == SLOT_STATE_PROCESSING_PROMPT) {
 +                        const int64_t left = std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens());
-+                        if (left <= 0 || (int64_t) batch.size() + left > 64) {
++                        if (left <= 0 || (int64_t) batch.size() + left > 256) {
 +                            continue;
 +                        }
 +                    }
@@ -1715,7 +1789,7 @@ index e04a99a95..8b740e7bc 100644
                      const auto & input_tokens = slot.task->tokens;
  
                      // used to determine the number of tokens added to the batch for the current slot
-@@ -4115,7 +4470,7 @@ private:
+@@ -4115,7 +4524,7 @@ private:
                              send_final_response(slot);
                              slot.release();
  
@@ -1724,7 +1798,7 @@ index e04a99a95..8b740e7bc 100644
                          }
  
                          // TODO: support memory-less logits computation
-@@ -4123,7 +4478,7 @@ private:
+@@ -4123,7 +4532,7 @@ private:
                          if (slot.task->need_logits() && !llama_get_memory(ctx_tgt) && slot.task->type != SERVER_TASK_TYPE_DECISION) {
                              send_error(slot, "the current context does not support logits computation. skipping", ERROR_TYPE_SERVER);
                              slot.release();
@@ -1733,7 +1807,7 @@ index e04a99a95..8b740e7bc 100644
                          }
  
                          if (!slot.can_split()) {
-@@ -4135,7 +4490,7 @@ private:
+@@ -4135,7 +4544,7 @@ private:
                                                 slot.task->n_tokens(), n_ubatch),
                                             ERROR_TYPE_SERVER);
                                  slot.release();
@@ -1742,7 +1816,7 @@ index e04a99a95..8b740e7bc 100644
                              }
  
                              if (slot.task->n_tokens() > slot.n_ctx) {
-@@ -4146,7 +4501,7 @@ private:
+@@ -4146,7 +4555,7 @@ private:
                                          slot.task->n_tokens(), slot.n_ctx),
                                      ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                                  slot.release();
@@ -1751,7 +1825,7 @@ index e04a99a95..8b740e7bc 100644
                              }
                          } else {
                              if (slot.task->n_tokens() >= slot.n_ctx) {
-@@ -4156,7 +4511,7 @@ private:
+@@ -4156,7 +4565,7 @@ private:
                                                           slot.task->n_tokens(), slot.n_ctx),
                                             ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                                  slot.release();
@@ -1760,7 +1834,7 @@ index e04a99a95..8b740e7bc 100644
                              }
  
                              // the outputs of a decision are read from one batch
-@@ -4168,13 +4523,182 @@ private:
+@@ -4168,13 +4577,182 @@ private:
                                                           slot.task->n_tokens() - n_decision_first, n_batch),
                                             ERROR_TYPE_INVALID_REQUEST);
                                  slot.release();
@@ -1944,7 +2018,7 @@ index e04a99a95..8b740e7bc 100644
  
                                  // the children start from the shared prefix, do not go past it
                                  if (slot.task->n_tokens_shared > 0) {
-@@ -4260,6 +4784,9 @@ private:
+@@ -4260,6 +4838,9 @@ private:
  
                              // number of cached tokens shared with the new prompt, before any checkpoint is restored
                              const int n_prefix = n_past;
@@ -1954,7 +2028,7 @@ index e04a99a95..8b740e7bc 100644
  
                              // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                              const bool has_new_tokens = (n_past < slot.task->n_tokens());
-@@ -4333,6 +4860,9 @@ private:
+@@ -4333,6 +4914,9 @@ private:
                                          common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
  
                                          SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
@@ -1964,7 +2038,7 @@ index e04a99a95..8b740e7bc 100644
                                      }
                                  }
  
-@@ -4370,6 +4900,9 @@ private:
+@@ -4370,6 +4954,9 @@ private:
                          slot.stats.n_prompt_processed = 0;
  
                          metrics.add_prompt_cached(n_past);
@@ -1974,7 +2048,7 @@ index e04a99a95..8b740e7bc 100644
  
                          slot.prompt.tokens.keep_first(n_past);
  
-@@ -4385,12 +4918,17 @@ private:
+@@ -4385,12 +4972,17 @@ private:
                          }
                      } // end of SLOT_STATE_STARTED
  
@@ -1993,7 +2067,7 @@ index e04a99a95..8b740e7bc 100644
                          }
                      }
  
-@@ -4405,6 +4943,38 @@ private:
+@@ -4405,6 +4997,38 @@ private:
  
                      slot.mem.seq_rm(slot.id, p0, -1);
  
@@ -2032,7 +2106,7 @@ index e04a99a95..8b740e7bc 100644
                      // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                      bool wait_shared = false;
                      if (slot.task->n_tokens_shared > 0) {
-@@ -4451,11 +5021,13 @@ private:
+@@ -4451,11 +5075,13 @@ private:
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                              n_swa > 0);
@@ -2047,7 +2121,7 @@ index e04a99a95..8b740e7bc 100644
                          }
                      }
  
-@@ -4487,7 +5059,7 @@ private:
+@@ -4487,7 +5113,7 @@ private:
                              SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
                              send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
                              slot.release();
@@ -2056,7 +2130,7 @@ index e04a99a95..8b740e7bc 100644
                          }
  
                          metrics_queue_prompt(n_tokens_out);
-@@ -4510,7 +5082,7 @@ private:
+@@ -4510,7 +5136,7 @@ private:
                      const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
  
                      // add prompt tokens for processing in the current batch
@@ -2065,7 +2139,7 @@ index e04a99a95..8b740e7bc 100644
                          // get next token to process
                          llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                          if (cur_tok == LLAMA_TOKEN_NULL) {
-@@ -4518,6 +5090,9 @@ private:
+@@ -4518,6 +5144,9 @@ private:
                          }
  
                          // stop at the end of the shared prefix, the children are started from this state
@@ -2075,7 +2149,7 @@ index e04a99a95..8b740e7bc 100644
                          if (wait_shared && slot.prompt.n_tokens() == slot.task->n_tokens_shared) {
                              break;
                          }
-@@ -4556,16 +5131,29 @@ private:
+@@ -4556,16 +5185,29 @@ private:
                              }
                          }
  
@@ -2108,7 +2182,7 @@ index e04a99a95..8b740e7bc 100644
                                  const int n_last = std::min(n_batch, offset);
                                  if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                      should_break = true;
-@@ -4588,6 +5176,9 @@ private:
+@@ -4588,6 +5230,9 @@ private:
                      const bool is_user_start = spans.is_user_start(n_tokens_start);
                      const bool is_last_user_message = n_tokens_start == last_user_pos;
  
@@ -2118,7 +2192,7 @@ index e04a99a95..8b740e7bc 100644
                      // entire prompt has been processed
                      if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                          slot.state = SLOT_STATE_DONE_PROMPT;
-@@ -4608,8 +5199,8 @@ private:
+@@ -4608,8 +5253,8 @@ private:
                          slot.init_sampler();
                      } else {
                          // skip ordinary mid-prompt checkpoints, unless the batch starts a user
@@ -2129,7 +2203,7 @@ index e04a99a95..8b740e7bc 100644
                              do_checkpoint = false;
                          }
                      }
-@@ -4626,11 +5217,21 @@ private:
+@@ -4626,11 +5271,21 @@ private:
                      // do not checkpoint after mtmd chunks
                      do_checkpoint = do_checkpoint && !has_mtmd;
  
@@ -2156,16 +2230,37 @@ index e04a99a95..8b740e7bc 100644
                      SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
  
                      // note: we create the checkpoint before calling llama_decode(), so the current batch is not
-@@ -4643,7 +5244,7 @@ private:
-                 if (!slot_batched) {
-                     slot_batched = &slot;
+@@ -4638,12 +5293,25 @@ private:
+                     if (do_checkpoint) {
+                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                     }
++                    if (!slot_batched && n_tokens_cur > 0) {
++                        slot_batched = &slot;
++                    }
++                    if (n_tokens_cur > 0) {
++                        slot.pp_starve = 0;
++                        if (mono_pp_slot == nullptr) {
++                            mono_pp_slot = &slot;
++                        }
++                        mono_pp_tokens += (int32_t) n_tokens_cur;
++                    }
+                 }
+-
+-                if (!slot_batched) {
+-                    slot_batched = &slot;
++            }
++            for (server_slot * slot_ptr : pp_slots) {
++                server_slot & slot = *slot_ptr;
++                if (&slot != mono_pp_slot && slot.is_processing() &&
++                    (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED)) {
++                    ++slot.pp_starve;
                  }
 -            });
 +            }
          }
      }
  
-@@ -4736,13 +5337,29 @@ private:
+@@ -4736,13 +5404,29 @@ private:
              has_output |= batch.tokens[i].output;
          }
  
@@ -2196,20 +2291,22 @@ index e04a99a95..8b740e7bc 100644
              }
          });
  
-@@ -4802,11 +5419,37 @@ private:
+@@ -4802,11 +5486,39 @@ private:
          // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
          //       for now, always re-evaluate for simplicity
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
 +        const int64_t t_tgt_us = ggml_time_us() - t_step_us;
 +        // Sarathi latency-bounded smoothing: adapt mixed PP chunk target from measured step ms so
 +        // 3+ decoding slots avoid 750+ ms pauses at 190k depth or on low-power chargers.
-+        if (params_base.prompt_defer_batch > 0 && defer_n_gen > 0 && batch.view.size() > (size_t) defer_n_gen + 64) {
++        if (params_base.prompt_defer_batch > 0 && (defer_n_gen > 0 || last_pure_pp_burst) && batch.view.size() > (size_t) defer_n_gen + 64) {
 +            if (adaptive_defer_batch <= 0) {
 +                adaptive_defer_batch = params_base.prompt_defer_batch;
 +            }
-+            if (t_tgt_us > 450000) {
++            const int64_t hi_us = last_pure_pp_burst ? 950000 : 450000;
++            const int64_t lo_us = last_pure_pp_burst ? 450000 : 220000;
++            if (t_tgt_us > hi_us) {
 +                adaptive_defer_batch = std::max<int32_t>(512, adaptive_defer_batch / 2);
-+            } else if (t_tgt_us < 220000) {
++            } else if (t_tgt_us < lo_us) {
 +                adaptive_defer_batch = std::min<int32_t>(llama_n_batch(ctx_tgt), adaptive_defer_batch * 2);
 +            }
 +        }
@@ -2234,7 +2331,7 @@ index e04a99a95..8b740e7bc 100644
  
              if (!ok) {
                  SRV_ERR("%s", "failed to process speculative batch\n");
-@@ -6561,6 +7204,42 @@ void server_routes::init_routes() {
+@@ -6561,6 +7273,42 @@ void server_routes::init_routes() {
          return res;
      };
  
