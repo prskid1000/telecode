@@ -546,7 +546,8 @@ _CORE_EDIT_WEB_TOOLS: frozenset[str] = frozenset({
     "Edit", "NotebookEdit", "Write", "web_search",
 })
 _OPTIONAL_AGENT_TOOLS: frozenset[str] = frozenset({
-    "Agent", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "StructuredOutput",
+    "Agent", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
+    "ListAgents", "SendMessage", "StructuredOutput", "TeamCreate", "TeamDelete",
 })
 
 
@@ -1113,6 +1114,10 @@ def _pin_side_request(
     except (TypeError, ValueError):
         mt = 0
 
+    if non_sys >= 2 and _EPHEMERAL_TAIL_RE.search(_trailing_user_text(msgs)):
+        internal["cache_save"] = False
+        return
+
     is_small_limit = 0 < mt <= _SIDE_MAX_TOKENS
     is_side_model = bool(_SIDE_MODEL_RE.search(requested_model or ""))
     is_one_shot_no_tools = not has_tools and (non_sys <= 1 or is_small_limit or is_side_model)
@@ -1125,9 +1130,6 @@ def _pin_side_request(
         if n >= 3:
             internal["id_slot"] = n - 1
         return
-
-    if non_sys >= 2 and _EPHEMERAL_TAIL_RE.search(_trailing_user_text(msgs)):
-        internal["cache_save"] = False
 
 
 def _msg_text(msg: dict[str, Any]) -> str:

@@ -476,6 +476,29 @@ def test_ephemeral_side_request_sets_cache_save_false(monkeypatch):
     assert "id_slot" not in req
     assert srv._upstream_priority(req) == 3
 
+    # Even if Claude Code sends the status spinner without tools / on haiku / tiny max_tokens,
+    # multi-turn ephemeral calls must still reuse the warm prefix instead of cold prefilling.
+    req_notools = {
+        "messages": req["messages"],
+        "max_tokens": 32,
+        "cache_prompt": True,
+    }
+    srv._pin_side_request(req_notools, "m", "claude-haiku-5-5", client_has_tools=False)
+    assert req_notools["cache_prompt"] is True
+    assert req_notools["cache_save"] is False
+    assert "id_slot" not in req_notools
+
+
+def test_list_agents_sorted_after_agent():
+    base = [_tool("Bash"), _tool("Read"), _tool("Agent")]
+    with_team = base + [_tool("ListAgents"), _tool("SendMessage")]
+    b_out, _ = srv._apply_tool_transforms({"tools": base}, {}, False, [])
+    t_out, _ = srv._apply_tool_transforms({"tools": with_team}, {}, False, [])
+    b_names = [t["function"]["name"] for t in b_out["tools"]]
+    t_names = [t["function"]["name"] for t in t_out["tools"]]
+    assert b_names == ["Bash", "Read", "Agent"]
+    assert t_names == ["Bash", "Read", "Agent", "ListAgents", "SendMessage"]
+
 
 def test_tools_stability_tier_keeps_shared_core_first():
     read_core = ["Bash", "Glob", "Grep", "Monitor", "Read", "TaskStop", "ToolSearch"]

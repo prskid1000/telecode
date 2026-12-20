@@ -800,7 +800,7 @@ class LlamaSupervisor:
                 peak, peak_proc = 0, proc
             # calibrate the automatic slot size using per-process VRAM when available and ignore samples
             # captured while shutting down or above ceiling (e.g. external app spikes or overlapping unloads).
-            if used is not None and used <= ceiling and self._planned_mib and self._active_model and self.alive() and not self._stopping:
+            if used is not None and used <= ceiling and self._planned_mib and self._active_model and self.alive() and not self._switching:
                 pid_used = await loop.run_in_executor(None, vram.pid_vram_mib, proc.pid)
                 sample = pid_used if pid_used is not None else used
                 if sample > peak + 32:
