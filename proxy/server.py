@@ -1236,7 +1236,7 @@ class _UpstreamGate:
         if prio in (1, 2) and heavy_max > 0 and limit > heavy_max and self.heavy_active >= heavy_max:
             return False
         if is_cold and cold_max > 0 and limit > cold_max:
-            eff_cold = 1 if self.warm_active > 0 else cold_max
+            eff_cold = max(1, cold_max - self.warm_active) if self.warm_active > 0 else cold_max
             if self.cold_active >= eff_cold:
                 return False
         return True

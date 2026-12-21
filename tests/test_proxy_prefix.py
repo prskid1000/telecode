@@ -1133,6 +1133,49 @@ def test_cold_pp_serializes_while_warm_slot_active(monkeypatch):
     asyncio.run(_run())
 
 
+def test_cold_pp_scales_headroom_with_limit_8(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 8)
+        srv._UPSTREAM_GATES.clear()
+        big_msg = "x" * 13000
+        warm_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "ok"}]}
+        cold_req = {"model": "m", "messages": [{"role": "user", "content": big_msg}]}
+
+        events: list[str] = []
+        warm_in = asyncio.Event()
+        both_cold_in = asyncio.Event()
+        release_all = asyncio.Event()
+
+        async def warm_task():
+            async with srv._acquire_upstream_slot(warm_req, warm=True, delta_chars=50):
+                events.append("warm_in")
+                warm_in.set()
+                await release_all.wait()
+
+        async def cold_task(idx: int):
+            await warm_in.wait()
+            async with srv._acquire_upstream_slot(cold_req, warm=False) as rel:
+                events.append(f"cold_in_{idx}")
+                if sum(1 for e in events if e.startswith("cold_in_")) >= 2:
+                    both_cold_in.set()
+                await release_all.wait()
+                rel()
+
+        tw = asyncio.create_task(warm_task())
+        tc1 = asyncio.create_task(cold_task(1))
+        tc2 = asyncio.create_task(cold_task(2))
+        tc3 = asyncio.create_task(cold_task(3))
+        await both_cold_in.wait()
+        await asyncio.sleep(0.02)
+        # At limit=8 (cold_max=3) and 1 warm active, eff_cold=2 lets 2 cold calls overlap while blocking #3.
+        assert sum(1 for e in events if e.startswith("cold_in_")) == 2
+        release_all.set()
+        await asyncio.gather(tw, tc1, tc2, tc3)
+        assert sum(1 for e in events if e.startswith("cold_in_")) == 3
+
+    asyncio.run(_run())
+
+
 def test_volatile_system_tags_move_to_end():
     from proxy.tool_registry import strip_client_system_noise
 
