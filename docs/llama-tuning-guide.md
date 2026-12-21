@@ -230,6 +230,7 @@ Off by default. Under the 25 GB rule it stays off unless RAM goes over the ceili
 | 2026-12-20 | `rot9x55k_v3` (`9 × 55k` over 5 slots) & `disk_strip_50k_v2` (`slots=1`) | `99.96%` RAM reuse (waste `89,318 → 218`, mean TTFT `10,210 ms`, ckpt `49.9 MiB`); `99.97%` SSD reuse (`waste 84,001 → 57`, `1.27–1.30 s` TTFT) |
 | 2026-12-21 | `rot10x55k_fp` (`10 × 55k` over 5 slots, AC `140 W`, `32%` bg CPU) | `99.96%` RAM reuse (`641,050/641,295`, waste `245`, `0` evicts, `10/10` restores, `0` disk writes), R1 `2,181 t/s`, R2 mean TTFT `2,428 ms`, `10,513 MiB` VRAM, `30,663 MiB` RAM |
 | 2026-12-21 | `rot10x55k_ramopt` (same + #1–#5 RAM opts, AC `140 W`, `5.85` bg CPU) | **`20/20` bit-exact** (`0.000e+00`), boot **`10.6 s`** (`-38%`), R1 mean TTFT `19,189 ms` (R2 `2,442 ms`), ckpt `38.7 MiB`, **`26,003 MiB` peak RAM (`-4,660 MiB`)**, `10,509 MiB` VRAM |
+| 2026-12-21 | `live_10` 5-slot HTTP replay (`~20–23k` shadow tasks, `tools/replay_bench.py`) | Pre-fix (`qwen4-35b-a3b`, `2048` cap): `7m 06s`, `cached=0`, `badJson=10/10` (`<think>` prefix, `_pin_side_request` serialized on slot 7); post-fix `~sf` (`--response-format --max-tokens 2048`): **`5m 26s` (`-23%`)**, pure JSON on `briefy-1` (`1,798` tok), `9/10` truncated at `2,048`; `~sf4k` (3 tasks at `4096`): **`20,649–22,600` cached (`99.98%`)**, **`30.46–34.34 t/s` TG** (motivated 50% thinking headroom reserve + schema tail placement) |
 
 ---
 
