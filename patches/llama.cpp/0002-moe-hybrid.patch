@@ -1904,10 +1904,10 @@ index af382cc3e..3ffa24f04 100644
  
 diff --git a/src/llama-moe-hybrid-cpu.h b/src/llama-moe-hybrid-cpu.h
 new file mode 100644
-index 000000000..e892f935e
+index 000000000..a36cf68a7
 --- /dev/null
 +++ b/src/llama-moe-hybrid-cpu.h
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,199 @@
 +#pragma once
 +
 +// --moe-hybrid-fused-cpu: the CPU branch of a hybrid MoE layer as two CPU ops (ggml_custom_4d), with ggml-cpu's own row quantization and
@@ -1952,6 +1952,50 @@ index 000000000..e892f935e
 +
 +inline constexpr int64_t FUSED_ROW_BLOCK = 16;
 +
++struct fused_expert_hit {
++    int32_t e;
++    int32_t t;
++    int32_t k;
++};
++
++struct fused_expert_group {
++    int32_t e;
++    int32_t beg;
++    int32_t end;
++};
++
++// Group active (non-negative) routed (t, k) entries by expert id e so multi-token CPU MoE batches
++// reuse each expert's host-RAM weight rows across all tokens hitting that expert (L1/L2 cache hit).
++inline void build_fused_expert_groups(
++        const int32_t * ids, int64_t n_used, int64_t n_tok,
++        std::vector<fused_expert_hit> & hits, std::vector<fused_expert_group> & groups) {
++    hits.clear();
++    groups.clear();
++    hits.reserve((size_t) (n_tok * n_used));
++    for (int64_t t = 0; t < n_tok; ++t) {
++        for (int64_t k = 0; k < n_used; ++k) {
++            const int32_t e = ids[t*n_used + k];
++            if (e >= 0) {
++                hits.push_back({ e, (int32_t) t, (int32_t) k });
++            }
++        }
++    }
++    if (hits.empty()) {
++        return;
++    }
++    std::stable_sort(hits.begin(), hits.end(), [](const fused_expert_hit & a, const fused_expert_hit & b) {
++        return a.e < b.e;
++    });
++    for (int32_t i = 0; i < (int32_t) hits.size(); ) {
++        int32_t j = i + 1;
++        while (j < (int32_t) hits.size() && hits[j].e == hits[i].e) {
++            ++j;
++        }
++        groups.push_back({ hits[i].e, i, j });
++        i = j;
++    }
++}
++
 +// args: cur [n_embd, 1, n_tokens], route [n_used, n_tokens] I32, gate, up (gate_up: gate == up, up rows after n_ff); dst [n_ff, n_used, n_tokens]
 +inline void fused_gate_up(ggml_tensor * dst, int ith, int nth, void * userdata) {
 +    GGML_UNUSED(userdata);
@@ -1970,27 +2014,32 @@ index 000000000..e892f935e
 +    const auto * tq = ggml_get_type_traits_cpu(tg->vec_dot_type);
 +    tl_rows.reset((size_t) n_tok, ggml_row_size(tg->vec_dot_type, n_embd));
 +
++    std::vector<fused_expert_hit> hits;
++    std::vector<fused_expert_group> groups;
++    build_fused_expert_groups(ids, n_used, n_tok, hits, groups);
++
 +    const int64_t n_blk = (n_ff + FUSED_ROW_BLOCK - 1)/FUSED_ROW_BLOCK;
 +    int64_t item = 0;
-+    for (int64_t t = 0; t < n_tok; ++t) {
-+        for (int64_t k = 0; k < n_used; ++k) {
-+            const int32_t e = ids[t*n_used + k];
-+            if (e < 0) {
++    for (const fused_expert_group & grp : groups) {
++        const char * gw_base = (const char *) gate->data + (size_t) grp.e*gate->nb[2];
++        const char * uw_base = merged ? gw_base + (size_t) n_ff*gate->nb[1]
++                                      : (const char *) up->data + (size_t) grp.e*up->nb[2];
++        for (int64_t b = 0; b < n_blk; ++b, ++item) {
++            if (item % nth != ith) {
 +                continue;
 +            }
-+            for (int64_t b = 0; b < n_blk; ++b, ++item) {
-+                if (item % nth != ith) {
-+                    continue;
-+                }
-+                const void * xq = tl_rows.get((size_t) t, (const float *) ((const char *) cur->data + t*cur->nb[2]), n_embd, tq->from_float);
-+                float * out = (float *) ((char *) dst->data + t*dst->nb[2] + k*dst->nb[1]);
-+                const int64_t r1 = std::min(n_ff, (b + 1)*FUSED_ROW_BLOCK);
-+                for (int64_t r = b*FUSED_ROW_BLOCK; r < r1; ++r) {
++            const int64_t r0 = b*FUSED_ROW_BLOCK;
++            const int64_t r1 = std::min(n_ff, r0 + FUSED_ROW_BLOCK);
++            for (int64_t r = r0; r < r1; ++r) {
++                const char * gw = gw_base + (size_t) r*gate->nb[1];
++                const char * uw = uw_base + (size_t) r*(merged ? gate->nb[1] : up->nb[1]);
++                for (int32_t hi = grp.beg; hi < grp.end; ++hi) {
++                    const int64_t t = hits[hi].t;
++                    const int64_t k = hits[hi].k;
++                    const void * xq = tl_rows.get((size_t) t, (const float *) ((const char *) cur->data + t*cur->nb[2]), n_embd, tq->from_float);
++                    float * out = (float *) ((char *) dst->data + t*dst->nb[2] + k*dst->nb[1]);
 +                    float g = 0.0f;
 +                    float u = 0.0f;
-+                    const char * gw = (const char *) gate->data + e*gate->nb[2] + r*gate->nb[1];
-+                    const char * uw = merged ? (const char *) gate->data + e*gate->nb[2] + (r + n_ff)*gate->nb[1]
-+                                             : (const char *) up->data   + e*up->nb[2]   + r*up->nb[1];
 +                    tg->vec_dot((int) n_embd, &g, 0, gw, 0, xq, 0, 1);
 +                    tg->vec_dot((int) n_embd, &u, 0, uw, 0, xq, 0, 1);
 +                    out[r] = g/(1.0f + expf(-g))*u;
@@ -2018,27 +2067,32 @@ index 000000000..e892f935e
 +    const auto * tq = ggml_get_type_traits_cpu(td->vec_dot_type);
 +    tl_rows.reset((size_t) (n_tok*n_used), ggml_row_size(td->vec_dot_type, n_ff));
 +
-+    // output rows in blocks, every thread its own: each reads only the experts' rows of its block
++    std::vector<fused_expert_hit> hits;
++    std::vector<fused_expert_group> groups;
++    build_fused_expert_groups(ids, n_used, n_tok, hits, groups);
++
++    // output rows in blocks, every thread its own: zero owned slices once, then stream each active expert row across all tokens hitting it
 +    const int64_t n_blk = (n_embd + FUSED_ROW_BLOCK - 1)/FUSED_ROW_BLOCK;
 +    for (int64_t b = ith; b < n_blk; b += nth) {
 +        const int64_t r0 = b*FUSED_ROW_BLOCK;
 +        const int64_t r1 = std::min(n_embd, r0 + FUSED_ROW_BLOCK);
 +        for (int64_t t = 0; t < n_tok; ++t) {
 +            float * out = (float *) ((char *) dst->data + t*dst->nb[1]);
++            std::fill(out + r0, out + r1, 0.0f);
++        }
++        for (const fused_expert_group & grp : groups) {
++            const char * dw_base = (const char *) down->data + (size_t) grp.e*down->nb[2];
 +            for (int64_t r = r0; r < r1; ++r) {
-+                out[r] = 0.0f;
-+            }
-+            for (int64_t k = 0; k < n_used; ++k) {
-+                const int32_t e = ids[t*n_used + k];
-+                if (e < 0) {
-+                    continue;
-+                }
-+                const float wk = w[t*n_used + k];
-+                const void * aq = tl_rows.get((size_t) (t*n_used + k),
-+                        (const float *) ((const char *) act->data + t*act->nb[2] + k*act->nb[1]), n_ff, tq->from_float);
-+                for (int64_t r = r0; r < r1; ++r) {
++                const char * dw = dw_base + (size_t) r*down->nb[1];
++                for (int32_t hi = grp.beg; hi < grp.end; ++hi) {
++                    const int64_t t = hits[hi].t;
++                    const int64_t k = hits[hi].k;
++                    const float wk = w[t*n_used + k];
++                    const void * aq = tl_rows.get((size_t) (t*n_used + k),
++                            (const float *) ((const char *) act->data + t*act->nb[2] + k*act->nb[1]), n_ff, tq->from_float);
 +                    float s = 0.0f;
-+                    td->vec_dot((int) n_ff, &s, 0, (const char *) down->data + e*down->nb[2] + r*down->nb[1], 0, aq, 0, 1);
++                    td->vec_dot((int) n_ff, &s, 0, dw, 0, aq, 0, 1);
++                    float * out = (float *) ((char *) dst->data + t*dst->nb[1]);
 +                    out[r] += wk*s;
 +                }
 +            }
@@ -2331,7 +2385,7 @@ index 000000000..019198b6f
 +}
 diff --git a/src/llama-moe-hybrid.cpp b/src/llama-moe-hybrid.cpp
 new file mode 100644
-index 000000000..283295bcc
+index 000000000..396c875d3
 --- /dev/null
 +++ b/src/llama-moe-hybrid.cpp
 @@ -0,0 +1,1643 @@
@@ -3576,18 +3630,18 @@ index 000000000..283295bcc
 +                e++;
 +                continue;
 +            }
-+            // one copy per run of experts that are not resident; a gap of up to 2 resident experts joins two runs (their bytes are
-+            // overwritten from the slots later anyway): fewer, larger copies, a few more bytes
++            // one copy per run of experts that are not resident; a gap of up to 4 resident experts joins two runs (their bytes are
++            // overwritten from the slots later anyway): fewer, larger PCIe DMA transfers
 +            int32_t n = 1;
 +            for (;;) {
 +                while (e + n < n_expert && l.slot_of[e + n] < 0) {
 +                    n++;
 +                }
 +                int32_t gap = 0;
-+                while (e + n + gap < n_expert && gap <= 2 && l.slot_of[e + n + gap] >= 0) {
++                while (e + n + gap < n_expert && gap <= 4 && l.slot_of[e + n + gap] >= 0) {
 +                    gap++;
 +                }
-+                if (gap == 0 || gap > 2 || e + n + gap >= n_expert) {
++                if (gap == 0 || gap > 4 || e + n + gap >= n_expert) {
 +                    break;
 +                }
 +                n += gap;

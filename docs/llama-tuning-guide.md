@@ -64,7 +64,7 @@ confirm which logical CPUs are P-cores. Decode is CPU-bound on the missed expert
   non-unified 200k cache overflowed, PS 2026-12-06);
 - `ubatch_size` >= 2048;
 - the sampling temperature (inference defaults 1.0 / top_p 0.95 / top_k 20);
-- LMCache tiered config (`275hx` profile since 2026-12-20): `lmcache_ram_mb` 6144, `lmcache_checkpoints` 2 (`BF16` recurrent checkpoints ~49.9 MiB, deduplicated RAM billing), `lmcache_min_tokens` 8192, `lmcache_disk` true (`disk_max_mb` 8192, `disk_idle_sec` 300, `disk_min_tokens` 32768, `disk_min_delta` 8192, `disk_spill` true with `disk_ghost`, `disk_preload_pct` 50, `disk_strip_checkpoints` true keeping only 1 trailing ckpt on disk, `idle_flush_sec` 60), `slot_tool_ttl_sec` 20.
+- LMCache tiered config (`275hx` profile since 2026-12-20..21): `lmcache_ram_mb` 6144, `lmcache_checkpoints` 2 (`BF16` recurrent checkpoints ~49.9 MiB default, `LLAMA_RS_CKPT_Q8=1` opt-in ~26.5 MiB, deduplicated RAM billing), `lmcache_min_tokens` 8192, `lmcache_disk` true (`disk_max_mb` 24576, `disk_idle_sec` 300, `disk_min_tokens` 32768, `disk_min_delta` 8192, `disk_spill` true with `disk_ghost`, `disk_preload_pct` 50, `disk_strip_checkpoints` true keeping only 1 trailing ckpt on disk, `idle_flush_sec` 60), `slot_tool_ttl_sec` 20.
 
 ---
 

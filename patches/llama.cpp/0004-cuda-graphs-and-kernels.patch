@@ -3,7 +3,7 @@ Add-on: CUDA graphs keyed by the shape of a split's first and last node so alter
 Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
-index 00278f04aa310b80553b06170b89d51027af26ea..67382d7590e225fe033cbaa08c1986c90a9a77a0 100644
+index 00278f04a..67382d759 100644
 --- a/ggml/include/ggml-alloc.h
 +++ b/ggml/include/ggml-alloc.h
 @@ -71,6 +71,11 @@ GGML_API bool ggml_gallocr_reserve_n(
@@ -19,7 +19,7 @@ index 00278f04aa310b80553b06170b89d51027af26ea..67382d7590e225fe033cbaa08c1986c9
  
  // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 359314f12e655b7efb99971817b91eeb7e74953f..e148ad72afc69cc95beaae475fdf7ae6fdb42a9b 100644
+index 359314f12..e148ad72a 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
 @@ -403,6 +403,13 @@ extern "C" {
@@ -37,7 +37,7 @@ index 359314f12e655b7efb99971817b91eeb7e74953f..e148ad72afc69cc95beaae475fdf7ae6
      GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
  
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
-index a608f38a3a38a13ff999df4ab1ac28ca34179204..cab91a0868ca50dca6bae20a7e72cdb7191b7037 100644
+index a608f38a3..cab91a086 100644
 --- a/ggml/src/ggml-alloc.c
 +++ b/ggml/src/ggml-alloc.c
 @@ -498,6 +498,7 @@ struct ggml_gallocr_buf_pool {
@@ -113,7 +113,7 @@ index a608f38a3a38a13ff999df4ab1ac28ca34179204..cab91a0868ca50dca6bae20a7e72cdb7
      GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
  
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 019f4141c80c9c2dca805f65fd2bbd372c2b9b6c..2ac3c513ad72a5ce7bec7f8b5c5f31066a0bc48d 100644
+index 019f4141c..2ac3c513a 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -1261,6 +1261,8 @@ struct ggml_backend_sched {
@@ -181,7 +181,7 @@ index 019f4141c80c9c2dca805f65fd2bbd372c2b9b6c..2ac3c513ad72a5ce7bec7f8b5c5f3106
      GGML_ASSERT(sched);
      sched->callback_realloc = callback;
 diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
-index 19c2ff879cd885d888cbea10e7dbd6113507dec1..e77585c06a89012569b440e6e06de654933bca9e 100644
+index 19c2ff879..e77585c06 100644
 --- a/ggml/src/ggml-cuda/argmax.cu
 +++ b/ggml/src/ggml-cuda/argmax.cu
 @@ -67,6 +67,130 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
@@ -337,7 +337,7 @@ index 19c2ff879cd885d888cbea10e7dbd6113507dec1..e77585c06a89012569b440e6e06de654
      const int64_t num_threads = std::min<int64_t>(1024, (ne00 + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE);
      const dim3 blocks_dim(num_threads, 1, 1);
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 5d581c0815357c86309fed6e45bbfbb586bbcebb..f3dc4ad41f16b5dc083e742cf9bcedd147db0d9e 100644
+index 5d581c081..f3dc4ad41 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -153,6 +153,33 @@ struct ggml_tensor_extra_gpu {
@@ -391,7 +391,7 @@ index 5d581c0815357c86309fed6e45bbfbb586bbcebb..f3dc4ad41f16b5dc083e742cf9bcedd1
      // Check if any CUDA graph is enabled for this context (used by kernels that need to know
      // if graphs are in use without having access to the specific graph key)
 diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
-index 658d2cd72a2435a6f952d05319a1a1ed289dde61..a0677e1e87bb950a1e04b11b76e9e9b41cf8f852 100644
+index 658d2cd72..a0677e1e8 100644
 --- a/ggml/src/ggml-cuda/dsv4-hc.cu
 +++ b/ggml/src/ggml-cuda/dsv4-hc.cu
 @@ -427,3 +427,58 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
@@ -454,7 +454,7 @@ index 658d2cd72a2435a6f952d05319a1a1ed289dde61..a0677e1e87bb950a1e04b11b76e9e9b4
 +            scale, bias, n_rows, n_cols, lo_first, n_lo);
 +}
 diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
-index 330f10bfe3859d64d513ecf9362c52f1d8294dd0..eff1a237206a8b89fe19b3f202645af4751397b0 100644
+index 330f10bfe..eff1a2372 100644
 --- a/ggml/src/ggml-cuda/dsv4-hc.cuh
 +++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
 @@ -10,3 +10,6 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
@@ -465,7 +465,7 @@ index 330f10bfe3859d64d513ecf9362c52f1d8294dd0..eff1a237206a8b89fe19b3f202645af4
 +void ggml_cuda_op_dsv4_hc_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, const ggml_tensor * view,
 +        ggml_tensor * silu_node);
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 0e9a6acd4d8d65c1c52007961846f074b99cfd62..f8fff811382436b6cd10b4427244b5716401611f 100644
+index 0e9a6acd4..f8fff8113 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -601,24 +601,57 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -576,7 +576,7 @@ index 0e9a6acd4d8d65c1c52007961846f074b99cfd62..f8fff811382436b6cd10b4427244b571
          // If this block started in a previous tile we are done and don't need to combine additional partial results.
          if (fastmodulo(kbc, fd_iter_k) == 0 || fastdiv(kbc, fd_iter_k) < tile_kbc0) {
 diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
-index 76afe70d0526d7da39fb44bd6b1204e0f34925db..d254bd618e234581ed06022c5b97de942c182838 100644
+index 76afe70d0..d254bd618 100644
 --- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 +++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
 @@ -1165,6 +1165,43 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
@@ -743,8 +743,21 @@ index 76afe70d0526d7da39fb44bd6b1204e0f34925db..d254bd618e234581ed06022c5b97de94
  #else
      GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
          max_bias, m0, m1, n_head_log2, logit_softcap,
+diff --git a/ggml/src/ggml-cuda/fattn-vec-quant.cuh b/ggml/src/ggml-cuda/fattn-vec-quant.cuh
+index 34f0c4620..aa5751e9e 100644
+--- a/ggml/src/ggml-cuda/fattn-vec-quant.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec-quant.cuh
+@@ -124,7 +124,7 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
+         const int sumi = ggml_cuda_dp4a(v, u, 0);
+ 
+         const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
+-        sum += __half2float(K_q4_0[ib].d) * (sumi*Q_ds.x - (8/QI8_1)*Q_ds.y);
++        sum = __fmaf_rn(__half2float(K_q4_0[ib].d), __fmaf_rn((float) sumi, Q_ds.x, -float(8/QI8_1)*Q_ds.y), sum);
+     }
+ 
+     return sum;
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
-index e39c625e47fc5f3ee5685e5dd23cffcc30d98832..099abd19a8a1b7692f743ba1d1c3c4fb975d6def 100644
+index e39c625e4..2e6891efe 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
 @@ -20,7 +20,10 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
@@ -765,7 +778,7 @@ index e39c625e47fc5f3ee5685e5dd23cffcc30d98832..099abd19a8a1b7692f743ba1d1c3c4fb
  
 -    const int ic0 = blockIdx.x * ncols; // Index of the Q/QKV column to work on.
 +    static_assert(ncols2 == 1 || ncols2 == ncols, "head packing takes one token per block");
-+    static_assert(ncols2 == 1 || (!bias_indexed && !use_kv_rows), "head packing reads plain K/V rows without an indexed bias");
++    static_assert(ncols2 == 1 || !bias_indexed, "head packing requires non-indexed bias");
 +    constexpr bool pack_heads = ncols2 > 1;
 +    const int ic0 = blockIdx.x * (ncols/ncols2); // Index of the Q/QKV column to work on.
  
@@ -895,7 +908,7 @@ index e39c625e47fc5f3ee5685e5dd23cffcc30d98832..099abd19a8a1b7692f743ba1d1c3c4fb
      }
  #else
      GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
-@@ -571,19 +590,19 @@ static __global__ void flash_attn_ext_vec(
+@@ -571,19 +590,25 @@ static __global__ void flash_attn_ext_vec(
  #pragma clang diagnostic pop
  #endif // __clang__
  
@@ -913,13 +926,19 @@ index e39c625e47fc5f3ee5685e5dd23cffcc30d98832..099abd19a8a1b7692f743ba1d1c3c4fb
          if (dst->src[5]) {
              fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
          }
++    } else if constexpr (ncols2 > 1 && cols_per_block == 1 && !use_logit_softcap &&
++                         (type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q8_0) && type_K == type_V &&
++                         (D == 128 || D == 256)) {
++        if (dst->src[5]) {
++            fattn_kernel = flash_attn_ext_vec<D, cols_per_block*ncols2, type_K, type_V, use_logit_softcap, false, true, ncols2>;
++        }
      }
 -    if constexpr (cols_per_block == 1 && (D == 64 || D == 128) && !use_logit_softcap) {
 +    if constexpr (ncols2 == 1 && cols_per_block == 1 && (D == 64 || D == 128) && !use_logit_softcap) {
          if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
              fattn_kernel = dst->src[5] ? flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, true>
                                         : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false>;
-@@ -592,7 +611,37 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
+@@ -592,7 +617,38 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
      const bool need_f16_K = type_K == GGML_TYPE_F16;
      const bool need_f16_V = type_V == GGML_TYPE_F16;
      constexpr size_t nbytes_shared = 0;
@@ -942,9 +961,10 @@ index e39c625e47fc5f3ee5685e5dd23cffcc30d98832..099abd19a8a1b7692f743ba1d1c3c4fb
 +    const ggml_tensor * sinks = dst->src[4];
 +    float max_bias = 0.0f;
 +    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
-+    // kv_rows (src[5]) and an indexed bias take upstream's own vec variants
++    // An indexed bias takes upstream's own vec variants; single-token kv_rows without per-head rows (ne[1]==1, ne[2]==1) shares rows across all packed Q heads.
 +    if (!enabled || Q->ne[1] != 1 || K->type != V->type || !(K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0) ||
-+            max_bias != 0.0f || sinks != nullptr || (mask && mask->ne[2] != 1) || dst->src[5] != nullptr ||
++            max_bias != 0.0f || sinks != nullptr || (mask && mask->ne[2] != 1) ||
++            (dst->src[5] != nullptr && (dst->src[5]->ne[1] != 1 || dst->src[5]->ne[2] != 1)) ||
 +            ggml_flash_attn_ext_bias_is_indexed(dst)) {
 +        return 0;
 +    }
@@ -958,7 +978,7 @@ index e39c625e47fc5f3ee5685e5dd23cffcc30d98832..099abd19a8a1b7692f743ba1d1c3c4fb
  }
  
  template <int D, ggml_type type_K, ggml_type type_V>
-@@ -606,6 +655,18 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
+@@ -606,6 +662,18 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
      // the kv_rows variant exists for one query per sequence without softcap
      GGML_ASSERT(!dst->src[5] || (Q->ne[1] == 1 && logit_softcap == 0.0f));
  
@@ -978,7 +998,7 @@ index e39c625e47fc5f3ee5685e5dd23cffcc30d98832..099abd19a8a1b7692f743ba1d1c3c4fb
          constexpr int cols_per_block = 1;
          if (logit_softcap == 0.0f) {
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 450c4f0f2acf8c03a04be7dd9a8dd07b2e6975b1..13f4f80fd303ea2e8326c5a528ab316182792225 100644
+index 450c4f0f2..13f4f80fd 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -2008,12 +2008,69 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
@@ -1052,7 +1072,7 @@ index 450c4f0f2acf8c03a04be7dd9a8dd07b2e6975b1..13f4f80fd303ea2e8326c5a528ab3161
  
      if (node->op == GGML_OP_GET_ROWS) {
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index bb8bbac86eaefdf4434939f5c46d38826d343a44..00ee2f0bb4a18bff0892dffd8ed661c9acc637f2 100644
+index bb8bbac86..00ee2f0bb 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -412,7 +412,16 @@ static ggml_cuda_device_info ggml_cuda_init() {
@@ -1298,7 +1318,7 @@ index bb8bbac86eaefdf4434939f5c46d38826d343a44..00ee2f0bb4a18bff0892dffd8ed661c9
  #else
      const bool use_cuda_graph = false;
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
-index ab739452d21d8d1afcd4153f84d19b6d8bb69b41..aaf0f09a107e60efcb5f48cc2d224d6908e4f07c 100644
+index ab739452d..aaf0f09a1 100644
 --- a/ggml/src/ggml-cuda/mm.cu
 +++ b/ggml/src/ggml-cuda/mm.cu
 @@ -522,6 +522,22 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
@@ -1365,7 +1385,7 @@ index ab739452d21d8d1afcd4153f84d19b6d8bb69b41..aaf0f09a107e60efcb5f48cc2d224d69
      GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
      cudaStream_t stream = ctx.stream();
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index 4a5ea0e38c32d07773fc581abe96b0f853833e36..272f9e61ce2681e85794a89069f4cfc165d97660 100644
+index 4a5ea0e38..272f9e61c 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
 +++ b/ggml/src/ggml-cuda/mmq-few.cu
 @@ -108,6 +108,23 @@ static constexpr __host__ __device__ bool mmq_few_ksplit(const bool has_ids, con
@@ -1428,7 +1448,7 @@ index 4a5ea0e38c32d07773fc581abe96b0f853833e36..272f9e61ce2681e85794a89069f4cfc1
      ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params,
          (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 292aa143f1f463c935b5dfe6c3a9e070813066b0..6930284ad11b0ef4f9d9a7efa3d7f7e3433bf233 100644
+index 292aa143f..6930284ad 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -546,6 +546,166 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
@@ -1622,7 +1642,7 @@ index 292aa143f1f463c935b5dfe6c3a9e070813066b0..6930284ad11b0ef4f9d9a7efa3d7f7e3
      const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
      const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index e27db826d80c6cf6a142fb2961423e5e1571e0fe..0bb60636774ecf1eb5f8623924003c77984daf31 100644
+index e27db826d..0bb606367 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -109,7 +109,8 @@ enum mmvq_parameter_table_id {
@@ -1687,7 +1707,7 @@ index e27db826d80c6cf6a142fb2961423e5e1571e0fe..0bb60636774ecf1eb5f8623924003c77
              case 2:
              case 3:
 diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
-index 6b2f8e410e0115a64d8125a176e2f709b2c7b79c..cdda81834cbf0326f5f9e24f4346090390c7b1b1 100644
+index 6b2f8e410..cdda81834 100644
 --- a/ggml/src/ggml-cuda/top-k.cu
 +++ b/ggml/src/ggml-cuda/top-k.cu
 @@ -1,4 +1,5 @@
@@ -2153,7 +2173,7 @@ index 6b2f8e410e0115a64d8125a176e2f709b2c7b79c..cdda81834cbf0326f5f9e24f43460903
      // a single row always uses DeviceTopK if available
      const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..4050ce3059c35e328875dc0d9ef9f67d9199f279 100644
+index 040864f0e..4050ce305 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -2066,7 +2066,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
@@ -2172,7 +2192,7 @@ index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..4050ce3059c35e328875dc0d9ef9f67d
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
              if (moe_cache) {
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index bbc1fd47d50a87eb10ef995a10cc7a6744a584a4..df0b2b4ad1d71cdfc2a570bb67d1fd4b992287ee 100644
+index bbc1fd47d..df0b2b4ad 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -13382,6 +13382,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
