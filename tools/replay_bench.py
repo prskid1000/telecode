@@ -771,6 +771,7 @@ def _http_chat(
     system_prompt: str = "",
     max_tokens: int = 2048,
     timeout: int = 600,
+    response_format: dict | None = None,
 ) -> tuple[str, dict]:
     """Stream OpenAI /v1/chat/completions cleanly and measure TTFT, decode tok/s, prompt/cached tokens."""
     url = base_url.rstrip("/")
@@ -788,6 +789,8 @@ def _http_chat(
         "stream_options": {"include_usage": True},
         "cache_prompt": True,
     }
+    if response_format:
+        payload["response_format"] = response_format
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -1014,7 +1017,12 @@ def cmd_run(a: argparse.Namespace, bench_root: Path) -> int:
             final_msgs = [{"role": "user", "content": (td / tid / "prompt.md").read_text(encoding="utf-8")}]
 
         try:
-            text, stats = _http_chat(url, real_model, final_msgs, system_prompt=con, max_tokens=a.max_tokens, timeout=a.timeoutsec)
+            rf = None
+            if getattr(a, "response_format", False):
+                cloud = rjson(td / tid / "cloud.json", {}) or {}
+                if isinstance(cloud, dict) and cloud:
+                    rf = {"type": "json_schema", "json_schema": {"name": "response", "strict": True, "schema": deep_schema(cloud)}}
+            text, stats = _http_chat(url, real_model, final_msgs, system_prompt=con, max_tokens=a.max_tokens, timeout=a.timeoutsec, response_format=rf)
             wjson(run_json, {"result": text, "metrics": stats})
             err_file.write_text("", encoding="utf-8")
             rec = {
@@ -1306,6 +1314,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--replay-mode", choices=["shadow", "multiturn"], default="shadow", help="Single-turn shadow replay or multi-turn progression")
     ap.add_argument("--slots", type=int, default=1, help="Concurrent worker slots")
     ap.add_argument("--contract", action="store_true", help="Pass deep JSON schema contract as system prompt")
+    ap.add_argument("--response-format", dest="response_format", action="store_true", help="Send JSON schema response_format for structured output enforcement (HTTP)")
     ap.add_argument("--managed", action="store_true", help="Launch & record llama-server via telecode config + VRAM guard")
     ap.add_argument("--ctx", type=int, default=0, help="Context size override for --managed")
     ap.add_argument("--set-kv", action="append", default=[], metavar="K=V", help="Telecode model setting override for --managed")

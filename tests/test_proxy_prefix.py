@@ -1248,6 +1248,63 @@ def test_record_peak_exact_pid_ignores_base(tmp_path, monkeypatch):
     assert saved["other_mib"] == 11000 - 5952
 
 
+def test_large_one_shot_prompt_is_not_pinned_as_side_call(monkeypatch):
+    monkeypatch.setattr(
+        srv.llama_cfg,
+        "model_cfg",
+        lambda _m: {"parallel": 8},
+    )
+    large = {
+        "messages": [{"role": "user", "content": "x" * 15000}],
+        "max_tokens": 2048,
+    }
+    srv._pin_side_request(large, "qwen4", "qwen4", client_has_tools=False)
+    assert "cache_prompt" not in large
+    assert "id_slot" not in large
+
+    tiny = {
+        "messages": [{"role": "user", "content": "Title this chat"}],
+        "max_tokens": 128,
+    }
+    srv._pin_side_request(tiny, "qwen4", "qwen4", client_has_tools=False)
+    assert tiny["cache_prompt"] is False
+    assert tiny["id_slot"] == 7
+
+
+def test_structured_output_never_deferred_behind_tool_search():
+    tools = [_tool("Read"), _tool("CustomHelper"), _tool("StructuredOutput")]
+    out, deferred = srv._apply_tool_transforms(
+        {"tools": tools},
+        None,
+        True,
+        [],
+        defer_supported=False,
+    )
+    visible = {t["function"]["name"] for t in out["tools"]}
+    assert "StructuredOutput" in visible
+    assert all(d["name"] != "StructuredOutput" for d in deferred)
+    assert srv._structured_tool_needed(out, visible, False) is True
+
+    body = dict(out)
+    body["messages"] = [{"role": "user", "content": "x"}]
+    srv._apply_structured_output_retry(body, {}, '{"ok": true}', "thinking")
+    assert body["tool_choice"] == {"type": "function", "function": {"name": "StructuredOutput"}}
+    assert body["messages"][-2]["reasoning_content"] == "thinking"
+    assert srv._structured_tool_needed(body, visible, False) is False
+
+    # Schema-enforced response_format must suppress managed-tool injection so llama-server accepts it
+    rf_out, rf_def = srv._apply_tool_transforms(
+        {"tools": tools, "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}},
+        None,
+        True,
+        ["web_search"],
+        defer_supported=False,
+    )
+    assert "tools" not in rf_out
+    assert "tool_choice" not in rf_out
+    assert rf_def == []
+
+
 
 
 

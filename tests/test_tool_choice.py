@@ -98,3 +98,112 @@ def test_anthropic_tool_choice_to_openai_standalone():
     assert _anthropic_tool_choice_to_openai("any") == "required"
     assert _anthropic_tool_choice_to_openai("none") == "none"
     assert _anthropic_tool_choice_to_openai(None) is None
+
+
+def test_structured_output_across_anthropic_openai_responses_and_gemini():
+    from proxy.translate import gemini_request_to_internal, normalize_responses_request
+
+    sample_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}, "summary": {"type": "string"}},
+        "required": ["ok", "summary"],
+    }
+
+    # 1. Anthropic output_config.format (effort preserved + format translated, $schema stripped)
+    anth = anthropic_request_to_internal({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "check"}],
+        "output_config": {
+            "effort": "high",
+            "format": {"type": "json_schema", "schema": sample_schema},
+        },
+    })
+    assert anth["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "response",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {"ok": {"type": "boolean"}, "summary": {"type": "string"}},
+                "required": ["ok", "summary"],
+            },
+        },
+    }
+
+    # 2. Anthropic legacy output_format
+    anth_legacy = anthropic_request_to_internal({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "check"}],
+        "output_format": {"type": "json_object"},
+    })
+    assert anth_legacy["response_format"] == {"type": "json_object"}
+
+    # 3. Anthropic StructuredOutput sole-tool forcing vs multi-tool preservation
+    so_tool = {"name": "StructuredOutput", "description": "Emit JSON", "input_schema": sample_schema}
+    sole_anth = anthropic_request_to_internal({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "check"}],
+        "tools": [so_tool],
+    })
+    assert sole_anth["tool_choice"] == {"type": "function", "function": {"name": "StructuredOutput"}}
+    multi_anth = anthropic_request_to_internal({
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "check"}],
+        "tools": [{"name": "Read", "input_schema": {"type": "object"}}, so_tool],
+        "tool_choice": {"type": "auto"},
+    })
+    assert multi_anth["tool_choice"] == "auto"
+
+    # 4. Codex /v1/responses text.format schema cleaning & top-level schema shape
+    codex_body, _ = normalize_responses_request(
+        {
+            "model": "gpt-5.4",
+            "input": [{"role": "user", "content": "hi"}],
+            "text": {"format": {"type": "json_schema", "name": "answer", "json_schema": {"schema": sample_schema}}},
+        },
+        active_model="qwen4",
+        inference_defaults={"reasoning": {"enabled": True}},
+    )
+    assert codex_body["text"]["format"] == {
+        "type": "json_schema",
+        "name": "answer",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}, "summary": {"type": "string"}},
+            "required": ["ok", "summary"],
+        },
+    }
+    assert codex_body["reasoning_format"] == "deepseek"
+
+    # 5. OpenAI /v1/chat/completions response_format + reasoning_format split
+    oa = openai_request_to_internal(
+        {
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "schema": sample_schema},
+        },
+        inference_defaults={"reasoning": {"enabled": True}},
+    )
+    assert oa["response_format"]["json_schema"]["schema"]["type"] == "object"
+    assert "$schema" not in oa["response_format"]["json_schema"]["schema"]
+    assert oa["reasoning_format"] == "deepseek"
+
+    # 6. Gemini responseMimeType case-insensitive + schema cleanup
+    gem = gemini_request_to_internal({
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+        "generationConfig": {
+            "responseMimeType": "APPLICATION/JSON",
+            "responseSchema": {"type": "OBJECT", "properties": {"count": {"type": "INTEGER"}}},
+        },
+    })
+    assert gem["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "response",
+            "strict": True,
+            "schema": {"type": "object", "properties": {"count": {"type": "integer"}}},
+        },
+    }

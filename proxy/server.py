@@ -587,6 +587,15 @@ def _apply_tool_transforms(
 
     Returns (body, deferred_anthropic_shape_for_ToolSearch_BM25).
     """
+    # llama.cpp rejects any request that specifies both structured-output grammar
+    # (`response_format` / `grammar`) and `tools` — skip tool injection and strip
+    # tools so schema-enforced completions succeed cleanly.
+    rf = body.get("response_format")
+    if "grammar" in body or (isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")):
+        body.pop("tools", None)
+        body.pop("tool_choice", None)
+        return body, []
+
     # Strip cache_control (defensive — translate.py already does this, but
     # clients sometimes mirror it on tool definitions too).
     tools_raw = body.get("tools", []) or []
@@ -643,6 +652,7 @@ def _apply_tool_transforms(
         # an empty profile list inherits the global one, as the tray says — its
         # list editor stores [] when emptied and has no "unset" state
         core_names = set((profile or {}).get("core_tools") or proxy_config.core_tools() or [])
+        core_names.add("StructuredOutput")
         # Tools this conversation has already loaded stay core for its lifetime.
         # Without this the array reverts on the next request and the whole
         # prefix re-prefills a second time — see the sticky-tools note below.
@@ -722,6 +732,9 @@ def _apply_tool_transforms(
     forced = xlate.tool_choice_names(body.get("tool_choice"))
     if forced and not set(forced) <= {_fn_name(t) for t in tools}:
         body["tool_choice"] = "required" if tools else "auto"
+    if (len(tools) == 1 and _fn_name(tools[0]) == "StructuredOutput"
+            and body.get("tool_choice") in (None, "auto", "required")):
+        body["tool_choice"] = {"type": "function", "function": {"name": "StructuredOutput"}}
 
     return body, deferred
 
@@ -1120,8 +1133,13 @@ def _pin_side_request(
 
     is_small_limit = 0 < mt <= _SIDE_MAX_TOKENS
     is_side_model = bool(_SIDE_MODEL_RE.search(requested_model or ""))
-    is_one_shot_no_tools = not has_tools and (non_sys <= 1 or is_small_limit or is_side_model)
-    is_one_shot_small = non_sys <= 1 and is_small_limit
+    is_large_prompt = _body_chars_hint(internal) >= _COLD_PP_MIN_BYTES
+    is_one_shot_no_tools = (
+        not has_tools
+        and not is_large_prompt
+        and (non_sys <= 1 or is_small_limit or is_side_model)
+    )
+    is_one_shot_small = non_sys <= 1 and is_small_limit and not is_large_prompt
     if is_one_shot_no_tools or is_one_shot_small:
         internal["cache_prompt"] = False
         if "id_slot" in internal:
@@ -1624,7 +1642,13 @@ async def _prepare_internal_body(
     #     transforms, so settings and injections never change the key.
     conv_key = conv_state.conversation_key(body, internal.get("messages") or [])
     state = conv_state.STORE.get(conv_key)
-    _freeze_effort(internal, inference, state, model_key=(active_model if proxy_config.uniform_template_effort() else ""))
+    _eff_hdr = (request.headers.get("X-Telecode-Uniform-Effort") or "").strip().lower()
+    _uniform_effort = proxy_config.uniform_template_effort()
+    if _eff_hdr in ("0", "false", "no", "off"):
+        _uniform_effort = False
+    elif _eff_hdr in ("1", "true", "yes", "on"):
+        _uniform_effort = True
+    _freeze_effort(internal, inference, state, model_key=(active_model if _uniform_effort else ""))
     _freeze_tool_descriptions(internal, state)
     _client_has_tools = bool(internal.get("tools"))
     _pin_side_request(internal, active_model, requested_model, client_has_tools=_client_has_tools)
@@ -2253,6 +2277,78 @@ class InterceptedToolCall:
         self.hallucinated = hallucinated
 
 
+def _apply_structured_output_retry(
+    body: dict[str, Any],
+    reasoning_cfg: dict[str, Any],
+    prior_content: str,
+    prior_reasoning: str = "",
+) -> None:
+    """Append the model's plain-text draft (if any) and force StructuredOutput on the retry."""
+    msgs = list(body.get("messages") or [])
+    rc, vis = _split_reasoning(prior_content, prior_reasoning, reasoning_cfg)
+    if vis or rc:
+        asst: dict[str, Any] = {"role": "assistant", "content": vis or ""}
+        if rc:
+            asst["reasoning_content"] = rc
+        msgs.append(asst)
+    msgs.append({
+        "role": "user",
+        "content": "Return the final answer now by calling the `StructuredOutput` tool matching its JSON schema.",
+    })
+    body["messages"] = msgs
+    body["tool_choice"] = {"type": "function", "function": {"name": "StructuredOutput"}}
+
+
+def _structured_tool_needed(body: dict[str, Any], visible_names: set[str], already_retried: bool) -> bool:
+    if already_retried or "StructuredOutput" not in visible_names:
+        return False
+    tc = body.get("tool_choice")
+    if tc == "none":
+        return False
+    if isinstance(tc, dict) and (tc.get("function") or {}).get("name") == "StructuredOutput":
+        return False
+    return True
+
+
+async def _finalize_buffered_events(
+    *,
+    require_text: bool,
+    require_structured_tool: bool,
+    flushed_buffered: bool,
+    visible_buf: list[str],
+    pending_events: list[dict[str, Any]],
+    stats: dict[str, Any],
+    adapter: ClientAdapter,
+    resp: web.StreamResponse,
+    request: web.Request,
+    write_lock: asyncio.Lock,
+) -> bool:
+    """Handle buffered tail on [DONE]/EOF; returns True when flushed cleanly."""
+    if not ((require_text or require_structured_tool) and not flushed_buffered):
+        return flushed_buffered
+    if require_text:
+        vis_txt = "".join(visible_buf).strip()
+        if len(vis_txt) < 30 or "no response requested" in vis_txt.lower():
+            stats["retry_empty"] = True
+            return False
+    if require_structured_tool:
+        tail = adapter.close_open_block()
+        if tail:
+            async with write_lock:
+                await _ensure_prepared(resp, request)
+                await _write_sse(resp, tail)
+        stats["retry_structured_tool"] = True
+        return False
+    if pending_events:
+        async with write_lock:
+            await _ensure_prepared(resp, request)
+            for ev in pending_events:
+                await _write_sse(resp, adapter.translate_openai_chunk(ev))
+        pending_events.clear()
+        return True
+    return flushed_buffered
+
+
 async def _run_upstream_round(
     internal_body: dict[str, Any],
     headers: dict[str, str],
@@ -2268,6 +2364,7 @@ async def _run_upstream_round(
     warm: bool | None = None,
     compaction: bool = False,
     require_text: bool = False,
+    require_structured_tool: bool = False,
     delta_chars: int | None = None,
     conv_key: str | None = None,
 ) -> Optional[InterceptedToolCall]:
@@ -2346,18 +2443,20 @@ async def _run_upstream_round(
                                 continue
                             if data_line.strip() == "[DONE]":
                                 # End of stream
-                                if require_text and not flushed_buffered:
-                                    vis_txt = "".join(visible_buf).strip()
-                                    if len(vis_txt) < 30 or "no response requested" in vis_txt.lower():
-                                        stats["retry_empty"] = True
-                                        return None
-                                    if pending_events:
-                                        async with write_lock:
-                                            await _ensure_prepared(resp, request)
-                                            for ev in pending_events:
-                                                await _write_sse(resp, adapter.translate_openai_chunk(ev))
-                                        pending_events.clear()
-                                        flushed_buffered = True
+                                flushed_buffered = await _finalize_buffered_events(
+                                    require_text=require_text,
+                                    require_structured_tool=require_structured_tool,
+                                    flushed_buffered=flushed_buffered,
+                                    visible_buf=visible_buf,
+                                    pending_events=pending_events,
+                                    stats=stats,
+                                    adapter=adapter,
+                                    resp=resp,
+                                    request=request,
+                                    write_lock=write_lock,
+                                )
+                                if stats.get("retry_empty") or stats.get("retry_structured_tool"):
+                                    return None
                                 if decided == "passthrough":
                                     async with write_lock:
                                         await _write_sse(resp, adapter.end_stream())
@@ -2440,11 +2539,11 @@ async def _run_upstream_round(
                                             if vis_len >= 30 and "no response requested" not in "".join(visible_buf).lower():
                                                 decided = "passthrough"
                                                 just_decided = True
-                                        elif any(k == "text" and t.strip() for k, t in pushed):
+                                        elif not require_structured_tool and any(k == "text" and t.strip() for k, t in pushed):
                                             decided = "passthrough"
                                             just_decided = True
 
-                            if require_text and not flushed_buffered and decided != "intercept":
+                            if (require_text or require_structured_tool) and not flushed_buffered and decided != "intercept":
                                 if decided == "passthrough":
                                     pending_events.append(event)
                                     async with write_lock:
@@ -2520,19 +2619,22 @@ async def _run_upstream_round(
                                         )
                             # else decided is None: still pre-decision, keep reading
                     # stream closed without [DONE]: still finish the client's message
-                    if require_text and not flushed_buffered:
-                        vis_txt = "".join(visible_buf).strip()
-                        if len(vis_txt) < 30 or "no response requested" in vis_txt.lower():
-                            stats["retry_empty"] = True
-                            return None
-                        if pending_events:
-                            async with write_lock:
-                                await _ensure_prepared(resp, request)
-                                for ev in pending_events:
-                                    await _write_sse(resp, adapter.translate_openai_chunk(ev))
-                            pending_events.clear()
-                            flushed_buffered = True
-                            decided = "passthrough"
+                    flushed_buffered = await _finalize_buffered_events(
+                        require_text=require_text,
+                        require_structured_tool=require_structured_tool,
+                        flushed_buffered=flushed_buffered,
+                        visible_buf=visible_buf,
+                        pending_events=pending_events,
+                        stats=stats,
+                        adapter=adapter,
+                        resp=resp,
+                        request=request,
+                        write_lock=write_lock,
+                    )
+                    if stats.get("retry_empty") or stats.get("retry_structured_tool"):
+                        return None
+                    if require_text and flushed_buffered:
+                        decided = "passthrough"
                     if decided == "passthrough":
                         async with write_lock:
                             await _write_sse(resp, adapter.end_stream())
@@ -2668,6 +2770,7 @@ async def _run_streaming_leased(
         client_gone = False
         is_compaction = bool(prep.get("is_compaction"))
         compact_retried = False
+        structured_retried = False
         for _rt in range(max_roundtrips):
             rounds_completed = _rt + 1
             # Rebuild intercept set each round (tools joined core_visible_names
@@ -2693,6 +2796,10 @@ async def _run_streaming_leased(
                         warm=True if _rt > 0 else prep.get("warm"),
                         compaction=is_compaction,
                         require_text=(is_compaction and _rt == 0 and not compact_retried),
+                        require_structured_tool=(
+                            not is_compaction
+                            and _structured_tool_needed(body, core_visible_names, structured_retried)
+                        ),
                         delta_chars=prep.get("delta_chars") if _rt == 0 else None,
                         conv_key=prep.get("conv_key"),
                     )
@@ -2719,6 +2826,16 @@ async def _run_streaming_leased(
                     }]
                     body["temperature"] = 0.3
                     body["presence_penalty"] = 0.0
+                    continue
+                if round_stats.get("retry_structured_tool") and not structured_retried:
+                    structured_retried = True
+                    log.info("StructuredOutput offered without tool_call — forcing StructuredOutput on retry")
+                    _apply_structured_output_retry(
+                        body,
+                        prep.get("reasoning_cfg") or {},
+                        "".join(round_stats.get("content") or []),
+                        "".join(round_stats.get("reasoning") or []),
+                    )
                     continue
                 break
 
@@ -2964,6 +3081,7 @@ async def _run_non_streaming_leased(
     max_roundtrips = proxy_config.max_roundtrips()
     result: dict[str, Any] = {}
     summaries: list[str] = []
+    structured_retried = False
 
     for _rt in range(max_roundtrips):
         rep_ctx = prefix_report.begin(prep.get("conv_key"), body, _rt + 1, request.get("_rid"))
@@ -3004,6 +3122,16 @@ async def _run_non_streaming_leased(
         finish = choice.get("finish_reason")
 
         if finish != "tool_calls" and not tool_calls:
+            if _structured_tool_needed(body, core_visible_names, structured_retried):
+                structured_retried = True
+                log.info("non-stream StructuredOutput offered without tool_call — forcing StructuredOutput on retry")
+                _apply_structured_output_retry(
+                    body,
+                    prep.get("reasoning_cfg") or {},
+                    msg.get("content") or "",
+                    msg.get("reasoning_content") or "",
+                )
+                continue
             break  # done
 
         # Same intercept sets as the streaming loop: a deferred tool that has been loaded is no longer intercepted

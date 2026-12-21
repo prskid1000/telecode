@@ -746,6 +746,33 @@ def tool_choice_names(tc: Any) -> list[str]:
     return []
 
 
+_SO_TOOL_NAME = "StructuredOutput"
+
+
+def _tool_name(tool: Any) -> str:
+    if not isinstance(tool, dict):
+        return ""
+    fn = tool.get("function")
+    if isinstance(fn, dict):
+        return str(fn.get("name") or "")
+    return str(tool.get("name") or "")
+
+
+def _sole_structured_output_choice(
+    tc: Any, tools: list[dict[str, Any]] | None
+) -> dict[str, Any] | None:
+    """Force StructuredOutput when it is the only tool offered and caller left choice auto/unset."""
+    if not tools or len(tools) != 1 or _tool_name(tools[0]) != _SO_TOOL_NAME:
+        return None
+    if tc is None:
+        return _named_tool_choice(_SO_TOOL_NAME)
+    if isinstance(tc, str) and tc in ("auto", "any", "required"):
+        return _named_tool_choice(_SO_TOOL_NAME)
+    if isinstance(tc, dict) and tc.get("type") in ("auto", "any"):
+        return _named_tool_choice(_SO_TOOL_NAME)
+    return None
+
+
 def _normalize_tool_choice(
     tc: Any, tools: list[dict[str, Any]] | None
 ) -> tuple[str | dict[str, Any] | None, list[dict[str, Any]] | None]:
@@ -757,8 +784,13 @@ def _normalize_tool_choice(
     honours in the grammar. The tool list is never filtered: tools render at the
     very start of the prompt, so dropping the others for one request would move
     the whole prefix (a full re-prefill now and again on the next request). A
-    name that is not among the tools falls back to "required".
+    name that is not among the tools falls back to "required". When
+    StructuredOutput is the sole tool offered and choice is unset/auto, it is
+    promoted to a named choice so the model emits schema-validated JSON args.
     """
+    forced = _sole_structured_output_choice(tc, tools)
+    if forced is not None:
+        return forced, tools
     if not tc:
         return None, tools
     if isinstance(tc, str):
@@ -859,7 +891,9 @@ def anthropic_request_to_internal(
     # effort wins (Anthropic's newer control model).
     thinking_param = body.get("thinking") or {}
     output_config = body.get("output_config") or {}
-    explicit_effort = output_config.get("effort")
+    explicit_effort = output_config.get("effort") if isinstance(output_config, dict) else None
+    raw_output_format = body.pop("output_format", None)
+    anthropic_format = output_config.get("format") if isinstance(output_config, dict) else None
 
     tt = thinking_param.get("type", "")
 
@@ -993,19 +1027,14 @@ def anthropic_request_to_internal(
     if tc is not None:
         out["tool_choice"] = tc
 
-    # Structured output — if the client passed response_format pass it
-    # through verbatim (llama.cpp accepts it directly).
-    if "response_format" in body:
-        out["response_format"] = body["response_format"]
-    elif defaults.get("structured_output", {}).get("enabled"):
-        so = defaults["structured_output"]
-        if so.get("schema"):
-            out["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {"name": "response", "strict": True, "schema": so["schema"]},
-            }
-        elif so.get("grammar"):
-            out["grammar"] = so["grammar"]
+    # Structured output — support OpenAI response_format, Anthropic
+    # output_config.format, legacy output_format, and model defaults.
+    fmt_spec = body.get("response_format") or anthropic_format or raw_output_format
+    norm_fmt = _normalize_response_format(fmt_spec)
+    if norm_fmt is not None:
+        out["response_format"] = norm_fmt
+    else:
+        _apply_default_structured_output(out, defaults)
 
     # Ask llama.cpp to include usage on the final streaming chunk
     if out["stream"]:
@@ -1091,12 +1120,22 @@ def openai_request_to_internal(
         opts.setdefault("include_usage", True)
         body["stream_options"] = opts
 
-    if "tool_choice" in body:
+    if "tool_choice" in body or body.get("tools"):
         tc, tools = _normalize_tool_choice(body.get("tool_choice"), body.get("tools"))
         if tc is not None:
             body["tool_choice"] = tc
         if tools is not None:
             body["tools"] = tools
+
+    if "response_format" in body:
+        norm_fmt = _normalize_response_format(body["response_format"])
+        if norm_fmt is not None:
+            body["response_format"] = norm_fmt
+    else:
+        _apply_default_structured_output(body, defaults)
+
+    if (defaults.get("reasoning") or {}).get("enabled", False) or "response_format" in body:
+        body.setdefault("reasoning_format", "deepseek")
 
     body.setdefault("cache_prompt", True)
 
@@ -1790,16 +1829,10 @@ _GEMINI_TYPE_MAP = {
 _GEMINI_SCHEMA_DROP = {"propertyOrdering", "nullable", "$schema", "example"}
 
 
-def _gemini_schema_to_json(schema: Any) -> Any:
-    """Gemini `Schema` (OpenAPI subset) → JSON Schema, recursively.
-
-    Upper-case type names are lowered (TYPE_UNSPECIFIED dropped), and
-    `nullable: true` becomes a `[type, "null"]` union. Already-JSON-Schema
-    input passes through unchanged apart from `$schema`, which is noise to
-    llama.cpp's grammar builder.
-    """
+def _clean_json_schema(schema: Any) -> Any:
+    """Normalize JSON Schema / Gemini OpenAPI subset schema for llama-server grammar."""
     if isinstance(schema, list):
-        return [_gemini_schema_to_json(s) for s in schema]
+        return [_clean_json_schema(s) for s in schema]
     if not isinstance(schema, dict):
         return schema
     out: dict[str, Any] = {}
@@ -1814,16 +1847,56 @@ def _gemini_schema_to_json(schema: Any) -> Any:
             else:
                 out["type"] = v
         elif k == "properties" and isinstance(v, dict):
-            out["properties"] = {pk: _gemini_schema_to_json(pv) for pk, pv in v.items()}
+            out["properties"] = {pk: _clean_json_schema(pv) for pk, pv in v.items()}
         elif k in ("$defs", "definitions") and isinstance(v, dict):
-            out[k] = {dk: _gemini_schema_to_json(dv) for dk, dv in v.items()}
+            out[k] = {dk: _clean_json_schema(dv) for dk, dv in v.items()}
         elif k in ("items", "anyOf", "oneOf", "allOf", "not", "additionalProperties", "prefixItems"):
-            out[k] = _gemini_schema_to_json(v)
+            out[k] = _clean_json_schema(v)
         else:
             out[k] = v
     if schema.get("nullable") is True and isinstance(out.get("type"), str):
         out["type"] = [out["type"], "null"]
     return out
+
+
+_gemini_schema_to_json = _clean_json_schema
+
+
+def _normalize_response_format(fmt: Any) -> dict[str, Any] | None:
+    """Normalize OpenAI, Anthropic (output_config.format), or Responses format specs into OpenAI response_format."""
+    if not isinstance(fmt, dict):
+        return None
+    ftype = str(fmt.get("type") or "").strip().lower()
+    if ftype in ("text", "json_object"):
+        return {"type": ftype}
+    if ftype == "json_schema" or "json_schema" in fmt or "schema" in fmt:
+        js = fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else {}
+        schema = js.get("schema") if "schema" in js else fmt.get("schema")
+        if isinstance(schema, dict):
+            name = str(js.get("name") or fmt.get("name") or "response")
+            strict = js.get("strict") if "strict" in js else fmt.get("strict", True)
+            return {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": name,
+                    "strict": bool(strict),
+                    "schema": _clean_json_schema(schema),
+                },
+            }
+        return {"type": "json_object"}
+    return fmt
+
+
+def _apply_default_structured_output(out: dict[str, Any], defaults: dict[str, Any]) -> None:
+    so = defaults.get("structured_output")
+    if isinstance(so, dict) and so.get("enabled"):
+        if so.get("schema"):
+            out["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "response", "strict": True, "schema": _clean_json_schema(so["schema"])},
+            }
+        elif so.get("grammar"):
+            out["grammar"] = so["grammar"]
 
 
 def _gemini_parts(content: Any) -> list[dict[str, Any]]:
@@ -2190,21 +2263,15 @@ def gemini_request_to_internal(
     if tc is not None:
         out["tool_choice"] = tc
 
-    mime = str(gen.get("responseMimeType") or "")
+    mime = str(gen.get("responseMimeType") or "").strip().lower()
     schema = gen.get("responseJsonSchema") or gen.get("responseSchema")
     if mime == "application/json" or schema:
         if isinstance(schema, dict):
-            out["response_format"] = {"type": "json_schema", "json_schema": {
-                "name": "response", "strict": True, "schema": _gemini_schema_to_json(schema)}}
+            out["response_format"] = _normalize_response_format({"type": "json_schema", "schema": schema})
         else:
             out["response_format"] = {"type": "json_object"}
-    elif defaults.get("structured_output", {}).get("enabled"):
-        so = defaults["structured_output"]
-        if so.get("schema"):
-            out["response_format"] = {"type": "json_schema", "json_schema": {
-                "name": "response", "strict": True, "schema": so["schema"]}}
-        elif so.get("grammar"):
-            out["grammar"] = so["grammar"]
+    else:
+        _apply_default_structured_output(out, defaults)
 
     if out["stream"]:
         out["stream_options"] = {"include_usage": True}
@@ -2538,6 +2605,42 @@ def normalize_responses_request(
     # llama.cpp emit proper `reasoning` output items instead — verified on
     # b10733 — and it turns replayed `reasoning` input items back into the
     # template's thinking field.
+    # Structured output for Codex /v1/responses: server-chat.cpp converts `text.format`
+    # (`type` in {"text","json_object","json_schema"} with top-level `schema`).
+    raw_fmt = None
+    if isinstance(body.get("text"), dict) and "format" in body["text"]:
+        raw_fmt = body["text"]["format"]
+    elif "response_format" in body:
+        raw_fmt = body.pop("response_format")
+    if isinstance(raw_fmt, dict):
+        norm_fmt = _normalize_response_format(raw_fmt)
+        if norm_fmt is not None:
+            resp_fmt: dict[str, Any] = {"type": norm_fmt.get("type", "text")}
+            if resp_fmt["type"] == "json_schema":
+                js = norm_fmt.get("json_schema") or {}
+                resp_fmt["name"] = js.get("name", "response")
+                resp_fmt["strict"] = bool(js.get("strict", True))
+                resp_fmt["schema"] = js.get("schema", {})
+            text_cfg = dict(body.get("text") or {}) if isinstance(body.get("text"), dict) else {}
+            text_cfg["format"] = resp_fmt
+            body["text"] = text_cfg
+            if resp_fmt["type"] in ("json_object", "json_schema"):
+                body.pop("tools", None)
+                body.pop("tool_choice", None)
+    elif (defaults.get("structured_output") or {}).get("enabled"):
+        so = defaults["structured_output"]
+        if so.get("schema"):
+            text_cfg = dict(body.get("text") or {}) if isinstance(body.get("text"), dict) else {}
+            text_cfg["format"] = {
+                "type": "json_schema",
+                "name": "response",
+                "strict": True,
+                "schema": _clean_json_schema(so["schema"]),
+            }
+            body["text"] = text_cfg
+            body.pop("tools", None)
+            body.pop("tool_choice", None)
+
     if (defaults.get("reasoning") or {}).get("enabled", True):
         body.setdefault("reasoning_format", "deepseek")
     body.setdefault("cache_prompt", True)

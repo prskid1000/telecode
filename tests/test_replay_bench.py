@@ -237,7 +237,7 @@ def test_http_concurrent_run_score_report_baseline_diff_and_judge(tmp_path: Path
     (bench_root / "s1" / "set.json").write_text(json.dumps({"set": "s1", "tasks": [f"task-{i}" for i in range(4)]}), encoding="utf-8")
 
     state_lock = threading.Lock()
-    state = {"active": 0, "max_active": 0, "saw_system": False, "saw_multiturn": False, "judge_calls": 0, "fail_task3": False}
+    state = {"active": 0, "max_active": 0, "saw_system": False, "saw_multiturn": False, "saw_response_format": False, "judge_calls": 0, "fail_task3": False}
 
     class MockHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
@@ -263,6 +263,8 @@ def test_http_concurrent_run_score_report_baseline_diff_and_judge(tmp_path: Path
                     state["saw_system"] = True
                 if len(msgs) >= 3:
                     state["saw_multiturn"] = True
+                if isinstance(body.get("response_format"), dict) and body["response_format"].get("type") == "json_schema":
+                    state["saw_response_format"] = True
                 fail3 = state["fail_task3"]
 
             time.sleep(0.05)
@@ -344,8 +346,10 @@ def test_http_concurrent_run_score_report_baseline_diff_and_judge(tmp_path: Path
             "--url", base_url,
             "--replay-mode", "multiturn",
             "--slots", "2",
+            "--response-format",
         ]) == 0
         assert state["saw_multiturn"] is True
+        assert state["saw_response_format"] is True
         assert rb.main(["score", "--bench-dir", str(bench_root), "--set", "s1", "--model-label", "qwen4-mt"]) == 0
         base_name = rb.last_baseline(bench_root, "s1", "qwen4~contract")
         assert base_name
