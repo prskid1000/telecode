@@ -261,3 +261,105 @@ def test_reserve_structured_thinking_headroom():
         active_model="qwen4",
     )
     assert codex_b["thinking_budget_tokens"] == 2048
+
+    # Codex keeps tools when schema is sent alongside real tools
+    codex_tools_b, _ = normalize_responses_request(
+        {
+            "model": "gpt-5.4",
+            "input": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}],
+            "text": {"format": {"type": "json_schema", "name": "res", "schema": {"type": "object"}}},
+        },
+        active_model="qwen4",
+    )
+    assert len(codex_tools_b["tools"]) == 1
+    assert "format" not in (codex_tools_b.get("text") or {})
+    assert "matching schema" in codex_tools_b["instructions"]
+
+
+def test_real_stop_reason_and_thinking_tokens_across_protocols():
+    import json
+    from proxy.translate import (
+        AnthropicStreamState,
+        GeminiStreamState,
+        ReasoningState,
+        enrich_openai_usage_and_finish,
+        enrich_responses_usage,
+        openai_response_to_anthropic,
+        openai_response_to_gemini,
+    )
+
+    # 1. Anthropic stream hits max_tokens inside <think> with usage omitting reasoning_tokens
+    st = AnthropicStreamState(
+        reasoning=ReasoningState(emit_thinking=True, enabled=True),
+        client_model="qwen4",
+        max_tokens=100,
+    )
+    st._message_started = True
+    st.step({"choices": [{"delta": {"content": "<think>deep reasoning without closing"}, "finish_reason": None}]})
+    st.step({"choices": [{"delta": {}, "finish_reason": "length"}]})
+    frames = st.step({"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 100}})
+    assert b'"stop_reason": "max_tokens"' in frames
+    assert b'"thinking_tokens": 100' in frames
+
+    # 2. Anthropic stream truncated without finish_reason at max_tokens also reports max_tokens + thinking_tokens
+    st2 = AnthropicStreamState(
+        reasoning=ReasoningState(emit_thinking=False, enabled=True),
+        client_model="qwen4",
+        max_tokens=64,
+    )
+    st2._message_started = True
+    st2.step({"choices": [{"delta": {"content": "<think>hidden thinking "}, "finish_reason": None}]})
+    st2.step({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 64}})
+    tail = st2.finish(force=True)
+    assert b'"stop_reason": "max_tokens"' in tail
+    assert b'"thinking_tokens": 64' in tail
+
+    # 3. Non-stream Anthropic, Gemini, OpenAI, and Codex Responses
+    raw_openai = {
+        "id": "c1",
+        "choices": [{"message": {"role": "assistant", "content": "<think>thinking steps</think>{\"ok\": true}"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 40},
+    }
+    anth = openai_response_to_anthropic(raw_openai, client_model="qwen4", max_tokens=100)
+    assert anth["usage"]["thinking_tokens"] > 0
+    assert anth["stop_reason"] == "end_turn"
+
+    raw_cut = {
+        "id": "c2",
+        "choices": [{"message": {"role": "assistant", "content": "<think>still thinking..."}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 50},
+    }
+    anth_cut = openai_response_to_anthropic(raw_cut, client_model="qwen4", max_tokens=50)
+    assert anth_cut["stop_reason"] == "max_tokens"
+    assert anth_cut["usage"]["thinking_tokens"] == 50
+
+    gem = openai_response_to_gemini(raw_cut, client_model="qwen4", max_tokens=50)
+    assert gem["candidates"][0]["finishReason"] == "MAX_TOKENS"
+    assert gem["usageMetadata"]["thoughtsTokenCount"] == 50
+
+    oa = enrich_openai_usage_and_finish(raw_cut, 20, 0, max_tokens=50, in_think=True)
+    assert oa["usage"]["completion_tokens_details"]["reasoning_tokens"] == 50
+    assert oa["choices"][0]["finish_reason"] == "length"
+
+    gs = GeminiStreamState(reasoning=ReasoningState(emit_thinking=False, enabled=True), client_model="qwen4", response_id="r1", max_tokens=50)
+    gs.step({"choices": [{"delta": {"content": "<think>thinking..."}, "finish_reason": None}]})
+    gs.step({"choices": [{"delta": {}, "finish_reason": "length"}], "usage": {"prompt_tokens": 10, "completion_tokens": 50}})
+    gem_fin = json.loads(gs.finish().decode()[6:])
+    assert gem_fin["candidates"][0]["finishReason"] == "MAX_TOKENS"
+    assert gem_fin["usageMetadata"]["thoughtsTokenCount"] == 50
+
+    resp_enriched = enrich_responses_usage(
+        {
+            "output": [
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "a" * 30}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "b" * 10}]},
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 40, "total_tokens": 50},
+            "status": "completed",
+        },
+        0, 0, max_output_tokens=40,
+    )
+    assert resp_enriched["usage"]["output_tokens_details"]["reasoning_tokens"] == 30
+    assert resp_enriched["status"] == "incomplete"
+    assert resp_enriched["incomplete_details"] == {"reason": "max_output_tokens"}

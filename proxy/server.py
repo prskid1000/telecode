@@ -296,7 +296,7 @@ class AnthropicAdapter(ClientAdapter):
         self._next_index += 1
         return frame
 
-    def reset_state(self, reasoning_cfg: dict[str, Any]) -> None:
+    def reset_state(self, reasoning_cfg: dict[str, Any], *, max_tokens: int = 0) -> None:
         """Create a fresh AnthropicStreamState for a new upstream round.
         Stream state's next_index is offset past already-emitted status
         blocks. message_start was already emitted by `initial_frame` at
@@ -310,11 +310,41 @@ class AnthropicAdapter(ClientAdapter):
                 enabled=reasoning_cfg.get("enabled", True),
             ),
             client_model=self.client_model,
+            max_tokens=max_tokens,
         )
         state._next_index = self._next_index
         state._message_started = True  # initial_frame already sent it
         state._message_id = self._message_id
         self.state = state
+
+    def emit_final_text(self, text: str, reasoning_cfg: dict[str, Any], *,
+                        usage: dict[str, Any] | None = None,
+                        think_chars: int = 0) -> bytes:
+        """Emit complete final text block + message_delta/stop after intercepting synthetic StructuredOutput."""
+        if self.state is None:
+            self.reset_state(reasoning_cfg)
+        assert self.state is not None
+        out = bytearray()
+        if isinstance(usage, dict) and usage:
+            prompt_total = int(usage.get("prompt_tokens", 0) or 0)
+            completion_total = int(usage.get("completion_tokens", 0) or 0)
+            pd = usage.get("prompt_tokens_details") or {}
+            cd = usage.get("completion_tokens_details") or {}
+            cached = int(pd.get("cached_tokens", 0) or 0)
+            self.state._usage["input_tokens"] = prompt_total - cached
+            self.state._usage["output_tokens"] = completion_total
+            self.state._usage["cache_read_input_tokens"] = cached
+            self.state._usage["thinking_tokens"] = xlate.estimate_thinking_tokens(
+                completion_total, int(cd.get("reasoning_tokens", 0) or 0), think_chars, len(text or ""),
+            )
+        if text:
+            out += self.state._emit_text_like("text", text)
+            out += self.state._close_current()
+        self.state._stop_reason = "end_turn"
+        self.state._finished = True
+        self._next_index = self.state._next_index
+        out += self.state.finish()
+        return bytes(out)
 
     def translate_openai_chunk(self, chunk: dict[str, Any]) -> bytes:
         assert self.state is not None
@@ -336,8 +366,8 @@ class AnthropicAdapter(ClientAdapter):
         return self.state._close_current()
 
     def end_stream(self) -> bytes:
-        # message_delta / message_stop if the usage chunk never came (normally sent when it arrives)
-        return self.state.finish() if self.state is not None else b""
+        # message_delta / message_stop if the usage chunk or finish_reason never came cleanly
+        return self.state.finish(force=True) if self.state is not None else b""
 
 
 class OpenAIAdapter(ClientAdapter):
@@ -346,6 +376,11 @@ class OpenAIAdapter(ClientAdapter):
     def __init__(self, client_model: str) -> None:
         super().__init__(client_model)
         self.completion_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+        self._reasoning: xlate.ReasoningState | None = None
+        self._think_chars = 0
+        self._visible_chars = 0
+        self._max_tokens = 0
+        self._saw_rc = False
 
     def initial_frame(self) -> bytes:
         """Emit a `role: "assistant"` opener chunk once. OpenAI clients
@@ -370,22 +405,73 @@ class OpenAIAdapter(ClientAdapter):
     def emit_status(self, text: str) -> bytes:
         return xlate.emit_openai_status_chunk(text, self.client_model, self.completion_id)
 
-    def reset_state(self, reasoning_cfg: dict[str, Any]) -> None:
-        pass  # OpenAI clients get raw upstream chunks (identity translation)
+    def reset_state(self, reasoning_cfg: dict[str, Any], *, max_tokens: int = 0) -> None:
+        self._reasoning = xlate.ReasoningState(
+            start_tag=reasoning_cfg.get("start", "<think>"),
+            end_tag=reasoning_cfg.get("end", "</think>"),
+            emit_thinking=True,
+            enabled=reasoning_cfg.get("enabled", True),
+        )
+        self._think_chars = 0
+        self._visible_chars = 0
+        self._max_tokens = max_tokens
+        self._saw_rc = False
 
     def translate_openai_chunk(self, chunk: dict[str, Any]) -> bytes:
-        """Rewrite only the `model` field (so the client sees the alias it
-        sent) and forward the rest verbatim. Strip any `role` from deltas
-        after the opener (we already emitted it in initial_frame)."""
+        """Rewrite `model`/`id`, track reasoning vs visible chars for real usage & finish_reason."""
         if self.client_model:
             chunk = {**chunk, "model": self.client_model}
         chunk["id"] = self.completion_id  # unify the id across round-trips
-        # Drop redundant role emissions — we emitted role in initial_frame.
         for ch in chunk.get("choices", []) or []:
             d = ch.get("delta")
-            if isinstance(d, dict) and "role" in d:
-                d.pop("role", None)
+            if isinstance(d, dict):
+                if "role" in d:
+                    d.pop("role", None)
+                rc = d.get("reasoning_content")
+                if isinstance(rc, str) and rc:
+                    self._saw_rc = True
+                    self._think_chars += len(rc)
+                c = d.get("content")
+                if isinstance(c, str) and c and self._reasoning is not None:
+                    for kind, piece in self._reasoning.push(c):
+                        if kind == "text":
+                            self._visible_chars += len(piece)
+                for tc in d.get("tool_calls") or []:
+                    args = (tc.get("function") or {}).get("arguments")
+                    if isinstance(args, str):
+                        self._visible_chars += len(args)
+        think_total = self._think_chars + (self._reasoning.thinking_chars if self._reasoning and not self._saw_rc else 0)
+        in_think = bool(self._reasoning and self._reasoning.in_think)
+        chunk = xlate.enrich_openai_usage_and_finish(
+            chunk, think_total, self._visible_chars, max_tokens=self._max_tokens, in_think=in_think,
+        )
         return f"data: {json.dumps(chunk)}\n\n".encode()
+
+    def emit_final_text(self, text: str, reasoning_cfg: dict[str, Any], *,
+                        usage: dict[str, Any] | None = None,
+                        think_chars: int = 0) -> bytes:
+        out = bytearray()
+        if text:
+            ch = {
+                "id": self.completion_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": self.client_model or "unknown",
+                "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+            }
+            out += f"data: {json.dumps(ch)}\n\n".encode()
+        fin = {
+            "id": self.completion_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": self.client_model or "unknown",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+        if isinstance(usage, dict) and usage:
+            fin["usage"] = usage
+            fin = xlate.enrich_openai_usage_and_finish(fin, think_chars, len(text or ""))
+        out += f"data: {json.dumps(fin)}\n\n".encode()
+        return bytes(out)
 
     def end_stream(self) -> bytes:
         return b"data: [DONE]\n\n"
@@ -413,7 +499,7 @@ class GeminiAdapter(ClientAdapter):
         self.initial_emitted = True
         return b""
 
-    def reset_state(self, reasoning_cfg: dict[str, Any]) -> None:
+    def reset_state(self, reasoning_cfg: dict[str, Any], *, max_tokens: int = 0) -> None:
         self.state = xlate.GeminiStreamState(
             reasoning=xlate.ReasoningState(
                 start_tag=reasoning_cfg.get("start", "<think>"),
@@ -423,7 +509,23 @@ class GeminiAdapter(ClientAdapter):
             ),
             client_model=self.client_model,
             response_id=self._response_id,
+            max_tokens=max_tokens,
         )
+
+    def emit_final_text(self, text: str, reasoning_cfg: dict[str, Any], *,
+                        usage: dict[str, Any] | None = None,
+                        think_chars: int = 0) -> bytes:
+        if self.state is None:
+            self.reset_state(reasoning_cfg)
+        assert self.state is not None
+        if isinstance(usage, dict) and usage:
+            self.state._usage = usage
+        self.state._think_chars = max(self.state._think_chars, think_chars)
+        self.state._visible_chars += len(text or "")
+        self.state._finish = "stop"
+        if text:
+            self.state._held.append({"text": text})
+        return self.state.finish()
 
     def emit_status(self, text: str) -> bytes:
         if self.state is None:
@@ -587,14 +689,9 @@ def _apply_tool_transforms(
 
     Returns (body, deferred_anthropic_shape_for_ToolSearch_BM25).
     """
-    # llama.cpp rejects any request that specifies both structured-output grammar
-    # (`response_format` / `grammar`) and `tools` — skip tool injection and strip
-    # tools so schema-enforced completions succeed cleanly.
-    rf = body.get("response_format")
-    if "grammar" in body or (isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")):
-        body.pop("tools", None)
-        body.pop("tool_choice", None)
-        return body, []
+    def _fn_name(tool: dict[str, Any]) -> str:
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else None
+        return fn.get("name", "") if fn else tool.get("name", "")
 
     # Strip cache_control (defensive — translate.py already does this, but
     # clients sometimes mirror it on tool definitions too).
@@ -603,6 +700,39 @@ def _apply_tool_transforms(
     for t in tools_raw:
         if isinstance(t, dict):
             tools.append({k: v for k, v in t.items() if k != "cache_control"})
+
+    # Keep real tools when a structured schema is sent:
+    # - Apply grammar (`response_format`/`grammar`) ONLY when no other tools are present.
+    # - When real tools (Bash, Read, Edit, etc.) ARE present alongside a schema, drop
+    #   `response_format`/`grammar` for llama.cpp compatibility and route final output
+    #   through the `StructuredOutput` tool path (forced only at the end).
+    rf = body.get("response_format")
+    has_schema_req = "grammar" in body or (
+        isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")
+    )
+    if has_schema_req:
+        other_tools = [t for t in tools if _fn_name(t) != "StructuredOutput"]
+        if not other_tools:
+            body.pop("tools", None)
+            body.pop("tool_choice", None)
+            return body, []
+        body.pop("response_format", None)
+        body.pop("grammar", None)
+        if not any(_fn_name(t) == "StructuredOutput" for t in tools):
+            schema_obj: dict[str, Any] = {"type": "object", "additionalProperties": True}
+            if isinstance(rf, dict):
+                js = rf.get("json_schema")
+                if isinstance(js, dict) and isinstance(js.get("schema"), dict):
+                    schema_obj = js["schema"]
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": "StructuredOutput",
+                    "description": "Return the final structured JSON response matching the required schema.",
+                    "parameters": schema_obj,
+                },
+            })
+            body["_telecode_synthetic_so"] = True
 
     # Resolve managed tools to inject
     from proxy.managed_tools import _REGISTRY as _MGR
@@ -617,10 +747,6 @@ def _apply_tool_transforms(
         inject_schemas.append(mt.schema)
 
     # Strip managed-tool-equivalents the client sent
-    def _fn_name(tool: dict[str, Any]) -> str:
-        fn = tool.get("function") if isinstance(tool.get("function"), dict) else None
-        return fn.get("name", "") if fn else tool.get("name", "")
-
     tools = [t for t in tools if _fn_name(t) not in managed_strip]
 
     # strip_tool_names: client tools the model should never see (profile list replaces the global one; "prefix*" matches by prefix)
@@ -1244,22 +1370,17 @@ class _UpstreamGate:
         self.in_flight = 0
         self.warm_active = 0
         self.heavy_active = 0
-        self.cold_active = 0
         self.seq = 0
-        self.waiters: list[tuple[int, int, int, int, bool, asyncio.Future[None]]] = []
+        self.waiters: list[tuple[int, int, int, asyncio.Future[None]]] = []
 
-    def _can_admit(self, limit: int, prio: int, heavy_max: int, cold_max: int, is_cold: bool) -> bool:
+    def _can_admit(self, limit: int, prio: int, heavy_max: int) -> bool:
         if self.in_flight >= limit:
             return False
         if prio in (1, 2) and heavy_max > 0 and limit > heavy_max and self.heavy_active >= heavy_max:
             return False
-        if is_cold and cold_max > 0 and limit > cold_max:
-            eff_cold = max(1, cold_max - self.warm_active) if self.warm_active > 0 else cold_max
-            if self.cold_active >= eff_cold:
-                return False
         return True
 
-    def _admit_counts(self, limit: int, prio: int, heavy_max: int, cold_max: int, is_cold: bool) -> tuple[bool, bool, bool]:
+    def _admit_counts(self, limit: int, prio: int, heavy_max: int) -> tuple[bool, bool]:
         self.in_flight += 1
         track_warm = prio == 0
         if track_warm:
@@ -1267,22 +1388,19 @@ class _UpstreamGate:
         track_heavy = prio in (1, 2) and heavy_max > 0 and limit > heavy_max
         if track_heavy:
             self.heavy_active += 1
-        track_cold = is_cold and cold_max > 0 and limit > cold_max
-        if track_cold:
-            self.cold_active += 1
-        return (track_warm, track_heavy, track_cold)
+        return (track_warm, track_heavy)
 
     def _wake_next(self, limit: int) -> None:
         if not self.waiters or self.in_flight >= limit:
             return
-        deferred: list[tuple[int, int, int, int, bool, asyncio.Future[None]]] = []
+        deferred: list[tuple[int, int, int, asyncio.Future[None]]] = []
         while self.in_flight < limit and self.waiters:
             item = heapq.heappop(self.waiters)
-            prio, _seq, hmax, cmax, is_cold, fut = item
+            prio, _seq, hmax, fut = item
             if fut.done():
                 continue
-            if self._can_admit(limit, prio, hmax, cmax, is_cold):
-                self._admit_counts(limit, prio, hmax, cmax, is_cold)
+            if self._can_admit(limit, prio, hmax):
+                self._admit_counts(limit, prio, hmax)
                 fut.set_result(None)
             else:
                 deferred.append(item)
@@ -1296,48 +1414,36 @@ class _UpstreamGate:
         priority: int,
         *,
         heavy_max: int = 0,
-        cold_max: int = 0,
-        is_cold: bool = False,
     ):
         if limit <= 0:
             yield (lambda: None)
             return
         track_warm = False
         track_heavy = False
-        track_cold = False
         acquired = False
-        if self._can_admit(limit, priority, heavy_max, cold_max, is_cold):
-            track_warm, track_heavy, track_cold = self._admit_counts(
-                limit, priority, heavy_max, cold_max, is_cold)
+        if self._can_admit(limit, priority, heavy_max):
+            track_warm, track_heavy = self._admit_counts(limit, priority, heavy_max)
             acquired = True
         else:
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[None] = loop.create_future()
             self.seq += 1
-            heapq.heappush(self.waiters, (priority, self.seq, heavy_max, cold_max, is_cold, fut))
+            heapq.heappush(self.waiters, (priority, self.seq, heavy_max, fut))
             try:
                 await fut
                 acquired = True
                 track_warm = priority == 0
                 track_heavy = priority in (1, 2) and heavy_max > 0 and limit > heavy_max
-                track_cold = is_cold and cold_max > 0 and limit > cold_max
             except BaseException:
                 if not fut.done():
                     fut.cancel()
                 raise
 
         def release_cold() -> None:
-            nonlocal track_heavy, track_cold
-            changed = False
-            if track_cold:
-                track_cold = False
-                self.cold_active -= 1
-                changed = True
+            nonlocal track_heavy
             if track_heavy:
                 track_heavy = False
                 self.heavy_active -= 1
-                changed = True
-            if changed:
                 self._wake_next(limit)
 
         try:
@@ -1352,10 +1458,7 @@ class _UpstreamGate:
 
 
 _UPSTREAM_GATES: dict[int, _UpstreamGate] = {}
-_COLD_PP_GATES: dict[tuple[int, int], asyncio.Semaphore] = {}
-_HEAVY_PP_GATES: dict[tuple[int, int], asyncio.Semaphore] = {}
 _CONV_COLD_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
-_COLD_PP_MAX = 2
 _COLD_PP_MIN_BYTES = 12000
 _HEAVY_DELTA_CHARS = 12000
 _WARM_CONVS: OrderedDict[str, float] = OrderedDict()
@@ -1363,15 +1466,14 @@ _WARM_MAX = 256
 
 
 def _lane_limits(limit: int) -> tuple[int, int, int]:
-    """Auto-partition `(fast_reserve, heavy_max, cold_max)` from `N = parallel`."""
+    """Auto-partition `(fast_reserve, heavy_max, heavy_max)` from `N = parallel`."""
     if limit <= 0:
         return (0, 0, 0)
     if limit <= 2:
         return (0, limit, limit)
     fast_reserve = 1 if limit <= 5 else max(1, limit // 4)
     heavy_max = max(1, limit - fast_reserve)
-    cold_max = max(1, heavy_max // 2)
-    return (fast_reserve, heavy_max, cold_max)
+    return (fast_reserve, heavy_max, heavy_max)
 
 
 def _is_conv_warm(conv_key: str | None, state: dict[str, Any] | None = None) -> bool:
@@ -1421,24 +1523,6 @@ def _body_chars_hint(internal_body: dict[str, Any]) -> int:
         for item in inp:
             total += len(item) if isinstance(item, str) else len(str(item or ""))
     return total
-
-
-def _cold_pp_semaphore(loop_id: int, cap: int = _COLD_PP_MAX) -> asyncio.Semaphore:
-    key = (loop_id, cap)
-    sem = _COLD_PP_GATES.get(key)
-    if sem is None:
-        sem = asyncio.Semaphore(cap)
-        _COLD_PP_GATES[key] = sem
-    return sem
-
-
-def _heavy_pp_semaphore(loop_id: int, cap: int) -> asyncio.Semaphore:
-    key = (loop_id, cap)
-    sem = _HEAVY_PP_GATES.get(key)
-    if sem is None:
-        sem = asyncio.Semaphore(cap)
-        _HEAVY_PP_GATES[key] = sem
-    return sem
 
 
 def _upstream_limit(active_model: str) -> int:
@@ -1558,14 +1642,14 @@ async def _acquire_upstream_slot(
                 _release_conv_lock()
             yield _rel_nolim
             return
-        _fast_res, heavy_max, cold_max = _lane_limits(limit)
+        _fast_res, heavy_max, _ = _lane_limits(limit)
         gate = _UPSTREAM_GATES.get(loop_id)
         if gate is None:
             gate = _UpstreamGate()
             _UPSTREAM_GATES[loop_id] = gate
-        if not gate._can_admit(limit, prio, heavy_max, cold_max, is_cold):
+        if not gate._can_admit(limit, prio, heavy_max):
             _maybe_schedule_prefetch(internal_body)
-        async with gate.slot(limit, prio, heavy_max=heavy_max, cold_max=cold_max, is_cold=is_cold) as release_cold:
+        async with gate.slot(limit, prio, heavy_max=heavy_max) as release_cold:
             def _release_all() -> None:
                 release_cold()
                 _promote_decode()
@@ -1797,6 +1881,7 @@ async def _prepare_internal_body(
         str(_pget("context_overflow", inference.get("context_overflow", "error")) or "error"),
         state=state,
     )
+    synthetic_so = bool(internal.pop("_telecode_synthetic_so", False))
     xlate.reserve_structured_thinking_headroom(internal)
     is_compaction = _prepare_compaction(internal)
     total_chars = _body_chars_hint(internal)
@@ -1844,6 +1929,7 @@ async def _prepare_internal_body(
         "warm": _is_conv_warm(conv_key, state),
         "is_compaction": is_compaction,
         "delta_chars": delta_chars,
+        "synthetic_structured_output": synthetic_so,
     }
 
 
@@ -2333,13 +2419,22 @@ async def _finalize_buffered_events(
             stats["retry_empty"] = True
             return False
     if require_structured_tool:
-        tail = adapter.close_open_block()
-        if tail:
+        if stats.get("finish_reason") != "length":
+            tail = adapter.close_open_block()
+            if tail:
+                async with write_lock:
+                    await _ensure_prepared(resp, request)
+                    await _write_sse(resp, tail)
+            stats["retry_structured_tool"] = True
+            return False
+        if pending_events:
             async with write_lock:
                 await _ensure_prepared(resp, request)
-                await _write_sse(resp, tail)
-        stats["retry_structured_tool"] = True
-        return False
+                for ev in pending_events:
+                    await _write_sse(resp, adapter.translate_openai_chunk(ev))
+            pending_events.clear()
+            return True
+        return flushed_buffered
     if pending_events:
         async with write_lock:
             await _ensure_prepared(resp, request)
@@ -2392,7 +2487,7 @@ async def _run_upstream_round(
     tool_parts: dict[int, dict[str, Any]] = {}
     tool_order: list[int] = []
 
-    adapter.reset_state(reasoning_cfg)
+    adapter.reset_state(reasoning_cfg, max_tokens=int(internal_body.get("max_tokens") or 0))
 
     # Thinking is NOT a decision signal. llama.cpp's `--reasoning-format none`
     # inlines <think>…</think> into `delta.content`, so a rule of "any content
@@ -2477,6 +2572,10 @@ async def _run_upstream_round(
                                     stats.setdefault("reasoning", []).append(_dl["reasoning_content"])
                                 if isinstance(_dl.get("content"), str):
                                     stats.setdefault("content", []).append(_dl["content"])
+                                if _ch[0].get("finish_reason"):
+                                    stats["finish_reason"] = _ch[0].get("finish_reason")
+                            if isinstance(event.get("usage"), dict):
+                                stats["usage"] = event["usage"]
 
                             # ── Pre-decision: watch first content signal ────────
                             just_decided = False
@@ -2770,6 +2869,7 @@ async def _run_streaming_leased(
         rounds_completed = 0
         client_gone = False
         is_compaction = bool(prep.get("is_compaction"))
+        synthetic_so = bool(prep.get("synthetic_structured_output"))
         compact_retried = False
         structured_retried = False
         for _rt in range(max_roundtrips):
@@ -2781,6 +2881,8 @@ async def _run_streaming_leased(
                 intercept_names.add("ToolSearch")
                 intercept_names |= (deferred_names - core_visible_names)
             intercept_names |= managed_intercept
+            if synthetic_so:
+                intercept_names.add("StructuredOutput")
 
             known_names = core_visible_names | deferred_names | intercept_names
 
@@ -2855,6 +2957,27 @@ async def _run_streaming_leased(
             status_line: str | None = None
 
             _rid = request.get("_rid")
+
+            if tool_name == "StructuredOutput" and synthetic_so:
+                try:
+                    compact_json = json.dumps(json.loads(tool_call.arguments), ensure_ascii=False)
+                except (json.JSONDecodeError, TypeError):
+                    compact_json = (tool_call.arguments or "").strip() or "{}"
+                rs_txt, _ = _split_reasoning("".join(round_stats.get("content") or []),
+                                             "".join(round_stats.get("reasoning") or []), reasoning_cfg)
+                frame = adapter.emit_final_text(
+                    compact_json,
+                    reasoning_cfg,
+                    usage=round_stats.get("usage"),
+                    think_chars=len(rs_txt),
+                )
+                async with write_lock:
+                    await _ensure_prepared(resp, request)
+                    if frame:
+                        await _write_sse(resp, frame)
+                    if adapter.protocol != "anthropic":
+                        await _write_sse(resp, adapter.end_stream())
+                break
 
             if tool_name == "ToolSearch":
                 matched = await _do_tool_search(deferred, tool_input)
@@ -3083,6 +3206,8 @@ async def _run_non_streaming_leased(
     result: dict[str, Any] = {}
     summaries: list[str] = []
     structured_retried = False
+    synthetic_so = bool(prep.get("synthetic_structured_output"))
+    max_tokens_int = int(body.get("max_tokens") or 0)
 
     for _rt in range(max_roundtrips):
         rep_ctx = prefix_report.begin(prep.get("conv_key"), body, _rt + 1, request.get("_rid"))
@@ -3123,7 +3248,7 @@ async def _run_non_streaming_leased(
         finish = choice.get("finish_reason")
 
         if finish != "tool_calls" and not tool_calls:
-            if _structured_tool_needed(body, core_visible_names, structured_retried):
+            if finish != "length" and _structured_tool_needed(body, core_visible_names, structured_retried):
                 structured_retried = True
                 log.info("non-stream StructuredOutput offered without tool_call — forcing StructuredOutput on retry")
                 _apply_structured_output_retry(
@@ -3141,10 +3266,13 @@ async def _run_non_streaming_leased(
             intercept_names.add("ToolSearch")
             intercept_names |= (deferred_names - core_visible_names)
         intercept_names |= managed_intercept
+        if synthetic_so:
+            intercept_names.add("StructuredOutput")
         known_names = core_visible_names | deferred_names | intercept_names
 
         # Handle the first intercepted tool call (if any)
         handled = False
+        synthetic_done = False
         for tc in tool_calls:
             fn = tc.get("function", {}) or {}
             tool_name = fn.get("name", "")
@@ -3164,6 +3292,20 @@ async def _run_non_streaming_leased(
             matched: list[dict[str, Any]] = []
             result_text: str | None = None
             _rid = request.get("_rid")
+
+            if tool_name == "StructuredOutput" and synthetic_so:
+                try:
+                    compact_json = json.dumps(json.loads(fn.get("arguments", "{}") or "{}"), ensure_ascii=False)
+                except (json.JSONDecodeError, TypeError):
+                    compact_json = (fn.get("arguments", "") or "").strip() or "{}"
+                new_msg = dict(msg)
+                new_msg.pop("tool_calls", None)
+                new_msg["content"] = compact_json
+                choices = list(result.get("choices") or [{}])
+                choices[0] = {**choice, "message": new_msg, "finish_reason": "stop"}
+                result["choices"] = choices
+                synthetic_done = True
+                break
 
             if tool_name == "ToolSearch":
                 matched = await _do_tool_search(deferred, tool_input)
@@ -3268,7 +3410,7 @@ async def _run_non_streaming_leased(
             handled = True
             break
 
-        if not handled:
+        if synthetic_done or not handled:
             break
 
     # Prepend summaries to first text block (managed-tool visibility)
@@ -3287,22 +3429,42 @@ async def _run_non_streaming_leased(
     _rid = request.get("_rid")
     if inbound_protocol == "anthropic":
         anth = xlate.openai_response_to_anthropic(
-            result, reasoning_cfg=reasoning_cfg, client_model=client_model,
+            result, reasoning_cfg=reasoning_cfg, client_model=client_model, max_tokens=max_tokens_int,
         )
         if _rid:
             request_log.set_response_preview(_rid, anth)
         return web.json_response(anth)
     elif inbound_protocol == "gemini":
         gem = xlate.openai_response_to_gemini(
-            result, reasoning_cfg=reasoning_cfg, client_model=client_model,
+            result, reasoning_cfg=reasoning_cfg, client_model=client_model, max_tokens=max_tokens_int,
         )
         if _rid:
             request_log.set_response_preview(_rid, gem)
         return web.json_response(gem)
     else:
-        # OpenAI identity — just rewrite `model`
+        # OpenAI identity — rewrite `model` + populate real reasoning_tokens / length finish
         if client_model:
             result["model"] = client_model
+        ch0 = (result.get("choices") or [{}])[0]
+        m0 = ch0.get("message") or {}
+        rs_state = xlate.ReasoningState(
+            start_tag=reasoning_cfg.get("start", "<think>"),
+            end_tag=reasoning_cfg.get("end", "</think>"),
+            emit_thinking=True,
+            enabled=reasoning_cfg.get("enabled", True),
+        )
+        rc0 = m0.get("reasoning_content")
+        vis0 = 0
+        if isinstance(m0.get("content"), str) and m0["content"]:
+            for k, t in (*rs_state.push(m0["content"]), *rs_state.flush()):
+                if k == "text":
+                    vis0 += len(t)
+        for tc0 in m0.get("tool_calls") or []:
+            vis0 += len((tc0.get("function") or {}).get("arguments") or "")
+        tc_count = len(rc0) if isinstance(rc0, str) and rc0 else rs_state.thinking_chars
+        result = xlate.enrich_openai_usage_and_finish(
+            result, tc_count, vis0, max_tokens=max_tokens_int, in_think=rs_state.in_think,
+        )
         if _rid:
             request_log.set_response_preview(_rid, result)
         return web.json_response(result)
@@ -3383,7 +3545,13 @@ def _rewrite_responses_model(obj: Any, client_model: str) -> Any:
     return obj
 
 
-def _rewrite_responses_event(event: str, client_model: str) -> str:
+def _rewrite_responses_event(
+    event: str,
+    client_model: str,
+    *,
+    counts: dict[str, int] | None = None,
+    max_output_tokens: int = 0,
+) -> str:
     lines = event.split("\n")
     for i, line in enumerate(lines):
         if line.startswith("data:"):
@@ -3392,8 +3560,18 @@ def _rewrite_responses_event(event: str, client_model: str) -> str:
                 obj = json.loads(payload)
             except (json.JSONDecodeError, ValueError):
                 continue
-            lines[i] = "data: " + json.dumps(_rewrite_responses_model(obj, client_model),
-                                             ensure_ascii=False)
+            obj = _rewrite_responses_model(obj, client_model)
+            if isinstance(obj, dict) and counts is not None:
+                etype = str(obj.get("type") or "")
+                if "reasoning" in etype and isinstance(obj.get("delta"), str):
+                    counts["reasoning"] += len(obj["delta"])
+                elif ("output_text" in etype or "function_call_arguments" in etype) and isinstance(obj.get("delta"), str):
+                    counts["output"] += len(obj["delta"])
+                elif etype in ("response.completed", "response.incomplete"):
+                    obj = xlate.enrich_responses_usage(
+                        obj, counts["reasoning"], counts["output"], max_output_tokens=max_output_tokens,
+                    )
+            lines[i] = "data: " + json.dumps(obj, ensure_ascii=False)
     return "\n".join(lines)
 
 
@@ -3494,6 +3672,9 @@ async def _responses_upstream(request: web.Request, rid: Any, fwd: dict[str, Any
                     if not stream:
                         release_cold()
                         data = _rewrite_responses_model(await up.json(), client_model)
+                        data = xlate.enrich_responses_usage(
+                            data, 0, 0, max_output_tokens=int(fwd.get("max_output_tokens") or 0),
+                        )
                         request_log.set_response_preview(rid, data)
                         request_log.finish(rid, 200)
                         return web.json_response(data)
@@ -3502,6 +3683,8 @@ async def _responses_upstream(request: web.Request, rid: Any, fwd: dict[str, Any
                     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     buf = ""
                     events = 0
+                    resp_counts = {"reasoning": 0, "output": 0}
+                    max_out = int(fwd.get("max_output_tokens") or 0)
                     async for chunk in up.content.iter_any():
                         release_cold()
                         buf += decoder.decode(chunk).replace("\r\n", "\n")
@@ -3509,14 +3692,20 @@ async def _responses_upstream(request: web.Request, rid: Any, fwd: dict[str, Any
                             event, buf = buf.split("\n\n", 1)
                             if not event.strip():
                                 continue
-                            out = _rewrite_responses_event(event, client_model) + "\n\n"
+                            out = _rewrite_responses_event(
+                                event, client_model, counts=resp_counts, max_output_tokens=max_out,
+                            ) + "\n\n"
                             events += 1
                             async with write_lock:
                                 await _write_sse(resp, out.encode("utf-8"))
                     buf += decoder.decode(b"", final=True)
                     if buf.strip():
                         async with write_lock:
-                            await _write_sse(resp, (_rewrite_responses_event(buf, client_model) + "\n\n").encode())
+                            await _write_sse(resp, (
+                                _rewrite_responses_event(
+                                    buf, client_model, counts=resp_counts, max_output_tokens=max_out,
+                                ) + "\n\n"
+                            ).encode())
                     await _stop_heartbeat(heartbeat)
                     heartbeat = None
                     request_log.set_response_preview(rid, {"mode": "stream", "events": events,
@@ -3776,19 +3965,24 @@ def _is_anthropic_request(request: web.Request) -> bool:
     return False
 
 
+def _model_ctx_info(name: str) -> tuple[int, int]:
+    """Return `(served_ctx_size, conversation_window)` for a registered model or alias."""
+    key = llama_cfg.resolve_model(name) or llama_cfg.default_model()
+    if not key:
+        return (0, 0)
+    return (llama_cfg.effective_ctx_size(key), llama_cfg.conversation_window(key))
+
+
 async def handle_models(request: web.Request) -> web.Response:
     """Dual-protocol /v1/models — shape chosen by header sniff."""
-    # Fetch upstream models
     registered = list(llama_cfg.models().keys())
     aliases = proxy_config.model_mapping()
 
     if _is_anthropic_request(request):
-        # Anthropic shape — registered models + aliases
-        openai_data = xlate.build_openai_models(registered, aliases)
-        return web.json_response(xlate.openai_models_to_anthropic(openai_data, aliases))
+        openai_data = xlate.build_openai_models(registered, aliases, ctx_for=_model_ctx_info)
+        return web.json_response(xlate.openai_models_to_anthropic(openai_data, aliases, ctx_for=_model_ctx_info))
 
-    # OpenAI shape
-    return web.json_response(xlate.build_openai_models(registered, aliases))
+    return web.json_response(xlate.build_openai_models(registered, aliases, ctx_for=_model_ctx_info))
 
 
 async def handle_model_by_id(request: web.Request) -> web.Response:
@@ -3797,8 +3991,8 @@ async def handle_model_by_id(request: web.Request) -> web.Response:
     aliases = proxy_config.model_mapping()
 
     if _is_anthropic_request(request):
-        openai_data = xlate.build_openai_models(registered, aliases)
-        anth = xlate.openai_models_to_anthropic(openai_data, aliases)
+        openai_data = xlate.build_openai_models(registered, aliases, ctx_for=_model_ctx_info)
+        anth = xlate.openai_models_to_anthropic(openai_data, aliases, ctx_for=_model_ctx_info)
         for m in anth.get("data", []):
             if m["id"] == model_id:
                 return web.json_response(m)
@@ -3807,8 +4001,7 @@ async def handle_model_by_id(request: web.Request) -> web.Response:
             status=404,
         )
 
-    # OpenAI shape
-    data = xlate.build_openai_models(registered, aliases).get("data", [])
+    data = xlate.build_openai_models(registered, aliases, ctx_for=_model_ctx_info).get("data", [])
     for m in data:
         if m["id"] == model_id:
             return web.json_response(m)
@@ -3866,15 +4059,60 @@ async def handle_model_unload(request: web.Request) -> web.Response:
 
 
 async def handle_model_status(request: web.Request) -> web.Response:
-    """GET /v1/models/active — current supervisor state."""
+    """GET /v1/models/active — current supervisor state + served context window."""
     supervisor = await get_supervisor()
-    return web.json_response({
+    active = supervisor.active_model()
+    target = active or llama_cfg.default_model()
+    served_ctx, conv_ctx = _model_ctx_info(target) if target else (0, 0)
+    out: dict[str, Any] = {
         "alive": supervisor.alive(),
-        "active_model": supervisor.active_model(),
+        "active_model": active,
         "inflight": supervisor.inflight_count(),
         "loaded_at": supervisor.loaded_at(),
         "last_used": supervisor.last_used(),
-    })
+    }
+    if served_ctx > 0:
+        out["ctx_size"] = served_ctx
+        out["n_ctx"] = served_ctx
+        out["context_length"] = served_ctx
+    if conv_ctx > 0:
+        out["conversation_ctx"] = conv_ctx
+    return web.json_response(out)
+
+
+async def handle_props(request: web.Request) -> web.Response:
+    """GET /props — llama.cpp-compatible server properties including served context length."""
+    supervisor = await get_supervisor()
+    active = supervisor.active_model()
+    target = active or llama_cfg.default_model()
+    served_ctx, conv_ctx = _model_ctx_info(target) if target else (0, 0)
+    slots = max(1, llama_cfg.as_int((llama_cfg.model_cfg(target) if target else {}).get("parallel"), 1))
+    data: dict[str, Any] = {}
+    if supervisor.alive():
+        upstream = llama_cfg.upstream_url()
+        headers = {"Authorization": f"Bearer {llama_cfg.api_key()}"} if llama_cfg.api_key() else {}
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.5)) as session:
+                async with session.get(f"{upstream}/props", headers=headers) as up:
+                    if up.status == 200:
+                        raw = await up.json()
+                        if isinstance(raw, dict):
+                            data = raw
+        except Exception:
+            pass
+    dgs = dict(data.get("default_generation_settings") or {})
+    if served_ctx > 0:
+        dgs.setdefault("n_ctx", served_ctx)
+        data["ctx_size"] = int(data.get("ctx_size") or dgs.get("n_ctx") or served_ctx)
+        data["n_ctx"] = int(data.get("n_ctx") or dgs.get("n_ctx") or served_ctx)
+        data["context_length"] = int(data.get("context_length") or data["ctx_size"])
+    if conv_ctx > 0:
+        data["conversation_ctx"] = conv_ctx
+    data["default_generation_settings"] = dgs
+    data.setdefault("total_slots", slots)
+    if target:
+        data.setdefault("model", target)
+    return web.json_response(data)
 
 
 async def handle_embeddings(request: web.Request) -> web.Response:
@@ -4041,8 +4279,9 @@ def create_app() -> web.Application:
     app.router.add_post("/v1/models/{model_id}/load", handle_model_load)
     app.router.add_get("/v1/models/{model_id}", handle_model_by_id)
 
-    # Embeddings + health forwarded to llama.cpp
+    # Embeddings, props + health
     app.router.add_post("/v1/embeddings", handle_embeddings)
+    app.router.add_get("/props", handle_props)
     app.router.add_get("/health", handle_health)
     # Clean URLs for the three apps; the old ones redirect so bookmarks keep working.
     app.router.add_get("/team", handle_ui)

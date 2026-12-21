@@ -56,12 +56,12 @@
     "warmup": true,
     "cache_ram": 8192,
     "swa_full": false,
-    "ctx_checkpoints": 32,
+    "ctx_checkpoints": 4,
     "checkpoint_min_step": 1024,
     "sleep_idle_seconds": 0,
     "lmcache": true,
     "lmcache_chunk_size": 256,
-    "lmcache_ram_mb": 8192,
+    "lmcache_ram_mb": 6144,
     "lmcache_disk": false,
     "lmcache_disk_dir": "./data/lmcache",
     "lmcache_disk_max_mb": 16384,
@@ -284,7 +284,7 @@
   },
   "proxy": {
     "enabled": true,
-    "max_concurrent_upstream": 5,
+    "max_concurrent_upstream": 0,
     "uniform_template_effort": true,
     "heavy_delta_chars": 4000,
     "host": "0.0.0.0",
@@ -302,6 +302,29 @@
       "claude-sonnet-5-5": "qwen4-35b-a3b"
     },
     "client_profiles": [
+      {
+        "name": "kit-local-bench",
+        "match": {
+          "header": "User-Agent",
+          "contains": "kit"
+        },
+        "tool_search": true,
+        "inject_managed": [],
+        "core_tools": [
+          "Bash",
+          "Edit",
+          "Read",
+          "Write",
+          "Glob",
+          "Grep",
+          "PowerShell",
+          "StructuredOutput"
+        ],
+        "drop_client_context": [
+          "agent_types",
+          "skills"
+        ]
+      },
       {
         "name": "e2e-test",
         "match": {

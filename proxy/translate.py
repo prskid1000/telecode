@@ -1206,6 +1206,7 @@ class ReasoningState:
     # Mutable state
     in_think: bool = False
     pending: str = ""  # text held back while we watch for partial tag matches
+    thinking_chars: int = 0
 
     def _max_tag_len(self) -> int:
         return max(len(self.start_tag), len(self.end_tag))
@@ -1246,6 +1247,8 @@ class ReasoningState:
                 before = self.pending[:idx]
                 if before:
                     kind = "thinking" if self.in_think else "text"
+                    if kind == "thinking":
+                        self.thinking_chars += len(before)
                     if kind == "thinking" and not self.emit_thinking:
                         pass  # drop
                     else:
@@ -1272,6 +1275,8 @@ class ReasoningState:
 
             if emit:
                 kind = "thinking" if self.in_think else "text"
+                if kind == "thinking":
+                    self.thinking_chars += len(emit)
                 if kind == "thinking" and not self.emit_thinking:
                     pass  # drop
                 else:
@@ -1291,11 +1296,127 @@ class ReasoningState:
         if not self.pending:
             return []
         kind = "thinking" if self.in_think else "text"
+        if kind == "thinking":
+            self.thinking_chars += len(self.pending)
         out = []
         if not (kind == "thinking" and not self.emit_thinking):
             out.append((kind, self.pending))
         self.pending = ""
         return out
+
+
+def estimate_thinking_tokens(
+    completion_total: int,
+    existing_reasoning: int,
+    think_chars: int,
+    visible_chars: int,
+) -> int:
+    """Estimate reasoning tokens from tracked thinking vs visible chars when upstream omits it."""
+    if existing_reasoning > 0:
+        return existing_reasoning
+    if think_chars <= 0 or completion_total <= 0:
+        return 0
+    if visible_chars <= 0:
+        return completion_total
+    return max(1, min(completion_total, round(completion_total * think_chars / (think_chars + visible_chars))))
+
+
+def hit_token_limit(
+    finish: str | None,
+    output_tokens: int,
+    max_tokens: int,
+    in_think: bool,
+) -> bool:
+    """True when output ended due to token limit, including inside an open <think> block."""
+    if finish == "length":
+        return True
+    if max_tokens > 0 and output_tokens >= max_tokens:
+        return True
+    if finish in (None, "") and in_think and output_tokens > 0:
+        return True
+    return False
+
+
+def enrich_openai_usage_and_finish(
+    payload: dict[str, Any],
+    think_chars: int,
+    visible_chars: int,
+    *,
+    max_tokens: int = 0,
+    in_think: bool = False,
+) -> dict[str, Any]:
+    """Ensure OpenAI completion/chunk carries reasoning_tokens and length finish_reason when limit hits."""
+    usage = payload.get("usage")
+    completion_total = 0
+    if isinstance(usage, dict):
+        completion_total = int(usage.get("completion_tokens", 0) or 0)
+        cd = dict(usage.get("completion_tokens_details") or {})
+        existing = int(cd.get("reasoning_tokens", 0) or 0)
+        est = estimate_thinking_tokens(completion_total, existing, think_chars, visible_chars)
+        if est > 0 and existing != est:
+            cd["reasoning_tokens"] = est
+            usage = {**usage, "completion_tokens_details": cd}
+            payload = {**payload, "usage": usage}
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        fr = choices[0].get("finish_reason")
+        if fr is not None or (in_think and max_tokens > 0 and completion_total >= max_tokens):
+            if hit_token_limit(fr, completion_total, max_tokens, in_think):
+                ch0 = {**choices[0], "finish_reason": "length"}
+                payload = {**payload, "choices": [ch0, *choices[1:]]}
+    return payload
+
+
+def enrich_responses_usage(
+    payload: dict[str, Any],
+    reasoning_chars: int,
+    output_chars: int,
+    *,
+    max_output_tokens: int = 0,
+) -> dict[str, Any]:
+    """Ensure /v1/responses response usage includes output_tokens_details.reasoning_tokens."""
+    if not isinstance(payload, dict):
+        return payload
+    target = payload.get("response") if isinstance(payload.get("response"), dict) else payload
+    usage = target.get("usage")
+    if not isinstance(usage, dict):
+        return payload
+    out_tok = int(usage.get("output_tokens", 0) or 0)
+    od = dict(usage.get("output_tokens_details") or {})
+    existing = int(od.get("reasoning_tokens", 0) or 0)
+    # Inspect non-stream output items if counts weren't passed in
+    r_chars, o_chars = reasoning_chars, output_chars
+    if r_chars == 0 and o_chars == 0 and isinstance(target.get("output"), list):
+        for item in target["output"]:
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if itype == "reasoning":
+                for c in item.get("content") or []:
+                    if isinstance(c, dict):
+                        r_chars += len(str(c.get("text") or ""))
+            elif itype == "message":
+                for c in item.get("content") or []:
+                    if isinstance(c, dict):
+                        o_chars += len(str(c.get("text") or ""))
+            elif itype == "function_call":
+                o_chars += len(str(item.get("arguments") or ""))
+    est = estimate_thinking_tokens(out_tok, existing, r_chars, o_chars)
+    changed = False
+    new_target = dict(target)
+    if est > 0 and existing != est:
+        od["reasoning_tokens"] = est
+        new_target["usage"] = {**usage, "output_tokens_details": od}
+        changed = True
+    if max_output_tokens > 0 and out_tok >= max_output_tokens and new_target.get("status") != "incomplete":
+        new_target["status"] = "incomplete"
+        new_target["incomplete_details"] = {"reason": "max_output_tokens"}
+        changed = True
+    if not changed:
+        return payload
+    if target is payload:
+        return new_target
+    return {**payload, "response": new_target}
 
 
 # ── OpenAI stream → Anthropic SSE ────────────────────────────────────────
@@ -1317,11 +1438,15 @@ class AnthropicStreamState:
     """
     reasoning: ReasoningState = field(default_factory=ReasoningState)
     client_model: str = ""
+    max_tokens: int = 0
 
     # Per-stream state
     _message_id: str = ""
     _message_started: bool = False
     _stop_reason: str = "end_turn"
+    _raw_finish: str | None = None
+    _think_chars: int = 0
+    _visible_chars: int = 0
     _usage: dict[str, int] = field(default_factory=lambda: {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -1456,8 +1581,15 @@ class AnthropicStreamState:
             self._usage["output_tokens"] = completion_total
             self._usage["cache_read_input_tokens"] = cached
             self._usage["cache_creation_input_tokens"] = 0
-            self._usage["thinking_tokens"] = reasoning
+            self._usage["thinking_tokens"] = estimate_thinking_tokens(
+                completion_total,
+                reasoning,
+                self._think_chars + self.reasoning.thinking_chars,
+                self._visible_chars,
+            )
             self._usage["audio_tokens"] = audio
+            if hit_token_limit(self._raw_finish, completion_total, self.max_tokens, self.reasoning.in_think):
+                self._stop_reason = "max_tokens"
 
         # Capture all other non-OpenAI metadata from llama.cpp (timings, id_slot, etc)
         for k, v in chunk.items():
@@ -1510,6 +1642,7 @@ class AnthropicStreamState:
 
             # Stream arguments as input_json_delta on the mapped index
             if "arguments" in fn and fn["arguments"]:
+                self._visible_chars += len(fn["arguments"])
                 anth_idx = self._tool_index_map[ti]
                 out += _sse_event("content_block_delta", {
                     "type": "content_block_delta",
@@ -1526,6 +1659,7 @@ class AnthropicStreamState:
         rc = delta.get("reasoning_content")
         if isinstance(rc, str) and rc:
             self._saw_reasoning_field = True
+            self._think_chars += len(rc)
             if self.reasoning.emit_thinking:
                 if self._current_kind == "tool_use":
                     out += self._close_current()
@@ -1541,35 +1675,62 @@ class AnthropicStreamState:
             for kind, text in self.reasoning.push(content):
                 if kind == "thinking" and self._saw_reasoning_field:
                     continue  # already emitted from reasoning_content
+                if kind == "text":
+                    self._visible_chars += len(text)
                 out += self._emit_text_like(kind, text)
 
         # ── Handle finish_reason ────────────────────────────────────────
         if finish:
+            was_in_think = self.reasoning.in_think
             # Flush reasoning buffer
             for kind, text in self.reasoning.flush():
+                if kind == "text":
+                    self._visible_chars += len(text)
                 out += self._emit_text_like(kind, text)
 
             if self._current_index >= 0:
                 out += self._close_current()
 
-            # Close any still-open tool blocks (paranoid — usually already closed)
-            # (None should remain since we always close on kind-switch.)
-
-            self._stop_reason = _finish_reason_to_anthropic(finish)
+            self._raw_finish = finish
+            if hit_token_limit(finish, self._usage["output_tokens"], self.max_tokens, was_in_think):
+                self._stop_reason = "max_tokens"
+            else:
+                self._stop_reason = _finish_reason_to_anthropic(finish)
             self._finished = True
             if usage:  # usage in the finish chunk itself: nothing to wait for
                 out += self.finish()
 
         return bytes(out)
 
-    def finish(self) -> bytes:
+    def finish(self, *, force: bool = False) -> bytes:
         """message_delta (stop reason + usage + llama.cpp metadata) and message_stop, once.
 
-        Sent when the usage chunk arrives after finish_reason, or at the end of the stream (`[DONE]`) if it never does.
+        Sent when the usage chunk arrives after finish_reason, or at the end of the stream (`[DONE]`)
+        when `force=True` or finish_reason was already observed.
         """
-        if self._stopped or not self._finished:
+        if self._stopped or (not self._finished and not force):
             return b""
+        out = bytearray()
+        if not self._finished:
+            was_in_think = self.reasoning.in_think
+            for kind, text in self.reasoning.flush():
+                if kind == "text":
+                    self._visible_chars += len(text)
+                out += self._emit_text_like(kind, text)
+            if self._current_index >= 0:
+                out += self._close_current()
+            if hit_token_limit(self._raw_finish, self._usage["output_tokens"], self.max_tokens, was_in_think):
+                self._stop_reason = "max_tokens"
+            self._finished = True
         self._stopped = True
+        # Re-sync thinking_tokens after final flush
+        if self._usage["thinking_tokens"] == 0:
+            self._usage["thinking_tokens"] = estimate_thinking_tokens(
+                self._usage["output_tokens"],
+                0,
+                self._think_chars + self.reasoning.thinking_chars,
+                self._visible_chars,
+            )
         out = bytearray()
         delta_payload: dict[str, Any] = {
             "type": "message_delta",
@@ -1670,6 +1831,7 @@ def openai_response_to_anthropic(
     *,
     reasoning_cfg: dict[str, Any] | None = None,
     client_model: str = "",
+    max_tokens: int = 0,
 ) -> dict[str, Any]:
     """Convert a complete OpenAI chat.completion response into an Anthropic
     /v1/messages response.
@@ -1692,6 +1854,8 @@ def openai_response_to_anthropic(
     # text so the thinking block leads, as it does in the inlined shape.
     rc = message.get("reasoning_content")
     saw_reasoning_field = isinstance(rc, str) and bool(rc)
+    think_chars = len(rc) if saw_reasoning_field else 0
+    visible_chars = 0
     if saw_reasoning_field and reasoning.emit_thinking:
         content_blocks.append({"type": "thinking", "thinking": rc, "signature": ""})
 
@@ -1711,6 +1875,9 @@ def openai_response_to_anthropic(
                 think_buf += chunk
             else:
                 text_buf += chunk
+        if not saw_reasoning_field:
+            think_chars += reasoning.thinking_chars
+        visible_chars += len(text_buf)
         if think_buf and not saw_reasoning_field:
             content_blocks.append({"type": "thinking", "thinking": think_buf, "signature": ""})
         if text_buf:
@@ -1719,8 +1886,10 @@ def openai_response_to_anthropic(
     # Tool calls
     for tc in message.get("tool_calls", []) or []:
         fn = tc.get("function", {}) or {}
+        raw_args = fn.get("arguments", "{}") or "{}"
+        visible_chars += len(raw_args)
         try:
-            args = json.loads(fn.get("arguments", "{}") or "{}")
+            args = json.loads(raw_args)
         except json.JSONDecodeError:
             args = {}
         content_blocks.append({
@@ -1740,8 +1909,16 @@ def openai_response_to_anthropic(
     pd = usage.get("prompt_tokens_details") or {}
     cd = usage.get("completion_tokens_details") or {}
     cached = int(pd.get("cached_tokens", 0) or 0)
-    reasoning = int(cd.get("reasoning_tokens", 0) or 0)
+    reasoning_tok = estimate_thinking_tokens(
+        completion_total, int(cd.get("reasoning_tokens", 0) or 0), think_chars, visible_chars
+    )
     audio = int(pd.get("audio_tokens", 0) or 0) + int(cd.get("audio_tokens", 0) or 0)
+    raw_finish = choice.get("finish_reason") or "stop"
+    stop_reason = (
+        "max_tokens"
+        if hit_token_limit(raw_finish, completion_total, max_tokens, reasoning.in_think)
+        else _finish_reason_to_anthropic(raw_finish)
+    )
 
     out = {
         "id": body.get("id") or _gen_id("msg"),
@@ -1749,14 +1926,14 @@ def openai_response_to_anthropic(
         "role": "assistant",
         "model": client_model or body.get("model", "unknown"),
         "content": content_blocks,
-        "stop_reason": _finish_reason_to_anthropic(choice.get("finish_reason") or "stop"),
+        "stop_reason": stop_reason,
         "stop_sequence": None,
         "usage": {
             "input_tokens": prompt_total - cached,
             "output_tokens": completion_total,
             "cache_read_input_tokens": cached,
             "cache_creation_input_tokens": 0,
-            "thinking_tokens": reasoning,
+            "thinking_tokens": reasoning_tok,
             "audio_tokens": audio,
         },
     }
@@ -1775,7 +1952,33 @@ def openai_tokenize_to_count_tokens(token_count: int) -> dict[str, Any]:
 
 # ── Model list conversions ───────────────────────────────────────────────
 
-def openai_models_to_anthropic(openai_data: dict, aliases: dict[str, str]) -> dict:
+def _attach_ctx_fields(entry: dict[str, Any], name: str, ctx_for: Any) -> dict[str, Any]:
+    if not callable(ctx_for):
+        return entry
+    try:
+        res = ctx_for(name)
+    except Exception:
+        return entry
+    if isinstance(res, tuple):
+        served, conv = int(res[0] or 0), int(res[1] or 0)
+    else:
+        served = int(res or 0)
+        conv = served
+    if served > 0:
+        entry["ctx_size"] = served
+        entry["n_ctx"] = served
+        entry["context_length"] = served
+        entry["max_context_length"] = served
+    if conv > 0:
+        entry["conversation_ctx"] = conv
+    return entry
+
+
+def openai_models_to_anthropic(
+    openai_data: dict,
+    aliases: dict[str, str],
+    ctx_for: Any = None,
+) -> dict:
     """Convert llama.cpp `/v1/models` (OpenAI shape) to Anthropic shape.
 
     Prepends every alias key from `proxy.model_mapping` so clients see
@@ -1787,12 +1990,12 @@ def openai_models_to_anthropic(openai_data: dict, aliases: dict[str, str]) -> di
 
     for alias in aliases.keys():
         display = alias.replace("-", " ").replace("_", " ").title()
-        models.append({
+        models.append(_attach_ctx_fields({
             "id": alias,
             "type": "model",
             "display_name": display,
             "created_at": "2024-01-01T00:00:00Z",
-        })
+        }, alias, ctx_for))
 
     for m in openai_data.get("data", []):
         created_ts = m.get("created", 0)
@@ -1805,12 +2008,16 @@ def openai_models_to_anthropic(openai_data: dict, aliases: dict[str, str]) -> di
 
         model_id = m.get("id", "unknown")
         display = model_id.replace("-", " ").replace("_", " ").title()
-        models.append({
+        item: dict[str, Any] = {
             "id": model_id,
             "type": "model",
             "display_name": display,
             "created_at": created_at,
-        })
+        }
+        for k in ("ctx_size", "n_ctx", "context_length", "max_context_length", "conversation_ctx"):
+            if k in m:
+                item[k] = m[k]
+        models.append(_attach_ctx_fields(item, model_id, ctx_for))
 
     return {
         "data": models,
@@ -1823,6 +2030,7 @@ def openai_models_to_anthropic(openai_data: dict, aliases: dict[str, str]) -> di
 def build_openai_models(
     registered: Iterable[str],
     aliases: dict[str, str],
+    ctx_for: Any = None,
 ) -> dict[str, Any]:
     """Build an OpenAI-shape /v1/models response from our registry + aliases."""
     seen: set[str] = set()
@@ -1831,12 +2039,12 @@ def build_openai_models(
         if name in seen:
             continue
         seen.add(name)
-        data.append({
+        data.append(_attach_ctx_fields({
             "id": name,
             "object": "model",
             "created": 0,
             "owned_by": "telecode",
-        })
+        }, name, ctx_for))
     return {"object": "list", "data": data}
 
 
@@ -2335,7 +2543,12 @@ def _finish_reason_to_gemini(reason: str | None) -> str:
     }.get(reason or "stop", "STOP")
 
 
-def _usage_to_gemini(usage: dict[str, Any] | None) -> dict[str, Any]:
+def _usage_to_gemini(
+    usage: dict[str, Any] | None,
+    *,
+    think_chars: int = 0,
+    visible_chars: int = 0,
+) -> dict[str, Any]:
     usage = usage or {}
     prompt = int(usage.get("prompt_tokens", 0) or 0)
     completion = int(usage.get("completion_tokens", 0) or 0)
@@ -2349,7 +2562,9 @@ def _usage_to_gemini(usage: dict[str, Any] | None) -> dict[str, Any]:
     cached = int(pd.get("cached_tokens", 0) or 0)
     if cached:
         out["cachedContentTokenCount"] = cached
-    thoughts = int(cd.get("reasoning_tokens", 0) or 0)
+    thoughts = estimate_thinking_tokens(
+        completion, int(cd.get("reasoning_tokens", 0) or 0), think_chars, visible_chars
+    )
     if thoughts:
         out["thoughtsTokenCount"] = thoughts
     return out
@@ -2378,8 +2593,12 @@ class GeminiStreamState:
     reasoning: ReasoningState = field(default_factory=ReasoningState)
     client_model: str = ""
     response_id: str = ""
+    max_tokens: int = 0
 
     _saw_reasoning_field: bool = False
+    _think_chars: int = 0
+    _visible_chars: int = 0
+    _was_in_think: bool = False
     _tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
     _tool_order: list[int] = field(default_factory=list)
     _finish: str | None = None
@@ -2390,8 +2609,14 @@ class GeminiStreamState:
         cand: dict[str, Any] = {"content": {"role": "model", "parts": parts}, "index": 0}
         payload: dict[str, Any] = {"candidates": [cand]}
         if final:
-            cand["finishReason"] = _finish_reason_to_gemini(self._finish)
-            payload["usageMetadata"] = _usage_to_gemini(self._usage)
+            comp = int((self._usage or {}).get("completion_tokens", 0) or 0)
+            finish_str = "length" if hit_token_limit(self._finish, comp, self.max_tokens, self._was_in_think or self.reasoning.in_think) else self._finish
+            cand["finishReason"] = _finish_reason_to_gemini(finish_str)
+            payload["usageMetadata"] = _usage_to_gemini(
+                self._usage,
+                think_chars=self._think_chars + self.reasoning.thinking_chars,
+                visible_chars=self._visible_chars,
+            )
         payload["modelVersion"] = self.client_model or "unknown"
         payload["responseId"] = self.response_id
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
@@ -2422,12 +2647,17 @@ class GeminiStreamState:
         rc = delta.get("reasoning_content")
         if isinstance(rc, str) and rc:
             self._saw_reasoning_field = True
+            self._think_chars += len(rc)
             if self.reasoning.emit_thinking:
                 parts.append({"text": rc, "thought": True})
 
         content = delta.get("content")
         if content:
-            parts.extend(self._text_parts(self.reasoning.push(content)))
+            pushed = self.reasoning.push(content)
+            for k, t in pushed:
+                if k == "text":
+                    self._visible_chars += len(t)
+            parts.extend(self._text_parts(pushed))
 
         for tc in delta.get("tool_calls") or []:
             ti = tc.get("index", 0)
@@ -2441,11 +2671,17 @@ class GeminiStreamState:
             if fn.get("name"):
                 entry["name"] += fn["name"]
             if fn.get("arguments"):
+                self._visible_chars += len(fn["arguments"])
                 entry["arguments"] += fn["arguments"]
 
         if choice.get("finish_reason"):
+            self._was_in_think = self.reasoning.in_think
             self._finish = choice["finish_reason"]
-            parts.extend(self._text_parts(self.reasoning.flush()))
+            flushed = self.reasoning.flush()
+            for k, t in flushed:
+                if k == "text":
+                    self._visible_chars += len(t)
+            parts.extend(self._text_parts(flushed))
             for ti in self._tool_order:
                 e = self._tool_calls[ti]
                 parts.append(_gemini_function_call_part(e["name"], e["arguments"], e["id"]))
@@ -2470,6 +2706,7 @@ def openai_response_to_gemini(
     *,
     reasoning_cfg: dict[str, Any] | None = None,
     client_model: str = "",
+    max_tokens: int = 0,
 ) -> dict[str, Any]:
     """Complete OpenAI chat.completion → Gemini GenerateContentResponse."""
     reasoning_cfg = reasoning_cfg or {}
@@ -2485,6 +2722,8 @@ def openai_response_to_gemini(
 
     rc = message.get("reasoning_content")
     saw_rc = isinstance(rc, str) and bool(rc)
+    think_chars = len(rc) if saw_rc else 0
+    visible_chars = 0
     if saw_rc and rs.emit_thinking:
         parts.append({"text": rc, "thought": True})
 
@@ -2499,25 +2738,35 @@ def openai_response_to_gemini(
                 think += piece
             else:
                 plain += piece
-        if think and not saw_rc:
+        if not saw_rc:
+            think_chars += rs.thinking_chars
+        visible_chars += len(plain)
+        if think and not saw_rc and rs.emit_thinking:
             parts.append({"text": think, "thought": True})
         if plain:
             parts.append({"text": plain})
 
     for tc in message.get("tool_calls") or []:
         fn = tc.get("function", {}) or {}
-        parts.append(_gemini_function_call_part(fn.get("name", ""), fn.get("arguments", ""),
+        args_str = fn.get("arguments", "")
+        visible_chars += len(args_str or "")
+        parts.append(_gemini_function_call_part(fn.get("name", ""), args_str,
                                                 tc.get("id") or _gen_id("call")))
     if not parts:
         parts.append({"text": ""})
 
+    usage = body.get("usage") or {}
+    comp = int(usage.get("completion_tokens", 0) or 0)
+    raw_finish = choice.get("finish_reason")
+    finish_str = "length" if hit_token_limit(raw_finish, comp, max_tokens, rs.in_think) else raw_finish
+
     return {
         "candidates": [{
             "content": {"role": "model", "parts": parts},
-            "finishReason": _finish_reason_to_gemini(choice.get("finish_reason")),
+            "finishReason": _finish_reason_to_gemini(finish_str),
             "index": 0,
         }],
-        "usageMetadata": _usage_to_gemini(body.get("usage")),
+        "usageMetadata": _usage_to_gemini(usage, think_chars=think_chars, visible_chars=visible_chars),
         "modelVersion": client_model or body.get("model", "unknown"),
         "responseId": body.get("id") or _gen_id("resp"),
     }
@@ -2538,7 +2787,7 @@ def build_gemini_models(registered: Iterable[str], aliases: dict[str, str],
                 ctx = int(ctx_for(name) or 0)
             except Exception:
                 ctx = 0
-        models.append({
+        entry: dict[str, Any] = {
             "name": f"models/{name}",
             "baseModelId": name,
             "version": "local",
@@ -2548,7 +2797,12 @@ def build_gemini_models(registered: Iterable[str], aliases: dict[str, str],
             "outputTokenLimit": ctx or 32768,
             "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
             "thinking": True,
-        })
+        }
+        if ctx > 0:
+            entry["ctx_size"] = ctx
+            entry["n_ctx"] = ctx
+            entry["context_length"] = ctx
+        models.append(entry)
     return {"models": models}
 
 
@@ -2671,11 +2925,26 @@ def normalize_responses_request(
             text_cfg["format"] = resp_fmt
             body["text"] = text_cfg
             if resp_fmt["type"] in ("json_object", "json_schema"):
-                body.pop("tools", None)
-                body.pop("tool_choice", None)
+                if body.get("tools"):
+                    # Keep tools when schema is sent alongside real tools (/v1/responses has no intercept loop)
+                    text_cfg.pop("format", None)
+                    if not text_cfg:
+                        body.pop("text", None)
+                    schema = resp_fmt.get("schema")
+                    hint = (
+                        "Return the final reply as ONE JSON object matching schema: "
+                        + json.dumps(schema, ensure_ascii=False)
+                        if isinstance(schema, dict)
+                        else "Return the final reply as ONE valid JSON object only."
+                    )
+                    instr = body.get("instructions") or ""
+                    body["instructions"] = f"{instr}\n\n{hint}".strip()
+                else:
+                    body.pop("tools", None)
+                    body.pop("tool_choice", None)
     elif (defaults.get("structured_output") or {}).get("enabled"):
         so = defaults["structured_output"]
-        if so.get("schema"):
+        if so.get("schema") and not body.get("tools"):
             text_cfg = dict(body.get("text") or {}) if isinstance(body.get("text"), dict) else {}
             text_cfg["format"] = {
                 "type": "json_schema",

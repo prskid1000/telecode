@@ -543,15 +543,13 @@ def test_upstream_priority_warm_vs_cold():
 def test_cold_pp_gate_releases_on_first_token(monkeypatch):
     async def _run():
         monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 5)
-        srv._COLD_PP_GATES.clear()
-        srv._HEAVY_PP_GATES.clear()
         srv._UPSTREAM_GATES.clear()
         big_msg = "x" * 13000
         cold_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": big_msg}]}
         warm_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "ok"}]}
 
         events: list[str] = []
-        two_cold_in = asyncio.Event()
+        four_cold_in = asyncio.Event()
         release_evt = asyncio.Event()
         cold_entered = 0
 
@@ -560,29 +558,27 @@ def test_cold_pp_gate_releases_on_first_token(monkeypatch):
             async with srv._acquire_upstream_slot(cold_req, warm=False) as rel:
                 cold_entered += 1
                 events.append(f"cold_in_{idx}")
-                if cold_entered == srv._lane_limits(5)[2]:
-                    two_cold_in.set()
+                if cold_entered == srv._lane_limits(5)[1]:
+                    four_cold_in.set()
                 await release_evt.wait()
                 rel()
                 await asyncio.sleep(0.02)
                 events.append(f"cold_done_{idx}")
 
         async def warm_task():
-            await two_cold_in.wait()
+            await four_cold_in.wait()
             async with srv._acquire_upstream_slot(warm_req, warm=True, delta_chars=100):
                 events.append("warm_ran_immediately")
 
-        t1 = asyncio.create_task(cold_task(1))
-        t2 = asyncio.create_task(cold_task(2))
-        t3 = asyncio.create_task(cold_task(3))
+        colds = [asyncio.create_task(cold_task(i)) for i in (1, 2, 3, 4, 5)]
         tw = asyncio.create_task(warm_task())
-        await two_cold_in.wait()
+        await four_cold_in.wait()
         await asyncio.sleep(0.02)
-        assert "warm_ran_immediately" in events  # warm was NOT blocked by 2 cold PPs
-        assert "cold_in_3" not in events        # 3rd cold PP waited for token 1 release
+        assert "warm_ran_immediately" in events  # warm was NOT blocked by 4 heavy/cold PPs
+        assert "cold_in_5" not in events        # 5th cold PP waited for first-token release
         release_evt.set()
-        await asyncio.gather(t1, t2, t3, tw)
-        assert "cold_in_3" in events
+        await asyncio.gather(*colds, tw)
+        assert "cold_in_5" in events
 
     asyncio.run(_run())
 
@@ -590,8 +586,6 @@ def test_cold_pp_gate_releases_on_first_token(monkeypatch):
 def test_same_conv_cold_coalesces_until_leader_first_token(monkeypatch):
     async def _run():
         monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 5)
-        srv._COLD_PP_GATES.clear()
-        srv._HEAVY_PP_GATES.clear()
         srv._UPSTREAM_GATES.clear()
         srv._CONV_COLD_LOCKS.clear()
         srv._WARM_CONVS.clear()
@@ -1011,15 +1005,13 @@ def test_downstream_client_reset_not_logged_as_upstream_error(monkeypatch, caplo
 
 def test_lane_limits_auto_scale_from_parallel_and_reserve_fast_slot(monkeypatch):
     assert srv._lane_limits(2) == (0, 2, 2)
-    assert srv._lane_limits(3) == (1, 2, 1)
-    assert srv._lane_limits(4) == (1, 3, 1)
-    assert srv._lane_limits(5) == (1, 4, 2)
-    assert srv._lane_limits(8) == (2, 6, 3)
+    assert srv._lane_limits(3) == (1, 2, 2)
+    assert srv._lane_limits(4) == (1, 3, 3)
+    assert srv._lane_limits(5) == (1, 4, 4)
+    assert srv._lane_limits(8) == (2, 6, 6)
 
     async def _run():
         monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 4)
-        srv._COLD_PP_GATES.clear()
-        srv._HEAVY_PP_GATES.clear()
         srv._UPSTREAM_GATES.clear()
         heavy_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "x" * 15000}]}
         fast_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "ok"}]}
@@ -1091,7 +1083,8 @@ def test_tools_web_read_before_edit():
 
 def test_cold_pp_serializes_while_warm_slot_active(monkeypatch):
     async def _run():
-        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 5)
+        # Streamlined gate: removes redundant eff_cold=1 choke, enforces heavy_max & fast_reserve
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 4)  # heavy_max = 3, fast_reserve = 1
         srv._UPSTREAM_GATES.clear()
         big_msg = "x" * 13000
         warm_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "ok"}]}
@@ -1099,51 +1092,7 @@ def test_cold_pp_serializes_while_warm_slot_active(monkeypatch):
 
         events: list[str] = []
         warm_in = asyncio.Event()
-        cold1_in = asyncio.Event()
-        release_cold1 = asyncio.Event()
-        release_warm = asyncio.Event()
-
-        async def warm_task():
-            async with srv._acquire_upstream_slot(warm_req, warm=True, delta_chars=50):
-                events.append("warm_in")
-                warm_in.set()
-                await release_warm.wait()
-
-        async def cold_task(idx: int):
-            await warm_in.wait()
-            async with srv._acquire_upstream_slot(cold_req, warm=False) as rel:
-                events.append(f"cold_in_{idx}")
-                if idx == 1:
-                    cold1_in.set()
-                    await release_cold1.wait()
-                rel()
-
-        tw = asyncio.create_task(warm_task())
-        tc1 = asyncio.create_task(cold_task(1))
-        tc2 = asyncio.create_task(cold_task(2))
-        await cold1_in.wait()
-        await asyncio.sleep(0.02)
-        # While warm slot is active, effective cold_max drops from 2 -> 1
-        assert "cold_in_2" not in events
-        release_cold1.set()
-        release_warm.set()
-        await asyncio.gather(tw, tc1, tc2)
-        assert "cold_in_2" in events
-
-    asyncio.run(_run())
-
-
-def test_cold_pp_scales_headroom_with_limit_8(monkeypatch):
-    async def _run():
-        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 8)
-        srv._UPSTREAM_GATES.clear()
-        big_msg = "x" * 13000
-        warm_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "ok"}]}
-        cold_req = {"model": "m", "messages": [{"role": "user", "content": big_msg}]}
-
-        events: list[str] = []
-        warm_in = asyncio.Event()
-        both_cold_in = asyncio.Event()
+        three_cold_in = asyncio.Event()
         release_all = asyncio.Event()
 
         async def warm_task():
@@ -1156,22 +1105,61 @@ def test_cold_pp_scales_headroom_with_limit_8(monkeypatch):
             await warm_in.wait()
             async with srv._acquire_upstream_slot(cold_req, warm=False) as rel:
                 events.append(f"cold_in_{idx}")
-                if sum(1 for e in events if e.startswith("cold_in_")) >= 2:
-                    both_cold_in.set()
+                if sum(1 for e in events if e.startswith("cold_in_")) >= 3:
+                    three_cold_in.set()
                 await release_all.wait()
                 rel()
 
         tw = asyncio.create_task(warm_task())
-        tc1 = asyncio.create_task(cold_task(1))
-        tc2 = asyncio.create_task(cold_task(2))
-        tc3 = asyncio.create_task(cold_task(3))
-        await both_cold_in.wait()
+        colds = [asyncio.create_task(cold_task(i)) for i in (1, 2, 3, 4)]
+        await three_cold_in.wait()
         await asyncio.sleep(0.02)
-        # At limit=8 (cold_max=3) and 1 warm active, eff_cold=2 lets 2 cold calls overlap while blocking #3.
-        assert sum(1 for e in events if e.startswith("cold_in_")) == 2
-        release_all.set()
-        await asyncio.gather(tw, tc1, tc2, tc3)
+        # Cold bursts concurrently up to heavy_max=3 while #4 queues (preserving fast slot)
         assert sum(1 for e in events if e.startswith("cold_in_")) == 3
+        release_all.set()
+        await asyncio.gather(tw, *colds)
+        assert sum(1 for e in events if e.startswith("cold_in_")) == 4
+
+    asyncio.run(_run())
+
+
+def test_cold_pp_scales_headroom_with_limit_8(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 8)  # heavy_max = 6, fast_reserve = 2
+        srv._UPSTREAM_GATES.clear()
+        big_msg = "x" * 13000
+        warm_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "ok"}]}
+        cold_req = {"model": "m", "messages": [{"role": "user", "content": big_msg}]}
+
+        events: list[str] = []
+        warm_in = asyncio.Event()
+        six_cold_in = asyncio.Event()
+        release_all = asyncio.Event()
+
+        async def warm_task():
+            async with srv._acquire_upstream_slot(warm_req, warm=True, delta_chars=50):
+                events.append("warm_in")
+                warm_in.set()
+                await release_all.wait()
+
+        async def cold_task(idx: int):
+            await warm_in.wait()
+            async with srv._acquire_upstream_slot(cold_req, warm=False) as rel:
+                events.append(f"cold_in_{idx}")
+                if sum(1 for e in events if e.startswith("cold_in_")) >= 6:
+                    six_cold_in.set()
+                await release_all.wait()
+                rel()
+
+        tw = asyncio.create_task(warm_task())
+        colds = [asyncio.create_task(cold_task(i)) for i in range(1, 8)]
+        await six_cold_in.wait()
+        await asyncio.sleep(0.02)
+        # At limit=8 (heavy_max=6, fast_reserve=2), 6 cold calls overlap while #7 queues.
+        assert sum(1 for e in events if e.startswith("cold_in_")) == 6
+        release_all.set()
+        await asyncio.gather(tw, *colds)
+        assert sum(1 for e in events if e.startswith("cold_in_")) == 7
 
     asyncio.run(_run())
 
@@ -1292,17 +1280,105 @@ def test_structured_output_never_deferred_behind_tool_search():
     assert body["messages"][-2]["reasoning_content"] == "thinking"
     assert srv._structured_tool_needed(body, visible, False) is False
 
-    # Schema-enforced response_format must suppress managed-tool injection so llama-server accepts it
-    rf_out, rf_def = srv._apply_tool_transforms(
-        {"tools": tools, "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}},
+    # 1. Grammar mode only when no other tools are present (no real tools -> suppress managed tools & keep schema)
+    rf_only, rf_def = srv._apply_tool_transforms(
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}},
         None,
         True,
         ["web_search"],
         defer_supported=False,
     )
-    assert "tools" not in rf_out
-    assert "tool_choice" not in rf_out
+    assert "tools" not in rf_only
+    assert "tool_choice" not in rf_only
+    assert "response_format" in rf_only
     assert rf_def == []
+
+    # 2. When real tools ARE present alongside output_config.format / response_format:
+    # keep tools, move schema onto synthetic StructuredOutput, drop grammar during tool rounds
+    rf_tools, rf_def2 = srv._apply_tool_transforms(
+        {
+            "tools": [_tool("Read"), _tool("Bash")],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "r", "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}},
+            },
+        },
+        {"core_tools": ["Read", "Bash"]},
+        True,
+        [],
+        defer_supported=False,
+    )
+    vis2 = {t["function"]["name"] for t in rf_tools["tools"]}
+    assert {"Read", "Bash", "StructuredOutput"} <= vis2
+    assert rf_def2 == []
+    assert "response_format" not in rf_tools
+    assert rf_tools.get("_telecode_synthetic_so") is True
+    assert "tool_choice" not in rf_tools  # not forced up front — only forced at the end
+
+
+def test_context_size_endpoints_and_props(monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    monkeypatch.setattr(srv.llama_cfg, "models", lambda: {"qwen4-35b-a3b": {"ctx_size": 1000000, "parallel": 8}})
+    monkeypatch.setattr(srv.llama_cfg, "default_model", lambda: "qwen4-35b-a3b")
+    monkeypatch.setattr(srv.llama_cfg, "resolve_model", lambda n: "qwen4-35b-a3b" if n in ("qwen4-35b-a3b", "claude-opus-5-5") else "")
+    monkeypatch.setattr(srv.llama_cfg, "effective_ctx_size", lambda _n: 1000000)
+    monkeypatch.setattr(srv.llama_cfg, "conversation_window", lambda _n: 125000)
+    monkeypatch.setattr(srv.proxy_config, "model_mapping", lambda: {"claude-opus-5-5": "qwen4-35b-a3b"})
+
+    class FakeSup:
+        def alive(self): return False
+        def active_model(self): return ""
+        def inflight_count(self): return 0
+        def loaded_at(self): return 0
+        def last_used(self): return 0
+
+    async def fake_sup():
+        return FakeSup()
+
+    monkeypatch.setattr(srv, "get_supervisor", fake_sup)
+
+    async def _run():
+        app = web.Application()
+        app.router.add_get("/v1/models", srv.handle_models)
+        app.router.add_get("/v1/models/active", srv.handle_model_status)
+        app.router.add_get("/v1/models/{model_id}", srv.handle_model_by_id)
+        app.router.add_get("/props", srv.handle_props)
+        app.router.add_get("/v1beta/models", srv.handle_gemini_models)
+
+        async with TestClient(TestServer(app)) as cli:
+            r_oai = await cli.get("/v1/models")
+            d_oai = await r_oai.json()
+            assert d_oai["data"][0]["ctx_size"] == 1000000
+            assert d_oai["data"][0]["n_ctx"] == 1000000
+            assert d_oai["data"][0]["context_length"] == 1000000
+            assert d_oai["data"][0]["conversation_ctx"] == 125000
+
+            r_anth = await cli.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+            d_anth = await r_anth.json()
+            assert d_anth["data"][0]["ctx_size"] == 1000000
+            assert d_anth["data"][0]["context_length"] == 1000000
+
+            r_act = await cli.get("/v1/models/active")
+            d_act = await r_act.json()
+            assert d_act["ctx_size"] == 1000000
+            assert d_act["n_ctx"] == 1000000
+            assert d_act["context_length"] == 1000000
+
+            r_props = await cli.get("/props")
+            assert r_props.status == 200
+            d_props = await r_props.json()
+            assert d_props["ctx_size"] == 1000000
+            assert d_props["n_ctx"] == 1000000
+            assert d_props["context_length"] == 1000000
+            assert d_props["default_generation_settings"]["n_ctx"] == 1000000
+
+            r_gem = await cli.get("/v1beta/models")
+            d_gem = await r_gem.json()
+            assert d_gem["models"][0]["inputTokenLimit"] == 125000
+
+    asyncio.run(_run())
 
 
 
