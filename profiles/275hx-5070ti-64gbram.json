@@ -162,7 +162,7 @@
         "backend_sampling": true,
         "lmcache": true,
         "cache_ram": 0,
-        "ctx_checkpoints": 8,
+        "ctx_checkpoints": 4,
         "cache_idle_slots": false,
         "moe_hybrid_prompt_all": true,
         "mmproj": "D:\\.models\\qwen4-35B\\mmproj-F16.gguf",

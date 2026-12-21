@@ -436,8 +436,529 @@ index e4e4aaf54..d9806d974 100644
  
  // The parameters schema of a function tool. A tool without parameters, or with an empty {}, takes zero arguments.
  common_json common_chat_tool_parameters(const common_json & function);
+diff --git a/common/common.cpp b/common/common.cpp
+index 5cd1fcbb9..3f56cddf6 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -26,6 +26,7 @@
+ #include <fstream>
+ #include <iostream>
+ #include <iterator>
++#include <queue>
+ #include <random>
+ #include <regex>
+ #include <sstream>
+@@ -2457,6 +2458,470 @@ void common_prompt_checkpoint::update_pos(
+     this->pos_max  = pos_max;
+ }
+ 
++namespace {
++
++constexpr char     CKPT_Z_MAGIC[4]  = { 'C', 'K', 'Z', '1' };
++constexpr int      CKPT_HUF_MAXBITS = 11;
++constexpr int      CKPT_HUF_LUTSIZE = 1 << CKPT_HUF_MAXBITS;
++constexpr size_t   CKPT_Z_MIN_BYTES = 65536;
++
++void ckpt_huf_build_lengths(const uint32_t freq[256], uint8_t len[256]) {
++    std::fill(len, len + 256, 0);
++    struct node {
++        uint64_t f;
++        int left;
++        int right;
++        int sym;
++    };
++    std::vector<node> nodes;
++    nodes.reserve(512);
++    auto cmp = [&](int a, int b) { return nodes[a].f > nodes[b].f; };
++    std::priority_queue<int, std::vector<int>, decltype(cmp)> pq(cmp);
++    int active = 0;
++    for (int s = 0; s < 256; ++s) {
++        if (freq[s] > 0) {
++            nodes.push_back({ freq[s], -1, -1, s });
++            pq.push((int) nodes.size() - 1);
++            ++active;
++        }
++    }
++    if (active == 0) {
++        return;
++    }
++    if (active == 1) {
++        len[nodes[pq.top()].sym] = 1;
++        return;
++    }
++    while (pq.size() > 1) {
++        const int a = pq.top(); pq.pop();
++        const int b = pq.top(); pq.pop();
++        nodes.push_back({ nodes[a].f + nodes[b].f, a, b, -1 });
++        pq.push((int) nodes.size() - 1);
++    }
++    std::vector<std::pair<int, int>> st;
++    st.reserve(512);
++    st.push_back({ pq.top(), 0 });
++    while (!st.empty()) {
++        const auto [id, d] = st.back();
++        st.pop_back();
++        if (nodes[id].sym >= 0) {
++            len[nodes[id].sym] = (uint8_t) std::min(d, CKPT_HUF_MAXBITS);
++        } else {
++            st.push_back({ nodes[id].left, d + 1 });
++            st.push_back({ nodes[id].right, d + 1 });
++        }
++    }
++    uint32_t kraft = 0;
++    std::vector<int> syms;
++    syms.reserve(active);
++    for (int s = 0; s < 256; ++s) {
++        if (len[s] > 0) {
++            kraft += 1u << (CKPT_HUF_MAXBITS - len[s]);
++            syms.push_back(s);
++        }
++    }
++    std::sort(syms.begin(), syms.end(), [&](int a, int b) {
++        return freq[a] < freq[b];
++    });
++    while (kraft > (1u << CKPT_HUF_MAXBITS)) {
++        for (int s : syms) {
++            if (len[s] < CKPT_HUF_MAXBITS) {
++                const uint32_t old_w = 1u << (CKPT_HUF_MAXBITS - len[s]);
++                len[s]++;
++                kraft -= (old_w - (1u << (CKPT_HUF_MAXBITS - len[s])));
++                if (kraft <= (1u << CKPT_HUF_MAXBITS)) {
++                    break;
++                }
++            }
++        }
++    }
++}
++
++bool ckpt_huf_encode(const uint8_t * src, size_t n, const uint32_t freq[256], std::vector<uint8_t> & out) {
++    if (n == 0) {
++        out.clear();
++        return true;
++    }
++    uint8_t len[256];
++    ckpt_huf_build_lengths(freq, len);
++
++    uint16_t bl_count[CKPT_HUF_MAXBITS + 1] = {};
++    for (int s = 0; s < 256; ++s) {
++        if (len[s] > 0) {
++            bl_count[len[s]]++;
++        }
++    }
++    uint16_t next_code[CKPT_HUF_MAXBITS + 1] = {};
++    uint16_t code = 0;
++    for (int b = 1; b <= CKPT_HUF_MAXBITS; ++b) {
++        code = (uint16_t) ((code + bl_count[b - 1]) << 1);
++        next_code[b] = code;
++    }
++    uint16_t sym_code[256] = {};
++    for (int s = 0; s < 256; ++s) {
++        if (len[s] > 0) {
++            sym_code[s] = next_code[len[s]]++;
++        }
++    }
++
++    const size_t max_out = n - (n >> 5); // require at least ~3% plane savings
++    if (max_out <= 128 + 16) {
++        return false;
++    }
++    out.resize(max_out + 16);
++    for (int s = 0; s < 128; ++s) {
++        out[s] = (uint8_t) ((len[2 * s] & 0xF) | ((len[2 * s + 1] & 0xF) << 4));
++    }
++
++    size_t pos = 128;
++    uint64_t acc = 0;
++    int bits = 0;
++    for (size_t i = 0; i < n; ++i) {
++        const uint8_t s = src[i];
++        const int l = len[s];
++        acc = (acc << l) | sym_code[s];
++        bits += l;
++        while (bits >= 8) {
++            bits -= 8;
++            if (pos >= max_out) {
++                return false;
++            }
++            out[pos++] = (uint8_t) (acc >> bits);
++        }
++    }
++    if (bits > 0) {
++        if (pos >= max_out) {
++            return false;
++        }
++        out[pos++] = (uint8_t) ((acc << (8 - bits)) & 0xFF);
++    }
++    out.resize(pos);
++    return pos < max_out;
++}
++
++bool ckpt_huf_decode(const uint8_t * src, size_t comp_n, uint8_t * dst, size_t raw_n) {
++    if (raw_n == 0) {
++        return true;
++    }
++    if (comp_n < 128) {
++        return false;
++    }
++    uint8_t len[256];
++    for (int s = 0; s < 128; ++s) {
++        len[2 * s]     = src[s] & 0xF;
++        len[2 * s + 1] = src[s] >> 4;
++    }
++    uint16_t bl_count[CKPT_HUF_MAXBITS + 1] = {};
++    for (int s = 0; s < 256; ++s) {
++        if (len[s] > CKPT_HUF_MAXBITS) {
++            return false;
++        }
++        if (len[s] > 0) {
++            bl_count[len[s]]++;
++        }
++    }
++    uint16_t next_code[CKPT_HUF_MAXBITS + 1] = {};
++    uint16_t code = 0;
++    for (int b = 1; b <= CKPT_HUF_MAXBITS; ++b) {
++        code = (uint16_t) ((code + bl_count[b - 1]) << 1);
++        next_code[b] = code;
++    }
++    uint16_t lut[CKPT_HUF_LUTSIZE] = {};
++    for (int s = 0; s < 256; ++s) {
++        const int l = len[s];
++        if (l == 0) {
++            continue;
++        }
++        const uint16_t c = next_code[l]++;
++        const uint32_t shift = (uint32_t) (CKPT_HUF_MAXBITS - l);
++        const uint32_t base  = (uint32_t) c << shift;
++        const uint32_t rep   = 1u << shift;
++        if (base + rep > (uint32_t) CKPT_HUF_LUTSIZE) {
++            return false;
++        }
++        const uint16_t entry = (uint16_t) (s | (l << 8));
++        for (uint32_t k = 0; k < rep; ++k) {
++            lut[base + k] = entry;
++        }
++    }
++
++    const uint8_t * p   = src + 128;
++    const uint8_t * end = src + comp_n;
++    uint64_t acc = 0;
++    int bits = 0;
++    for (size_t i = 0; i < raw_n; ++i) {
++        while (bits < CKPT_HUF_MAXBITS && p < end) {
++            acc = (acc << 8) | *p++;
++            bits += 8;
++        }
++        const uint32_t idx = (bits >= CKPT_HUF_MAXBITS)
++            ? (uint32_t) ((acc >> (bits - CKPT_HUF_MAXBITS)) & (CKPT_HUF_LUTSIZE - 1))
++            : (uint32_t) ((acc << (CKPT_HUF_MAXBITS - bits)) & (CKPT_HUF_LUTSIZE - 1));
++        const uint16_t entry = lut[idx];
++        const int l = entry >> 8;
++        if (l == 0 || l > bits) {
++            return false;
++        }
++        dst[i] = (uint8_t) (entry & 0xFF);
++        bits -= l;
++        acc &= (bits == 0) ? 0ULL : ((1ULL << bits) - 1ULL);
++    }
++    return true;
++}
++
++double ckpt_entropy_bits(const uint32_t freq[256], size_t n) {
++    if (n == 0) {
++        return 0.0;
++    }
++    const double inv_n = 1.0 / (double) n;
++    double h = 0.0;
++    for (int s = 0; s < 256; ++s) {
++        if (freq[s] > 0) {
++            const double p = freq[s] * inv_n;
++            h -= p * std::log2(p);
++        }
++    }
++    return h;
++}
++
++template <typename T>
++void ckpt_put_le(std::vector<uint8_t> & out, T v) {
++    const uint8_t * p = reinterpret_cast<const uint8_t *>(&v);
++    out.insert(out.end(), p, p + sizeof(T));
++}
++
++template <typename T>
++bool ckpt_get_le(const uint8_t * & cur, const uint8_t * end, T & v) {
++    if ((size_t) (end - cur) < sizeof(T)) {
++        return false;
++    }
++    std::memcpy(&v, cur, sizeof(T));
++    cur += sizeof(T);
++    return true;
++}
++
++} // namespace
++
++bool common_ckpt_is_compressed(const uint8_t * src, size_t n) {
++    return src != nullptr && n >= 17 && std::memcmp(src, CKPT_Z_MAGIC, 4) == 0;
++}
++
++bool common_ckpt_compress(const uint8_t * src, size_t n, std::vector<uint8_t> & out) {
++    static const bool disabled = []() {
++        const char * v = std::getenv("LLAMA_CKPT_COMPRESS");
++        return v != nullptr && std::strcmp(v, "0") == 0;
++    }();
++    if (disabled || src == nullptr || n < CKPT_Z_MIN_BYTES) {
++        return false;
++    }
++    const size_t n_pairs = n / 2;
++    if (n_pairs == 0) {
++        return false;
++    }
++    const uint32_t n_chunks = n_pairs >= (2u << 20) ? 4u : 1u;
++
++    struct chunk_res {
++        uint32_t             c_pairs = 0;
++        uint8_t              hi_mode = 0;
++        uint8_t              lo_mode = 0;
++        std::vector<uint8_t> hi_buf;
++        std::vector<uint8_t> lo_buf;
++    };
++    std::vector<chunk_res> chunks(n_chunks);
++
++    auto process_chunk = [&](uint32_t ci) {
++        const size_t p0 = (size_t) ci * n_pairs / n_chunks;
++        const size_t p1 = (size_t) (ci + 1) * n_pairs / n_chunks;
++        const size_t cp = p1 - p0;
++        auto & cr = chunks[ci];
++        cr.c_pairs = (uint32_t) cp;
++        if (cp == 0) {
++            return;
++        }
++        std::vector<uint8_t> hi(cp), lo(cp);
++        uint32_t freq_hi[256] = {};
++        uint32_t freq_lo[256] = {};
++        const uint8_t * sp = src + p0 * 2;
++        for (size_t i = 0; i < cp; ++i) {
++            const uint8_t l = sp[2 * i];
++            const uint8_t h = sp[2 * i + 1];
++            lo[i] = l;
++            hi[i] = h;
++            freq_lo[l]++;
++            freq_hi[h]++;
++        }
++        if (ckpt_entropy_bits(freq_hi, cp) < 7.5 && ckpt_huf_encode(hi.data(), cp, freq_hi, cr.hi_buf)) {
++            cr.hi_mode = 1;
++        } else {
++            cr.hi_mode = 0;
++            cr.hi_buf = std::move(hi);
++        }
++        // Only spend entropy coding on mantissa plane when sparse/low-entropy (< 7.25 bits/byte)
++        if (ckpt_entropy_bits(freq_lo, cp) < 7.25 && ckpt_huf_encode(lo.data(), cp, freq_lo, cr.lo_buf)) {
++            cr.lo_mode = 1;
++        } else {
++            cr.lo_mode = 0;
++            cr.lo_buf = std::move(lo);
++        }
++    };
++
++    if (n_chunks > 1) {
++        std::vector<std::thread> workers;
++        workers.reserve(n_chunks - 1);
++        for (uint32_t ci = 1; ci < n_chunks; ++ci) {
++            workers.emplace_back(process_chunk, ci);
++        }
++        process_chunk(0);
++        for (auto & t : workers) {
++            t.join();
++        }
++    } else {
++        process_chunk(0);
++    }
++
++    size_t total = 17;
++    for (const auto & cr : chunks) {
++        total += 14 + cr.hi_buf.size() + cr.lo_buf.size();
++    }
++    if (total + (n >> 4) >= n) {
++        return false; // not worth it if < 6.25% reduction
++    }
++
++    out.clear();
++    out.reserve(total);
++    out.insert(out.end(), CKPT_Z_MAGIC, CKPT_Z_MAGIC + 4);
++    ckpt_put_le<uint64_t>(out, (uint64_t) n);
++    ckpt_put_le<uint32_t>(out, n_chunks);
++    out.push_back((n & 1) ? src[n - 1] : 0);
++    for (const auto & cr : chunks) {
++        ckpt_put_le<uint32_t>(out, cr.c_pairs);
++        out.push_back(cr.hi_mode);
++        out.push_back(cr.lo_mode);
++        ckpt_put_le<uint32_t>(out, (uint32_t) cr.hi_buf.size());
++        ckpt_put_le<uint32_t>(out, (uint32_t) cr.lo_buf.size());
++        out.insert(out.end(), cr.hi_buf.begin(), cr.hi_buf.end());
++        out.insert(out.end(), cr.lo_buf.begin(), cr.lo_buf.end());
++    }
++    return true;
++}
++
++bool common_ckpt_decompress(const uint8_t * src, size_t n, std::vector<uint8_t> & out) {
++    if (!common_ckpt_is_compressed(src, n)) {
++        return false;
++    }
++    const uint8_t * cur = src + 4;
++    const uint8_t * end = src + n;
++    uint64_t raw_size = 0;
++    uint32_t n_chunks = 0;
++    uint8_t tail_byte = 0;
++    if (!ckpt_get_le(cur, end, raw_size) || !ckpt_get_le(cur, end, n_chunks) || !ckpt_get_le(cur, end, tail_byte)) {
++        return false;
++    }
++    if (raw_size == 0 || n_chunks == 0 || n_chunks > 64 || raw_size > (16ULL << 30)) {
++        return false;
++    }
++    struct chunk_view {
++        uint32_t        c_pairs = 0;
++        uint8_t         hi_mode = 0;
++        uint8_t         lo_mode = 0;
++        const uint8_t * hi_ptr  = nullptr;
++        uint32_t        hi_sz   = 0;
++        const uint8_t * lo_ptr  = nullptr;
++        uint32_t        lo_sz   = 0;
++        size_t          pair_off = 0;
++    };
++    std::vector<chunk_view> views(n_chunks);
++    size_t total_pairs = 0;
++    for (uint32_t ci = 0; ci < n_chunks; ++ci) {
++        auto & v = views[ci];
++        v.pair_off = total_pairs;
++        if (!ckpt_get_le(cur, end, v.c_pairs) || !ckpt_get_le(cur, end, v.hi_mode) || !ckpt_get_le(cur, end, v.lo_mode) ||
++            !ckpt_get_le(cur, end, v.hi_sz)   || !ckpt_get_le(cur, end, v.lo_sz)) {
++            return false;
++        }
++        if ((size_t) (end - cur) < (size_t) v.hi_sz + (size_t) v.lo_sz) {
++            return false;
++        }
++        v.hi_ptr = cur;
++        cur += v.hi_sz;
++        v.lo_ptr = cur;
++        cur += v.lo_sz;
++        total_pairs += v.c_pairs;
++    }
++    if (cur != end || total_pairs != (size_t) (raw_size / 2)) {
++        return false;
++    }
++
++    out.resize((size_t) raw_size);
++    if (raw_size & 1) {
++        out[(size_t) raw_size - 1] = tail_byte;
++    }
++
++    std::vector<uint8_t> ok_chunk(n_chunks, 1);
++    auto decode_chunk = [&](uint32_t ci) {
++        const auto & v = views[ci];
++        const size_t cp = v.c_pairs;
++        if (cp == 0) {
++            return;
++        }
++        std::vector<uint8_t> hi_dec;
++        const uint8_t * hi_src = v.hi_ptr;
++        if (v.hi_mode == 1) {
++            hi_dec.resize(cp);
++            if (!ckpt_huf_decode(v.hi_ptr, v.hi_sz, hi_dec.data(), cp)) {
++                ok_chunk[ci] = 0;
++                return;
++            }
++            hi_src = hi_dec.data();
++        } else if (v.hi_mode != 0 || v.hi_sz != cp) {
++            ok_chunk[ci] = 0;
++            return;
++        }
++
++        std::vector<uint8_t> lo_dec;
++        const uint8_t * lo_src = v.lo_ptr;
++        if (v.lo_mode == 1) {
++            lo_dec.resize(cp);
++            if (!ckpt_huf_decode(v.lo_ptr, v.lo_sz, lo_dec.data(), cp)) {
++                ok_chunk[ci] = 0;
++                return;
++            }
++            lo_src = lo_dec.data();
++        } else if (v.lo_mode != 0 || v.lo_sz != cp) {
++            ok_chunk[ci] = 0;
++            return;
++        }
++
++        uint8_t * dst = out.data() + v.pair_off * 2;
++        for (size_t i = 0; i < cp; ++i) {
++            dst[2 * i]     = lo_src[i];
++            dst[2 * i + 1] = hi_src[i];
++        }
++    };
++
++    if (n_chunks > 1) {
++        std::vector<std::thread> workers;
++        workers.reserve(n_chunks - 1);
++        for (uint32_t ci = 1; ci < n_chunks; ++ci) {
++            workers.emplace_back(decode_chunk, ci);
++        }
++        decode_chunk(0);
++        for (auto & t : workers) {
++            t.join();
++        }
++    } else {
++        decode_chunk(0);
++    }
++
++    for (uint8_t ok : ok_chunk) {
++        if (!ok) {
++            out.clear();
++            return false;
++        }
++    }
++    return true;
++}
++
+ void common_prompt_checkpoint::update_tgt(
+         llama_context * ctx,
+         llama_seq_id seq_id,
+@@ -2467,12 +2932,19 @@ void common_prompt_checkpoint::update_tgt(
+ 
+     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+ 
+-    data_tgt.resize(ckpt_size);
++    common_state_data raw(ckpt_size);
+ 
+-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
++    const size_t n = llama_state_seq_get_data_ext(ctx, raw.data(), ckpt_size, seq_id, flags);
+     if (n != ckpt_size) {
+         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+     }
++
++    std::vector<uint8_t> comp;
++    if (common_ckpt_compress(raw.data(), raw.size(), comp)) {
++        data_tgt.assign(comp.begin(), comp.end());
++    } else {
++        data_tgt = std::move(raw);
++    }
+ }
+ 
+ void common_prompt_checkpoint::update_dft(
+@@ -2505,6 +2977,15 @@ bool common_prompt_checkpoint::load_tgt(
+         return true;
+     }
+ 
++    if (common_ckpt_is_compressed(data_tgt.data(), data_tgt.size())) {
++        std::vector<uint8_t> raw;
++        if (!common_ckpt_decompress(data_tgt.data(), data_tgt.size(), raw)) {
++            return false;
++        }
++        const size_t n = llama_state_seq_set_data_ext(ctx, raw.data(), raw.size(), seq_id, flags);
++        return n == raw.size();
++    }
++
+     const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
+     return n == data_tgt.size();
+ }
 diff --git a/common/common.h b/common/common.h
-index ae99a0809..f58e22d44 100644
+index ae99a0809..a0ccd533c 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -396,6 +396,27 @@ struct common_params_speculative_ngram_cache {
@@ -498,6 +1019,16 @@ index ae99a0809..f58e22d44 100644
  
      // batched-bench params
      bool is_pp_shared   = false;
+@@ -1417,3 +1446,9 @@ struct common_prompt_checkpoint {
+     void clear_tgt();
+     void clear_dft();
+ };
++
++// Lossless BF16-plane-split + canonical Huffman codec for prompt checkpoints ("CKZ1").
++// Compresses src into out (returns false if disabled or compression yields < ~6% reduction).
++bool common_ckpt_compress(const uint8_t * src, size_t n, std::vector<uint8_t> & out);
++bool common_ckpt_decompress(const uint8_t * src, size_t n, std::vector<uint8_t> & out);
++bool common_ckpt_is_compressed(const uint8_t * src, size_t n);
 diff --git a/common/jinja/caps.cpp b/common/jinja/caps.cpp
 index 1f967daf6..3f7df9e8f 100644
 --- a/common/jinja/caps.cpp
@@ -1029,6 +1560,16 @@ index d8cd441a5..f252cf562 100644
  // penalties
  
  struct llama_sampler_penalties : public llama_sampler_backend {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 263e20b62..74443d8e8 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -455,3 +455,5 @@ if (TARGET gguf-model-data)
+     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
+     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
+ endif()
++
++llama_build_and_test(test-ckpt-splitzip.cpp LABEL behavior)
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
 index ced03a00b..ee6fdab12 100644
 --- a/tests/test-chat.cpp
@@ -1245,6 +1786,109 @@ index ced03a00b..ee6fdab12 100644
          test_convert_responses_to_chatcmpl();
          test_convert_transcriptions_to_chatcmpl();
          test_developer_role_to_system_workaround();
+diff --git a/tests/test-ckpt-splitzip.cpp b/tests/test-ckpt-splitzip.cpp
+new file mode 100644
+index 000000000..f5b6efc56
+--- /dev/null
++++ b/tests/test-ckpt-splitzip.cpp
+@@ -0,0 +1,97 @@
++#include "common.h"
++
++#include <cassert>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <vector>
++
++static uint16_t f32_to_bf16_bits(float f) {
++    uint32_t u = 0;
++    std::memcpy(&u, &f, 4);
++    return (uint16_t) (u >> 16);
++}
++
++static void check_roundtrip(const std::vector<uint8_t> & raw, bool expect_compressed, const char * name) {
++    std::vector<uint8_t> comp;
++    const auto t0 = std::chrono::steady_clock::now();
++    const bool ok_comp = common_ckpt_compress(raw.data(), raw.size(), comp);
++    const auto t1 = std::chrono::steady_clock::now();
++    assert(ok_comp == expect_compressed);
++    if (ok_comp) {
++        assert(common_ckpt_is_compressed(comp.data(), comp.size()));
++        assert(comp.size() < raw.size());
++        std::vector<uint8_t> dec;
++        const auto t2 = std::chrono::steady_clock::now();
++        const bool ok_dec = common_ckpt_decompress(comp.data(), comp.size(), dec);
++        const auto t3 = std::chrono::steady_clock::now();
++        assert(ok_dec);
++        assert(dec.size() == raw.size());
++        assert(std::memcmp(raw.data(), dec.data(), raw.size()) == 0);
++        const double enc_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
++        const double dec_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
++        printf("[PASS] %-24s raw=%.2f MiB -> comp=%.2f MiB (%.1f%% saved) enc=%.1f ms dec=%.1f ms\n",
++               name, raw.size() / 1048576.0, comp.size() / 1048576.0,
++               100.0 * (double) (raw.size() - comp.size()) / (double) raw.size(), enc_ms, dec_ms);
++    } else {
++        printf("[PASS] %-24s skipped compression as expected (size=%zu)\n", name, raw.size());
++    }
++}
++
++int main() {
++    // 1. Small buffer below minimum threshold -> skipped
++    {
++        std::vector<uint8_t> small(1024, 0x3F);
++        check_roundtrip(small, false, "small_1k");
++    }
++
++    // 2. Odd-length sparse BF16 buffer (512 KiB + 1 byte)
++    {
++        const size_t n = (512u << 10) + 1;
++        std::vector<uint8_t> odd(n, 0);
++        for (size_t i = 0; i < (n - 1) / 2; ++i) {
++            if ((i % 3) != 0) {
++                const uint16_t v = f32_to_bf16_bits(0.05f * (float) ((int) (i % 17) - 8));
++                odd[2 * i]     = (uint8_t) (v & 0xFF);
++                odd[2 * i + 1] = (uint8_t) (v >> 8);
++            }
++        }
++        odd.back() = 0x5A;
++        check_roundtrip(odd, true, "odd_512k+1");
++    }
++
++    // 3. Single constant value (degenerate 1-symbol tree)
++    {
++        std::vector<uint8_t> zero_buf(128u << 10, 0x00);
++        check_roundtrip(zero_buf, true, "constant_zero_128k");
++    }
++
++    // 4. Random incompressible bytes -> gracefully falls back uncompressed
++    {
++        std::mt19937 rng(12345);
++        std::vector<uint8_t> rnd(256u << 10);
++        for (auto & b : rnd) {
++            b = (uint8_t) (rng() & 0xFF);
++        }
++        check_roundtrip(rnd, false, "incompressible_256k");
++    }
++
++    // 5. Realistic 50 MiB BF16 recurrent state tensor (4-thread chunked)
++    {
++        const size_t raw_bytes = 50u << 20;
++        const size_t n_pairs = raw_bytes / 2;
++        std::vector<uint8_t> bf16_buf(raw_bytes);
++        std::mt19937 rng(42);
++        std::normal_distribution<float> dist(0.0f, 0.08f);
++        for (size_t i = 0; i < n_pairs; ++i) {
++            const uint16_t v = ((i % 10) == 0) ? 0 : f32_to_bf16_bits(dist(rng));
++            bf16_buf[2 * i]     = (uint8_t) (v & 0xFF);
++            bf16_buf[2 * i + 1] = (uint8_t) (v >> 8);
++        }
++        check_roundtrip(bf16_buf, true, "bf16_50m_4threads");
++    }
++
++    printf("ALL SplitZip CKZ1 CHECKS PASSED\n");
++    return 0;
++}
 diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
 index 055dab880..5d91b4b56 100644
 --- a/tools/server/CMakeLists.txt
@@ -1319,7 +1963,7 @@ index 146beba21..58174a14f 100644
      llama_tokens get_text_tokens() const;
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index e04a99a95..c217a98f9 100644
+index e04a99a95..7e27b6e1b 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,9 @@
@@ -1851,7 +2495,14 @@ index e04a99a95..c217a98f9 100644
                              break;
                          }
                      }
-@@ -3636,11 +3976,38 @@ private:
+@@ -3633,14 +3973,69 @@ private:
+                 }
+             }
+ 
++#if defined(_WIN32)
++            static int64_t t_ws_idle_since_us = -1;
++            static int64_t t_last_ws_trim_us  = 0;
++#endif
              if (all_idle) {
                  SRV_TRC("%s", "all slots are idle\n");
  
@@ -1883,14 +2534,38 @@ index e04a99a95..c217a98f9 100644
 +
                  metrics_flush_idle();
  
++#if defined(_WIN32)
++                {
++                    // trim clean file-backed working-set pages (lazy-mmap CPU_Mapped embedding tables)
++                    // only after genuine continuous idle (>= 15 s) so inter-turn pauses never pay soft-fault latency.
++                    static const bool ws_trim_on = []() {
++                        const char * v = std::getenv("LLAMA_WS_TRIM");
++                        return v == nullptr || std::strcmp(v, "0") != 0;
++                    }();
++                    if (ws_trim_on) {
++                        const int64_t now_trim_us = ggml_time_us();
++                        if (t_ws_idle_since_us < 0) {
++                            t_ws_idle_since_us = now_trim_us;
++                        } else if (now_trim_us - t_ws_idle_since_us >= 15'000'000 &&
++                                   now_trim_us - t_last_ws_trim_us  >= 60'000'000) {
++                            t_last_ws_trim_us = now_trim_us;
++                            SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
++                        }
++                    }
++                }
++#endif
++
                  return; // skip further processing
  
              } else {
++#if defined(_WIN32)
++                t_ws_idle_since_us = -1;
++#endif
 +                t_idle_since_us = -1;
                  SRV_DBG("%s", "posting NEXT_RESPONSE\n");
  
                  server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
-@@ -3676,6 +4043,11 @@ private:
+@@ -3676,6 +4071,11 @@ private:
              abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
          }
  
@@ -1902,7 +2577,7 @@ index e04a99a95..c217a98f9 100644
          GGML_ASSERT(batch.slot_batched || batch.size() == 0);
  
          if (batch.slot_batched) {
-@@ -3697,6 +4069,12 @@ private:
+@@ -3697,6 +4097,12 @@ private:
              llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
          }
  
@@ -1915,7 +2590,7 @@ index e04a99a95..c217a98f9 100644
          int32_t off_next = 0;
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
-@@ -3903,6 +4281,32 @@ private:
+@@ -3903,6 +4309,32 @@ private:
          // track if given slot can be batched with slots already in the batch
          auto & slot_batched = batch.slot_batched;
  
@@ -1948,7 +2623,7 @@ index e04a99a95..c217a98f9 100644
          std::vector<server_slot *> generating;
          std::vector<server_slot *> drafting;
  
-@@ -3911,6 +4315,11 @@ private:
+@@ -3911,6 +4343,11 @@ private:
              if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                  return;
              }
@@ -1960,7 +2635,7 @@ index e04a99a95..c217a98f9 100644
  
              if (slot.audio_stream && !slot_audio_step(slot)) {
                  return; // waiting for audio, or the stream ended
-@@ -3980,9 +4389,52 @@ private:
+@@ -3980,9 +4417,52 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -2016,7 +2691,7 @@ index e04a99a95..c217a98f9 100644
          }
  
          // make checkpoints if needed
-@@ -4033,50 +4485,179 @@ private:
+@@ -4033,50 +4513,179 @@ private:
              }
          });
  
@@ -2205,7 +2880,7 @@ index e04a99a95..c217a98f9 100644
                      const auto & input_tokens = slot.task->tokens;
  
                      // used to determine the number of tokens added to the batch for the current slot
-@@ -4115,7 +4696,7 @@ private:
+@@ -4115,7 +4724,7 @@ private:
                              send_final_response(slot);
                              slot.release();
  
@@ -2214,7 +2889,7 @@ index e04a99a95..c217a98f9 100644
                          }
  
                          // TODO: support memory-less logits computation
-@@ -4123,7 +4704,7 @@ private:
+@@ -4123,7 +4732,7 @@ private:
                          if (slot.task->need_logits() && !llama_get_memory(ctx_tgt) && slot.task->type != SERVER_TASK_TYPE_DECISION) {
                              send_error(slot, "the current context does not support logits computation. skipping", ERROR_TYPE_SERVER);
                              slot.release();
@@ -2223,7 +2898,7 @@ index e04a99a95..c217a98f9 100644
                          }
  
                          if (!slot.can_split()) {
-@@ -4135,7 +4716,7 @@ private:
+@@ -4135,7 +4744,7 @@ private:
                                                 slot.task->n_tokens(), n_ubatch),
                                             ERROR_TYPE_SERVER);
                                  slot.release();
@@ -2232,7 +2907,7 @@ index e04a99a95..c217a98f9 100644
                              }
  
                              if (slot.task->n_tokens() > slot.n_ctx) {
-@@ -4146,7 +4727,7 @@ private:
+@@ -4146,7 +4755,7 @@ private:
                                          slot.task->n_tokens(), slot.n_ctx),
                                      ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                                  slot.release();
@@ -2241,7 +2916,7 @@ index e04a99a95..c217a98f9 100644
                              }
                          } else {
                              if (slot.task->n_tokens() >= slot.n_ctx) {
-@@ -4156,7 +4737,7 @@ private:
+@@ -4156,7 +4765,7 @@ private:
                                                           slot.task->n_tokens(), slot.n_ctx),
                                             ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                                  slot.release();
@@ -2250,7 +2925,7 @@ index e04a99a95..c217a98f9 100644
                              }
  
                              // the outputs of a decision are read from one batch
-@@ -4168,13 +4749,171 @@ private:
+@@ -4168,13 +4777,171 @@ private:
                                                           slot.task->n_tokens() - n_decision_first, n_batch),
                                             ERROR_TYPE_INVALID_REQUEST);
                                  slot.release();
@@ -2423,7 +3098,7 @@ index e04a99a95..c217a98f9 100644
  
                                  // the children start from the shared prefix, do not go past it
                                  if (slot.task->n_tokens_shared > 0) {
-@@ -4260,6 +4999,9 @@ private:
+@@ -4260,6 +5027,9 @@ private:
  
                              // number of cached tokens shared with the new prompt, before any checkpoint is restored
                              const int n_prefix = n_past;
@@ -2433,7 +3108,7 @@ index e04a99a95..c217a98f9 100644
  
                              // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                              const bool has_new_tokens = (n_past < slot.task->n_tokens());
-@@ -4333,6 +5075,9 @@ private:
+@@ -4333,6 +5103,9 @@ private:
                                          common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
  
                                          SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
@@ -2443,7 +3118,7 @@ index e04a99a95..c217a98f9 100644
                                      }
                                  }
  
-@@ -4370,6 +5115,13 @@ private:
+@@ -4370,6 +5143,13 @@ private:
                          slot.stats.n_prompt_processed = 0;
  
                          metrics.add_prompt_cached(n_past);
@@ -2457,7 +3132,7 @@ index e04a99a95..c217a98f9 100644
  
                          slot.prompt.tokens.keep_first(n_past);
  
-@@ -4385,12 +5137,17 @@ private:
+@@ -4385,12 +5165,17 @@ private:
                          }
                      } // end of SLOT_STATE_STARTED
  
@@ -2476,7 +3151,7 @@ index e04a99a95..c217a98f9 100644
                          }
                      }
  
-@@ -4405,6 +5162,38 @@ private:
+@@ -4405,6 +5190,38 @@ private:
  
                      slot.mem.seq_rm(slot.id, p0, -1);
  
@@ -2515,7 +3190,7 @@ index e04a99a95..c217a98f9 100644
                      // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                      bool wait_shared = false;
                      if (slot.task->n_tokens_shared > 0) {
-@@ -4451,11 +5240,13 @@ private:
+@@ -4451,11 +5268,13 @@ private:
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                              n_swa > 0);
@@ -2530,7 +3205,7 @@ index e04a99a95..c217a98f9 100644
                          }
                      }
  
-@@ -4487,7 +5278,7 @@ private:
+@@ -4487,7 +5306,7 @@ private:
                              SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
                              send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
                              slot.release();
@@ -2539,7 +3214,7 @@ index e04a99a95..c217a98f9 100644
                          }
  
                          metrics_queue_prompt(n_tokens_out);
-@@ -4510,7 +5301,7 @@ private:
+@@ -4510,7 +5329,7 @@ private:
                      const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
  
                      // add prompt tokens for processing in the current batch
@@ -2548,7 +3223,7 @@ index e04a99a95..c217a98f9 100644
                          // get next token to process
                          llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                          if (cur_tok == LLAMA_TOKEN_NULL) {
-@@ -4518,6 +5309,9 @@ private:
+@@ -4518,6 +5337,9 @@ private:
                          }
  
                          // stop at the end of the shared prefix, the children are started from this state
@@ -2558,7 +3233,7 @@ index e04a99a95..c217a98f9 100644
                          if (wait_shared && slot.prompt.n_tokens() == slot.task->n_tokens_shared) {
                              break;
                          }
-@@ -4556,16 +5350,29 @@ private:
+@@ -4556,16 +5378,29 @@ private:
                              }
                          }
  
@@ -2591,7 +3266,7 @@ index e04a99a95..c217a98f9 100644
                                  const int n_last = std::min(n_batch, offset);
                                  if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                      should_break = true;
-@@ -4588,6 +5395,9 @@ private:
+@@ -4588,6 +5423,9 @@ private:
                      const bool is_user_start = spans.is_user_start(n_tokens_start);
                      const bool is_last_user_message = n_tokens_start == last_user_pos;
  
@@ -2601,7 +3276,7 @@ index e04a99a95..c217a98f9 100644
                      // entire prompt has been processed
                      if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                          slot.state = SLOT_STATE_DONE_PROMPT;
-@@ -4608,8 +5418,8 @@ private:
+@@ -4608,8 +5446,8 @@ private:
                          slot.init_sampler();
                      } else {
                          // skip ordinary mid-prompt checkpoints, unless the batch starts a user
@@ -2612,7 +3287,7 @@ index e04a99a95..c217a98f9 100644
                              do_checkpoint = false;
                          }
                      }
-@@ -4626,11 +5436,21 @@ private:
+@@ -4626,11 +5464,21 @@ private:
                      // do not checkpoint after mtmd chunks
                      do_checkpoint = do_checkpoint && !has_mtmd;
  
@@ -2639,7 +3314,7 @@ index e04a99a95..c217a98f9 100644
                      SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
  
                      // note: we create the checkpoint before calling llama_decode(), so the current batch is not
-@@ -4638,12 +5458,25 @@ private:
+@@ -4638,12 +5486,25 @@ private:
                      if (do_checkpoint) {
                          create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                      }
@@ -2669,7 +3344,7 @@ index e04a99a95..c217a98f9 100644
          }
      }
  
-@@ -4736,12 +5569,35 @@ private:
+@@ -4736,12 +5597,35 @@ private:
              has_output |= batch.tokens[i].output;
          }
  
@@ -2705,7 +3380,7 @@ index e04a99a95..c217a98f9 100644
                  llama_synchronize(ctx_tgt);
              }
          });
-@@ -4802,11 +5658,35 @@ private:
+@@ -4802,11 +5686,35 @@ private:
          // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
          //       for now, always re-evaluate for simplicity
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
@@ -2741,7 +3416,7 @@ index e04a99a95..c217a98f9 100644
  
              if (!ok) {
                  SRV_ERR("%s", "failed to process speculative batch\n");
-@@ -5065,6 +5945,11 @@ private:
+@@ -5065,6 +5973,11 @@ private:
              // update how many tokens out of those tested were accepted
              slot.stats.n_draft_accepted += n_accepted;
              slot.stats.n_draft_verif_steps += 1;
@@ -2753,7 +3428,7 @@ index e04a99a95..c217a98f9 100644
  
              auto & n_accepted_per_pos = slot.n_accepted_per_pos;
              if (n_accepted_per_pos.empty()) {
-@@ -5110,6 +5995,8 @@ private:
+@@ -5110,6 +6023,8 @@ private:
  
              SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
          });
@@ -2762,7 +3437,7 @@ index e04a99a95..c217a98f9 100644
      }
  
      // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
-@@ -6561,6 +7448,42 @@ void server_routes::init_routes() {
+@@ -6561,6 +7476,42 @@ void server_routes::init_routes() {
          return res;
      };
  
@@ -2819,10 +3494,10 @@ index 25b8e23df..4ca4d12a4 100644
      server_http_context::handler_t post_rerank;
 diff --git a/tools/server/server-lmcache.cpp b/tools/server/server-lmcache.cpp
 new file mode 100644
-index 000000000..961cd753d
+index 000000000..8596512c6
 --- /dev/null
 +++ b/tools/server/server-lmcache.cpp
-@@ -0,0 +1,1323 @@
+@@ -0,0 +1,1480 @@
 +#include "server-lmcache.h"
 +
 +#include "log.h"
@@ -3061,7 +3736,98 @@ index 000000000..961cd753d
 +    return true;
 +}
 +
++uint64_t hash_block_fast(const uint8_t * data, size_t n) {
++    uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t) n;
++    const size_t n8 = n / 8;
++    const uint64_t * w = reinterpret_cast<const uint64_t *>(data);
++    for (size_t i = 0; i < n8; ++i) {
++        uint64_t v;
++        std::memcpy(&v, w + i, sizeof(v));
++        h ^= v;
++        h *= 0xbf58476d1ce4e5b9ULL;
++        h ^= h >> 31;
++    }
++    for (size_t i = n8 * 8; i < n; ++i) {
++        h ^= data[i];
++        h *= FNV_PRIME;
++    }
++    return h;
++}
++
 +} // namespace
++
++void server_lmcache::chunked_bytes::assign(const uint8_t * src, size_t n, block_pool & pool) {
++    blocks.clear();
++    total_sz = n;
++    if (n == 0) {
++        return;
++    }
++    static const bool dedup_on = []() {
++        const char * v = std::getenv("LLAMA_LMCACHE_DEDUP");
++        return v == nullptr || std::strcmp(v, "0") != 0;
++    }();
++    if (!dedup_on || n < BLOCK_SIZE) {
++        auto blk = std::make_shared<state_block>(n, 0);
++        std::memcpy(blk->data, src, n);
++        blocks.push_back(std::move(blk));
++        return;
++    }
++
++    const size_t n_blocks = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
++    std::vector<uint64_t> hashes(n_blocks);
++    for (size_t bi = 0; bi < n_blocks; ++bi) {
++        const size_t off = bi * BLOCK_SIZE;
++        const size_t bsz = std::min(BLOCK_SIZE, n - off);
++        hashes[bi] = hash_block_fast(src + off, bsz);
++    }
++
++    blocks.resize(n_blocks);
++    std::lock_guard<std::mutex> lock(pool.mutex);
++    // Periodically prune expired weak entries to keep bucket chains short
++    if (pool.table.size() > 65536) {
++        for (auto it = pool.table.begin(); it != pool.table.end(); ) {
++            auto & vec = it->second;
++            vec.erase(std::remove_if(vec.begin(), vec.end(), [](const auto & wp) { return wp.expired(); }), vec.end());
++            it = vec.empty() ? pool.table.erase(it) : std::next(it);
++        }
++    }
++    for (size_t bi = 0; bi < n_blocks; ++bi) {
++        const size_t off = bi * BLOCK_SIZE;
++        const size_t bsz = std::min(BLOCK_SIZE, n - off);
++        const uint8_t * ptr = src + off;
++        const uint64_t h = hashes[bi];
++        auto & bucket = pool.table[h];
++        std::shared_ptr<const state_block> hit;
++        for (auto it = bucket.begin(); it != bucket.end(); ) {
++            if (auto sp = it->lock()) {
++                if (sp->sz == bsz && std::memcmp(sp->data, ptr, bsz) == 0) {
++                    hit = std::move(sp);
++                    break;
++                }
++                ++it;
++            } else {
++                it = bucket.erase(it);
++            }
++        }
++        if (!hit) {
++            auto fresh = std::make_shared<state_block>(bsz, h);
++            std::memcpy(fresh->data, ptr, bsz);
++            bucket.push_back(fresh);
++            hit = std::move(fresh);
++        }
++        blocks[bi] = std::move(hit);
++    }
++}
++
++void server_lmcache::chunked_bytes::copy_to(uint8_t * dst) const {
++    size_t off = 0;
++    for (const auto & b : blocks) {
++        if (b && b->sz > 0) {
++            std::memcpy(dst + off, b->data, b->sz);
++            off += b->sz;
++        }
++    }
++}
 +
 +size_t server_lmcache::payload::bytes() const {
 +    size_t res = state.size() + state_dft.size() + spec.size();
@@ -3193,9 +3959,13 @@ index 000000000..961cd753d
 +    if (size == 0) {
 +        return;
 +    }
-+    data->state.resize(size);
-+    if (llama_state_seq_get_data_ext(ctx, data->state.data(), size, seq, LLAMA_STATE_SEQ_FLAGS_NONE) != size) {
-+        return;
++    {
++        raw_bytes tmp;
++        tmp.resize(size);
++        if (llama_state_seq_get_data_ext(ctx, tmp.data(), size, seq, LLAMA_STATE_SEQ_FLAGS_NONE) != size) {
++            return;
++        }
++        data->state.assign(tmp.data(), size, blocks);
 +    }
 +    if (ctx_dft != nullptr) {
 +        // the draft context holds the same tokens: an entry without its state would draft from a stale context after a restore
@@ -3203,10 +3973,12 @@ index 000000000..961cd753d
 +        if (size_dft == 0) {
 +            return;
 +        }
-+        data->state_dft.resize(size_dft);
-+        if (llama_state_seq_get_data_ext(ctx_dft, data->state_dft.data(), size_dft, seq, LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft) {
++        raw_bytes tmp_dft;
++        tmp_dft.resize(size_dft);
++        if (llama_state_seq_get_data_ext(ctx_dft, tmp_dft.data(), size_dft, seq, LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft) {
 +            return;
 +        }
++        data->state_dft.assign(tmp_dft.data(), size_dft, blocks);
 +        data->spec = spec_state;
 +    }
 +
@@ -3334,7 +4106,8 @@ index 000000000..961cd753d
 +    ram_bytes = recompute_ram_bytes();
 +    drop_earlier_turns(entries.begin());
 +    evict_ram();
-+    LOG_INF("%s: LMCache: saved %zu tokens, %.1f MiB, draft %.1f MiB (%zu checkpoints)\n", __func__, tokens.size(), size/1024.0/1024.0,
++    LOG_INF("%s: LMCache: saved %zu tokens, %.1f MiB (ram %.1f MiB), draft %.1f MiB (%zu checkpoints)\n",
++            __func__, tokens.size(), size/1024.0/1024.0, ram_bytes/1024.0/1024.0,
 +            data->state_dft.size()/1024.0/1024.0, data->checkpoints.size());
 +}
 +
@@ -3495,11 +4268,23 @@ index 000000000..961cd753d
 +        }
 +    };
 +    clear();
-+    bool ok = llama_state_seq_set_data_ext(ctx, data->state.data(), data->state.size(), seq, LLAMA_STATE_SEQ_FLAGS_NONE) == data->state.size();
++    bool ok = false;
++    {
++        raw_bytes tmp_state;
++        tmp_state.resize(data->state.size());
++        data->state.copy_to(tmp_state.data());
++        ok = llama_state_seq_set_data_ext(ctx, tmp_state.data(), tmp_state.size(), seq, LLAMA_STATE_SEQ_FLAGS_NONE) == tmp_state.size();
++    }
 +    if (ok && ctx_dft != nullptr) {
 +        // both contexts or neither: a main state with a stale draft state would draft from the wrong context
-+        ok = !data->state_dft.empty() &&
-+             llama_state_seq_set_data_ext(ctx_dft, data->state_dft.data(), data->state_dft.size(), seq, LLAMA_STATE_SEQ_FLAGS_NONE) == data->state_dft.size();
++        if (data->state_dft.empty()) {
++            ok = false;
++        } else {
++            raw_bytes tmp_dft;
++            tmp_dft.resize(data->state_dft.size());
++            data->state_dft.copy_to(tmp_dft.data());
++            ok = llama_state_seq_set_data_ext(ctx_dft, tmp_dft.data(), tmp_dft.size(), seq, LLAMA_STATE_SEQ_FLAGS_NONE) == tmp_dft.size();
++        }
 +    }
 +    if (!ok) {
 +        clear();
@@ -3603,13 +4388,23 @@ index 000000000..961cd753d
 +}
 +
 +size_t server_lmcache::recompute_ram_bytes() const {
++    std::unordered_set<const state_block *> seen_blocks;
 +    std::unordered_set<const common_prompt_checkpoint *> seen_ckpts;
 +    size_t total = 0;
++    auto add_chunked = [&](const chunked_bytes & cb) {
++        for (const auto & b : cb.blocks) {
++            if (b && seen_blocks.insert(b.get()).second) {
++                total += b->sz;
++            }
++        }
++    };
 +    for (const auto & e : entries) {
 +        if (!e.data || e.spilling) {
 +            continue;
 +        }
-+        total += e.data->state.size() + e.data->state_dft.size() + e.data->spec.size();
++        add_chunked(e.data->state);
++        add_chunked(e.data->state_dft);
++        total += e.data->spec.size();
 +        for (const auto & c : e.data->checkpoints) {
 +            if (seen_ckpts.insert(c.get()).second) {
 +                total += c->size();
@@ -3624,79 +4419,92 @@ index 000000000..961cd753d
 +    bool notify_spill = false;
 +    ram_bytes = recompute_ram_bytes();
 +
-+    // 1. redundant copies go first: an entry that is on disk stays restorable from there, so its RAM copy is surplus (oldest first)
-+    for (auto it = entries.end(); ram_bytes > max_bytes && it != entries.begin(); ) {
-+        --it;
-+        if (!it->data || it->spilling || !it->on_disk) {
-+            continue;
++    // 1a. KVSET: drop RAM duplicates that are BOTH held by a live slot (slot_keeps) AND backed on disk first
++    // 1b. Then drop any other on-disk RAM copies (oldest first)
++    for (int pass = 0; pass < 2 && ram_bytes > max_bytes; ++pass) {
++        const bool require_slot_keeps = (pass == 0);
++        for (auto it = entries.end(); ram_bytes > max_bytes && it != entries.begin(); ) {
++            --it;
++            if (!it->data || it->spilling || !it->on_disk) {
++                continue;
++            }
++            if (require_slot_keeps && !it->slot_keeps) {
++                continue;
++            }
++            it->data.reset();
++            it->pending = false;
++            if (params.disk_strip_checkpoints && it->ckpt_pos.size() > 1) {
++                it->ckpt_pos = { it->ckpt_pos.back() };
++            }
++            ram_bytes = recompute_ram_bytes();
 +        }
-+        it->data.reset();
-+        it->pending = false;
-+        if (params.disk_strip_checkpoints && it->ckpt_pos.size() > 1) {
-+            it->ckpt_pos = { it->ckpt_pos.back() };
-+        }
-+        ram_bytes = recompute_ram_bytes();
 +    }
 +
 +    // 2. value-aware give-up: among the RAM-only entries the one with the lowest expected saved tokens per MiB goes first
 +    //    ((hits + 1) * n_tokens / MiB - hits = times a prompt matched it as the best resume), ties to the oldest (walked from the end).
-+    //    An entry a live slot still holds (slot_keeps) is never given up. A spill-eligible entry is skipped, not dropped, when the
-+    //    spill queue is full: the writer drains it and the next eviction spills it (the old cap silently destroyed its state).
-+    while (ram_bytes > max_bytes) {
-+        entry_it  victim = entries.end();
-+        double    worst  = 0.0;
-+        bool      skipped_spill = false;
-+        for (auto it = entries.end(); it != entries.begin(); ) {
-+            --it;
-+            if (!it->data || it->spilling || it->slot_keeps || it->on_disk) {
-+                continue;
-+            }
-+            const double value = it->score > 0.0 ? it->score : gdsf_score(inflation_l, it->hits, it->tokens.size(), it->bytes);
-+            const bool ghost_hit = std::find(disk_ghost.begin(), disk_ghost.end(), it->hash) != disk_ghost.end();
-+            const bool spill_admit = it->hits >= 1 || it->tokens.size() >= 49152 || ghost_hit;
-+            const bool spillable = spill_admit && disk_eligible(it->tokens.size()) && params.disk_spill && !has_disk_cover(it->tokens, it->media);
-+            if (spillable && spill_queue.size() >= 16) {
-+                skipped_spill = true; // over budget until the writer drains: keep it in RAM, retry on the next eviction
-+                continue;
-+            }
-+            if (victim == entries.end() || value < worst) {
-+                victim = it;
-+                worst  = value;
-+            }
-+        }
-+        if (victim == entries.end()) {
-+            if (!skipped_spill) {
-+                LOG_WRN("LMCache: %zu MiB over the RAM budget with nothing evictable (%zu entries, slots or spilling hold them)\n",
-+                        (ram_bytes - max_bytes) / (1024 * 1024), entries.size());
-+            }
-+            break;
-+        }
-+        inflation_l = std::max(inflation_l, worst);
-+        const uint32_t hits = victim->hits;
-+        const size_t   n_tok = victim->tokens.size();
-+        const uint64_t vhash = victim->hash;
-+        const double   value = worst;
-+        const bool     ghost_hit = std::find(disk_ghost.begin(), disk_ghost.end(), vhash) != disk_ghost.end();
-+        const bool     spill_admit = hits >= 1 || n_tok >= 49152 || ghost_hit;
-+        if (spill_admit && disk_eligible(n_tok) && params.disk_spill && !has_disk_cover(victim->tokens, victim->media)) {
-+            // keep victim->data readable in RAM while writer_loop writes it so returning prompts never miss mid-spill
-+            spill_queue.push_back({victim->hash, victim->tokens, victim->media, victim->data});
-+            victim->spilling = true;
-+            victim->pending = false;
-+            victim->slot_keeps = false;
-+            ram_bytes = recompute_ram_bytes();
-+            notify_spill = true;
-+            LOG_INF("LMCache: spilling entry to disk (n_tokens = %zu, hits = %u, gdsf %.1f)\n", n_tok, hits, value);
-+        } else {
-+            if (disk_eligible(n_tok) && !ghost_hit) {
-+                disk_ghost.push_back(vhash);
-+                while (disk_ghost.size() > 256) {
-+                    disk_ghost.pop_front();
++    //    When no non-slot entry can free enough RAM, allow idle slot_keeps entries to spill cleanly to disk rather than exceeding budget.
++    for (int allow_slot_spill = 0; allow_slot_spill < 2 && ram_bytes > max_bytes; ++allow_slot_spill) {
++        while (ram_bytes > max_bytes) {
++            entry_it  victim = entries.end();
++            double    worst  = 0.0;
++            bool      skipped_spill = false;
++            for (auto it = entries.end(); it != entries.begin(); ) {
++                --it;
++                if (!it->data || it->spilling || it->on_disk) {
++                    continue;
++                }
++                const double value = it->score > 0.0 ? it->score : gdsf_score(inflation_l, it->hits, it->tokens.size(), it->bytes);
++                const bool ghost_hit = std::find(disk_ghost.begin(), disk_ghost.end(), it->hash) != disk_ghost.end();
++                const bool spill_admit = it->hits >= 1 || it->tokens.size() >= 49152 || ghost_hit;
++                const bool spillable = spill_admit && disk_eligible(it->tokens.size()) && params.disk_spill && !has_disk_cover(it->tokens, it->media);
++                if (it->slot_keeps) {
++                    if (!allow_slot_spill || !spillable) {
++                        continue; // never evict a live slot_keeps entry unless we can spill it cleanly to disk
++                    }
++                }
++                if (spillable && spill_queue.size() >= 16) {
++                    skipped_spill = true; // over budget until the writer drains: keep it in RAM, retry on the next eviction
++                    continue;
++                }
++                if (victim == entries.end() || value < worst) {
++                    victim = it;
++                    worst  = value;
 +                }
 +            }
-+            LOG_INF("LMCache: evicted entry (n_tokens = %zu, hits = %u, gdsf %.1f)\n", n_tok, hits, value);
-+            erase(victim, false);
-+            ram_bytes = recompute_ram_bytes();
++            if (victim == entries.end()) {
++                if (allow_slot_spill && !skipped_spill) {
++                    LOG_WRN("LMCache: %zu MiB over the RAM budget with nothing evictable (%zu entries, slots or spilling hold them)\n",
++                            (ram_bytes - max_bytes) / (1024 * 1024), entries.size());
++                }
++                break;
++            }
++            inflation_l = std::max(inflation_l, worst);
++            const uint32_t hits = victim->hits;
++            const size_t   n_tok = victim->tokens.size();
++            const uint64_t vhash = victim->hash;
++            const double   value = worst;
++            const bool     ghost_hit = std::find(disk_ghost.begin(), disk_ghost.end(), vhash) != disk_ghost.end();
++            const bool     spill_admit = hits >= 1 || n_tok >= 49152 || ghost_hit;
++            if (spill_admit && disk_eligible(n_tok) && params.disk_spill && !has_disk_cover(victim->tokens, victim->media)) {
++                // keep victim->data readable in RAM while writer_loop writes it so returning prompts never miss mid-spill
++                spill_queue.push_back({victim->hash, victim->tokens, victim->media, victim->data});
++                victim->spilling = true;
++                victim->pending = false;
++                victim->slot_keeps = false;
++                ram_bytes = recompute_ram_bytes();
++                notify_spill = true;
++                LOG_INF("LMCache: spilling entry to disk (n_tokens = %zu, hits = %u, gdsf %.1f)\n", n_tok, hits, value);
++            } else {
++                if (disk_eligible(n_tok) && !ghost_hit) {
++                    disk_ghost.push_back(vhash);
++                    while (disk_ghost.size() > 256) {
++                        disk_ghost.pop_front();
++                    }
++                }
++                LOG_INF("LMCache: evicted entry (n_tokens = %zu, hits = %u, gdsf %.1f)\n", n_tok, hits, value);
++                erase(victim, false);
++                ram_bytes = recompute_ram_bytes();
++            }
 +        }
 +    }
 +    if (notify_spill) {
@@ -3828,8 +4636,16 @@ index 000000000..961cd753d
 +                out.write(ms.id.data(), (std::streamsize) ms.id.size());
 +            }
 +        }
-+        out.write((const char *) e.data->state.data(), e.data->state.size());
-+        out.write((const char *) e.data->state_dft.data(), e.data->state_dft.size());
++        for (const auto & blk : e.data->state.blocks) {
++            if (blk && blk->sz > 0) {
++                out.write((const char *) blk->data, (std::streamsize) blk->sz);
++            }
++        }
++        for (const auto & blk : e.data->state_dft.blocks) {
++            if (blk && blk->sz > 0) {
++                out.write((const char *) blk->data, (std::streamsize) blk->sz);
++            }
++        }
 +        out.write((const char *) e.data->spec.data(), e.data->spec.size());
 +        if (n_disk_ckpt > 0) {
 +            auto write_ckpt = [&](const common_prompt_checkpoint & c) {
@@ -3878,10 +4694,26 @@ index 000000000..961cd753d
 +    if (!in || tokens != e.tokens || !read_media(in, h.n_media, media) || media != e.media) {
 +        return false;
 +    }
-+    out.state.resize(h.state_size);
-+    in.read((char *) out.state.data(), h.state_size);
-+    out.state_dft.resize(h.dft_size);
-+    in.read((char *) out.state_dft.data(), h.dft_size);
++    {
++        raw_bytes tmp_state;
++        tmp_state.resize(h.state_size);
++        in.read((char *) tmp_state.data(), h.state_size);
++        if (!in) {
++            return false;
++        }
++        out.state.assign(tmp_state.data(), h.state_size, blocks);
++    }
++    if (h.dft_size > 0) {
++        raw_bytes tmp_dft;
++        tmp_dft.resize(h.dft_size);
++        in.read((char *) tmp_dft.data(), h.dft_size);
++        if (!in) {
++            return false;
++        }
++        out.state_dft.assign(tmp_dft.data(), h.dft_size, blocks);
++    } else {
++        out.state_dft.clear();
++    }
 +    out.spec.resize(h.spec_size);
 +    in.read((char *) out.spec.data(), h.spec_size);
 +    if (!in) {
@@ -4148,10 +4980,10 @@ index 000000000..961cd753d
 +}
 diff --git a/tools/server/server-lmcache.h b/tools/server/server-lmcache.h
 new file mode 100644
-index 000000000..2307de3dc
+index 000000000..1d9bcbbe6
 --- /dev/null
 +++ b/tools/server/server-lmcache.h
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,268 @@
 +#pragma once
 +
 +#include "common.h"
@@ -4241,6 +5073,7 @@ index 000000000..2307de3dc
 +    size_t best_resume_len(const llama_tokens & prompt, const std::vector<media_span> & prompt_media, bool expect_dft);
 +
 +private:
++    // raw uninitialized buffer helper (used temporarily for save/restore/read I/O)
 +    struct raw_bytes {
 +        uint8_t * buf = nullptr;
 +        size_t    sz  = 0;
@@ -4285,9 +5118,46 @@ index 000000000..2307de3dc
 +        bool empty() const { return sz == 0; }
 +    };
 +
++    // Mooncake-style content-addressed 64 KiB block storage (memcmp-verified, weak_ptr pool).
++    // Forks, subagents, and repeated zero regions share physical RAM blocks cleanly.
++    struct state_block {
++        uint64_t  hash = 0;
++        size_t    sz   = 0;
++        uint8_t * data = nullptr;
++
++        state_block(size_t n, uint64_t h) : hash(h), sz(n), data(n ? static_cast<uint8_t *>(std::malloc(n)) : nullptr) {
++            if (n && !data) {
++                throw std::bad_alloc();
++            }
++        }
++        ~state_block() { std::free(data); }
++        state_block(const state_block &) = delete;
++        state_block & operator=(const state_block &) = delete;
++    };
++
++    struct block_pool {
++        std::mutex mutex;
++        std::unordered_map<uint64_t, std::vector<std::weak_ptr<const state_block>>> table;
++    };
++
++    struct chunked_bytes {
++        static constexpr size_t BLOCK_SIZE = 65536;
++        std::vector<std::shared_ptr<const state_block>> blocks;
++        size_t total_sz = 0;
++
++        size_t size() const { return total_sz; }
++        bool empty() const { return total_sz == 0; }
++        void clear() {
++            blocks.clear();
++            total_sz = 0;
++        }
++        void assign(const uint8_t * src, size_t n, block_pool & pool);
++        void copy_to(uint8_t * dst) const;
++    };
++
 +    struct payload {
-+        raw_bytes state;
-+        raw_bytes state_dft; // the draft context's sequence state, empty without one
++        chunked_bytes state;
++        chunked_bytes state_dft; // the draft context's sequence state, empty without one
 +        std::vector<uint8_t> spec;      // the speculative decoder's sequence state, may be empty
 +        std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints; // shared with the slot that saved them: a checkpoint never changes
 +
@@ -4314,6 +5184,8 @@ index 000000000..2307de3dc
 +
 +    common_params_lmcache params;
 +    bool recurrent = false;
++
++    mutable block_pool blocks;
 +
 +    std::mutex mutex;
 +    std::list<entry> entries; // most recently used first

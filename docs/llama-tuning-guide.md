@@ -64,7 +64,7 @@ confirm which logical CPUs are P-cores. Decode is CPU-bound on the missed expert
   non-unified 200k cache overflowed, PS 2026-12-06);
 - `ubatch_size` >= 2048;
 - the sampling temperature (inference defaults 1.0 / top_p 0.95 / top_k 20);
-- LMCache tiered config (`275hx` profile since 2026-12-20..21): `lmcache_ram_mb` 6144, `lmcache_checkpoints` 2 (`BF16` recurrent checkpoints ~49.9 MiB default, `LLAMA_RS_CKPT_Q8=1` opt-in ~26.5 MiB, deduplicated RAM billing), `lmcache_min_tokens` 8192, `lmcache_disk` true (`disk_max_mb` 24576, `disk_idle_sec` 300, `disk_min_tokens` 32768, `disk_min_delta` 8192, `disk_spill` true with `disk_ghost`, `disk_preload_pct` 50, `disk_strip_checkpoints` true keeping only 1 trailing ckpt on disk, `idle_flush_sec` 60), `slot_tool_ttl_sec` 20.
+- LMCache tiered config (`275hx` profile since 2026-12-20..21): `lmcache_ram_mb` 6144 (`Mooncake` 64 KiB block dedup across `state`/`state_dft` + `KVSET` reclaim), `lmcache_checkpoints` 2 (`SplitZip CKZ1` lossless `BF16` checkpoints **38.7 MiB** compressed vs 49.9 MiB raw, `LLAMA_RS_CKPT_Q8=1` opt-in ~26.5 MiB, deduplicated RAM billing), `lmcache_min_tokens` 8192, `lmcache_disk` true (`disk_max_mb` 24576, `disk_idle_sec` 300, `disk_min_tokens` 32768, `disk_min_delta` 8192, `disk_spill` true with `disk_ghost`, `disk_preload_pct` 50, `disk_strip_checkpoints` true keeping only 1 trailing ckpt on disk, `idle_flush_sec` 60), `ctx_checkpoints` 4, `slot_tool_ttl_sec` 20, `CUDA0_Mapped` 2 MiB demand-commit VMM (`GGML_CUDA_MAPPED_DEMAND=1`), Windows idle `SetProcessWorkingSetSize` trim after 15 s continuous idle (`LLAMA_WS_TRIM=1`).
 
 ---
 
@@ -229,6 +229,7 @@ Off by default. Under the 25 GB rule it stays off unless RAM goes over the ceili
 | 2026-12-20 | `p8_5952_n5_190k` (`parallel = 8`, `5,952 MiB`, full power) | `1,042.1 t/s` R1 PP (`446.7 s`); R2 `12.8 s` (`99.86%` reuse), `233.3 t/s` 5-slot TG, `11,423 MiB` VRAM, `22,563 MiB` RAM |
 | 2026-12-20 | `rot9x55k_v3` (`9 × 55k` over 5 slots) & `disk_strip_50k_v2` (`slots=1`) | `99.96%` RAM reuse (waste `89,318 → 218`, mean TTFT `10,210 ms`, ckpt `49.9 MiB`); `99.97%` SSD reuse (`waste 84,001 → 57`, `1.27–1.30 s` TTFT) |
 | 2026-12-21 | `rot10x55k_fp` (`10 × 55k` over 5 slots, AC `140 W`, `32%` bg CPU) | `99.96%` RAM reuse (`641,050/641,295`, waste `245`, `0` evicts, `10/10` restores, `0` disk writes), R1 `2,181 t/s`, R2 mean TTFT `2,428 ms`, `10,513 MiB` VRAM, `30,663 MiB` RAM |
+| 2026-12-21 | `rot10x55k_ramopt` (same + #1–#5 RAM opts, AC `140 W`, `5.85` bg CPU) | **`20/20` bit-exact** (`0.000e+00`), boot **`10.6 s`** (`-38%`), R1 mean TTFT `19,189 ms` (R2 `2,442 ms`), ckpt `38.7 MiB`, **`26,003 MiB` peak RAM (`-4,660 MiB`)**, `10,509 MiB` VRAM |
 
 ---
 
