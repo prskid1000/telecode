@@ -1797,6 +1797,7 @@ async def _prepare_internal_body(
         str(_pget("context_overflow", inference.get("context_overflow", "error")) or "error"),
         state=state,
     )
+    xlate.reserve_structured_thinking_headroom(internal)
     is_compaction = _prepare_compaction(internal)
     total_chars = _body_chars_hint(internal)
     delta_chars = total_chars

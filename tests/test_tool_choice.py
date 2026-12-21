@@ -207,3 +207,57 @@ def test_structured_output_across_anthropic_openai_responses_and_gemini():
             "schema": {"type": "object", "properties": {"count": {"type": "integer"}}},
         },
     }
+
+
+def test_reserve_structured_thinking_headroom():
+    from proxy.translate import normalize_responses_request, reserve_structured_thinking_headroom
+
+    # 1.response_format with bounded max_tokens reserves 50% headroom when thinking cap unset
+    b1 = {
+        "max_tokens": 2048,
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_object"},
+    }
+    reserve_structured_thinking_headroom(b1)
+    assert b1["thinking_budget_tokens"] == 1024
+
+    # 2. Clamps an oversized explicit budget down to 50%, preserves smaller explicit budgets
+    b2 = {"max_tokens": 2048, "thinking_budget_tokens": 16000, "response_format": {"type": "json_object"}}
+    reserve_structured_thinking_headroom(b2)
+    assert b2["thinking_budget_tokens"] == 1024
+
+    b3 = {"max_tokens": 2048, "thinking_budget_tokens": 400, "response_format": {"type": "json_object"}}
+    reserve_structured_thinking_headroom(b3)
+    assert b3["thinking_budget_tokens"] == 400
+
+    # 3. Leaves non-structured requests and thinking-disabled requests untouched
+    b4 = {"max_tokens": 2048, "messages": [{"role": "user", "content": "hi"}]}
+    reserve_structured_thinking_headroom(b4)
+    assert "thinking_budget_tokens" not in b4
+
+    b5 = {
+        "max_tokens": 2048,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "response_format": {"type": "json_object"},
+    }
+    reserve_structured_thinking_headroom(b5)
+    assert "thinking_budget_tokens" not in b5
+
+    # 4. StructuredOutput tool and Codex /v1/responses text.format + max_output_tokens
+    b6 = {
+        "max_tokens": 3000,
+        "tools": [{"type": "function", "function": {"name": "StructuredOutput"}}],
+    }
+    reserve_structured_thinking_headroom(b6)
+    assert b6["thinking_budget_tokens"] == 1500
+
+    codex_b, _ = normalize_responses_request(
+        {
+            "model": "gpt-5.4",
+            "max_output_tokens": 4096,
+            "input": [{"role": "user", "content": "hi"}],
+            "text": {"format": {"type": "json_object"}},
+        },
+        active_model="qwen4",
+    )
+    assert codex_b["thinking_budget_tokens"] == 2048

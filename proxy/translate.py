@@ -574,6 +574,52 @@ def _apply_effort_entry(
     return str(entry.get("system_nudge", "") or "")
 
 
+def _is_structured_request(body: dict[str, Any]) -> bool:
+    if "grammar" in body:
+        return True
+    rf = body.get("response_format")
+    if isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema"):
+        return True
+    tf = (body.get("text") or {}).get("format") if isinstance(body.get("text"), dict) else None
+    if isinstance(tf, dict) and tf.get("type") in ("json_object", "json_schema"):
+        return True
+    tools = body.get("tools")
+    if isinstance(tools, list) and any(_tool_name(t) == _SO_TOOL_NAME for t in tools):
+        return True
+    return False
+
+
+def reserve_structured_thinking_headroom(body: dict[str, Any]) -> None:
+    """Ensure bounded structured-output requests keep >= 50% of max_tokens for JSON output.
+
+    Without an explicit thinking cap, `<think>...</think>` can consume the entire
+    `max_tokens` window (e.g. 2048–4096) and leave an empty or truncated JSON reply.
+    """
+    if not _is_structured_request(body):
+        return
+    mt_raw = body.get("max_tokens") if body.get("max_tokens") is not None else body.get("max_output_tokens")
+    try:
+        mt = int(mt_raw) if mt_raw is not None else 0
+    except (TypeError, ValueError):
+        return
+    if mt <= 0:
+        return
+    ctk = body.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
+        return
+    cur = body.get("thinking_budget_tokens")
+    if cur == 0:
+        return
+    cap = max(1, mt // 2)
+    if cur is None:
+        body["thinking_budget_tokens"] = cap
+    else:
+        try:
+            body["thinking_budget_tokens"] = max(1, min(int(cur), cap))
+        except (TypeError, ValueError):
+            body["thinking_budget_tokens"] = cap
+
+
 def _apply_reasoning_effort_template(body: dict[str, Any],
                                     defaults: dict[str, Any],
                                     effort: str | None) -> None:
@@ -2643,5 +2689,6 @@ def normalize_responses_request(
 
     if (defaults.get("reasoning") or {}).get("enabled", True):
         body.setdefault("reasoning_format", "deepseek")
+    reserve_structured_thinking_headroom(body)
     body.setdefault("cache_prompt", True)
     return body, dropped

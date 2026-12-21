@@ -206,14 +206,39 @@ def deep_schema(v):
     return {"type": names[type(v)]} if type(v) in names else {}
 
 
-def contract_of(td: Path, tid: str) -> str:
+CONTRACT_SYSTEM = (
+    "Your whole reply is ONE JSON object: no analysis, no reasoning, no prose before or after, no code fence."
+)
+
+
+def contract_tail_of(td: Path, tid: str) -> str:
     cloud = rjson(td / tid / "cloud.json", {}) or {}
     return (
-        "Your whole reply is ONE JSON object: no analysis, no reasoning, no prose before or after, no code fence. Shape of the answer "
-        "(every key required, values copied from the tool outputs, list items with the keys shown):\n"
+        "Shape of the answer (every key required, values copied from the tool outputs, list items with the keys shown):\n"
         + json.dumps(deep_schema(cloud), ensure_ascii=False)
         + "\n"
     )
+
+
+def contract_of(td: Path, tid: str) -> str:
+    return f"{CONTRACT_SYSTEM} {contract_tail_of(td, tid)}"
+
+
+def _append_contract_tail(messages: list[dict], tail: str) -> list[dict]:
+    """Attach per-task JSON contract at the tail of the final user message so shared system/prompt prefixes stay reusable."""
+    if not tail:
+        return messages
+    msgs = [dict(m) for m in messages]
+    for i in range(len(msgs) - 1, -1, -1):
+        if msgs[i].get("role") == "user":
+            c = msgs[i].get("content")
+            if isinstance(c, list):
+                msgs[i]["content"] = list(c) + [{"type": "text", "text": "\n" + tail}]
+            else:
+                msgs[i]["content"] = (str(c or "") + "\n\n" + tail).lstrip("\n")
+            return msgs
+    msgs.append({"role": "user", "content": tail})
+    return msgs
 
 
 def facts(text: str) -> set[str]:
@@ -1022,7 +1047,9 @@ def cmd_run(a: argparse.Namespace, bench_root: Path) -> int:
                 cloud = rjson(td / tid / "cloud.json", {}) or {}
                 if isinstance(cloud, dict) and cloud:
                     rf = {"type": "json_schema", "json_schema": {"name": "response", "strict": True, "schema": deep_schema(cloud)}}
-            text, stats = _http_chat(url, real_model, final_msgs, system_prompt=con, max_tokens=a.max_tokens, timeout=a.timeoutsec, response_format=rf)
+            sys_prompt = CONTRACT_SYSTEM if use_contract else ""
+            send_msgs = _append_contract_tail(final_msgs, contract_tail_of(td, tid)) if use_contract else final_msgs
+            text, stats = _http_chat(url, real_model, send_msgs, system_prompt=sys_prompt, max_tokens=a.max_tokens, timeout=a.timeoutsec, response_format=rf)
             wjson(run_json, {"result": text, "metrics": stats})
             err_file.write_text("", encoding="utf-8")
             rec = {
