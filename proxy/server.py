@@ -1514,9 +1514,27 @@ async def _acquire_upstream_slot(
             conv_lock_held = False
             conv_lock.release()
 
+    from llamacpp import dvfs as _dvfs
+    is_heavy_pp = is_cold or (delta_chars is not None and delta_chars >= _HEAVY_DELTA_CHARS)
+    still_prefill = is_heavy_pp
+
+    def _finish_dvfs() -> None:
+        _dvfs.GOVERNOR.leave(still_prefill)
+
+    def _promote_decode() -> None:
+        nonlocal still_prefill
+        if still_prefill:
+            still_prefill = False
+            _dvfs.GOVERNOR.prefill_to_decode()
+
     try:
+        if is_heavy_pp:
+            _dvfs.GOVERNOR.enter_prefill()
+        else:
+            _dvfs.GOVERNOR.enter_decode()
         if limit <= 0:
             def _rel_nolim() -> None:
+                _promote_decode()
                 if conv_key:
                     _mark_conv_warm(conv_key)
                 _release_conv_lock()
@@ -1532,11 +1550,13 @@ async def _acquire_upstream_slot(
         async with gate.slot(limit, prio, heavy_max=heavy_max, cold_max=cold_max, is_cold=is_cold) as release_cold:
             def _release_all() -> None:
                 release_cold()
+                _promote_decode()
                 if conv_key:
                     _mark_conv_warm(conv_key)
                 _release_conv_lock()
             yield _release_all
     finally:
+        _finish_dvfs()
         _release_conv_lock()
 
 

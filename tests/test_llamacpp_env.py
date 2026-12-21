@@ -425,3 +425,110 @@ def test_lmcache_spill_min_tokens_and_defer_batch_argv(monkeypatch):
     assert "--lmcache-disk-preload-pct" not in b
     assert "--lmcache-idle-flush-sec" not in b
     assert "--lmcache-min-tokens" in b
+
+
+def test_cuda_sync_mode_thermal_pace_and_dvfs(monkeypatch):
+    import llamacpp.config as lcfg
+    import llamacpp.vram as lvram
+    from llamacpp import dvfs
+
+    monkeypatch.setattr(lvram, "is_blackwell_gpu", lambda: False)
+    monkeypatch.setattr(lcfg.sys, "platform", "linux")
+
+    test_settings = {
+        "llamacpp": {
+            "cuda_sync_mode": "blocking",
+            "thermal_pace": True,
+            "async_decode": True,
+            "dvfs_decode_max_mhz": 1650,
+            "models": {
+                "m": {},
+                "override": {"cuda_sync_mode": "yield", "thermal_pace": False, "async_decode": False},
+            },
+        }
+    }
+    monkeypatch.setattr(app_config, "get_nested", lambda path, default=None: (
+        test_settings["llamacpp"]["cuda_sync_mode"] if path == "llamacpp.cuda_sync_mode"
+        else test_settings["llamacpp"]["thermal_pace"] if path == "llamacpp.thermal_pace"
+        else test_settings["llamacpp"]["async_decode"] if path == "llamacpp.async_decode"
+        else test_settings["llamacpp"]["dvfs_decode_max_mhz"] if path == "llamacpp.dvfs_decode_max_mhz"
+        else test_settings["llamacpp"]["models"] if path == "llamacpp.models"
+        else test_settings.get("llamacpp") if path == "llamacpp"
+        else default
+    ))
+
+    e_def = extra_env("m")
+    assert e_def["GGML_CUDA_SYNC_MODE"] == "blocking"
+    assert e_def["LLAMA_SERVER_THERMAL_PACE"] == "1"
+    assert e_def["LLAMA_SERVER_ASYNC_DECODE"] == "1"
+
+    e_ov = extra_env("override")
+    assert e_ov["GGML_CUDA_SYNC_MODE"] == "yield"
+    assert e_ov["LLAMA_SERVER_THERMAL_PACE"] == "0"
+    assert e_ov["LLAMA_SERVER_ASYNC_DECODE"] == "0"
+
+    calls: list[tuple[str, int]] = []
+
+    class FakeNvml:
+        def nvmlDeviceSetGpuLockedClocks(self, dev, lo, hi):
+            calls.append(("lock", int(hi.value)))
+            return 0
+
+        def nvmlDeviceResetGpuLockedClocks(self, dev):
+            calls.append(("reset", 0))
+            return 0
+
+    monkeypatch.setattr(lvram, "_nvml_handle", lambda: (FakeNvml(), object()))
+    gov = dvfs.PhaseGovernor()
+    gov.enter_prefill()
+    assert gov.current_phase() == "prefill"
+    assert calls == []
+    gov.prefill_to_decode()
+    assert gov.current_phase() == "decode"
+    assert calls[-1] == ("lock", 1650)
+    gov.enter_prefill()
+    assert gov.current_phase() == "prefill"
+    assert calls[-1] == ("reset", 0)
+    gov.leave(True)
+    assert gov.current_phase() == "decode"
+    assert calls[-1] == ("lock", 1650)
+    gov.leave(False)
+    assert gov.current_phase() == "idle"
+    assert calls[-1] == ("reset", 0)
+
+    # Unsupported NVML disables clock writes cleanly without crashing subsequent transitions.
+    class FailNvml:
+        def nvmlDeviceSetGpuLockedClocks(self, dev, lo, hi):
+            return 3
+        def nvmlDeviceResetGpuLockedClocks(self, dev):
+            return 3
+
+    monkeypatch.setattr(lvram, "_nvml_handle", lambda: (FailNvml(), object()))
+    gov2 = dvfs.PhaseGovernor()
+    gov2.enter_decode()
+    assert gov2._supported is False
+    gov2.leave(False)
+
+    # read_gpu_health caches readings cleanly within cache_sec.
+    nvml_reads = [0]
+
+    class HealthNvml:
+        def nvmlDeviceGetTemperature(self, dev, kind, out_p):
+            nvml_reads[0] += 1
+            out_p._obj.value = 68
+            return 0
+        def nvmlDeviceGetClockInfo(self, dev, kind, out_p):
+            out_p._obj.value = 1920
+            return 0
+        def nvmlDeviceGetPowerUsage(self, dev, out_p):
+            out_p._obj.value = 84500
+            return 0
+
+    dvfs._HEALTH_CACHE = None
+    dvfs._HEALTH_TS = 0.0
+    monkeypatch.setattr(lvram, "_nvml_handle", lambda: (HealthNvml(), object()))
+    h1 = dvfs.read_gpu_health(cache_sec=10.0)
+    h2 = dvfs.read_gpu_health(cache_sec=10.0)
+    assert h1 == {"temp_c": 68, "sm_mhz": 1920, "power_w": 84.5}
+    assert h2 == h1
+    assert nvml_reads[0] == 1

@@ -14566,7 +14566,7 @@ index a3059af2acb0cb58064d28de95240514f107bdbe..f8618b04a2cdbbbfb1d411540ae78bec
  void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index bb8bbac86eaefdf4434939f5c46d38826d343a44..b09adbc8f46321f0732d917f7fc606b201a48ae2 100644
+index bb8bbac86..000edc58b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -91,7 +91,12 @@
@@ -14582,7 +14582,47 @@ index bb8bbac86eaefdf4434939f5c46d38826d343a44..b09adbc8f46321f0732d917f7fc606b2
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  #include "ggml-backend-dl.h"
-@@ -168,12 +173,19 @@ static bool ggml_cuda_pinned_memory_disabled() {
+@@ -122,6 +127,39 @@ static int ggml_cuda_get_physical_device(int device) {
+     return info.devices[device].physical_device;
+ }
+ 
++// GGML_CUDA_SYNC_MODE=auto|spin|yield|blocking: blocking/yield sleep on WDDM fence/yield instead of burning 100% P-core spin.
++enum ggml_cuda_sync_mode_t {
++    GGML_CUDA_SYNC_AUTO = 0,
++    GGML_CUDA_SYNC_SPIN,
++    GGML_CUDA_SYNC_YIELD,
++    GGML_CUDA_SYNC_BLOCKING,
++};
++
++static ggml_cuda_sync_mode_t ggml_cuda_sync_mode() {
++    static const ggml_cuda_sync_mode_t mode = []() {
++        const char * v = getenv("GGML_CUDA_SYNC_MODE");
++        if (v == nullptr || v[0] == '\0' || strcmp(v, "auto") == 0) {
++            return GGML_CUDA_SYNC_AUTO;
++        }
++        if (strcmp(v, "blocking") == 0 || strcmp(v, "block") == 0 || strcmp(v, "1") == 0) {
++            return GGML_CUDA_SYNC_BLOCKING;
++        }
++        if (strcmp(v, "yield") == 0) {
++            return GGML_CUDA_SYNC_YIELD;
++        }
++        if (strcmp(v, "spin") == 0) {
++            return GGML_CUDA_SYNC_SPIN;
++        }
++        return GGML_CUDA_SYNC_AUTO;
++    }();
++    return mode;
++}
++
++static unsigned ggml_cuda_event_flags() {
++    return (unsigned) cudaEventDisableTiming |
++           (ggml_cuda_sync_mode() == GGML_CUDA_SYNC_BLOCKING ? (unsigned) cudaEventBlockingSync : 0u);
++}
++
+ // this is faster on Windows
+ // probably because the Windows CUDA libraries forget to make this check before invoking the drivers
+ void ggml_cuda_set_device(int device) {
+@@ -168,12 +206,19 @@ static bool ggml_cuda_pinned_memory_disabled() {
      return disabled;
  }
  
@@ -14602,7 +14642,27 @@ index bb8bbac86eaefdf4434939f5c46d38826d343a44..b09adbc8f46321f0732d917f7fc606b2
      cudaError_t err = cudaMallocHost((void **) &ptr, size);
      if (err != cudaSuccess) {
          // clear the error
-@@ -1908,8 +1920,82 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+@@ -481,11 +526,14 @@ static ggml_cuda_device_info ggml_cuda_init() {
+             turing_devices_without_mma.push_back({ id, device_name });
+         }
+ 
+-        // Temporary performance fix:
+-        // Setting device scheduling strategy for iGPUs with cc121 to "spinning" to avoid delays in cuda synchronize calls.
+-        // TODO: Check for future drivers the default scheduling strategy and
+-        // remove this call again when cudaDeviceScheduleSpin is default.
+-        if (prop.major == 12 && prop.minor == 1) {
++        const ggml_cuda_sync_mode_t sync_mode = ggml_cuda_sync_mode();
++        if (sync_mode == GGML_CUDA_SYNC_BLOCKING) {
++            CUDA_CHECK(cudaSetDevice(physical_id));
++            CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
++        } else if (sync_mode == GGML_CUDA_SYNC_YIELD) {
++            CUDA_CHECK(cudaSetDevice(physical_id));
++            CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleYield));
++        } else if (sync_mode == GGML_CUDA_SYNC_SPIN || (prop.major == 12 && prop.minor == 1)) {
+             CUDA_CHECK(cudaSetDevice(physical_id));
+             CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
+         }
+@@ -1908,8 +1956,82 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
      return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  }
  
@@ -14686,6 +14746,33 @@ index bb8bbac86eaefdf4434939f5c46d38826d343a44..b09adbc8f46321f0732d917f7fc606b2
  }
  
  static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+@@ -2412,7 +2534,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+         // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
+         if (!cuda_ctx_dst->copy_event) {
+             ggml_cuda_set_device(cuda_ctx_dst->device);
+-            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
++            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, ggml_cuda_event_flags()));
+         }
+         CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
+         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
+@@ -2435,7 +2557,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+         // record event on src stream after the copy
+         if (!cuda_ctx_src->copy_event) {
+             ggml_cuda_set_device(cuda_ctx_src->device);
+-            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_src->copy_event, cudaEventDisableTiming));
++            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_src->copy_event, ggml_cuda_event_flags()));
+         }
+ 
+         CUDA_CHECK(cudaEventRecord(cuda_ctx_src->copy_event, cuda_ctx_src->stream()));
+@@ -4136,7 +4258,7 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
+     ggml_cuda_set_device(dev_ctx->device);
+ 
+     cudaEvent_t event;
+-    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
++    CUDA_CHECK(cudaEventCreateWithFlags(&event, ggml_cuda_event_flags()));
+ 
+     return new ggml_backend_event {
+         /* .device  = */ dev,
 diff --git a/include/llama-fast-read.h b/include/llama-fast-read.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..331228b6bb827348a5b5e8bd7d61ee3d9db896d7

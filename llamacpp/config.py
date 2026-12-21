@@ -597,6 +597,14 @@ def extra_env(model_name: str = "") -> dict[str, str]:
     if g_async is not None and "LLAMA_SERVER_ASYNC_DECODE" not in env:
         env["LLAMA_SERVER_ASYNC_DECODE"] = "1" if bool(g_async) else "0" 
 
+    g_sync = str(app_config.get_nested("llamacpp.cuda_sync_mode", "") or "").strip().lower()
+    if g_sync in ("auto", "spin", "yield", "blocking") and "GGML_CUDA_SYNC_MODE" not in env:
+        env["GGML_CUDA_SYNC_MODE"] = g_sync
+
+    g_pace = app_config.get_nested("llamacpp.thermal_pace", None)
+    if g_pace is not None and "LLAMA_SERVER_THERMAL_PACE" not in env:
+        env["LLAMA_SERVER_THERMAL_PACE"] = "1" if bool(g_pace) else "0"
+
     if model_name:
         resolved = resolve_model(model_name) or model_name
         m_cfg = model_cfg(resolved)
@@ -641,6 +649,14 @@ def extra_env(model_name: str = "") -> dict[str, str]:
         m_async = m_cfg.get("async_decode")
         if m_async is not None and "LLAMA_SERVER_ASYNC_DECODE" not in (m_cfg.get("env") or {}):
             env["LLAMA_SERVER_ASYNC_DECODE"] = "1" if bool(m_async) else "0" 
+
+        m_sync = str(m_cfg.get("cuda_sync_mode") or "").strip().lower()
+        if m_sync in ("auto", "spin", "yield", "blocking") and "GGML_CUDA_SYNC_MODE" not in (m_cfg.get("env") or {}):
+            env["GGML_CUDA_SYNC_MODE"] = m_sync
+
+        m_pace = m_cfg.get("thermal_pace")
+        if m_pace is not None and "LLAMA_SERVER_THERMAL_PACE" not in (m_cfg.get("env") or {}):
+            env["LLAMA_SERVER_THERMAL_PACE"] = "1" if bool(m_pace) else "0"
 
         # Model load (patch 0007): readers / read size from llamacpp.models.<m>.load_readers / load_chunk_mb (the tray's
         # Benchmark & tune writes them), fast_load false = the ordinary reader. An explicit model env entry wins.

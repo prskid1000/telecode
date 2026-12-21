@@ -3361,6 +3361,21 @@ def _llama(window) -> QWidget:
                                       "DeepInfer Zero-Overhead Scheduling (Patch 0002): defers GPU-blocking synchronization to sampling, "
                                       "allowing the CPU worker thread to process task queues and token routing concurrently with GPU forward kernels."))
     yield
+    spawn_body.addWidget(_enum_row_strs("llamacpp.cuda_sync_mode", "CUDA Host Sync Mode",
+                                         [("Driver default (auto)", ""),
+                                          ("Blocking fence (lowest CPU/power)", "blocking"),
+                                          ("Yield time slice", "yield"),
+                                          ("Busy spin (lowest latency)", "spin")],
+                                         "GGML_CUDA_SYNC_MODE: how the host thread waits on GPU synchronization. "
+                                         "Blocking sleeps on a WDDM event (0% host CPU during GPU waits) instead of spinning a P-core."))
+    yield
+    spawn_body.addWidget(_toggle_row("llamacpp.thermal_pace", "Thermal & Load Pacing",
+                                     "LLAMA_SERVER_THERMAL_PACE: gently trims multi-slot speculative/PP burst width when host CPU (>=85%) "
+                                     "or GPU temperature (>=84C) nears throttling. On when unset."))
+    yield
+    spawn_body.addWidget(_number_row("llamacpp.dvfs_decode_max_mhz", "Decode SM Clock Cap (DVFS)", 0, 3200, 100, 0, " MHz",
+                                     "GreenLLM-style phase DVFS: cap GPU SM clocks during pure-decode turns (0 = disabled; unlocks for prefill)."))
+    yield
     # One setting replaces --mlock / --no-mmap / --direct-io, all three of which
     # upstream deprecated. The values are a closed set, verified by probing the
     # binary: combinations beyond mmap+mlock are rejected outright, so this is a

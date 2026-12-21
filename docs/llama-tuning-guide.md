@@ -45,7 +45,7 @@ trade speed for RAM (a RAM saving is only a win at equal speed; see the measurin
 ran at 28.3 GB with DFlash2 vs 30.0 GB with MTP (2026-12-12); 5 slots without dedup needed 32.3 GB (2026-12-08); after the cache
 settings of 2026-12-16 the profile peaks at 22.3 GB (5 x 150k, full power, 2026-12-17), under the 25 GB ceiling by ~2.7 GB.
 
-**CPU threads.** `threads` 8, `threads_batch` 8, `cpu_mask` c03c03, `cpu_strict` on, `prio` 1, `poll` 0, `poll_batch` 0, `win_process_priority` above_normal (`settings.json` / `profiles/275hx-5070ti-64gbram.json`; lowered from `prio 3, poll 100` on 2026-12-21 to stop spin-wait P-core hogging across co-located agent processes and GPU cross-load power steal).
+**CPU threads & synchronization.** `threads` 8, `threads_batch` 8, `cpu_mask` c03c03, `cpu_strict` on, `prio` 1, `poll` 0, `poll_batch` 0, `win_process_priority` above_normal, `cuda_sync_mode` blocking (`GGML_CUDA_SYNC_MODE=blocking`), `async_decode` true (`LLAMA_SERVER_ASYNC_DECODE=1`), `thermal_pace` true (`LLAMA_SERVER_THERMAL_PACE=1`) (`settings.json` / `profiles/275hx-5070ti-64gbram.json`; lowered from `prio 3, poll 100` on 2026-12-21 to stop spin-wait P-core hogging across co-located agent processes and GPU cross-load power steal, with blocking WDDM GPU sync + event-driven idle timers).
 Mask 0xc03c03 = logical CPUs 0, 1, 10, 11, 12, 13, 22, 23. PS (2026-12-08) calls them the P-cores; RD (2026-10-14) could not
 confirm which logical CPUs are P-cores. Decode is CPU-bound on the missed experts: other processes on those cores halve it
 (PS 2026-12-04). Time a CPU kernel pinned to one P-core and with 8 threads before keeping it (DEV).

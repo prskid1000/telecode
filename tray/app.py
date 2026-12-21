@@ -316,13 +316,31 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
     # Left click → toggle window
     def _on_activated(reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:  # left click
-            _window().toggle_visibility()
+            w = _window()
+            w.toggle_visibility()
+            if w.isVisible():
+                _update_timer_cadence()
+                _refresh_info()
     tray.activated.connect(_on_activated)
 
     # ── Live menu labels ─────────────────────────────────────────────
     from PySide6.QtCore import QTimer
     menu_timer = QTimer()
-    menu_timer.setInterval(2000)
+    _IDLE_POLL_MS = 30000
+    _ACTIVE_POLL_MS = 2000
+    menu_timer.setInterval(_IDLE_POLL_MS)
+
+    def _ui_active() -> bool:
+        win = _win[0] if _win else None
+        return bool(menu.isVisible() or (win is not None and win.isVisible()))
+
+    def _update_timer_cadence() -> None:
+        want_ms = _ACTIVE_POLL_MS if _ui_active() else _IDLE_POLL_MS
+        if menu_timer.interval() != want_ms:
+            menu_timer.setInterval(want_ms)
+
+    menu.aboutToShow.connect(lambda: (_update_timer_cadence(), _refresh_info()))
+    menu.aboutToHide.connect(_update_timer_cadence)
 
     # Everything _refresh_info shows is gathered on the tray's worker pool (status of llama / proxy / MCP / sessions, settings, the
     # bot snapshot, DocGraph's status, which makes an HTTP request): on the Qt thread these blocked the UI for up to 4 s while the
@@ -335,20 +353,23 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
             fn(val)
 
     def _gather() -> dict:
+        active = _ui_active()
         snap: dict = {"st": build_status(), "settings": read_settings(), "bot": {}, "dg_alive": False}
         try:
             from bot.supervisor import status_snapshot as _bot_snap
             snap["bot"] = _bot_snap()
         except Exception:
             pass
-        try:
-            from docgraph.process import status_snapshot as _dg_status
-            snap["dg_alive"] = bool(_dg_status().get("host", {}).get("alive"))
-        except Exception:
-            pass
+        if active:
+            try:
+                from docgraph.process import status_snapshot as _dg_status
+                snap["dg_alive"] = bool(_dg_status().get("host", {}).get("alive"))
+            except Exception:
+                pass
         return snap
 
     def _refresh_info():
+        _update_timer_cadence()
         if menu.isVisible():
             return
         from tray.qt_bg import run_in_bg

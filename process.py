@@ -880,7 +880,12 @@ class LlamaSupervisor:
         watched_pid = 0
         async with aiohttp.ClientSession() as session:
             while True:
-                await asyncio.sleep(5.0)
+                limit = cfg.watchdog_sec()
+                if limit <= 0:
+                    return
+                # Back off /health checks when idle and healthy so background C-states stay uninterrupted.
+                interval = 5.0 if (self._inflight > 0 or failing_since is not None) else min(20.0, max(5.0, limit / 3.0))
+                await asyncio.sleep(interval)
                 if not self.alive():
                     return
                 pid = self._proc.pid if self._proc else 0
