@@ -228,6 +228,7 @@ Off by default. Under the 25 GB rule it stays off unless RAM goes over the ceili
 | 2026-12-19 | Live 7-conv `claude-cli` swarm (`parallel = 5`, full power) | `2,315.8 t/s` solo `113k` boot; `567.9–796.8 t/s` mixed 5-slot PP |
 | 2026-12-20 | `p8_5952_n5_190k` (`parallel = 8`, `5,952 MiB`, full power) | `1,042.1 t/s` R1 PP (`446.7 s`); R2 `12.8 s` (`99.86%` reuse), `233.3 t/s` 5-slot TG, `11,423 MiB` VRAM, `22,563 MiB` RAM |
 | 2026-12-20 | `rot9x55k_v3` (`9 × 55k` over 5 slots) & `disk_strip_50k_v2` (`slots=1`) | `99.96%` RAM reuse (waste `89,318 → 218`, mean TTFT `10,210 ms`, ckpt `49.9 MiB`); `99.97%` SSD reuse (`waste 84,001 → 57`, `1.27–1.30 s` TTFT) |
+| 2026-12-21 | `rot10x55k_fp` (`10 × 55k` over 5 slots, AC `140 W`, `32%` bg CPU) | `99.96%` RAM reuse (`641,050/641,295`, waste `245`, `0` evicts, `10/10` restores, `0` disk writes), R1 `2,181 t/s`, R2 mean TTFT `2,428 ms`, `10,513 MiB` VRAM, `30,663 MiB` RAM |
 
 ---
 
