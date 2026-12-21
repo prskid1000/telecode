@@ -44,6 +44,7 @@ class StallWatchdog(QObject):
         self._sample: Optional[str] = None      # stack captured during the current stall
         self._sample_at = 0.0
         self._lock = threading.Lock()
+        self._modal_depth = 0
         self._last_logged: dict[str, float] = {}
         self._stop = threading.Event()
         self._timer = QTimer(self)
@@ -54,9 +55,21 @@ class StallWatchdog(QObject):
         self._thread.start()
 
     # ── Qt thread ───────────────────────────────────────────────────
+    def set_modal(self, active: bool) -> None:
+        """Pause beat/sampling while a native Win32 modal loop (e.g. tray menu popup) owns the UI thread."""
+        now = time.monotonic()
+        with self._lock:
+            self._modal_depth = self._modal_depth + 1 if active else max(0, self._modal_depth - 1)
+            self._beat = now
+            self._sample = None
+
     def _on_beat(self) -> None:
         now = time.monotonic()
         with self._lock:
+            if self._modal_depth > 0:
+                self._beat = now
+                self._sample = None
+                return
             gap = now - self._beat
             self._beat = now
             stack, self._sample = self._sample, None
@@ -92,6 +105,8 @@ class StallWatchdog(QObject):
         poll = max(0.01, min(0.02, self.threshold / 8))
         while not self._stop.wait(poll):
             with self._lock:
+                if self._modal_depth > 0:
+                    continue
                 late = time.monotonic() - self._beat - self.interval
                 have = self._sample is not None
             if late < self.threshold / 2:
@@ -129,3 +144,9 @@ def install(**kw) -> StallWatchdog:
         _INSTANCE = StallWatchdog(**kw)
         log.info("UI stall watchdog on (threshold %d ms)", int(_INSTANCE.threshold * 1000))
     return _INSTANCE
+
+
+def set_modal(active: bool) -> None:
+    """Notify the active watchdog (if installed) about a native modal UI loop."""
+    if _INSTANCE is not None:
+        _INSTANCE.set_modal(active)

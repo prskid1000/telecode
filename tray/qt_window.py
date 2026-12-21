@@ -238,6 +238,10 @@ class SettingsWindow(QMainWindow):
         if getattr(self, "_first_page_pending", False):
             self._first_page_pending = False
             self._on_section_changed(self._sidebar.currentRow())
+        try:
+            self._status_strip.refresh()
+        except Exception:
+            pass
 
     def _toggle_maximize(self) -> None:
         if self.isMaximized():
@@ -266,7 +270,9 @@ class SettingsWindow(QMainWindow):
                 pass
 
     def _tick(self) -> None:
-        """Let each loaded section refresh itself if it wants to."""
+        """Let each visible section refresh itself if it wants to."""
+        if not self.isVisible():
+            return
         try:
             self._status_strip.refresh()
         except Exception:

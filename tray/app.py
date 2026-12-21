@@ -309,6 +309,9 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
     menu.addAction(quit_action)
 
     tray.setContextMenu(menu)
+    from tray import qt_stall
+    menu.aboutToShow.connect(lambda: qt_stall.set_modal(True))
+    menu.aboutToHide.connect(lambda: qt_stall.set_modal(False))
 
     # Left click → toggle window
     def _on_activated(reason):
@@ -323,7 +326,14 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
 
     # Everything _refresh_info shows is gathered on the tray's worker pool (status of llama / proxy / MCP / sessions, settings, the
     # bot snapshot, DocGraph's status, which makes an HTTP request): on the Qt thread these blocked the UI for up to 4 s while the
-    # machine was busy. Only the label updates run on the Qt thread. Coalesced: one gather at a time.
+    # machine was busy. Only changed labels and tooltips are pushed to Qt/Win32 (skipping redundant Shell_NotifyIconW IPC calls).
+    _ui_cache: dict[str, Any] = {}
+
+    def _set_cached(key: str, fn, val) -> None:
+        if _ui_cache.get(key) != val:
+            _ui_cache[key] = val
+            fn(val)
+
     def _gather() -> dict:
         snap: dict = {"st": build_status(), "settings": read_settings(), "bot": {}, "dg_alive": False}
         try:
@@ -339,11 +349,15 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
         return snap
 
     def _refresh_info():
+        if menu.isVisible():
+            return
         from tray.qt_bg import run_in_bg
         run_in_bg(_gather, lambda snap, err: _apply_info(snap) if err is None and snap else None,
                   key="tray-menu-info", name="tray menu info")
 
     def _apply_info(snap: dict):
+        if menu.isVisible():
+            return
         st = snap["st"]
         llama = st.get("llama") or {}
         proxy = st.get("proxy") or {}
@@ -355,38 +369,38 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
         alive_bool = bool(llama.get("alive"))
         llama_enabled = bool(llama.get("enabled"))
         if llama_enabled:
-            llama_menu.setTitle(f"⬢ Llama: {llama.get('active_model') or 'Idle'}" if alive_bool else "⬡ Llama: Idle")
-            llama_header.setText("Running" if alive_bool else "Idle")
+            _set_cached("llama_title", llama_menu.setTitle, f"⬢ Llama: {llama.get('active_model') or 'Idle'}" if alive_bool else "⬡ Llama: Idle")
+            _set_cached("llama_hdr", llama_header.setText, "Running" if alive_bool else "Idle")
         else:
-            llama_menu.setTitle("⬡ Llama: Disabled")
-            llama_header.setText("Disabled")
-        llama_model.setText(f"Model: {llama.get('active_model') or llama.get('default_model') or '—'}")
-        load_action.setEnabled(llama_enabled and not alive_bool)
-        unload_action.setEnabled(llama_enabled and alive_bool)
-        restart_action.setEnabled(llama_enabled and alive_bool)
+            _set_cached("llama_title", llama_menu.setTitle, "⬡ Llama: Disabled")
+            _set_cached("llama_hdr", llama_header.setText, "Disabled")
+        _set_cached("llama_model", llama_model.setText, f"Model: {llama.get('active_model') or llama.get('default_model') or '—'}")
+        _set_cached("llama_load", load_action.setEnabled, llama_enabled and not alive_bool)
+        _set_cached("llama_unload", unload_action.setEnabled, llama_enabled and alive_bool)
+        _set_cached("llama_restart", restart_action.setEnabled, llama_enabled and alive_bool)
 
         # ── Proxy ────────────────────────────────────────────────────
         if proxy.get("enabled"):
             protos = ", ".join(format_protocol(p) for p in proxy.get("protocols", []))
-            proxy_menu.setTitle(f"⬢ Proxy: :{proxy.get('port', '?')}")
-            proxy_header.setText(f"Port :{proxy.get('port', '?')}")
-            proxy_protos.setText(f"Protocols: {protos or '—'}")
+            _set_cached("proxy_title", proxy_menu.setTitle, f"⬢ Proxy: :{proxy.get('port', '?')}")
+            _set_cached("proxy_hdr", proxy_header.setText, f"Port :{proxy.get('port', '?')}")
+            _set_cached("proxy_protos", proxy_protos.setText, f"Protocols: {protos or '—'}")
         else:
-            proxy_menu.setTitle("⬡ Proxy: Disabled")
-            proxy_header.setText("Disabled")
-            proxy_protos.setText("Protocols: —")
-        proxy_debug.setText("Debug logging: " + ("on" if get_path(settings, "proxy.debug", False) else "off"))
+            _set_cached("proxy_title", proxy_menu.setTitle, "⬡ Proxy: Disabled")
+            _set_cached("proxy_hdr", proxy_header.setText, "Disabled")
+            _set_cached("proxy_protos", proxy_protos.setText, "Protocols: —")
+        _set_cached("proxy_dbg", proxy_debug.setText, "Debug logging: " + ("on" if get_path(settings, "proxy.debug", False) else "off"))
 
         # ── MCP ──────────────────────────────────────────────────────
         if mcp.get("enabled"):
             n_tools = len(mcp.get("registered_tools", []))
-            mcp_menu.setTitle(f"⬢ MCP: :{mcp.get('port', '?')}")
-            mcp_header.setText(f"Port :{mcp.get('port', '?')}")
-            mcp_tools.setText(f"Tools: {n_tools}")
+            _set_cached("mcp_title", mcp_menu.setTitle, f"⬢ MCP: :{mcp.get('port', '?')}")
+            _set_cached("mcp_hdr", mcp_header.setText, f"Port :{mcp.get('port', '?')}")
+            _set_cached("mcp_tools", mcp_tools.setText, f"Tools: {n_tools}")
         else:
-            mcp_menu.setTitle("⬡ MCP: Disabled")
-            mcp_header.setText("Disabled")
-            mcp_tools.setText("Tools: 0")
+            _set_cached("mcp_title", mcp_menu.setTitle, "⬡ MCP: Disabled")
+            _set_cached("mcp_hdr", mcp_header.setText, "Disabled")
+            _set_cached("mcp_tools", mcp_tools.setText, "Tools: 0")
 
         # ── Bot ──────────────────────────────────────────────────────
         bot_snap = snap["bot"] or {}
@@ -394,29 +408,28 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
         bot_busy  = bool(bot_snap.get("busy"))
         bot_err   = bot_snap.get("last_error") or ""
         if bot_alive:
-            bot_menu.setTitle("⬢ Bot: polling")
-            bot_status.setText("Status: polling")
+            _set_cached("bot_title", bot_menu.setTitle, "⬢ Bot: polling")
+            _set_cached("bot_status", bot_status.setText, "Status: polling")
         elif bot_err:
-            bot_menu.setTitle("⬡ Bot: error")
-            bot_status.setText(f"Status: error — {bot_err[:60]}")
+            _set_cached("bot_title", bot_menu.setTitle, "⬡ Bot: error")
+            _set_cached("bot_status", bot_status.setText, f"Status: error — {bot_err[:60]}")
         else:
-            bot_menu.setTitle("⬡ Bot: stopped")
-            bot_status.setText("Status: stopped")
-        bot_start_action.setEnabled(not bot_alive and not bot_busy)
-        bot_stop_action.setEnabled(bot_alive and not bot_busy)
-        bot_restart_action.setEnabled(bot_alive and not bot_busy)
+            _set_cached("bot_title", bot_menu.setTitle, "⬡ Bot: stopped")
+            _set_cached("bot_status", bot_status.setText, "Status: stopped")
+        _set_cached("bot_start", bot_start_action.setEnabled, not bot_alive and not bot_busy)
+        _set_cached("bot_stop", bot_stop_action.setEnabled, bot_alive and not bot_busy)
+        _set_cached("bot_restart", bot_restart_action.setEnabled, bot_alive and not bot_busy)
         alive = sum(1 for s in sessions if s.get("alive"))
-        bot_sessions.setText(f"Sessions: {alive} / {len(sessions)}")
+        _set_cached("bot_sessions", bot_sessions.setText, f"Sessions: {alive} / {len(sessions)}")
         group_id = get_path(settings, "telegram.group_id", "—")
-        bot_group.setText(f"Group: {group_id}")
+        _set_cached("bot_group", bot_group.setText, f"Group: {group_id}")
         allowed = get_path(settings, "telegram.allowed_user_ids", []) or []
-        bot_users.setText(f"Allowed Users: {len(allowed)}")
+        _set_cached("bot_users", bot_users.setText, f"Allowed Users: {len(allowed)}")
 
         # ── DocGraph: surface the "Open UI" link only when host is alive ──
-        open_docgraph_action.setVisible(bool(snap["dg_alive"]))
+        _set_cached("dg_vis", open_docgraph_action.setVisible, bool(snap["dg_alive"]))
 
-        # Tray hover tooltip — newline-separated so every piece of info
-        # is visible at once on hover instead of one collapsed line.
+        # Tray hover tooltip — only push to Qt/Shell_NotifyIconW when changed.
         tooltip_lines: list[str] = ["telecode"]
         if llama.get("enabled"):
             if alive_bool and llama.get("active_model"):
@@ -431,7 +444,7 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
             n_tools = len(mcp.get("registered_tools", []))
             tooltip_lines.append(f"MCP :{mcp.get('port', '?')} · {n_tools} tools")
         tooltip_lines.append(f"Sessions: {alive} / {len(sessions)}")
-        tray.setToolTip("\n".join(tooltip_lines))
+        _set_cached("tooltip", tray.setToolTip, "\n".join(tooltip_lines))
 
     menu_timer.timeout.connect(_refresh_info)
     menu_timer.start()
