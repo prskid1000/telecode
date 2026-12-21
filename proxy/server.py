@@ -1471,9 +1471,196 @@ def _lane_limits(limit: int) -> tuple[int, int, int]:
         return (0, 0, 0)
     if limit <= 2:
         return (0, limit, limit)
-    fast_reserve = 1 if limit <= 5 else max(1, limit // 4)
-    heavy_max = max(1, limit - fast_reserve)
+    if limit <= 5:
+        return (1, limit - 1, limit - 1)
+    fast_reserve = max(2, limit // 4)
+    heavy_max = min(4, limit - fast_reserve)
     return (fast_reserve, heavy_max, heavy_max)
+
+
+_PROMPT_GHOST_MAX = 512
+_PREAMBLE_WARMED_MAX = 128
+_CALLER_BUCKET_MAX = 64
+_PROMPT_GHOST: OrderedDict[str, float] = OrderedDict()
+_PREAMBLE_WARMED: OrderedDict[str, float] = OrderedDict()
+_CALLER_REUSE_STATS: OrderedDict[tuple[str, bool, bool], dict[str, Any]] = OrderedDict()
+
+
+def _reset_reuse_oracle() -> None:
+    """Reset in-memory caller reuse stats and ghost filters (for tests)."""
+    _PROMPT_GHOST.clear()
+    _PREAMBLE_WARMED.clear()
+    _CALLER_REUSE_STATS.clear()
+
+
+def _ua_family(headers: Any) -> str:
+    raw = ""
+    if headers is not None:
+        raw = str(headers.get("User-Agent") or headers.get("user-agent") or "")
+    tok = raw.strip().split(" ", 1)[0].split("/", 1)[0].strip().lower()
+    return (tok[:32] if tok else "unknown")
+
+
+def _tool_name(tool: Any) -> str:
+    if not isinstance(tool, dict):
+        return ""
+    fn = tool.get("function")
+    if isinstance(fn, dict):
+        return str(fn.get("name") or "")
+    return str(tool.get("name") or "")
+
+
+def _body_has_exec_tools(body: dict[str, Any], *, synthetic_so: bool = False) -> bool:
+    if synthetic_so:
+        # Synthetic StructuredOutput leaves real tools in body["tools"], so exclude StructuredOutput itself.
+        return any(_tool_name(t) != "StructuredOutput" for t in (body.get("tools") or []) if _tool_name(t))
+    tools = body.get("tools") or []
+    names = [_tool_name(t) for t in tools if _tool_name(t)]
+    if not names:
+        return bool(tools)
+    return any(n != "StructuredOutput" for n in names)
+
+
+def _body_has_schema(body: dict[str, Any], *, synthetic_so: bool = False) -> bool:
+    if synthetic_so or bool(body.get("response_format")):
+        return True
+    txt = body.get("text")
+    if isinstance(txt, dict) and isinstance(txt.get("format"), dict):
+        ftype = str(txt["format"].get("type") or "")
+        if ftype and ftype != "text":
+            return True
+    return any(_tool_name(t) == "StructuredOutput" for t in (body.get("tools") or []))
+
+
+def _non_sys_count(body: dict[str, Any]) -> int:
+    msgs = body.get("messages")
+    if msgs is not None:
+        return sum(1 for m in msgs if isinstance(m, dict) and m.get("role") != "system")
+    inp = body.get("input")
+    if isinstance(inp, list):
+        return sum(
+            1 for m in inp
+            if not (isinstance(m, dict) and m.get("role") in ("system", "developer"))
+        )
+    return 1 if isinstance(inp, str) and inp else 0
+
+
+def _prompt_prefix_hashes(body: dict[str, Any]) -> tuple[str, str]:
+    """Return `(full_hash, preamble_hash)` across both Chat/Anthropic/Gemini and `/v1/responses`."""
+    schema_obj = body.get("response_format") or (body.get("text") if isinstance(body.get("text"), dict) else None)
+    msgs = body.get("messages")
+    if msgs is not None:
+        sys_text = ""
+        rest_parts: list[str] = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            txt = _msg_text(m)
+            if not sys_text and m.get("role") == "system":
+                sys_text = txt
+            else:
+                rest_parts.append(txt)
+        full_hash = conv_state.sha({"msgs": msgs, "tools": body.get("tools") or [], "schema": schema_obj}, 16)
+        rest_joined = "".join(rest_parts)
+        tail_sample = rest_joined[:512] if len(sys_text) >= 1024 else rest_joined[:2048]
+        preamble_hash = conv_state.sha({"p": sys_text + "\n" + tail_sample, "tools": body.get("tools") or []}, 16)
+        return full_hash, preamble_hash
+    inst = str(body.get("instructions") or "")
+    inp = body.get("input")
+    inp_txt = inp if isinstance(inp, str) else json.dumps(inp or "", ensure_ascii=False, sort_keys=True)
+    full_hash = conv_state.sha({"inst": inst, "inp": inp, "tools": body.get("tools") or [], "schema": schema_obj}, 16)
+    tail_sample = inp_txt[:512] if len(inst) >= 1024 else inp_txt[:2048]
+    preamble_hash = conv_state.sha({"p": inst + "\n" + tail_sample, "tools": body.get("tools") or []}, 16)
+    return full_hash, preamble_hash
+
+
+def _apply_cache_admission(
+    body: dict[str, Any],
+    headers: Any,
+    *,
+    synthetic_so: bool = False,
+    orig_has_exec_tools: bool | None = None,
+) -> tuple[str, bool, bool] | None:
+    """Zero-config Continuum + Hawkeye + S3-FIFO RAM admission filter.
+
+    Multi-turn conversations and executable tool loops keep `cache_save = True`.
+    For single-turn non-tool requests (>= `_COLD_PP_MIN_BYTES`), let the first
+    probe warm the shared preamble (`_PREAMBLE_WARMED`); once the caller shape
+    demonstrates low prefix reuse and no multi-turn follow-ups, mark subsequent
+    new leaves `cache_save = False` (`cache_prompt` stays `True` so the shared
+    preamble still restores), while promoting any 2nd-sight exact repeat seen
+    in `_PROMPT_GHOST`.
+    """
+    if body.get("cache_prompt") is False or body.get("cache_save") is False:
+        return None
+    if _body_chars_hint(body) < _COLD_PP_MIN_BYTES:
+        return None
+
+    ua = _ua_family(headers)
+    exec_tools = orig_has_exec_tools if orig_has_exec_tools is not None else _body_has_exec_tools(body, synthetic_so=synthetic_so)
+    schema_flag = _body_has_schema(body, synthetic_so=synthetic_so)
+    bucket = (ua, exec_tools, schema_flag)
+    bstat = _CALLER_REUSE_STATS.get(bucket)
+    if bstat is None:
+        bstat = {"count": 0, "reuse_ema": 1.0, "multi_seen": 0}
+        _CALLER_REUSE_STATS[bucket] = bstat
+        while len(_CALLER_REUSE_STATS) > _CALLER_BUCKET_MAX:
+            _CALLER_REUSE_STATS.popitem(last=False)
+    else:
+        _CALLER_REUSE_STATS.move_to_end(bucket)
+
+    ns = _non_sys_count(body)
+    if ns >= 2 or exec_tools:
+        bstat["multi_seen"] = int(bstat.get("multi_seen", 0)) + 1
+        return bucket
+
+    full_hash, preamble_hash = _prompt_prefix_hashes(body)
+    now = time.time()
+    if full_hash in _PROMPT_GHOST:
+        _PROMPT_GHOST.move_to_end(full_hash)
+        bstat["reuse_ema"] = 0.65 * float(bstat.get("reuse_ema", 0.0)) + 0.35 * 1.0
+        return bucket
+
+    _PROMPT_GHOST[full_hash] = now
+    while len(_PROMPT_GHOST) > _PROMPT_GHOST_MAX:
+        _PROMPT_GHOST.popitem(last=False)
+
+    preamble_warm = preamble_hash in _PREAMBLE_WARMED
+    if preamble_warm:
+        _PREAMBLE_WARMED.move_to_end(preamble_hash)
+    else:
+        _PREAMBLE_WARMED[preamble_hash] = now
+        while len(_PREAMBLE_WARMED) > _PREAMBLE_WARMED_MAX:
+            _PREAMBLE_WARMED.popitem(last=False)
+
+    if (
+        preamble_warm
+        and int(bstat.get("multi_seen", 0)) == 0
+        and int(bstat.get("count", 0)) >= 3
+        and float(bstat.get("reuse_ema", 1.0)) < 0.25
+    ):
+        body["cache_save"] = False
+    return bucket
+
+
+def _record_cache_reuse(bucket: tuple[str, bool, bool] | None, stats: dict[str, Any] | None) -> None:
+    """Update Hawkeye caller-bucket reuse EMA from upstream cached/prompt token counts."""
+    if bucket is None or not stats:
+        return
+    cached = stats.get("cache_n")
+    prompt = stats.get("prompt_tokens")
+    if prompt is None and cached is not None and stats.get("prompt_n") is not None:
+        prompt = int(cached) + int(stats["prompt_n"])
+    if prompt is None or cached is None or int(prompt) < 2048:
+        return
+    ratio = min(1.0, max(0.0, float(cached) / float(prompt)))
+    bstat = _CALLER_REUSE_STATS.get(bucket)
+    if bstat is None:
+        return
+    cnt = int(bstat.get("count", 0))
+    bstat["reuse_ema"] = ratio if cnt == 0 else (0.65 * float(bstat["reuse_ema"]) + 0.35 * ratio)
+    bstat["count"] = cnt + 1
+    _CALLER_REUSE_STATS.move_to_end(bucket)
 
 
 def _is_conv_warm(conv_key: str | None, state: dict[str, Any] | None = None) -> bool:
@@ -1735,6 +1922,7 @@ async def _prepare_internal_body(
     _freeze_effort(internal, inference, state, model_key=(active_model if _uniform_effort else ""))
     _freeze_tool_descriptions(internal, state)
     _client_has_tools = bool(internal.get("tools"))
+    _orig_has_exec_tools = _body_has_exec_tools(internal)
     _pin_side_request(internal, active_model, requested_model, client_has_tools=_client_has_tools)
 
     # 3b. Always-on system-prompt cleanup — billing header, `# Environment`
@@ -1884,6 +2072,11 @@ async def _prepare_internal_body(
     synthetic_so = bool(internal.pop("_telecode_synthetic_so", False))
     xlate.reserve_structured_thinking_headroom(internal)
     is_compaction = _prepare_compaction(internal)
+    reuse_bucket = _apply_cache_admission(
+        internal, getattr(request, "headers", None),
+        synthetic_so=synthetic_so,
+        orig_has_exec_tools=_orig_has_exec_tools,
+    )
     total_chars = _body_chars_hint(internal)
     delta_chars = total_chars
     heavy_thr = proxy_config.heavy_delta_chars() or _HEAVY_DELTA_CHARS
@@ -1930,6 +2123,7 @@ async def _prepare_internal_body(
         "is_compaction": is_compaction,
         "delta_chars": delta_chars,
         "synthetic_structured_output": synthetic_so,
+        "reuse_bucket": reuse_bucket,
     }
 
 
@@ -2907,6 +3101,7 @@ async def _run_streaming_leased(
                         conv_key=prep.get("conv_key"),
                     )
                     prefix_report.finish(rep_ctx, round_stats)
+                    _record_cache_reuse(prep.get("reuse_bucket"), round_stats)
                     _mark_conv_warm(prep.get("conv_key"))
                 except ConnectionResetError:
                     # (aiohttp >= 3.10's ClientConnectionResetError subclasses it.)
@@ -3240,6 +3435,7 @@ async def _run_non_streaming_leased(
             )
         prefix_report.note_event(round_stats, result)
         prefix_report.finish(rep_ctx, round_stats)
+        _record_cache_reuse(prep.get("reuse_bucket"), round_stats)
         _mark_conv_warm(prep.get("conv_key"))
 
         choice = (result.get("choices") or [{}])[0]
@@ -3571,6 +3767,12 @@ def _rewrite_responses_event(
                     obj = xlate.enrich_responses_usage(
                         obj, counts["reasoning"], counts["output"], max_output_tokens=max_output_tokens,
                     )
+                    resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else obj
+                    u = resp_obj.get("usage") if isinstance(resp_obj, dict) else None
+                    if isinstance(u, dict) and u.get("input_tokens") is not None:
+                        det = u.get("input_tokens_details") if isinstance(u.get("input_tokens_details"), dict) else {}
+                        counts["prompt_tokens"] = int(u.get("input_tokens") or 0)
+                        counts["cache_n"] = int(det.get("cached_tokens") or 0)
             lines[i] = "data: " + json.dumps(obj, ensure_ascii=False)
     return "\n".join(lines)
 
@@ -3647,6 +3849,7 @@ async def _responses_upstream(request: web.Request, rid: Any, fwd: dict[str, Any
     heartbeat: asyncio.Task | None = None
     supervisor = await get_supervisor()
     await supervisor.begin_request()
+    reuse_bucket = _apply_cache_admission(fwd, getattr(request, "headers", None))
     try:
         if stream:
             resp = web.StreamResponse()
@@ -3675,6 +3878,13 @@ async def _responses_upstream(request: web.Request, rid: Any, fwd: dict[str, Any
                         data = xlate.enrich_responses_usage(
                             data, 0, 0, max_output_tokens=int(fwd.get("max_output_tokens") or 0),
                         )
+                        u = data.get("usage") if isinstance(data, dict) else None
+                        if isinstance(u, dict) and u.get("input_tokens") is not None:
+                            det = u.get("input_tokens_details") if isinstance(u.get("input_tokens_details"), dict) else {}
+                            _record_cache_reuse(reuse_bucket, {
+                                "prompt_tokens": int(u.get("input_tokens") or 0),
+                                "cache_n": int(det.get("cached_tokens") or 0),
+                            })
                         request_log.set_response_preview(rid, data)
                         request_log.finish(rid, 200)
                         return web.json_response(data)
@@ -3706,6 +3916,7 @@ async def _responses_upstream(request: web.Request, rid: Any, fwd: dict[str, Any
                                     buf, client_model, counts=resp_counts, max_output_tokens=max_out,
                                 ) + "\n\n"
                             ).encode())
+                    _record_cache_reuse(reuse_bucket, resp_counts)
                     await _stop_heartbeat(heartbeat)
                     heartbeat = None
                     request_log.set_response_preview(rid, {"mode": "stream", "events": events,

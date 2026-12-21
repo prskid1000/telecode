@@ -1008,7 +1008,7 @@ def test_lane_limits_auto_scale_from_parallel_and_reserve_fast_slot(monkeypatch)
     assert srv._lane_limits(3) == (1, 2, 2)
     assert srv._lane_limits(4) == (1, 3, 3)
     assert srv._lane_limits(5) == (1, 4, 4)
-    assert srv._lane_limits(8) == (2, 6, 6)
+    assert srv._lane_limits(8) == (2, 4, 4)
 
     async def _run():
         monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 4)
@@ -1125,7 +1125,7 @@ def test_cold_pp_serializes_while_warm_slot_active(monkeypatch):
 
 def test_cold_pp_scales_headroom_with_limit_8(monkeypatch):
     async def _run():
-        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 8)  # heavy_max = 6, fast_reserve = 2
+        monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 8)  # heavy_max = 4, fast_reserve = 2
         srv._UPSTREAM_GATES.clear()
         big_msg = "x" * 13000
         warm_req = {"model": "m", "messages": [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "ok"}]}
@@ -1133,7 +1133,7 @@ def test_cold_pp_scales_headroom_with_limit_8(monkeypatch):
 
         events: list[str] = []
         warm_in = asyncio.Event()
-        six_cold_in = asyncio.Event()
+        four_cold_in = asyncio.Event()
         release_all = asyncio.Event()
 
         async def warm_task():
@@ -1146,17 +1146,17 @@ def test_cold_pp_scales_headroom_with_limit_8(monkeypatch):
             await warm_in.wait()
             async with srv._acquire_upstream_slot(cold_req, warm=False) as rel:
                 events.append(f"cold_in_{idx}")
-                if sum(1 for e in events if e.startswith("cold_in_")) >= 6:
-                    six_cold_in.set()
+                if sum(1 for e in events if e.startswith("cold_in_")) >= 4:
+                    four_cold_in.set()
                 await release_all.wait()
                 rel()
 
         tw = asyncio.create_task(warm_task())
         colds = [asyncio.create_task(cold_task(i)) for i in range(1, 8)]
-        await six_cold_in.wait()
+        await four_cold_in.wait()
         await asyncio.sleep(0.02)
-        # At limit=8 (heavy_max=6, fast_reserve=2), 6 cold calls overlap while #7 queues.
-        assert sum(1 for e in events if e.startswith("cold_in_")) == 6
+        # At limit=8 (heavy_max=4, fast_reserve=2), 4 cold calls overlap while #5..#7 queue cleanly.
+        assert sum(1 for e in events if e.startswith("cold_in_")) == 4
         release_all.set()
         await asyncio.gather(tw, *colds)
         assert sum(1 for e in events if e.startswith("cold_in_")) == 7
@@ -1379,6 +1379,83 @@ def test_context_size_endpoints_and_props(monkeypatch):
             assert d_gem["models"][0]["inputTokenLimit"] == 125000
 
     asyncio.run(_run())
+
+
+def test_caller_reuse_oracle_filters_oneshots_across_protocols():
+    """Zero-config Continuum + Hawkeye + S3-FIFO ghost admission protects LMCache across Chat/Anthropic/Gemini and Codex Responses."""
+    srv._reset_reuse_oracle()
+    shared_sys = "S" * 5000
+    headers_bench = {"User-Agent": "python-httpx/0.27.2"}
+    headers_claude = {"User-Agent": "claude-cli/2.1.0"}
+    headers_codex = {"User-Agent": "codex_cli_rs/0.1"}
+
+    def _mk_oneshot(tag: str, *, synthetic_so: bool = False):
+        body = {
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": ("P" * 4000) + f"\ntask-{tag}-" + ("U" * 5000)},
+            ],
+            "response_format": {"type": "json_schema"},
+        }
+        if synthetic_so:
+            body["tools"] = [{"type": "function", "function": {"name": "StructuredOutput"}}]
+        return body
+
+    # 1. Warmup + low-reuse observations (<25% shared prefix across 27k prompt)
+    for i in range(3):
+        b = _mk_oneshot(f"w{i}")
+        bucket = srv._apply_cache_admission(b, headers_bench)
+        assert bucket is not None
+        assert b.get("cache_save", True) is True  # first probes warm shared preamble
+        srv._record_cache_reuse(bucket, {"prompt_tokens": 25000, "cache_n": 1500})
+
+    # 2. Subsequent unique 1-shots with same shared preamble set cache_save=False while keeping cache_prompt=True
+    b_leaf = _mk_oneshot("unique_leaf")
+    srv._apply_cache_admission(b_leaf, headers_bench)
+    assert b_leaf.get("cache_prompt", True) is True
+    assert b_leaf["cache_save"] is False
+
+    # 3. Synthetic-only StructuredOutput caller without exec tools follows same 1-shot probation after learning
+    for i in range(3):
+        bs = _mk_oneshot(f"so{i}", synthetic_so=True)
+        bk = srv._apply_cache_admission(bs, headers_bench, synthetic_so=True, orig_has_exec_tools=False)
+        srv._record_cache_reuse(bk, {"prompt_tokens": 24000, "cache_n": 1200})
+    bs_next = _mk_oneshot("so_unique", synthetic_so=True)
+    srv._apply_cache_admission(bs_next, headers_bench, synthetic_so=True, orig_has_exec_tools=False)
+    assert bs_next["cache_save"] is False
+
+    # 4. Exact 2nd-sight repeat promotes back to cache_save=True via _PROMPT_GHOST
+    b_repeat = _mk_oneshot("unique_leaf")
+    srv._apply_cache_admission(b_repeat, headers_bench)
+    assert b_repeat.get("cache_save", True) is True
+
+    # 5. Interactive coding caller (Claude / Codex / Antigravity) with executable tools or multi-turn stays cache_save=True
+    b_claude = {
+        "messages": [
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "R" * 9000},
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "Read"}},
+            {"type": "function", "function": {"name": "StructuredOutput"}},
+        ],
+    }
+    srv._apply_cache_admission(b_claude, headers_claude, synthetic_so=True, orig_has_exec_tools=True)
+    assert b_claude.get("cache_save", True) is True
+
+    # 6. Codex /v1/responses multi-turn & 1-shot schema shapes
+    b_codex_multi = {
+        "instructions": shared_sys,
+        "input": [
+            {"role": "user", "content": "U" * 5000},
+            {"role": "assistant", "content": "A" * 3000},
+            {"role": "user", "content": "next " + ("N" * 2000)},
+        ],
+        "tools": [{"type": "function", "name": "shell"}],
+    }
+    srv._apply_cache_admission(b_codex_multi, headers_codex)
+    assert b_codex_multi.get("cache_save", True) is True
+    srv._reset_reuse_oracle()
 
 
 
