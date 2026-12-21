@@ -542,8 +542,8 @@ def test_forked_map_workers_run_in_parallel_in_their_own_folders(env):
     assert a["cwd"] != b["cwd"] and wd not in (a["cwd"], b["cwd"])           # own folders, not the planner's
     assert a["resume"] == b["resume"] == "S-PLAN" and a["fork"] and b["fork"]
     assert a["staged"] and b["staged"] and a["plan_copied"] == b["plan_copied"] == "the plan"
-    worker_argv = [x for x, p in zip(argvs(env), prompts(env)) if "<map_item" in p]
-    assert all(x[x.index("--resume") + 1] == "S-PLAN" and "--fork-session" in x for x in worker_argv)
+    worker_argv = [x for x in argvs(env) if "--fork-session" in x]
+    assert len(worker_argv) == 2 and all(x[x.index("--resume") + 1] == "S-PLAN" for x in worker_argv)
     # nothing merges back into the planner workspace; files come back as artifacts
     assert (wd / "plan.txt").exists() and not (wd / "alpha.txt").exists() and not (wd / "beta.txt").exists()
     arts = {x["path"] for x in mp["handoff"]["artifacts"]}
