@@ -407,7 +407,7 @@ def _cut_env_block(text: str, start_re: "re.Pattern[str]", keep=None) -> str:
     return out
 
 
-_GIT_COMMITS_RE = re.compile(r"^Recent commits:[ \t]*\n(?:[0-9a-f]{4,40} [^\n]*(?:\n|$))*", re.M)
+_GIT_COMMITS_RE = re.compile(r"^Recent commits:[ \t]*(?:\n|\Z)(?:[0-9a-f]{4,40} [^\n]*(?:\n|$))*", re.M)
 
 
 def _cut_git_status(text: str, start_re: "re.Pattern[str]") -> str:

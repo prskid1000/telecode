@@ -613,6 +613,10 @@ class LlamaSupervisor:
         await self._notify()
         await self.stop()
 
+    def _raise_if_closed(self) -> None:
+        if self._closed:
+            raise ModelLoadError("Telecode is shutting down")
+
     def saving(self) -> bool:
         return self._saving
 
@@ -634,6 +638,7 @@ class LlamaSupervisor:
                 self._exclusive_since.remove(since)
         try:
             async with self._lock:
+                self._raise_if_closed()   # e.g. an install that waited for its turn must not start while Telecode quits
                 await self._stop_locked(save=True)
                 return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
         finally:
@@ -661,8 +666,7 @@ class LlamaSupervisor:
             seq0 = self._load_seq
             try:
                 while True:
-                    if self._closed:
-                        raise ModelLoadError("Telecode is shutting down")
+                    self._raise_if_closed()
                     if not self._switching and not self._saving and not self._exclusive_due_locked():
                         live = self.alive()
                         if live and self._active_model == resolved:
@@ -1022,6 +1026,7 @@ class LlamaSupervisor:
         from llamacpp import auto_cache
         scale = 1.0
         for attempt in range(4):
+            self._raise_if_closed()
             await self._refuse_if_gpu_held()
             self._spawn_logged = False
             self._planned_mib = None
@@ -1200,6 +1205,7 @@ class LlamaSupervisor:
 
         async with aiohttp.ClientSession() as session:
             while asyncio.get_event_loop().time() < deadline:
+                self._raise_if_closed()   # Telecode quits: a load must not hold up the rest of the shutdown
                 if self._proc is None or self._proc.poll() is not None:
                     raise RuntimeError(
                         f"llama-server exited during startup "

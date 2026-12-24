@@ -292,7 +292,8 @@ function projectMore(anchor) {
     { label: "Archive project", icon: "archive", onClick: async () => { await api("PATCH", P_(p.id), { archived: true }).catch(toastError); bus.emit("navigate", { route: "home" }); toast("Archived", { kind: "success" }); } },
     { label: "Delete project", icon: "trash", danger: true, onClick: async () => {
       if (!await confirmDialog("Delete project", `Delete "${p.title}" and all its files? This can't be undone.`, { confirm: "Delete", danger: true })) return;
-      await api("DELETE", P_(p.id)).catch(toastError); bus.emit("navigate", { route: "home" });
+      try { await api("DELETE", P_(p.id)); } catch (e) { toastError(e); return; }
+      dropStage(); bus.emit("navigate", { route: "home" });
     } },
   ], { align: "right", width: "240px" });
 }
@@ -388,6 +389,8 @@ function endStage() {
   stageDraw++;   // a view still being loaded is not drawn any more
   if (stageCleanup) { try { stageCleanup(); } catch {} stageCleanup = null; }
 }
+// The project is gone: its canvas must not try to save, or ask about edits, any more.
+function dropStage() { endStage(); clear(els.stagebar); clear(els.stageBody); }
 function renderStage() {
   endStage();
   stageDown = false;

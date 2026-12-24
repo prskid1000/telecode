@@ -74,7 +74,7 @@ export function writeUrl(push = false) {
     if (S.view !== "canvas") q.set("view", S.view);
     if (S.panel !== "chat") q.set("panel", S.panel);
     if (S.deepBoard) q.set("board", S.deepBoard);
-    if (S.deepNode) q.set("node", S.deepNode);
+    // no `node`: layer ids are renumbered whenever the canvas loads, a reload would select another layer
   } else if (S.route === "systems") {
     q.set("home", "systems");
     if (S.systemId) q.set("system", S.systemId);
@@ -111,20 +111,24 @@ export async function loadComments() {
 }
 export async function loadVersions() {
   if (!S.project) return;
-  const j = await tryApi("GET", P_(S.project.id) + "/versions", undefined, { feature: "versions" }).catch(() => null);
+  const pid = S.project.id;
+  const j = await tryApi("GET", P_(pid) + "/versions", undefined, { feature: "versions" }).catch(() => null);
+  if (S.project?.id !== pid) return;
   S.versions = ((j && j.versions) || []).slice().sort((a, b) => b.v - a.v);
   // The list is slim (no per-file hashes); keep details we already fetched.
-  for (const v of S.versions) { const d = versionDetails.get(v.v); if (d) v.files = d; }
+  for (const v of S.versions) { const d = versionDetails.get(pid + "/" + v.v); if (d) v.files = d; }
   bus.emit("versions", S.versions);
 }
-// Version detail (file → sha) cache; versions are immutable, so never stale.
-export const versionDetails = new Map();
+// Version detail (file → sha) cache by "project/version"; versions are immutable, so never stale.
+const versionDetails = new Map();
 export async function versionFiles(v) {
-  if (v == null) return null;
-  if (versionDetails.has(v)) return versionDetails.get(v);
-  const j = await tryApi("GET", P_(S.project.id) + "/versions/" + v).catch(() => null);
+  if (v == null || !S.project) return null;
+  const pid = S.project.id, key = pid + "/" + v;
+  if (versionDetails.has(key)) return versionDetails.get(key);
+  const j = await tryApi("GET", P_(pid) + "/versions/" + v).catch(() => null);
   const files = j ? (j.version?.files || Object.fromEntries((j.files || []).map((f) => [f.path, f.sha256]))) : null;
-  if (files) { versionDetails.set(v, files); const rec = S.versions.find((x) => x.v === v); if (rec) rec.files = files; }
+  if (files) versionDetails.set(key, files);
+  if (files && S.project?.id === pid) { const rec = S.versions.find((x) => x.v === v); if (rec) rec.files = files; }
   return files;
 }
 export async function loadAssets() {
@@ -135,8 +139,10 @@ export async function loadAssets() {
 }
 export async function loadBoards() {
   if (!S.project) return;
-  const j = await tryApi("GET", P_(S.project.id) + "/boards").catch(() => null);
-  S.boards = (j && j.boards) || {};
+  const pid = S.project.id;
+  const j = await tryApi("GET", P_(pid) + "/boards").catch(() => null);
+  if (!j || S.project?.id !== pid) return;   // no answer: the known ones stay
+  S.boards = j.boards || {};
   bus.emit("boards", S.boards);
 }
 export async function detectEditor() {

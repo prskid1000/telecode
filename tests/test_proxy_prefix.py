@@ -1686,3 +1686,5 @@ def test_only_the_git_status_snapshot_itself_goes():
         assert "abc1234" not in out and "- x" in out and "Today's date is" in out
         cut = f"Explain this:\n{head}This is the git status at the start.\n\nWhy is the branch main?"
         assert strip_turn_context(cut) == cut
+        empty = snap[:snap.index("abc1234")].rstrip()      # a repo without commits, at the very end of the text
+        assert strip_turn_context(f"before\n{head}{empty}") == "before"

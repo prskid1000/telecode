@@ -52,6 +52,7 @@ def _project(store, title="Docs"):
 
 
 def _run_app(coro_fn):
+    # on the configured port: writes from a page of any other origin are refused
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
     from proxy import api_design, api_design_editor
@@ -60,7 +61,7 @@ def _run_app(coro_fn):
         app = web.Application()
         api_design.register_routes(app)
         api_design_editor.register_routes(app)
-        async with TestClient(TestServer(app)) as client:
+        async with TestClient(TestServer(app, port=config.get_nested("proxy.port"))) as client:
             return await coro_fn(client)
     return asyncio.run(main())
 
@@ -736,31 +737,83 @@ const puppeteer = require(puppeteerDir);
     await go(b);
     await page.waitForFunction(() => !document.querySelector(".stage-body")?.childElementCount, { timeout: 3000 }).catch(() => {});
     await drawn("another project");
-    console.log("stage ok");
+    console.log("browser ok");
   } finally { await br.close(); }
 })().catch((e) => { console.error(e); process.exit(1); });
 """
 
 
-def test_an_opened_project_always_shows_its_view(td, tmp_path):
+def _browser(tmp_path, source):
+    """(node, script, puppeteer, chrome) for a test in a headless Chrome; skips without them."""
+    import os
     import shutil
     from pathlib import Path
     node = shutil.which("node")
-    pup = REPO / "tools" / "realwork" / "scorer" / "node_modules" / "puppeteer-core"
+    pup = Path(os.environ.get("TELECODE_PUPPETEER") or REPO / "tools" / "realwork" / "scorer" / "node_modules" / "puppeteer-core")
     chrome = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
     if not node or not pup.exists() or not chrome.exists():
         pytest.skip("needs node, puppeteer-core and Chrome")
+    script = tmp_path / "browser.cjs"
+    script.write_text(source, encoding="utf-8")
+    return [node, str(script), str(pup), str(chrome)]
+
+
+async def _browse(client, cmd, *args):
+    proc = await asyncio.create_subprocess_exec(*cmd, str(client.make_url("")).rstrip("/"), *args,
+                                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    out, _ = await asyncio.wait_for(proc.communicate(), 90)
+    assert proc.returncode == 0 and b"browser ok" in out, out.decode("utf-8", "replace")
+
+
+def test_an_opened_project_always_shows_its_view(td, tmp_path):
+    cmd = _browser(tmp_path, STAGE_TEST)
     ids = []
     for title in ("A", "B"):
         pid, d = _project(td, title)
         (d / "a.html").write_text("<p>hello</p>", encoding="utf-8")
         ids.append(pid)
-    script = tmp_path / "stage.cjs"
-    script.write_text(STAGE_TEST, encoding="utf-8")
+    _run_app(lambda client: _browse(client, cmd, *ids))
 
-    async def go(client):
-        proc = await asyncio.create_subprocess_exec(node, str(script), str(pup), str(chrome), str(client.make_url("")).rstrip("/"), *ids,
-                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        out, _ = await asyncio.wait_for(proc.communicate(), 90)
-        assert proc.returncode == 0 and b"stage ok" in out, out.decode("utf-8", "replace")
-    _run_app(go)
+
+SHELL_TEST = r"""
+const [,, puppeteerDir, chrome, base, a, b] = process.argv;
+const puppeteer = require(puppeteerDir);
+const assert = require("node:assert/strict");
+(async () => {
+  const br = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--no-first-run", "--enable-unsafe-swiftshader"] });
+  try {
+    const page = await br.newPage();
+    const state = (fn, ...args) => page.evaluate(`(async () => { const m = await import("/design/app/state.js"); return (${fn})(m, ...${JSON.stringify(args)}); })()`);
+    const go = (id) => page.evaluate((id) => { history.pushState(null, "", `/design?project=${id}&view=code`); dispatchEvent(new PopStateEvent("popstate")); }, id);
+    // Version 1 of one project is not version 1 of another.
+    await page.goto(`${base}/design?project=${a}&view=code`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => document.title.startsWith("A"));
+    assert.deepEqual(Object.keys(await state(async (m) => m.versionFiles(1))).filter((f) => f.endsWith(".html")), ["a.html"]);
+    await go(b);
+    await page.waitForFunction((b) => document.title.startsWith("B"), {}, b);
+    assert.deepEqual(Object.keys(await state(async (m) => m.versionFiles(1))).filter((f) => f.endsWith(".html")), ["b.html"]);
+    // A board that came from elsewhere survives placing one here.
+    await page.goto(`${base}/design?project=${a}&node=0:3`, { waitUntil: "domcontentloaded" });
+    const place = await page.waitForFunction(() => [...document.querySelectorAll(".stagebar button, .stage button")].find((x) => /^Place 1 page/.test(x.textContent.trim()) && !x.classList.contains("hidden")), { timeout: 40000 });
+    await page.evaluate((a) => fetch(`/api/design/projects/${a}/boards`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ boards: { agent: { src: "other.html", width: 10, height: 10 } } }) }), a);
+    await place.evaluate((x) => x.click());
+    const boards = () => page.evaluate(async (a) => (await (await fetch(`/api/design/projects/${a}/boards`)).json()).boards, a);
+    for (let i = 0; i < 100 && Object.keys(await boards()).length < 2; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(Object.values(await boards()).map((x) => x.src).sort(), ["a.html", "other.html"]);
+    assert.ok(!new URL(page.url()).searchParams.has("node"), page.url());
+    console.log("browser ok");
+  } finally { await br.close(); }
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def test_versions_and_boards_are_not_mixed_up(td, tmp_path):
+    from services.design import versions
+    cmd = _browser(tmp_path, SHELL_TEST)
+    ids = []
+    for title in ("A", "B"):
+        pid, d = _project(td, title)
+        (d / f"{title.lower()}.html").write_text("<p>hello</p>", encoding="utf-8")
+        assert versions.snapshot(pid, "user")[0]["v"] == 1
+        ids.append(pid)
+    _run_app(lambda client: _browse(client, cmd, *ids))

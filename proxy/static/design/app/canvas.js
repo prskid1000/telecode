@@ -274,6 +274,8 @@ function renderEditor(body, bar) {
     if (e.persisted) return;
     ready = false; status.textContent = "Loading the canvas…";
     leaving?.answer({ ok: true });
+    // Layer ids are renumbered on every load: what was selected is another layer in the next page.
+    if (S.project?.id === pid) { S.deepNode = null; selNodes = []; if (S.selection?.node_id) S.selection = null; bus.emit("editor-selection", { ids: [], nodes: [] }); drawSelActions(); }
   };
   const watchPage = () => { try { frame.contentWindow.addEventListener("pagehide", pageGone); } catch {} };   // once per page: adding it again does nothing
   frame.addEventListener("load", watchPage);
@@ -379,13 +381,20 @@ function renderEditor(body, bar) {
     const key = selNodes[0]?.board;
     if (!key) return;
     try { await api("DELETE", P_(pid) + "/editor/boards/" + encodeURIComponent(key)); }
-    catch { const nb = { ...S.boards }; delete nb[key]; S.boards = nb; await api("PUT", P_(pid) + "/boards", { boards: nb }).catch(toastError); }
+    catch { await changeBoards((b) => { delete b[key]; }).catch(toastError); }
     await loadBoards(); send("boards", { boards: S.boards }); selNodes[0].board = null; drawSelActions(); drawPlaceBtn();
     toast("Board removed; the frame stays on the canvas.", { kind: "success" });
   }
+  // The server takes the whole list: start from the one it has now. An agent, another tab or a restore
+  // may have changed it since this page read it.
+  async function changeBoards(change) {
+    const boards = { ...(await api("GET", P_(pid) + "/boards")).boards };
+    change(boards);
+    await api("PUT", P_(pid) + "/boards", { boards });
+    if (S.project?.id === pid) S.boards = boards;
+  }
   async function register(key, spec) {
-    S.boards = { ...S.boards, [key]: { src: spec.src, width: spec.width, height: spec.height } };
-    try { await api("PUT", P_(pid) + "/boards", { boards: S.boards }); send("boards", { boards: S.boards }); drawPlaceBtn(); }
+    try { await changeBoards((b) => { b[key] = { src: spec.src, width: spec.width, height: spec.height }; }); send("boards", { boards: S.boards }); drawPlaceBtn(); }
     catch (e) { toastError(e, "Couldn't register the board"); }
   }
   const off = bus.on("editor", async (d) => {
@@ -397,6 +406,7 @@ function renderEditor(body, bar) {
       case "td-editor:ready":
         watchPage();
         ready = true; status.textContent = p.page_name ? `Canvas · ${p.page_name}` : "Canvas";
+        if (openDoc && p.doc_id !== openDoc) { S.deepBoard = null; writeUrl(); }   // that board's frame is in the other document
         openDoc = p.doc_id || null;
         docs.onReady(openDoc);
         if (S.deepNode) send("focus", { node_id: S.deepNode });
@@ -448,12 +458,15 @@ function renderEditor(body, bar) {
       case "td-editor:conflict":
         if (!ready) break;   // already loading the saved one
         if (leaving) { send("ask-again"); break; }   // kept in this browser, and asked about when the canvas opens again
-        question = confirmDialog("Canvas changed elsewhere", "The saved canvas is not the one open here (a version was restored, or another tab saved). Load the saved one and drop the edits made here, or keep yours and replace it.", { confirm: "Load the saved canvas", cancel: "Keep mine" });
-        switch (await question) {
+        question = (async () => { switch (await confirmDialog("Canvas changed elsewhere", "The saved canvas is not the one open here (a version was restored, or another tab saved). Load the saved one and drop the edits made here, or keep yours and replace it.", { confirm: "Load the saved canvas", cancel: "Keep mine" })) {
           case true: reloadSaved(); break;
-          case false: send("overwrite"); break;
+          case false:   // the one that is replaced stays in the version history
+            try { await api("POST", P_(pid) + "/versions", { prompt: "Before keeping the canvas of another tab" }); send("overwrite"); }
+            catch (e) { toastError(e, "The saved canvas could not be kept as a version, so it was not replaced"); send("ask-again"); }
+            break;
           default: send("ask-again");   // dismissed: nothing is replaced, the next save asks again
-        }
+        } })();
+        await question;
         break;
       case "td-editor:left": case "td-editor:leave-failed":
         if (leaving && p.request_id === leaving.request_id) leaving.answer(d.type === "td-editor:left" ? { ok: true } : { ok: false, ...p });
@@ -476,7 +489,7 @@ function renderEditor(body, bar) {
   const offMode = bus.on("mode", place);
   const offReload = bus.on("reload-previews", (paths) => { for (const o of overlays.values()) if (!paths.length || paths.includes(o.src)) o.iframe.src = previewUrl(pid, o.src, "&r=" + Date.now()); });
   // Only the open document matters; with edits of its own the editor asks instead of loading it again.
-  const offRestored = bus.on("ev:files", (d) => { if (d.restored && openDoc && (d.changed || []).includes(`docs/${openDoc}.fig`)) send("server-changed"); });
+  const offRestored = bus.on("ev:files", (d) => { if (d.restored) loadBoards(); if (d.restored && openDoc && (d.changed || []).includes(`docs/${openDoc}.fig`)) send("server-changed"); });
   const offBoards = bus.on("boards", () => { send("boards", { boards: S.boards }); drawPlaceBtn(); });
   const offFiles = bus.on("files-changed", drawPlaceBtn);
   const offFocus = bus.on("canvas-focus", (key) => send("focus", { node_id: key }));

@@ -160,7 +160,7 @@ Clarifying `<question-form>` (text, options, svg-options, slider, color, file, f
 todo/progress, queue + steer, Stop, engine/effort picker, cost + context meter, multiple chats, auto title,
 `done` gate (console errors must be clean), silent-on-pass verifier + directed checks, versions with
 compare/restore, asset review pane, files panel, preview tab bar, viewport switcher, deep links
-(`?board=` / `?node=`).
+(`?board=`; `?node=` is read but not written, layer ids are renumbered on every load).
 
 ### 4.2 HTML boards
 React 18.3.1 / Babel 7.29 UMD with SRI, multi-file, `data-td-id` anchors (+ Babel plugin stamping

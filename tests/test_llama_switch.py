@@ -512,3 +512,52 @@ async def test_a_closed_supervisor_loads_nothing_again(sup):
     with pytest.raises(ModelLoadError):
         await asyncio.wait_for(sup.ensure_model("A"), 5)
     assert not sup.alive() and len(sup.t.procs) == 1
+
+
+@pytest.mark.asyncio
+async def test_quitting_during_a_switch_does_not_load_the_other_model(sup, monkeypatch):
+    saving, go = asyncio.Event(), asyncio.Event()
+
+    async def save(model, timeout=20.0):
+        saving.set()
+        await go.wait()
+    monkeypatch.setattr(sup, "_save_conversations", save)
+    await sup.ensure_model("A")
+    req = asyncio.create_task(sup.ensure_model("B"))
+    await saving.wait()
+    close = asyncio.create_task(sup.close())
+    await asyncio.sleep(0.05)
+    go.set()
+    await asyncio.wait_for(close, 5)
+    with pytest.raises(ModelLoadError):
+        await req
+    assert not sup.alive() and sup.t.spawns == ["A"]
+
+
+@pytest.mark.asyncio
+async def test_an_exclusive_job_that_waited_does_not_start_after_the_quit(sup):
+    release, ran = asyncio.Event(), []
+    holder = asyncio.create_task(_hold(sup, "A", release, "a"))
+    while not sup._inflight:
+        await asyncio.sleep(0.01)
+    job = asyncio.create_task(sup.run_exclusive(ran.append, 1))
+    await asyncio.sleep(0.05)
+    await sup.close()
+    release.set()
+    with pytest.raises(ModelLoadError):
+        await asyncio.wait_for(job, 5)
+    await holder
+    assert ran == []
+
+
+@pytest.mark.asyncio
+async def test_a_load_under_way_ends_when_telecode_quits(sup, monkeypatch):
+    monkeypatch.setattr(process.cfg, "ready_timeout_sec", lambda: 60.0)
+    monkeypatch.setattr(process.cfg, "upstream_url", lambda: "http://127.0.0.1:9")
+    sup._proc = FakeProc()
+    wait = asyncio.create_task(sup._wait_ready())
+    await asyncio.sleep(0.1)
+    sup._closed = True
+    with pytest.raises(ModelLoadError):
+        await asyncio.wait_for(wait, 5)
+    sup._proc = None
