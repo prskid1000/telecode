@@ -84,7 +84,8 @@ interface every module codes against: [docs/teledesign-contract.md](teledesign-c
   attaches them after population, populating the instance itself when the first-page lazy import skipped
   its page (the worker's import does the same, so ids agree). Content is edited in place on the canvas;
   a layer drawn / dropped into an unfilled slot of an instance fills it (`extras-host.ts`
-  `adoptSlotContent`). Empty slots → `td-editor:slots` → hatched in the shell. Tools
+  `adoptSlotContent`, queued by `slot-adoption.ts`, which adds the adoption to the undo entry of the edit that
+  caused it). Empty slots → `td-editor:slots` → hatched in the shell. Tools
   `telecode_slot_create/list/fill/reset/suggest/prefer/remove`. The 0017 instance-swap slots are gone
   (old documents keep them as plain instance-swap properties).
 - **Shader / mesh fills** (0018, extended by 0019–0021): a paint whose `customEffectId` links to
@@ -97,7 +98,10 @@ interface every module codes against: [docs/teledesign-contract.md](teledesign-c
   ancestor rotation) and `sdf(p)` (exact EDT of the rasterised outline). Animation: `extras-host.ts`
   runs a rAF loop only while an animated fill is on the page, in the viewport and the tab visible, and
   **repaints** (`requestRepaint` + node-picture invalidation) — `requestRender` bumps `sceneVersion`,
-  which autosave watches. Mesh points get on-canvas handles (`telecode_fill_mesh_edit` begin/move/end =
+  which autosave watches. A shader that only reads the mouse is redrawn on pointer movement, not every frame.
+  Theme / variable / active-mode changes call the editor's `invalidateAllPictures()` (a descendant's cached
+  picture holds resolved colours), and `graph-events.ts` refreshes `@backdrop` fills when a layer changes
+  (not per frame of an animated shader behind them). Mesh points get on-canvas handles (`telecode_fill_mesh_edit` begin/move/end =
   one undo step). Exports: PNG = renderer; SVG/PDF ask the registered rasteriser (`setProceduralRasterizer`)
   → PNG pattern; raster export of a backdrop shader renders the whole scene (`nodeNeedsSceneBackdrop`);
   HTML export keeps a PNG background and `data-td-fx` + an inline WebGL runtime (`fx-export.ts`: GLSL as
@@ -130,6 +134,10 @@ interface every module codes against: [docs/teledesign-contract.md](teledesign-c
   Bridge `select_nodes` / `switch_page` only move the plugin-API selection/page, not the editor's; the
   host's `td-editor:focus` does both. Building from a deep path (e.g. a scratch copy) fails on MAX_PATH
   (sharp's DLL): use a short `--src`; `build_open_pencil.py` keeps the path as given (`absolute()`).
+- **Patch 0023** (review fixes): a script run renders into a hidden staging frame and swaps it in only on success; its
+  result is dropped when the binding changed or went away meanwhile. An undo step on another page uses
+  `undo-step.ts` (snapshots name their page). Failed autosaves retry after 5 / 15 / 30 / 60 s and keep the bytes
+  in the editor's recovery store (`unsaved-copy.ts`). Tests: `tests/engine/app/telecode/`.
 - **Render/export** share one headless Edge (`render.py`, CDP, idle-closed, Job-bound); `render.stop()` on
   proxy cleanup. Exports are background jobs under `data/design/exports/` (24 h).
 - **Verifier checks.** `render.verify` = console, blank, overflow, small text, hit targets, **WCAG contrast**

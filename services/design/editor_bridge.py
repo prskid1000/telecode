@@ -21,6 +21,14 @@ a second client `auth` and forward `request`s through the socket; that is kept
 for parity. One page per project: a newer registration replaces the older one
 and fails its in-flight requests ("Browser reconnected"), as upstream does.
 
+Close codes the page acts on (its `src/app/automation/bridge/server.ts`):
+
+    4401  the token is not this process's (telecode restarted): the page reads it
+          again from index.html and reconnects
+    4409  another page registered for the project: the page waits until the health
+          endpoint reports nobody attached, then registers again
+    4400  malformed or out-of-order message
+
 Page endpoint: `GET /api/design/editor-bridge?project=<pid>` (see
 proxy/api_design_editor.py). The token is per process and reaches the page only
 inside the editor's index.html, which a cross-origin page cannot read; the
@@ -77,6 +85,10 @@ _PATH_OUTPUTS = {"export_svg": "svg", "export_image": "base64", "get_jsx": "jsx"
                  "telecode_export_html": "html"}
 
 _TOKEN = secrets.token_hex(32)
+
+CLOSE_BAD_MESSAGE = 4400
+CLOSE_BAD_TOKEN = 4401
+CLOSE_REPLACED = 4409
 
 
 class EditorBridgeError(RuntimeError):
@@ -213,31 +225,31 @@ async def handle_ws(request: web.Request, pid: str) -> web.WebSocketResponse:
                 logger.warning("editor_bridge: malformed message from %s", remote)
                 continue
             if not isinstance(data, dict):
-                await ws.close()
+                await ws.close(code=CLOSE_BAD_MESSAGE, message=b"not an object")
                 break
             kind = data.get("type")
             if kind == "register":
                 if not _authorized(data.get("token")):
                     logger.warning("editor_bridge: rejected registration for %s from %s", pid, remote)
-                    await ws.close()
+                    await ws.close(code=CLOSE_BAD_TOKEN, message=b"bad token")
                     break
                 authenticated = True
                 previous = _pages.get(pid)
                 _pages[pid] = _Page(ws, pid, remote, doc or store.default_doc_id(pid))
                 if previous and previous.ws is not ws:
                     _fail_pending(pid, "Browser reconnected")
-                    await previous.ws.close()
+                    await previous.ws.close(code=CLOSE_REPLACED, message=b"replaced by another page")
                 logger.info("editor_bridge: page registered for project %s", pid)
                 _wake_waiters(pid)
                 continue
             if kind == "auth":
                 if not _authorized(data.get("token")):
-                    await ws.close()
+                    await ws.close(code=CLOSE_BAD_TOKEN, message=b"bad token")
                     break
                 authenticated = True
                 continue
             if not authenticated:
-                await ws.close()
+                await ws.close(code=CLOSE_BAD_MESSAGE, message=b"not registered")
                 break
             if kind == "response":
                 page = _pages.get(pid)
@@ -445,6 +457,8 @@ async def call(pid: str, tool: str, args: Optional[Dict[str, Any]] = None,
             copy_from = args.get("copy_from")
             if copy_from is not None and not store.valid_doc_id(copy_from):
                 raise EditorBridgeError("copy_from must be a document id")
+            if copy_from is not None and copy_from == open_doc(pid):
+                await save_open(pid)
             doc = store.create_doc(pid, args.get("name"), copy_from=copy_from)
             if not doc:
                 raise EditorBridgeError("Could not create the document")
@@ -688,6 +702,21 @@ def _publish_docs(pid: str, **data: Any) -> None:
         events.publish(pid, "docs", data)
     except Exception:
         logger.debug("editor_bridge: docs event not published", exc_info=True)
+
+
+async def save_open(pid: str) -> bool:
+    """Have the open canvas write its unsaved edits, before the server copies or replaces the file.
+
+    Best effort: False (and a log line) when the page does not answer or cannot save.
+    """
+    if not open_doc(pid):
+        return False
+    try:
+        await request(pid, "telecode_doc_save", {}, timeout=10.0, wait=0.5)
+        return True
+    except Exception as exc:
+        logger.warning("design: the open canvas was not saved first: %s", exc)
+        return False
 
 
 async def open_document(pid: str, doc: Any, timeout: float = 30.0) -> Dict[str, Any]:

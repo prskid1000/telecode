@@ -639,8 +639,21 @@ def status() -> dict[str, Any]:
     # A release update overlays the same directory, so the custom build can be
     # silently replaced. Compare content rather than trusting a flag.
     if built and installed.is_file():
-        st["build_is_installed"] = _sha256(built) == _sha256(installed)
+        st["build_is_installed"] = _same_files(build_artifacts(), installed.parent)
     return st
+
+
+def _same_files(artifacts: list[Path], target: Path) -> bool:
+    """Every built file is the installed one, by size and mtime (the install copies the mtime). The launcher exe alone would
+    say yes for another build: it does not change when only a DLL does."""
+    try:
+        for f in artifacts:
+            a, b = f.stat(), (target / f.name).stat()
+            if a.st_size != b.st_size or abs(a.st_mtime_ns - b.st_mtime_ns) > 1000:
+                return False
+    except OSError:
+        return False
+    return bool(artifacts)
 
 
 # ── Operations ───────────────────────────────────────────────────────
@@ -871,6 +884,7 @@ def build(progress: Progress = _noop, *, cuda: Optional[bool] = None,
     shutil.rmtree(build_tmp, ignore_errors=True)
     build_tmp.mkdir(parents=True, exist_ok=True)
 
+    _incomplete_path().write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
     if sys.platform == "win32":
         # cl.exe only exists on PATH inside a vcvars shell, so the whole
         # configure+build has to run in one cmd. Assert VSCMD_VER — a silently
@@ -907,6 +921,7 @@ def build(progress: Progress = _noop, *, cuda: Optional[bool] = None,
     built = _built_binary()
     if not built:
         return {"ok": False, "error": "build reported success but no llama-server was produced"}
+    _incomplete_path().unlink(missing_ok=True)
     progress(f"built {built}")
     return {"ok": True, "binary": str(built), "cuda": cuda}
 
@@ -1046,6 +1061,11 @@ def _cuda_runtime_dlls() -> list[Path]:
     return []
 
 
+def _incomplete_path() -> Path:
+    """Exists from the start of a build until it succeeds."""
+    return build_dir() / ".telecode-build-incomplete"
+
+
 def install(progress: Progress = _noop) -> dict[str, Any]:
     """Overlay the built binaries onto the install dir, snapshotting what they
     replace into `.bak-<ts>/` — the same mechanism release installs use, so the
@@ -1053,6 +1073,10 @@ def install(progress: Progress = _noop) -> dict[str, Any]:
     built = _built_binary()
     if not built:
         return {"ok": False, "error": "nothing built yet"}
+
+    if _incomplete_path().is_file():
+        return {"ok": False, "error": "the last build did not finish, so the build folder can hold files of two builds. "
+                                      "Build again, then install."}
 
     target = updater.install_dir()
     if not target.is_dir():
@@ -1138,8 +1162,8 @@ def install(progress: Progress = _noop) -> dict[str, Any]:
             d = target / f.name
             if d.is_file():
                 shutil.copy2(d, backup / f.name)
+            copied.append(f.name)  # before the copy: one that fails half way must be rolled back too
             shutil.copy2(f, d)
-            copied.append(f.name)
             digests[f.name] = _sha256(d)
     except PermissionError as exc:
         # Windows will not let you overwrite a loaded exe or DLL. Failing

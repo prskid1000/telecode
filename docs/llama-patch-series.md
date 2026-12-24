@@ -745,3 +745,29 @@ cost comes from lending 2 layers instead of 13, not from the compaction (the chu
 below one chunk). At depth the chunked kernels cost more: 5 x 170k prompts prefilled at 636 vs 725 tok/s (-12%, one pair; 32 small
 attention launches per op leave the GPU underused). **So the path is off by default** (`GGML_CUDA_FA_CHUNK_ROWS` unset = 0, the old
 whole conversion and arena); set it to 147456 in the server's environment to trade that prefill for ~1.65 GB of RAM.
+
+**2026-12-24 review fixes (`0002`..`0007`).** Found by reading the series, then run on the model (`tools/cache_scenario.py`, runs
+`data/bench/cache_scenario/rev1224-*`).
+- `0002`: dedup refuses fewer than 4 slots per layer.
+- `0002`, tried and removed: counting the routing of prefetched prompt batches (the old contiguity test skipped them all). The slots then
+  follow the prompt instead of the text generated after it: hits 89.7 -> 87.4 % and 33 -> 40 experts per token on the CPU, over the same
+  18 requests. Bringing back the full refill after every prompt gained nothing (89.5 %). The dead counting code is gone.
+- `0003`: a mapped row write to a view of part of each row no longer overwrites the rest of the row (`kv_host` with
+  `kv_index_vram` off). Stream copies and K-shift commit every cell of a mapped cache first.
+- `0004`: the pool trim waits until no CUDA graph is being captured. Top-k with an empty last block no longer repeats an index.
+- `0005`: a failed decode drops the slot's state instead of saving it to LMCache; idle work runs while the server is idle (LMCache
+  flush); rollback states are exact; one slot's prompt error no longer ends the others. LMCache files carry a fingerprint of model, draft
+  model, KV types and adapters (`LMC5`; older files still load), an entry that cannot be restored is dropped, hits carry over to
+  the next turn, unfinished `.tmp` files older than an hour are deleted, and a prefetched entry nobody took is freed after 60 s.
+- `0005`: a waiting prompt is ranked by what it will really read (tokens another slot lends count as read) and gains 64 tokens per pass it
+  waits, so prompts of about the same length run in the order they came. Before, two of ten requests on four slots sat ~30 s behind later
+  ones. Prompt sharing needs equal adapters and `cache_prompt`.
+- `0006`: block verification also runs for requests with tools: a lazy grammar that still waits for its trigger restricts nothing, and
+  the output is cut after the token that triggers it (`llama_sampler_grammar_awaiting`; exactness in `test-spec-block`). Samplers that
+  change state when applied (XTC, mirostat, adaptive-p) use token rejection.
+- `0007`: `LLAMA_FAST_READ_CHUNK_MB` is capped at 1024 (a read of 4 GiB never advanced).
+- Tried and removed (`0005`): keeping an earlier turn unless the newer entry can resume within 4096 tokens of its end (to protect forks). With 2
+  checkpoints per entry it kept every turn of a plain conversation, because the answer is rendered again in the next request, and the RAM
+  budget then evicted other conversations (6 rotating: 3 misses instead of 2). A fork rule needs the prompt length of each entry.
+- `0002` and `0005` both carry the block around `llama_process` in `server-context.cpp`: keep it identical in both, or the union merge
+  writes it twice.

@@ -52,4 +52,4 @@ for rep in $(seq 1 $REPS); do
 done
 echo DONE >> "$OUT/rounds.txt"
 # llama.log starts again at every server start: keep this run's copy (the rounds.txt offsets refer to it)
-[ -f "$TC/data/logs/llama.log" ] && cp "$TC/data/logs/llama.log" "$OUT/llama.log"
+for f in llama.log proxy.log llama_prefix.jsonl; do [ -f "$TC/data/logs/$f" ] && cp "$TC/data/logs/$f" "$OUT/$f"; done

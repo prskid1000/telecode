@@ -385,7 +385,9 @@ def outcome(loc: dict, cloud: dict, judge_fn=None) -> tuple[bool, str]:
         if loc.get("ok") != cloud.get("ok"):
             return False, f"ok {loc.get('ok')} vs {cloud.get('ok')}"
         cf = facts(cloud.get("output", ""))
-        hit = {f for f in cf if f in str(loc.get("output", ""))}
+        # whole counts and URLs only: "1/2 passed" is not in "11/20 failed"
+        hit = {f for f in cf if re.search((r"(?<!\w)" + re.escape(f) + r"(?!\w)") if re.search(r"\d|://", f) else re.escape(f),
+                                          str(loc.get("output", "")))}
         if not cf:
             return True, "ok same; no URL, count or status word to compare"
         return len(hit) / len(cf) >= 0.8, f"facts {len(hit)}/{len(cf)}" + (f" missing {sorted(cf - hit)[:4]}" if cf - hit else "")
@@ -798,7 +800,11 @@ def _http_chat(
     timeout: int = 600,
     response_format: dict | None = None,
 ) -> tuple[str, dict]:
-    """Stream OpenAI /v1/chat/completions cleanly and measure TTFT, decode tok/s, prompt/cached tokens."""
+    """Stream OpenAI /v1/chat/completions and measure it.
+
+    ttft_ms is the first generated token, thinking included; ttft_visible_ms the first token of the answer. prompt_tokens is
+    the whole prompt, cached_tokens the part of it that was not read again. tg_tok_s is the server's own number, else all
+    generated tokens over the time from the first one; None when the reply came in one piece."""
     url = base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         if not url.endswith("/v1"):
@@ -824,9 +830,13 @@ def _http_chat(
     )
     t0 = time.perf_counter()
     t_first: float | None = None
+    t_visible: float | None = None
+    n_deltas = 0
     chunks: list[str] = []
     usage: dict = {}
     timings: dict = {}
+    finish_reason = None
+    done = False
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw_ln in resp:
             ln = raw_ln.decode("utf-8", errors="replace").strip()
@@ -834,38 +844,52 @@ def _http_chat(
                 continue
             body = ln[5:].strip()
             if body == "[DONE]":
+                done = True
                 break
             try:
                 ev = json.loads(body)
             except ValueError:
                 continue
+            if ev.get("error"):  # a server failure, not an answer to score
+                raise RuntimeError(f"server error mid-stream: {json.dumps(ev['error'])[:300]}")
             if isinstance(ev.get("usage"), dict):
                 usage = ev["usage"]
             if isinstance(ev.get("timings"), dict):
                 timings = ev["timings"]
             for ch in ev.get("choices") or []:
-                delta = (ch.get("delta") or {}).get("content") or ""
-                if delta:
+                finish_reason = ch.get("finish_reason") or finish_reason
+                d = ch.get("delta") or {}
+                delta = d.get("content") or ""
+                if delta or d.get("reasoning_content") or d.get("reasoning") or d.get("tool_calls"):
+                    n_deltas += 1
                     if t_first is None:
                         t_first = time.perf_counter()
+                if delta:
+                    if t_visible is None:
+                        t_visible = time.perf_counter()
                     chunks.append(delta)
     t_end = time.perf_counter()
+    if not done:
+        raise RuntimeError("the stream ended without [DONE] (server stopped or connection cut)")
     text = "".join(chunks)
     ttft_ms = round(((t_first or t_end) - t0) * 1000.0, 1)
-    gen_s = max(1e-6, t_end - (t_first or t_end)) if t_first is not None else 0.0
+    gen_s = t_end - t_first if t_first is not None and n_deltas > 1 else 0.0
     out_tok = int(timings.get("predicted_n") or usage.get("completion_tokens") or 0)
-    prompt_tok = int(timings.get("prompt_n") or usage.get("prompt_tokens") or 0)
     cached_tok = int(timings.get("cache_n") or (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+    # timings.prompt_n counts only the tokens read, usage.prompt_tokens all of them
+    prompt_tok = int(usage.get("prompt_tokens") or (int(timings.get("prompt_n") or 0) + cached_tok))
     tg_tok_s = round(timings["predicted_per_second"], 2) if timings.get("predicted_per_second") else (
         round(out_tok / gen_s, 2) if out_tok and gen_s > 0 else None
     )
     meta = {
         "ttft_ms": ttft_ms,
+        "ttft_visible_ms": round((t_visible - t0) * 1000.0, 1) if t_visible is not None else None,
         "wall_s": round(t_end - t0, 2),
         "prompt_tokens": prompt_tok,
         "cached_tokens": cached_tok,
         "completion_tokens": out_tok,
         "tg_tok_s": tg_tok_s,
+        "finish_reason": finish_reason,
     }
     return text, meta
 
@@ -897,19 +921,23 @@ def _claude_run(model: str, prompt_path: Path, cwd: Path, contract_text: str, ti
         return rc, out or b"", err or b"", round(time.perf_counter() - t0, 2)
 
 
+RECORDS = "records"   # <model>/records/<time>/: run.json and the server log of each --managed run
+METRICS = 2           # results.json rows: 2 = ttft_ms / tg_tok_s / prompt_tokens as _http_chat defines them; none = before 2026-12-24
+
+
 def _start_managed_server(a: argparse.Namespace, out_dir: Path):
     import bench_record
     import moe_cache_bench as mcb
     from llamacpp import argv as A
     from llamacpp import config as lcfg
-    from process import bind_to_lifetime_job, kill_process_tree
+    from process import bind_to_lifetime_job
 
     if mcb._server_running():
         raise SystemExit("run --managed: llama-server.exe is already running; stop it or target --url http://127.0.0.1:1235")
     if mcb._port_in_use(a.port):
         raise SystemExit(f"run --managed: port {a.port} is already in use")
     ns = argparse.Namespace(model=a.model, set=[f"parallel={a.slots}"] + list(a.set_kv), port=a.port, exe="",
-                            no_safe=a.no_safe, max_threads=0, ctx=a.ctx)
+                            no_safe=a.no_safe, max_threads=8, ctx=a.ctx or None)
     os.environ["TELECODE_SETTINGS"] = mcb._make_settings(ns)
     cmd = A.build_argv(a.model)
     cmd[0] = shutil.which(cmd[0]) or cmd[0]
@@ -919,6 +947,14 @@ def _start_managed_server(a: argparse.Namespace, out_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
     log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
     rec = bench_record.Recorder("replay_bench", sys.argv[1:], str(out_dir), f"{a.set}_{a.model}")
+
+    def failed(why: str) -> SystemExit:
+        peak.stop()
+        mcb.force_stop(proc)
+        rec.finish({"error": why, "peak_vram_mib": peak.peak}, str(log_path))
+        log_fh.close()
+        return SystemExit(why)
+
     rec.set_build(cmd[0])
     child_env = lcfg.spawn_env(a.model)
     rec.set_config(
@@ -936,21 +972,16 @@ def _start_managed_server(a: argparse.Namespace, out_dir: Path):
     )
     peak = mcb._VramPeak(a.vram_limit)
     proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=child_env)
-    peak.kill = lambda: kill_process_tree(proc.pid)
+    peak.kill = lambda: mcb.force_stop(proc)
     peak.start()
     bind_to_lifetime_job(proc.pid)
     rec.start_samples(proc.pid)
     t_wait0 = time.monotonic()
     while time.monotonic() - t_wait0 < a.ready_timeout:
         if proc.poll() is not None:
-            peak.stop()
-            log_fh.close()
-            raise SystemExit(f"llama-server exited early ({proc.returncode}); see {log_path}")
+            raise failed(f"llama-server exited early ({proc.returncode}); see {log_path}")
         if peak.exceeded:
-            peak.stop()
-            kill_process_tree(proc.pid)
-            log_fh.close()
-            raise SystemExit(f"VRAM limit tripped ({peak.peak} MiB)")
+            raise failed(f"VRAM limit tripped ({peak.peak} MiB)")
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{a.port}/health", timeout=2) as r:
                 if r.status == 200:
@@ -958,16 +989,17 @@ def _start_managed_server(a: argparse.Namespace, out_dir: Path):
         except Exception:
             time.sleep(0.5)
     else:
-        peak.stop()
-        kill_process_tree(proc.pid)
-        log_fh.close()
-        raise SystemExit(f"llama-server ready timeout after {a.ready_timeout}s")
+        raise failed(f"llama-server ready timeout after {a.ready_timeout}s")
 
     def cleanup(summary_dict: dict):
         peak.stop()
         peak.join(timeout=2)
+        summary_dict["peak_vram_mib"] = peak.peak
+        if peak.exceeded:
+            summary_dict["error"] = f"stopped by the VRAM guard ({peak.peak} MiB)"
+            print(f"run --managed: {summary_dict['error']}", file=sys.stderr)
         run_json_path = rec.finish(summary_dict, str(log_path))
-        kill_process_tree(proc.pid)
+        mcb.force_stop(proc)
         log_fh.close()
         return run_json_path
 
@@ -990,18 +1022,30 @@ def cmd_run(a: argparse.Namespace, bench_root: Path) -> int:
     url = a.url
     managed_cleanup = None
     if a.managed:
-        url, managed_cleanup = _start_managed_server(a, md)
+        # its own folder per run: run.json and the server log of the last run are kept
+        url, managed_cleanup = _start_managed_server(a, md / RECORDS / f"{_dt.datetime.now():%Y%m%d_%H%M%S}")
     elif a.target == "http" and not url:
         url = "http://127.0.0.1:1235"
 
+    # everything that changes what a run measures: a cached result of other options is not this run's result
+    opts = sha(json.dumps([a.target, a.url, bool(a.managed), a.replay_mode, bool(getattr(a, "response_format", False)), a.max_tokens,
+                           a.slots, a.ctx, sorted(a.set_kv or []), a.extra], default=str))
+    untracked = 0
     todo: list[str] = []
     for tid in ids:
         psha = (rjson(td / tid / "meta.json", {}) or {}).get("promptSha")
         con = contract_of(td, tid) if use_contract else ""
         csha = sha(con)
         if not a.force and (res.get(tid) or {}).get("rc") == "0" and res[tid].get("promptSha") == psha and res[tid].get("contract") == csha:
-            continue
+            if "opts" not in res[tid]:
+                untracked += 1  # older than option tracking: kept, never overwritten without --force
+                continue
+            if res[tid]["opts"] == opts:
+                continue
         todo.append(tid)
+    if untracked:
+        print(f"run {a.set}/{model_key}: WARNING {untracked} cached result(s) do not say which options they ran with; "
+              "--force re-runs them, or use another --model-label", file=sys.stderr)
 
     if not todo:
         print(f"run {a.set}/{model_key}: all {len(ids)} matching task(s) already cached (--force to re-run)")
@@ -1029,6 +1073,7 @@ def cmd_run(a: argparse.Namespace, bench_root: Path) -> int:
                 "sec": sec,
                 "at": _dt.datetime.now().isoformat(timespec="seconds"),
                 "client": "claude",
+                "opts": opts,
                 "promptSha": psha,
                 "contract": csha,
             }
@@ -1056,13 +1101,17 @@ def cmd_run(a: argparse.Namespace, bench_root: Path) -> int:
                 "id": tid,
                 "rc": "0",
                 "sec": stats["wall_s"],
+                "metrics": METRICS,
                 "ttft_ms": stats["ttft_ms"],
+                "ttft_visible_ms": stats["ttft_visible_ms"],
+                "finish_reason": stats["finish_reason"],
                 "tg_tok_s": stats["tg_tok_s"],
                 "prompt_tokens": stats["prompt_tokens"],
                 "cached_tokens": stats["cached_tokens"],
                 "completion_tokens": stats["completion_tokens"],
                 "at": _dt.datetime.now().isoformat(timespec="seconds"),
                 "client": f"http:{a.replay_mode}",
+                "opts": opts,
                 "promptSha": psha,
                 "contract": csha,
             }
@@ -1075,11 +1124,13 @@ def cmd_run(a: argparse.Namespace, bench_root: Path) -> int:
                 "sec": 0.0,
                 "at": _dt.datetime.now().isoformat(timespec="seconds"),
                 "client": f"http:{a.replay_mode}",
+                "opts": opts,
                 "promptSha": psha,
                 "contract": csha,
             }
         return tid, rec
 
+    guard_tripped = False
     try:
         workers = max(1, int(a.slots))
         if workers == 1:
@@ -1103,7 +1154,8 @@ def cmd_run(a: argparse.Namespace, bench_root: Path) -> int:
             summary_payload = {"set": a.set, "model": model_key, "ran": len(todo), "results_file": str(res_p)}
             rj = managed_cleanup(summary_payload)
             print(f"recorder wrote {rj}", flush=True)
-    return 0
+            guard_tripped = bool(summary_payload.get("error"))
+    return 1 if guard_tripped else 0
 
 
 def reply_of(path: Path) -> str:
@@ -1159,6 +1211,8 @@ def cmd_score(a: argparse.Namespace, bench_root: Path) -> int:
             "cloudTier": meta.get("cloudTier") or tier_of(meta.get("tier")),
             "rc": r["rc"],
             "sec": r["sec"],
+            "metrics": r.get("metrics"),
+            "finish_reason": r.get("finish_reason"),
             "ttft_ms": r.get("ttft_ms"),
             "tg_tok_s": r.get("tg_tok_s"),
             "prompt_tokens": r.get("prompt_tokens"),
@@ -1200,6 +1254,7 @@ def summarize_scores(sc: dict) -> list[dict]:
                 "badJson": sum(not s["strict"] for s in ss if s["rc"] == "0"),
                 "repairable": sum(s["repairable"] and not s["strict"] for s in ss),
                 "toolText": sum(s["toolText"] for s in ss),
+                "truncated": sum(s.get("finish_reason") == "length" for s in ss),
                 "timeouts": sum(s["rc"] == "timeout" for s in ss),
                 "p50": round(statistics.median(secs), 1) if secs else None,
                 "p90": round(secs[min(len(secs) - 1, round(0.9 * (len(secs) - 1)))], 1) if secs else None,
@@ -1208,6 +1263,13 @@ def summarize_scores(sc: dict) -> list[dict]:
             }
         )
     return rows
+
+
+def warn_old_metrics(name: str, sc: dict) -> None:
+    old = sum(s.get("ttft_ms") is not None and s.get("metrics") != METRICS for s in sc.values())
+    if old:
+        print(f"note: {old} result(s) of {name} have the older ttft / tg numbers (thinking counted into ttft, or its tokens into a "
+              "shorter time); they do not compare with newer runs. Accuracy is not affected")
 
 
 def pct(rate: int | None) -> str:
@@ -1250,7 +1312,9 @@ def cmd_report(a: argparse.Namespace, bench_root: Path) -> int:
     tot_ok = sum(r["accepted"] for r in rows)
     tot_rated = sum(r["n"] - r["infra"] for r in rows)
     tot_inf = sum(r["infra"] for r in rows)
-    print(f"{a.set} on {model_key}: {tot_ok}/{tot_rated} accepted ({tot_inf} infra)")
+    cut = sum(r["truncated"] for r in rows)
+    print(f"{a.set} on {model_key}: {tot_ok}/{tot_rated} accepted ({tot_inf} infra)" + (f", {cut} cut off by --max-tokens" if cut else ""))
+    warn_old_metrics(model_key, sc)
     print(f"{'role':24} {'n':>3} {'accept':>7} {'p50 s':>7} {'p90 s':>7} {'ttft_p50':>9} {'tg_p50':>7} {'badJSON':>8} {'repair':>7} {'toolTxt':>8} {'infra':>6}")
     for r in rows:
         tt = f"{int(r['ttft_p50_ms'])}ms" if r["ttft_p50_ms"] is not None else "-"
@@ -1286,7 +1350,7 @@ def cmd_baseline(a: argparse.Namespace, bench_root: Path) -> int:
         print(f"baseline: {a.set}/{name} exists (pass --force to replace)")
         return 1
     shutil.rmtree(dst, ignore_errors=True)
-    shutil.copytree(src, dst)
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(RECORDS))
     n = len(rjson(dst / "score.json", {}) or {})
     print(f"baseline {a.set}/{name}: {n} scored id(s) saved ({dst})")
     return 0
@@ -1303,18 +1367,22 @@ def cmd_diff(a: argparse.Namespace, bench_root: Path) -> int:
     if not s1 or not s2:
         print(f"diff: missing score ({model_key}: {len(s1)}, {against}: {len(s2)})")
         return 1
-    both = sorted(set(s1) & set(s2))
+    judged = lambda s: s["outcome"] is not None and s["rc"] in ("0", "timeout")
+    shared = set(s1) & set(s2)
+    both = sorted(i for i in shared if judged(s1[i]) and judged(s2[i]))  # an infra failure on one side drops the task on both
     r1 = {r["role"]: r for r in summarize_scores({i: s1[i] for i in both})}
     r2 = {r["role"]: r for r in summarize_scores({i: s2[i] for i in both})}
-    judged = lambda s: s["outcome"] is not None and s["rc"] in ("0", "timeout")
-    flips = [(i, s1[i]["accepted"], s2[i]["accepted"]) for i in both if judged(s1[i]) and judged(s2[i]) and s1[i]["accepted"] != s2[i]["accepted"]]
+    flips = [(i, s1[i]["accepted"], s2[i]["accepted"]) for i in both if s1[i]["accepted"] != s2[i]["accepted"]]
     if a.json:
         print(json.dumps({"roles": [{"role": k, model_key: r1[k], against: r2.get(k)} for k in r1], "flips": flips}))
         return 0
-    print(f"{'role':24} {model_key[:18]:>18} {against[:18]:>18}   (accept %, p50 s; {len(both)} ids)")
+    print(f"{'role':24} {model_key[:18]:>18} {against[:18]:>18}   (accept %, p50 s; {len(both)} ids"
+          + (f", {len(shared) - len(both)} left out: not rated on both sides" if len(shared) > len(both) else "") + ")")
     for k in r1:
         x, y = r1[k], r2.get(k) or {}
         print(f"{k:24} {pct(x['rate']) + ' ' + str(x['p50']):>18} {pct(y.get('rate')) + ' ' + str(y.get('p50')):>18}")
+    warn_old_metrics(model_key, s1)
+    warn_old_metrics(against, s2)
     for i, x, y in flips:
         print(f"  flip {i}: {model_key} {'accepted' if x else 'rejected'}, {against} {'accepted' if y else 'rejected'}")
     return 0

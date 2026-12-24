@@ -309,16 +309,16 @@ export function modal(opts) {
   return { el: dlg, close };
 }
 
-export function confirmDialog(title, message, { confirm = "Confirm", danger = false } = {}) {
+export function confirmDialog(title, message, { confirm = "Confirm", cancel = "Cancel", danger = false } = {}) {
   return new Promise((resolve) => {
     let done = false;
     modal({
       title, body: h("p", { class: "muted" }, message), width: "420px",
       actions: [
-        { label: "Cancel", kind: "ghost", onClick: () => { done = true; resolve(false); } },
+        { label: cancel, kind: "ghost", onClick: () => { done = true; resolve(false); } },
         { label: confirm, kind: danger ? "danger" : "primary", onClick: () => { done = true; resolve(true); } },
       ],
-      onClose: () => { if (!done) resolve(false); },
+      onClose: () => { if (!done) resolve(null); },
     });
   });
 }

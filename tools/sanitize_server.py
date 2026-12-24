@@ -4,7 +4,7 @@ Slow (minutes to load) and it loads the model for real: keep the context and the
 Errors are printed by the sanitizer as they happen; the server is killed after the request, the report is in --log.
 
 usage: python tools/sanitize_server.py --exe llama-server.exe -m MODEL.gguf [--prompt TEXT] [--n-predict 6] [--log sanitizer.log] [-- extra llama-server args]
-example: python tools/sanitize_server.py --exe build/test-bin-0015/llama-server.exe -m D:/.models/m.gguf -- -c 2048 -ngl 99 -ub 64 --no-warmup
+example: python tools/sanitize_server.py --exe build/llama.cpp/build-telecode/bin/llama-server.exe -m D:/.models/m.gguf -- -c 2048 -ngl 99 -ub 64 --no-warmup
 """
 import argparse
 import glob

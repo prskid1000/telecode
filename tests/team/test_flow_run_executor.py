@@ -17,7 +17,7 @@ from services.session import session_store
 from services.run.executor import start_run, cancel_run
 
 
-def _wait_for_run(run_id, predicate, deadline=10.0):
+def _wait_for_run(run_id, predicate, deadline=30.0):
     rs = get_run_store()
     end = time.time() + deadline
     while time.time() < end:

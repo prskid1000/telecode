@@ -3,7 +3,7 @@ Add-on: For qwen4exp (pooled attention index, attention through K/V row lists, u
 Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index fba91052e..d72e41386 100644
+index fba91052e..2bef2a78f 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -2811,6 +2811,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -15,7 +15,7 @@ index fba91052e..d72e41386 100644
 +        "keep the attention K/V cache in pinned host memory that the GPU reads and writes directly, instead of device memory: the cache "
 +        "takes no VRAM whatever the context size. For models whose attention reads selected cells only (qwen4exp with K/V row lists): "
 +        "a generated token then moves about 1 MB per attention layer over the bus; other models would read the whole cache per token. "
-+        "The indexer keys of such a model stay in device memory",
++        "The indexer keys of such a model go there too, unless LLAMA_KV_INDEX_VRAM keeps them in device memory",
 +        [](common_params & params) {
 +            params.kv_host = true;
 +        }
@@ -1796,10 +1796,10 @@ index cedc08c87..69e0e3103 100644
      const float *   q_d = (const float *)   q->data;
      const char  *   k_d = (const char  *)   k->data;
 diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
-index cc8ddf4ac..4aaaaae0e 100644
+index cc8ddf4ac..4e918a5c1 100644
 --- a/ggml/src/ggml-cuda/set-rows.cu
 +++ b/ggml/src/ggml-cuda/set-rows.cu
-@@ -395,10 +395,83 @@ void set_rows_cuda<half, int64_t>(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -395,10 +395,84 @@ void set_rows_cuda<half, int64_t>(ggml_backend_cuda_context & ctx, const ggml_te
      }
  }
  
@@ -1837,6 +1837,7 @@ index cc8ddf4ac..4aaaaae0e 100644
 +    const ggml_tensor * src1 = dst->src[1];
 +    const int64_t n_rows = src0->ne[1];
 +    if (dst->ne[2] != 1 || dst->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1 || ggml_nelements(src1) != n_rows || n_rows <= 0 ||
++            dst->nb[1] != ggml_row_size(dst->type, dst->ne[0]) || // a view of part of each row: the rest of the row is not ours to write
 +            dst->nb[1] % 8 != 0 || ((uintptr_t) dst->data) % 8 != 0 || !ggml_is_contiguous(src1)) {
 +        return false;
 +    }
@@ -2083,7 +2084,7 @@ index 096c3d887..54c6ad96d 100644
      bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
      bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 129bb6da5..5740460cf 100644
+index 129bb6da5..838d0cdc8 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -62,6 +62,43 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -2315,7 +2316,29 @@ index 129bb6da5..5740460cf 100644
      }
  }
  
-@@ -1301,6 +1492,16 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+@@ -876,6 +1067,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+ 
+             assert(ssrc != sdst);
+ 
++            // the copy covers the whole stream, also the cells no sequence has used yet
++            ensure_mapped_range(ssrc, 0, get_size());
++            ensure_mapped_range(sdst, 0, get_size());
++
+             for (uint32_t il = 0; il < layers.size(); ++il) {
+                 const auto & layer = layers[il];
+ 
+@@ -900,6 +1095,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+                 std::any_of(layers.begin(), layers.end(), [&](const auto & layer) {
+                     return hparams.has_rope(layer.il);
+                 })) {
++            for (uint32_t s = 0; s < n_stream; ++s) {
++                ensure_mapped_range(s, 0, get_size()); // the shift graph covers every cell
++            }
++
+             ggml_backend_sched_reset(sched);
+ 
+             auto * res = lctx->get_gf_res_reserve();
+@@ -1301,6 +1500,16 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
      return layers[ikv].k;
  }
  
@@ -2332,7 +2355,7 @@ index 129bb6da5..5740460cf 100644
  const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
      GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
  
-@@ -1637,6 +1838,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
+@@ -1637,6 +1846,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
      int64_t * data = (int64_t *) dst->data;
  
      for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
@@ -2340,7 +2363,7 @@ index 129bb6da5..5740460cf 100644
          const int64_t offs = sinfo.strm[s]*get_size();
  
          for (uint32_t i = 0; i < sinfo.size(); ++i) {
-@@ -2131,6 +2333,12 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
+@@ -2131,6 +2341,12 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
          }
      }
  
@@ -2353,7 +2376,7 @@ index 129bb6da5..5740460cf 100644
      ggml_backend_tensor_set(pool_idxs, pool_idxs_data.data(), 0, ggml_nbytes(pool_idxs));
      ggml_backend_tensor_set(pool_pos,  pool_pos_data.data(),  0, ggml_nbytes(pool_pos));
      ggml_backend_tensor_set(pool_mask, pool_mask_data.data(), 0, ggml_nbytes(pool_mask));
-@@ -2873,6 +3081,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2873,6 +3089,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
              runs.push_back({idxs[i0], idxs[i1 - 1] + 1});
              i0 = i1;
          }
@@ -2363,7 +2386,7 @@ index 129bb6da5..5740460cf 100644
      }
  
      uint32_t v_trans;
-@@ -3197,6 +3408,9 @@ bool llama_kv_cache_context::apply() {
+@@ -3197,6 +3416,9 @@ bool llama_kv_cache_context::apply() {
      kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
      n_kv      = kv->get_n_kv(sinfos[i_cur]);
      n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);

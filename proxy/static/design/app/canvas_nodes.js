@@ -75,7 +75,7 @@ export function mountDocs({ pid, bar, anchor, reload }) {
     open = id === listing.default ? null : id;
     prefs.set(docPref(pid), open);
     draw();
-    reload(open);
+    reload(id);
   }
   async function create(copyFrom) {
     const name = await promptDialog(copyFrom ? "Duplicate canvas" : "New canvas", {
@@ -124,6 +124,12 @@ export function mountDocs({ pid, bar, anchor, reload }) {
     onReady(docId) {
       if (docId && docId !== (open || listing.default)) { open = docId === listing.default ? null : docId; prefs.set(docPref(pid), open); }
       refresh();
+    },
+    // The switch did not happen (the open canvas could not be saved): show the one still open.
+    onStay(docId) {
+      open = docId && docId !== listing.default ? docId : null;
+      prefs.set(docPref(pid), open);
+      draw();
     },
     cleanup() { offEv(); b.remove(); },
   };

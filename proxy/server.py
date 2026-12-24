@@ -20,6 +20,7 @@ import logging
 import re
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -61,6 +62,7 @@ from proxy.tool_registry import (
 )
 from proxy.tool_search import BM25Index
 from llamacpp import config as llama_cfg
+import process
 from process import ModelLoadError, get_supervisor
 
 log = logging.getLogger("telecode.proxy")
@@ -319,7 +321,7 @@ class AnthropicAdapter(ClientAdapter):
 
     def emit_final_text(self, text: str, reasoning_cfg: dict[str, Any], *,
                         usage: dict[str, Any] | None = None,
-                        think_chars: int = 0) -> bytes:
+                        think_chars: int = 0, truncated: bool = False) -> bytes:
         """Emit complete final text block + message_delta/stop after intercepting synthetic StructuredOutput."""
         if self.state is None:
             self.reset_state(reasoning_cfg)
@@ -340,7 +342,7 @@ class AnthropicAdapter(ClientAdapter):
         if text:
             out += self.state._emit_text_like("text", text)
             out += self.state._close_current()
-        self.state._stop_reason = "end_turn"
+        self.state._stop_reason = "max_tokens" if truncated else "end_turn"
         self.state._finished = True
         self._next_index = self.state._next_index
         out += self.state.finish()
@@ -449,7 +451,7 @@ class OpenAIAdapter(ClientAdapter):
 
     def emit_final_text(self, text: str, reasoning_cfg: dict[str, Any], *,
                         usage: dict[str, Any] | None = None,
-                        think_chars: int = 0) -> bytes:
+                        think_chars: int = 0, truncated: bool = False) -> bytes:
         out = bytearray()
         if text:
             ch = {
@@ -465,7 +467,7 @@ class OpenAIAdapter(ClientAdapter):
             "object": "chat.completion.chunk",
             "created": int(time.time()),
             "model": self.client_model or "unknown",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length" if truncated else "stop"}],
         }
         if isinstance(usage, dict) and usage:
             fin["usage"] = usage
@@ -514,7 +516,7 @@ class GeminiAdapter(ClientAdapter):
 
     def emit_final_text(self, text: str, reasoning_cfg: dict[str, Any], *,
                         usage: dict[str, Any] | None = None,
-                        think_chars: int = 0) -> bytes:
+                        think_chars: int = 0, truncated: bool = False) -> bytes:
         if self.state is None:
             self.reset_state(reasoning_cfg)
         assert self.state is not None
@@ -522,7 +524,7 @@ class GeminiAdapter(ClientAdapter):
             self.state._usage = usage
         self.state._think_chars = max(self.state._think_chars, think_chars)
         self.state._visible_chars += len(text or "")
-        self.state._finish = "stop"
+        self.state._finish = "length" if truncated else "stop"
         if text:
             self.state._held.append({"text": text})
         return self.state.finish()
@@ -710,7 +712,7 @@ def _apply_tool_transforms(
     has_schema_req = "grammar" in body or (
         isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")
     )
-    if has_schema_req:
+    if has_schema_req and body.get("tool_choice") != "none":  # "none": no call can carry the schema, the grammar stays
         other_tools = [t for t in tools if _fn_name(t) != "StructuredOutput"]
         if not other_tools:
             body.pop("tools", None)
@@ -1095,9 +1097,6 @@ async def _inline_media_urls(body: dict[str, Any], inbound_protocol: str) -> Non
                                    "data": data}
 
 
-_MODEL_EFFORT: dict[str, tuple[str, Any]] = {}
-
-
 def _freeze_effort(
     internal: dict[str, Any],
     inference: dict[str, Any],
@@ -1109,7 +1108,9 @@ def _freeze_effort(
 
     When `model_key` is given, all conversations on that model share the same template
     effort (eliminating token-9 prefix breaks between `low`/`high` subagents while per-turn
-    `thinking_budget_tokens` still controls reasoning length independently).
+    `thinking_budget_tokens` still controls reasoning length independently): the configured
+    `reasoning_effort.default`, else the template's own default. It is never taken from a request, or the
+    first caller after a start (e.g. one with thinking off) would set it for everybody.
     """
     cfg = inference.get("reasoning_effort")
     key = str(cfg.get("template_key") or "").strip() if isinstance(cfg, dict) else ""
@@ -1118,31 +1119,27 @@ def _freeze_effort(
     ctk = dict(internal.get("chat_template_kwargs") or {})
     cur = ctk.get(key)
 
+    if cur in ("off", "none", False) and "thinking_budget_tokens" not in internal:
+        return  # thinking off with no budget to enforce it: only the template can, so this request keeps it
+
     frozen: Any = None
     has_frozen = False
     if model_key:
-        mk_entry = _MODEL_EFFORT.get(model_key)
-        if mk_entry is not None and mk_entry[0] == key:
-            frozen = mk_entry[1]
-            has_frozen = True
-        else:
-            if state is not None and "effort" in state:
-                default_eff = state["effort"]
-            elif isinstance(cfg, dict) and "default" in cfg:
-                default_eff = cfg.get("default")
-            else:
-                default_eff = cur
-            _MODEL_EFFORT[model_key] = (key, default_eff)
-            frozen = default_eff
-            has_frozen = True
+        frozen = cfg.get("default")
+        has_frozen = True
 
     if state is not None:
-        if "effort" not in state:
-            state["effort"] = frozen if has_frozen else cur
-            conv_state.STORE.dirty()
-            if not has_frozen:
+        if has_frozen:
+            if state.get("effort", cur) != frozen or "effort" not in state:
+                state["effort"] = frozen
+                conv_state.STORE.dirty()
+        elif "effort" not in state:
+            if cur in ("off", "none", False):
                 return
-        elif not has_frozen:
+            state["effort"] = cur
+            conv_state.STORE.dirty()
+            return
+        else:
             frozen = state["effort"]
             has_frozen = True
     elif not has_frozen:
@@ -1361,22 +1358,32 @@ def _upstream_priority(
     return 0
 
 
+# 1 = heavy warm, 2 = cold, 4 = an ephemeral one-shot with a large prompt (`_acquire_upstream_slot` raises 3 to 4):
+# all of them prefill a lot, so all count against heavy_max.
+_HEAVY_PRIOS = (1, 2, 4)
+
+
 class _UpstreamGate:
     """Priority-ordered concurrency & lane limiter per asyncio loop so burst traffic
     queues cleanly in the proxy without starving warm agent turns.
+
+    Waiters are ordered by arrival time + priority * AGING_SEC: a request is overtaken by a more urgent one only
+    while that arrives within AGING_SEC per priority step, so steady warm traffic cannot starve the others.
     """
+
+    AGING_SEC = 60.0
 
     def __init__(self) -> None:
         self.in_flight = 0
         self.warm_active = 0
         self.heavy_active = 0
         self.seq = 0
-        self.waiters: list[tuple[int, int, int, asyncio.Future[None]]] = []
+        self.waiters: list[tuple[float, int, int, int, asyncio.Future[None]]] = []  # (rank, seq, prio, heavy_max, fut)
 
     def _can_admit(self, limit: int, prio: int, heavy_max: int) -> bool:
         if self.in_flight >= limit:
             return False
-        if prio in (1, 2) and heavy_max > 0 and limit > heavy_max and self.heavy_active >= heavy_max:
+        if prio in _HEAVY_PRIOS and heavy_max > 0 and limit > heavy_max and self.heavy_active >= heavy_max:
             return False
         return True
 
@@ -1385,7 +1392,7 @@ class _UpstreamGate:
         track_warm = prio == 0
         if track_warm:
             self.warm_active += 1
-        track_heavy = prio in (1, 2) and heavy_max > 0 and limit > heavy_max
+        track_heavy = prio in _HEAVY_PRIOS and heavy_max > 0 and limit > heavy_max
         if track_heavy:
             self.heavy_active += 1
         return (track_warm, track_heavy)
@@ -1393,10 +1400,10 @@ class _UpstreamGate:
     def _wake_next(self, limit: int) -> None:
         if not self.waiters or self.in_flight >= limit:
             return
-        deferred: list[tuple[int, int, int, asyncio.Future[None]]] = []
+        deferred: list[tuple[float, int, int, int, asyncio.Future[None]]] = []
         while self.in_flight < limit and self.waiters:
             item = heapq.heappop(self.waiters)
-            prio, _seq, hmax, fut = item
+            _rank, _seq, prio, hmax, fut = item
             if fut.done():
                 continue
             if self._can_admit(limit, prio, hmax):
@@ -1428,15 +1435,24 @@ class _UpstreamGate:
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[None] = loop.create_future()
             self.seq += 1
-            heapq.heappush(self.waiters, (priority, self.seq, heavy_max, fut))
+            rank = time.monotonic() + priority * self.AGING_SEC
+            heapq.heappush(self.waiters, (rank, self.seq, priority, heavy_max, fut))
             try:
                 await fut
                 acquired = True
                 track_warm = priority == 0
-                track_heavy = priority in (1, 2) and heavy_max > 0 and limit > heavy_max
+                track_heavy = priority in _HEAVY_PRIOS and heavy_max > 0 and limit > heavy_max
             except BaseException:
                 if not fut.done():
                     fut.cancel()
+                elif not fut.cancelled():
+                    # cancelled after _wake_next had already counted this waiter in: give the permit back
+                    self.in_flight -= 1
+                    if priority == 0:
+                        self.warm_active -= 1
+                    if priority in _HEAVY_PRIOS and heavy_max > 0 and limit > heavy_max:
+                        self.heavy_active -= 1
+                    self._wake_next(limit)
                 raise
 
         def release_cold() -> None:
@@ -1458,7 +1474,8 @@ class _UpstreamGate:
 
 
 _UPSTREAM_GATES: dict[int, _UpstreamGate] = {}
-_CONV_COLD_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+# weak: a lock lives as long as a request holds or waits for it
+_CONV_COLD_LOCKS: weakref.WeakValueDictionary[tuple[int, str], asyncio.Lock] = weakref.WeakValueDictionary()
 _COLD_PP_MIN_BYTES = 12000
 _HEAVY_DELTA_CHARS = 12000
 _WARM_CONVS: OrderedDict[str, float] = OrderedDict()
@@ -1677,6 +1694,41 @@ def _is_conv_warm(conv_key: str | None, state: dict[str, Any] | None = None) -> 
     return False
 
 
+def _held_by_running_server(conv_key: str | None) -> bool:
+    """Warm, and used since llama-server last started: an unload empties the slots, not the warm marks."""
+    used = _WARM_CONVS.get(conv_key or "")
+    return used is not None and used >= (process._SUPERVISOR.loaded_at() if process._SUPERVISOR else 0.0)
+
+
+def _forget_warm_convs() -> None:
+    """llama-server was started or stopped: its slots hold no conversation any more."""
+    _WARM_CONVS.clear()
+    conv_state.STORE.drop_fields("warm", "last_chars")
+
+
+process.SERVER_CHANGE_HOOKS.append(_forget_warm_convs)
+
+
+def _still_warm(prep: dict[str, Any]) -> bool | None:
+    """prep["warm"], checked again once the model is held: loading it may have emptied the slots since."""
+    if prep.get("warm") and prep.get("conv_key"):
+        return _is_conv_warm(prep["conv_key"])
+    return prep.get("warm")
+
+
+def _note_served(prep: dict[str, Any], stats: dict[str, Any]) -> None:
+    """After a round: when llama-server produced output, it holds this prompt now. A failed one leaves no trace."""
+    if not any(stats.get(k) for k in ("finish_reason", "usage", "content", "reasoning", "prompt_tokens")):
+        return
+    key = prep.get("conv_key")
+    _mark_conv_warm(key)
+    st = conv_state.STORE.get(key)
+    if st is not None and prep.get("total_chars") and st.get("last_chars") != prep["total_chars"]:
+        st["last_chars"] = prep["total_chars"]
+        conv_state.STORE.dirty()
+        conv_state.STORE.save()
+
+
 def _mark_conv_warm(conv_key: str | None) -> None:
     if not conv_key:
         return
@@ -1746,8 +1798,13 @@ async def _fire_lmcache_prefetch(internal_body: dict[str, Any]) -> None:
         pass
 
 
-def _maybe_schedule_prefetch(internal_body: dict[str, Any]) -> None:
-    if not config.get_nested("llamacpp.lmcache") or not config.get_nested("llamacpp.lmcache_disk"):
+def _maybe_schedule_prefetch(internal_body: dict[str, Any], model: str = "", *, warm: bool = False) -> None:
+    """Read a queued conversation's saved state ahead. Not for a warm one: a slot most likely still holds it."""
+    if warm:
+        return
+    # the model's own setting wins over the global one, as in argv.py
+    cfg = {**(config.get_nested("llamacpp", {}) or {}), **llama_cfg.model_cfg(model)}
+    if not cfg.get("lmcache") or not cfg.get("lmcache_disk"):
         return
     if internal_body.get("cache_prompt") is False or not internal_body.get("messages"):
         return
@@ -1830,12 +1887,14 @@ async def _acquire_upstream_slot(
             yield _rel_nolim
             return
         _fast_res, heavy_max, _ = _lane_limits(limit)
+        if prio == 3 and _body_chars_hint(internal_body) >= _COLD_PP_MIN_BYTES:
+            prio = 4
         gate = _UPSTREAM_GATES.get(loop_id)
         if gate is None:
             gate = _UpstreamGate()
             _UPSTREAM_GATES[loop_id] = gate
         if not gate._can_admit(limit, prio, heavy_max):
-            _maybe_schedule_prefetch(internal_body)
+            _maybe_schedule_prefetch(internal_body, model, warm=_held_by_running_server(conv_key))
         async with gate.slot(limit, prio, heavy_max=heavy_max) as release_cold:
             def _release_all() -> None:
                 release_cold()
@@ -1912,7 +1971,13 @@ async def _prepare_internal_body(
     # 3a. Per-conversation state (proxy/conv_state.py): keyed on the translated messages before any of our
     #     transforms, so settings and injections never change the key.
     conv_key = conv_state.conversation_key(body, internal.get("messages") or [])
-    state = conv_state.STORE.get(conv_key)
+    if (conv_state.session_id(body) is None
+            and not any(m.get("role") in ("assistant", "tool") for m in internal.get("messages") or [])):
+        # No session id and nothing answered yet: a new conversation that only shares its first message with an
+        # older one, so that one's date, notes and tool list are not its own.
+        state = conv_state.STORE.restart(conv_key, keep=("warm", "last_chars"))
+    else:
+        state = conv_state.STORE.get(conv_key)
     _eff_hdr = (request.headers.get("X-Telecode-Uniform-Effort") or "").strip().lower()
     _uniform_effort = proxy_config.uniform_template_effort()
     if _eff_hdr in ("0", "false", "no", "off"):
@@ -2086,9 +2151,6 @@ async def _prepare_internal_body(
             diff = abs(total_chars - prev_chars)
             if total_chars >= prev_chars or diff < heavy_thr:
                 delta_chars = diff
-        state["last_chars"] = total_chars
-        conv_state.STORE.dirty()
-        conv_state.STORE.save()
 
     managed_intercept = {
         _MGR[n].name for n in managed_inject if n in _MGR
@@ -2122,6 +2184,7 @@ async def _prepare_internal_body(
         "warm": _is_conv_warm(conv_key, state),
         "is_compaction": is_compaction,
         "delta_chars": delta_chars,
+        "total_chars": total_chars,
         "synthetic_structured_output": synthetic_so,
         "reuse_bucket": reuse_bucket,
     }
@@ -2677,11 +2740,13 @@ async def _run_upstream_round(
     pending_events: list[dict[str, Any]] = []
     visible_buf: list[str] = []
     flushed_buffered = False
+    # An intercepted call whose round is complete but for llama.cpp's usage chunk (sent after the finish chunk)
+    captured: InterceptedToolCall | None = None
     # Tool-call assembly (per-call-index)
     tool_parts: dict[int, dict[str, Any]] = {}
     tool_order: list[int] = []
 
-    adapter.reset_state(reasoning_cfg, max_tokens=int(internal_body.get("max_tokens") or 0))
+    adapter.reset_state(reasoning_cfg, max_tokens=xlate.output_limit(internal_body))
 
     # Thinking is NOT a decision signal. llama.cpp's `--reasoning-format none`
     # inlines <think>…</think> into `delta.content`, so a rule of "any content
@@ -2718,7 +2783,6 @@ async def _run_upstream_round(
                         return None
 
                     async for chunk in upstream_resp.content.iter_any():
-                        release_cold()
                         text = chunk.decode("utf-8", errors="replace")
                         buf += text
 
@@ -2731,8 +2795,12 @@ async def _run_upstream_round(
                                     break
                             if data_line is None:
                                 continue
+                            # the first real event, not llama-server's ":" ping, says the prompt is read
+                            release_cold()
                             if data_line.strip() == "[DONE]":
                                 # End of stream
+                                if captured is not None:
+                                    return captured
                                 flushed_buffered = await _finalize_buffered_events(
                                     require_text=require_text,
                                     require_structured_tool=require_structured_tool,
@@ -2759,6 +2827,20 @@ async def _run_upstream_round(
                             prefix_report.note_event(stats, event)
                             if not isinstance(event, dict):
                                 continue
+                            if event.get("error") and not event.get("choices") and captured is None:
+                                # llama.cpp failed mid-generation: the client must not take the partial text as an answer
+                                _err = event["error"]
+                                _msg = str(_err.get("message") or _err) if isinstance(_err, dict) else str(_err)
+                                _code = _err.get("code") if isinstance(_err, dict) else None
+                                log.warning("upstream error mid-stream: %s", _msg[:500])
+                                tail = adapter.close_open_block()
+                                if tail:
+                                    async with write_lock:
+                                        await _ensure_prepared(resp, request)
+                                        await _write_sse(resp, tail)
+                                await _write_stream_error(resp, request, write_lock, adapter,
+                                                          _code if isinstance(_code, int) else 500, _msg)
+                                return None
                             _ch = event.get("choices") or []
                             if _ch and isinstance(_ch[0], dict):
                                 _dl = _ch[0].get("delta") or {}
@@ -2770,6 +2852,10 @@ async def _run_upstream_round(
                                     stats["finish_reason"] = _ch[0].get("finish_reason")
                             if isinstance(event.get("usage"), dict):
                                 stats["usage"] = event["usage"]
+                            if captured is not None:
+                                if isinstance(event.get("usage"), dict):
+                                    return captured
+                                continue
 
                             # ── Pre-decision: watch first content signal ────────
                             just_decided = False
@@ -2812,7 +2898,10 @@ async def _run_upstream_round(
                                             just_decided = True
                                         # else still waiting for full name
                                     elif choices[0].get("finish_reason"):
-                                        if not require_text:
+                                        # without the required StructuredOutput call the round is retried at [DONE]
+                                        # (_finalize_buffered_events); only a token-limit stop goes out as it is
+                                        if not require_text and not (
+                                                require_structured_tool and choices[0].get("finish_reason") != "length"):
                                             decided = "passthrough"
                                             just_decided = True
                                     elif content:
@@ -2905,13 +2994,17 @@ async def _run_upstream_round(
                                             async with write_lock:
                                                 await _ensure_prepared(resp, request)
                                                 await _write_sse(resp, tail)
-                                        return InterceptedToolCall(
+                                        captured = InterceptedToolCall(
                                             id=entry["id"] or f"call_{uuid.uuid4().hex[:12]}",
                                             name=entry["name"],
                                             arguments=entry["arguments"],
                                             hallucinated=(entry["name"] not in intercept_names),
                                         )
+                                        if isinstance(event.get("usage"), dict):
+                                            return captured
                             # else decided is None: still pre-decision, keep reading
+                    if captured is not None:
+                        return captured
                     # stream closed without [DONE]: still finish the client's message
                     flushed_buffered = await _finalize_buffered_events(
                         require_text=require_text,
@@ -2933,6 +3026,8 @@ async def _run_upstream_round(
                         async with write_lock:
                             await _write_sse(resp, adapter.end_stream())
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        if captured is not None:
+            return captured  # the call is complete, only its usage chunk is missing
         err_desc = str(exc) or type(exc).__name__
         log.warning("upstream connection error: %s", err_desc)
         await _write_stream_error(resp, request, write_lock, adapter, 502, f"upstream connection failed: {err_desc}")
@@ -2969,6 +3064,27 @@ async def _emit_status(
 # ═══════════════════════════════════════════════════════════════════════
 # Streaming intercept loop
 # ═══════════════════════════════════════════════════════════════════════
+
+async def _until_client_leaves(request: web.Request, coro: Any, poll: float = 1.0) -> web.StreamResponse:
+    """Await `coro`, cancelling it once the client's connection is gone.
+
+    aiohttp does not cancel handlers on a disconnect, and a round that writes nothing (queued at the gate, reading a
+    prompt, not streaming) would never notice: it kept its gate permit and a llama-server slot to the end."""
+    task = asyncio.ensure_future(coro)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=poll)
+            if done:
+                return task.result()
+            transport = request.transport
+            if transport is None or transport.is_closing() is True:
+                log.info("client disconnected, cancelling its request (%s %s)", request.method, request.path)
+                return web.Response(status=499, reason="Client Closed Request")
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
 
 async def _run_streaming(
     prep: dict[str, Any],
@@ -3009,7 +3125,10 @@ async def _run_streaming_leased(
         from proxy import llama_caps
         if await llama_caps.supports_defer_loading(active_model, force=True):
             info = prep["defer_refresh"]
-            tmp_body = {**body, "tools": info["tools_raw"]}
+            # the synthetic StructuredOutput tool is newer than the snapshot, and the schema it carries is nowhere else
+            extra = [t for t in body.get("tools") or []
+                     if prep.get("synthetic_structured_output") and _tool_name(t) == "StructuredOutput"]
+            tmp_body = {**body, "tools": [*info["tools_raw"], *extra]}
             tmp_body, new_deferred = _apply_tool_transforms(
                 tmp_body, info["profile"], True, info["managed_inject"],
                 sticky=info["sticky"], defer_supported=True,
@@ -3090,7 +3209,7 @@ async def _run_streaming_leased(
                         known_names=known_names,
                         write_lock=write_lock,
                         stats=round_stats,
-                        warm=True if _rt > 0 else prep.get("warm"),
+                        warm=True if _rt > 0 else _still_warm(prep),
                         compaction=is_compaction,
                         require_text=(is_compaction and _rt == 0 and not compact_retried),
                         require_structured_tool=(
@@ -3102,7 +3221,6 @@ async def _run_streaming_leased(
                     )
                     prefix_report.finish(rep_ctx, round_stats)
                     _record_cache_reuse(prep.get("reuse_bucket"), round_stats)
-                    _mark_conv_warm(prep.get("conv_key"))
                 except ConnectionResetError:
                     # (aiohttp >= 3.10's ClientConnectionResetError subclasses it.)
                     # The client hung up mid-stream (agy cancels its background
@@ -3112,6 +3230,8 @@ async def _run_streaming_leased(
                     log.info("client disconnected mid-stream (%s %s)", request.method, request.path)
                     client_gone = True
                     break
+                finally:
+                    _note_served(prep, round_stats)
                 if round_stats.get("retry_empty") and is_compaction and not compact_retried:
                     compact_retried = True
                     log.warning("compaction produced empty/non-summary reply — retrying once with reinforced summary prompt")
@@ -3154,10 +3274,12 @@ async def _run_streaming_leased(
             _rid = request.get("_rid")
 
             if tool_name == "StructuredOutput" and synthetic_so:
+                truncated = False
                 try:
                     compact_json = json.dumps(json.loads(tool_call.arguments), ensure_ascii=False)
                 except (json.JSONDecodeError, TypeError):
                     compact_json = (tool_call.arguments or "").strip() or "{}"
+                    truncated = round_stats.get("finish_reason") == "length"
                 rs_txt, _ = _split_reasoning("".join(round_stats.get("content") or []),
                                              "".join(round_stats.get("reasoning") or []), reasoning_cfg)
                 frame = adapter.emit_final_text(
@@ -3165,6 +3287,7 @@ async def _run_streaming_leased(
                     reasoning_cfg,
                     usage=round_stats.get("usage"),
                     think_chars=len(rs_txt),
+                    truncated=truncated,
                 )
                 async with write_lock:
                     await _ensure_prepared(resp, request)
@@ -3402,7 +3525,7 @@ async def _run_non_streaming_leased(
     summaries: list[str] = []
     structured_retried = False
     synthetic_so = bool(prep.get("synthetic_structured_output"))
-    max_tokens_int = int(body.get("max_tokens") or 0)
+    max_tokens_int = xlate.output_limit(body)
 
     for _rt in range(max_roundtrips):
         rep_ctx = prefix_report.begin(prep.get("conv_key"), body, _rt + 1, request.get("_rid"))
@@ -3410,7 +3533,7 @@ async def _run_non_streaming_leased(
         try:
             async with _acquire_upstream_slot(
                 body,
-                warm=True if _rt > 0 else prep.get("warm"),
+                warm=True if _rt > 0 else _still_warm(prep),
                 compaction=bool(prep.get("is_compaction")),
                 delta_chars=prep.get("delta_chars") if _rt == 0 else None,
             ) as release_cold:
@@ -3436,9 +3559,9 @@ async def _run_non_streaming_leased(
         prefix_report.note_event(round_stats, result)
         prefix_report.finish(rep_ctx, round_stats)
         _record_cache_reuse(prep.get("reuse_bucket"), round_stats)
-        _mark_conv_warm(prep.get("conv_key"))
 
         choice = (result.get("choices") or [{}])[0]
+        _note_served(prep, {**round_stats, "finish_reason": choice.get("finish_reason")})
         msg = choice.get("message", {}) or {}
         tool_calls = msg.get("tool_calls") or []
         finish = choice.get("finish_reason")
@@ -3490,15 +3613,18 @@ async def _run_non_streaming_leased(
             _rid = request.get("_rid")
 
             if tool_name == "StructuredOutput" and synthetic_so:
+                so_finish = "stop"
                 try:
                     compact_json = json.dumps(json.loads(fn.get("arguments", "{}") or "{}"), ensure_ascii=False)
                 except (json.JSONDecodeError, TypeError):
                     compact_json = (fn.get("arguments", "") or "").strip() or "{}"
+                    if finish == "length":
+                        so_finish = "length"
                 new_msg = dict(msg)
                 new_msg.pop("tool_calls", None)
                 new_msg["content"] = compact_json
                 choices = list(result.get("choices") or [{}])
-                choices[0] = {**choice, "message": new_msg, "finish_reason": "stop"}
+                choices[0] = {**choice, "message": new_msg, "finish_reason": so_finish}
                 result["choices"] = choices
                 synthetic_done = True
                 break
@@ -3685,9 +3811,9 @@ async def handle_anthropic_messages(request: web.Request) -> web.StreamResponse:
         prep = await _prepare_internal_body(body, request, "anthropic")
         if prep["body"].get("stream", False):
             adapter = AnthropicAdapter(client_model=prep["client_model"])
-            resp = await _run_streaming(prep, request, adapter)
+            resp = await _until_client_leaves(request, _run_streaming(prep, request, adapter))
         else:
-            resp = await _run_non_streaming(prep, request, "anthropic")
+            resp = await _until_client_leaves(request, _run_non_streaming(prep, request, "anthropic"))
         request_log.finish(rid, resp.status)
         return resp
     except Exception as exc:
@@ -3710,9 +3836,9 @@ async def handle_openai_chat_completions(request: web.Request) -> web.StreamResp
         prep = await _prepare_internal_body(body, request, "openai")
         if prep["body"].get("stream", False):
             adapter = OpenAIAdapter(client_model=prep["client_model"])
-            resp = await _run_streaming(prep, request, adapter)
+            resp = await _until_client_leaves(request, _run_streaming(prep, request, adapter))
         else:
-            resp = await _run_non_streaming(prep, request, "openai")
+            resp = await _until_client_leaves(request, _run_non_streaming(prep, request, "openai"))
         request_log.finish(rid, resp.status)
         return resp
     except Exception as exc:
@@ -3805,7 +3931,10 @@ async def handle_openai_responses(request: web.Request) -> web.StreamResponse:
     try:
         supervisor = await get_supervisor()
         async with supervisor.use_model(active):
-            return await _responses_upstream(request, rid, fwd, client_model)
+            resp = await _until_client_leaves(request, _responses_upstream(request, rid, fwd, client_model))
+            if resp.status == 499:
+                request_log.finish(rid, 499, error="client disconnected")
+            return resp
     except ModelLoadError as exc:
         log.error("model swap failed: %s", exc, exc_info=True)
         request_log.finish(rid, 503, error=str(exc))
@@ -3896,12 +4025,13 @@ async def _responses_upstream(request: web.Request, rid: Any, fwd: dict[str, Any
                     resp_counts = {"reasoning": 0, "output": 0}
                     max_out = int(fwd.get("max_output_tokens") or 0)
                     async for chunk in up.content.iter_any():
-                        release_cold()
                         buf += decoder.decode(chunk).replace("\r\n", "\n")
                         while "\n\n" in buf:
                             event, buf = buf.split("\n\n", 1)
                             if not event.strip():
                                 continue
+                            if any(ln.startswith("data:") for ln in event.split("\n")):
+                                release_cold()  # not on llama-server's ":" ping: the prompt is still being read then
                             out = _rewrite_responses_event(
                                 event, client_model, counts=resp_counts, max_output_tokens=max_out,
                             ) + "\n\n"
@@ -4060,9 +4190,9 @@ async def handle_gemini_generate(request: web.Request) -> web.StreamResponse:
         prep = await _prepare_internal_body(body, request, "gemini")
         prep["client_model"] = client_name   # echoed back as modelVersion
         if body["stream"]:
-            resp = await _run_streaming(prep, request, GeminiAdapter(client_model=client_name))
+            resp = await _until_client_leaves(request, _run_streaming(prep, request, GeminiAdapter(client_model=client_name)))
         else:
-            resp = await _run_non_streaming(prep, request, "gemini")
+            resp = await _until_client_leaves(request, _run_non_streaming(prep, request, "gemini"))
         request_log.finish(rid, resp.status)
         return resp
     except Exception as exc:
@@ -4521,6 +4651,7 @@ def create_app() -> web.Application:
     app.router.add_get("/ui/legacy", _redirect_to("/tasks"))
     app.on_cleanup.append(_stop_design_services)
     app.on_cleanup.append(_stop_trigger_scheduler)
+    app.on_cleanup.append(_flush_conv_state)
 
     return app
 
@@ -4568,6 +4699,10 @@ async def start_proxy_background() -> web.AppRunner | None:
         log.exception("design preview: failed to start")
 
     return runner
+
+
+async def _flush_conv_state(_app: web.Application) -> None:
+    conv_state.STORE.save(force=True)  # the last changes may still wait behind the write throttle
 
 
 async def _stop_trigger_scheduler(_app: web.Application) -> None:

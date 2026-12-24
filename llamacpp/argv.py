@@ -857,12 +857,28 @@ def moe_hybrid_state_path(model_name: str):
 _PATCHED_PREFIXES = ("--kv-host", "--kv-index-unshared", "--kv-rows-per-token", "--prompt-defer-", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
                      "--ctx-checkpoint-tool-call", "--spec-suffix-", "--spec-verify",
                      "--ctx-checkpoint-place", "--prefix-log", "--prompt-share-min", "--spec-dflash-far-pages",
-                     "--slot-tool-ttl-sec")
+                     "--slot-tool-ttl-sec", "--no-swa-full")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}
 
 
+def build_stamp(exe: str) -> tuple:
+    """(name, size, mtime) of the llama.cpp files in the folder of `exe`. llama-server.exe alone does not identify a
+    build: it is a 10 KB launcher that is not relinked when only llama.dll or ggml-cuda.dll changes."""
+    import os
+    out = []
+    try:
+        with os.scandir(os.path.dirname(os.path.abspath(exe))) as entries:
+            for e in entries:
+                if e.name.lower().startswith(("llama", "ggml", "mtmd", "libllama", "libggml", "libmtmd")) and e.is_file():
+                    st = e.stat()
+                    out.append((e.name, st.st_size, st.st_mtime_ns))
+    except OSError:
+        pass
+    return tuple(sorted(out))
+
+
 def _binary_flags(binary: str) -> Optional[set]:
-    """The long flags `binary --help` lists, cached per file (path, size, mtime); None when it cannot be asked."""
+    """The long flags `binary --help` lists, cached per build (`build_stamp`); None when it cannot be asked."""
     import os
     import shutil
     import subprocess
@@ -871,7 +887,7 @@ def _binary_flags(binary: str) -> Optional[set]:
         st = os.stat(exe)
     except OSError:
         return None
-    key = (exe, st.st_size, int(st.st_mtime))
+    key = (exe, st.st_size, int(st.st_mtime), build_stamp(exe))
     if key not in _HELP_FLAGS:
         flags = None
         try:

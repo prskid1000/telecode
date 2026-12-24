@@ -205,30 +205,34 @@ def restore(pid: str, v: int, paths: Optional[List[str]] = None) -> Optional[Dic
     if not root or not target:
         return None
     with lock_for(pid):
+        # The working copy first, so nothing that was never a version is lost.
+        snapshot(pid, "user", prompt=f"Before restoring v{v}")
         want: Dict[str, str] = target["files"]
         current = tracked_tree(root)
         if paths:
             scope = [p for p in paths if store.safe_relpath(p)]
         else:
             scope = sorted(set(want) | set(current))
-        for rel in scope:
-            p = store.resolve_in(root, rel)
-            if not p:
-                continue
-            sha = want.get(rel)
-            if sha:
-                blob = read_blob(pid, sha)
-                if blob is None:
-                    logger.warning("design versions: missing blob %s for %s", sha, rel)
+        # Under the store's lock: a canvas save must not check its base before this and write after it.
+        with store._lock:
+            for rel in scope:
+                p = store.resolve_in(root, rel)
+                if not p:
                     continue
-                p.parent.mkdir(parents=True, exist_ok=True)
-                tmp = p.with_name(f".td-restore.tmp")
-                tmp.write_bytes(blob)
-                os.replace(tmp, p)
-            elif p.is_file() and rel in current and (paths or not rel.startswith("uploads/")):
-                # A whole-tree restore keeps later uploads: they are the user's inputs,
-                # not design state. Naming one in `paths` still removes it.
-                p.unlink()
+                sha = want.get(rel)
+                if sha:
+                    blob = read_blob(pid, sha)
+                    if blob is None:
+                        logger.warning("design versions: missing blob %s for %s", sha, rel)
+                        continue
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = p.with_name(f".td-restore.tmp")
+                    tmp.write_bytes(blob)
+                    os.replace(tmp, p)
+                elif p.is_file() and rel in current and (paths or not rel.startswith("uploads/")):
+                    # A whole-tree restore keeps later uploads: they are the user's inputs,
+                    # not design state. Naming one in `paths` still removes it.
+                    p.unlink()
         rec, _ = snapshot(pid, "restore", prompt=f"Restored v{v}" + (f" ({len(scope)} file(s))" if paths else ""))
         return rec or latest(pid)
 

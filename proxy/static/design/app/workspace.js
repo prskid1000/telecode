@@ -510,7 +510,7 @@ bus.on("assets", () => { drawSideTabs(); drawRail(); drawMTabs(); });
 bus.on("files", () => drawRail());
 
 // ── Events (SSE, with a polling fallback) ────────────────────────────────
-const EVENT_TYPES = ["turn", "delta", "tool", "todo", "files", "form", "check", "title", "thumbnail", "comments", "assets", "error", "show", "agents", "chat"];
+const EVENT_TYPES = ["turn", "delta", "tool", "todo", "files", "form", "check", "title", "thumbnail", "comments", "assets", "error", "show", "agents", "chat", "docs"];
 function connect(pid) {
   disconnect();
   let opened = false;

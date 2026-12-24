@@ -23,14 +23,14 @@ import json
 import os
 import subprocess
 import sys
-import threading
 import time
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
+import moe_cache_bench as mcb  # noqa: E402
 from llamacpp import argv as A  # noqa: E402
 from llamacpp import auto_cache, preflight, vram  # noqa: E402
 from llamacpp import config as cfg  # noqa: E402
@@ -78,24 +78,12 @@ def _healthy() -> bool:
         return False
 
 
-def _kill_tree(pid: int) -> None:
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
-
-
-class Watchdog(threading.Thread):
-    def __init__(self, pid: int, limit: int):
-        super().__init__(daemon=True)
-        self.pid, self.limit, self.peak, self.killed, self.stop = pid, limit, 0, False, threading.Event()
-
-    def run(self) -> None:
-        while not self.stop.is_set():
-            used = vram.used_vram_mib() or 0
-            self.peak = max(self.peak, used)
-            if self.limit and used > self.limit:
-                self.killed = True
-                _kill_tree(self.pid)
-                return
-            time.sleep(0.25)
+# the guard every bench shares: kills until the server is gone, and stops the run when GPU memory cannot be read any more
+def _guard(proc: subprocess.Popen, limit: int) -> mcb._VramPeak:
+    wd = mcb._VramPeak(limit)
+    wd.kill = lambda: mcb.force_stop(proc)
+    wd.start()
+    return wd
 
 
 def _argv(model: str, overrides: dict) -> list[str]:
@@ -149,13 +137,12 @@ def run_case(case: dict, vram_max: int, vram_kill: int, tasks: list[dict], run_d
     log = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, creationflags=CREATE_NO_WINDOW)
     rec.start_samples(proc.pid)
-    wd = Watchdog(proc.pid, vram_kill)
-    wd.start()
+    wd = _guard(proc, vram_kill)
     try:
         t0 = time.time()
         while not _healthy():
-            if proc.poll() is not None or wd.killed:
-                res["error"] = "killed by the VRAM watchdog" if wd.killed else f"server exited ({proc.returncode})"
+            if proc.poll() is not None or wd.exceeded:
+                res["error"] = "killed by the VRAM watchdog" if wd.exceeded else f"server exited ({proc.returncode})"
                 return res
             if time.time() - t0 > 600:
                 res["error"] = "startup timeout"
@@ -180,20 +167,20 @@ def run_case(case: dict, vram_max: int, vram_kill: int, tasks: list[dict], run_d
                 "draft": tm.get("draft_n"),
                 "accepted": tm.get("draft_n_accepted"),
             }
-            if wd.killed:
+            if wd.exceeded:
                 res["error"] = "killed by the VRAM watchdog"
                 break
     except Exception as exc:  # noqa: BLE001
         res["error"] = f"{type(exc).__name__}: {exc}"
     finally:
-        wd.stop.set()
-        _kill_tree(proc.pid)
+        wd.stop()
+        mcb.force_stop(proc)
         try:
             proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
             pass
         log.close()
-        res["peak_vram_mib"] = wd.peak
+        res["peak_vram_mib"] = wd.peak or 0
         try:
             rec.finish(res, str(log_path))
         except Exception as e:  # the record must never cost the run its result line

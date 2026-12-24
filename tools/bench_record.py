@@ -51,6 +51,17 @@ def _run(cmd: list[str], timeout: float = 10) -> str:
         return ""
 
 
+def _bind_to_us(proc: subprocess.Popen) -> None:
+    """End this helper process with the bench, also when the bench is killed."""
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from process import bind_to_lifetime_job
+        bind_to_lifetime_job(proc.pid, proc)
+    except Exception:
+        pass
+
+
 def _ps(expr: str) -> str:
     return _run(["powershell", "-NoProfile", "-Command", expr], 20).strip() if sys.platform == "win32" else ""
 
@@ -94,7 +105,7 @@ def build_info(exe: str) -> dict:
     b: dict = {"exe": os.path.abspath(exe) if exe else ""}
     d = os.path.dirname(b["exe"])
     files = {}
-    for name in ("llama-server.exe", "llama-server-impl.dll", "llama.dll", "ggml-cuda.dll", "ggml-cpu.dll", "ggml-base.dll"):
+    for name in ("llama-server.exe", "llama-server-impl.dll", "llama-common.dll", "llama.dll", "ggml-cuda.dll", "ggml-cpu.dll", "ggml-base.dll"):
         p = os.path.join(d, name)
         if os.path.exists(p):
             h = hashlib.sha256()
@@ -124,8 +135,9 @@ _VOLATILE = {"--port", "--host", "--moe-hybrid-state", "--slot-save-path", "--pr
 
 def fingerprint(cfg: dict, build: dict | None) -> str:
     """What decides a result, hashed: the model file, the llama-server arguments without ports and per-run temp paths, the environment
-    overrides, slots, depth, prompts, n_predict, sampling, A/B pairs, and the build (commit + dirty, else the DLL hashes). Two runs
-    with the same fingerprint measured the same thing; tools/bench_index.py finds earlier ones before a run repeats them."""
+    overrides, slots, depth, prompts, n_predict, sampling, A/B pairs, and the build: the hashes of its binaries (the commit only when a
+    record has none: a patched tree keeps one commit through every rebuild). Two runs with the same fingerprint measured the same thing;
+    find_repeats() finds earlier ones before a run repeats them."""
     argv = list(cfg.get("argv") or [])[1:]
     keep, skip = [], False
     for a in argv:
@@ -140,8 +152,7 @@ def fingerprint(cfg: dict, build: dict | None) -> str:
     ident = {"model_file": os.path.basename(str(cfg.get("model_file") or "")), "argv": keep,
              "env": {k: v for k, v in (cfg.get("env") or {}).items() if k not in ("GGML_AB_PTR",)},
              **{k: cfg.get(k) for k in ("slots", "depth", "prompts", "n_predict", "sampling", "ab_pairs", "tasks")},
-             "build": [b.get("commit"), b.get("dirty")] if b.get("commit") else
-                      sorted((k, v.get("sha256_12")) for k, v in (b.get("files") or {}).items())}
+             "build": sorted((k, v.get("sha256_12")) for k, v in (b.get("files") or {}).items()) or [b.get("commit"), b.get("dirty")]}
     return hashlib.sha256(json.dumps(ident, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -179,6 +190,12 @@ _CPU_COUNTERS = (("cpu_pkg_w", r"\Energy Meter(RAPL_Package0_PKG)\Power", 1e-3),
                  ("cpu_perf_pct", r"\Processor Information(_Total)\% Processor Performance", 1.0))
 
 
+def energy_wh(rows: list[dict], key: str, t: str = "t") -> float:
+    """Energy in Wh of a power column (W), from the samples' own times: they come a little more than `every` seconds apart."""
+    pts = [(r[t], r[key]) for r in rows if isinstance(r.get(key), (int, float)) and isinstance(r.get(t), (int, float))]
+    return sum((t1 - t0) * (w0 + w1) / 2 for (t0, w0), (t1, w1) in zip(pts, pts[1:])) / 3600
+
+
 class _CpuMeter(threading.Thread):
     """The latest CPU power / load sample, from `typeperf -si 1` running for the whole run; empty where it cannot run."""
 
@@ -191,6 +208,7 @@ class _CpuMeter(threading.Thread):
             try:
                 self.proc = subprocess.Popen([exe, *[c for _, c, _ in _CPU_COUNTERS], "-si", "1"], stdout=subprocess.PIPE,
                                              stderr=subprocess.DEVNULL, text=True, creationflags=0x08000000)  # CREATE_NO_WINDOW
+                _bind_to_us(self.proc)
             except OSError:
                 self.proc = None
 
@@ -422,9 +440,8 @@ class Recorder:
                     self.rec["conditions"]["gpu_power_cap_pct"] = round(100 * st.mean(r.get("gpu_power_cap", 0) for r in busy), 1)
             cpw = [r["cpu_pkg_w"] for r in rows if "cpu_pkg_w" in r]
             if cpw:
-                # samples are 2 s apart, as the GPU energy in step_times.py
                 self.rec["conditions"]["cpu_pkg_avg_w"] = round(st.mean(cpw), 1)
-                self.rec["conditions"]["cpu_pkg_wh"] = round(sum(cpw) * self.sampler.every / 3600, 2)
+                self.rec["conditions"]["cpu_pkg_wh"] = round(energy_wh(rows, "cpu_pkg_w"), 2)
                 self.rec["conditions"]["cpu_cores_avg_w"] = round(st.mean(r.get("cpu_cores_w", 0) for r in rows if "cpu_pkg_w" in r), 1)
                 self.rec["conditions"]["cpu_util_avg_pct"] = round(st.mean(r.get("cpu_util_pct", 0) for r in rows if "cpu_pkg_w" in r), 1)
                 self.rec["conditions"]["cpu_perf_avg_pct"] = round(st.mean(r.get("cpu_perf_pct", 0) for r in rows if "cpu_pkg_w" in r), 1)
@@ -457,15 +474,19 @@ class Recorder:
 
 
 def find_repeats(fp: str, root: str = "data/bench") -> list[str]:
-    """Run folders under root whose run.json has this fingerprint: the same build, argv, env and workload measured before."""
+    """Run folders under root whose run.json has this fingerprint: the same build, argv, env and workload measured before. It is
+    computed again from each record: the one stored by runs before 2026-12-24 names the commit, not the binary."""
     hits = []
     for dirpath, _dirs, files in os.walk(root):
         if "run.json" in files:
             try:
-                meta = json.load(open(os.path.join(dirpath, "run.json"), encoding="utf-8")).get("meta") or {}
-            except (OSError, ValueError):
+                with open(os.path.join(dirpath, "run.json"), encoding="utf-8") as fh:
+                    rec = json.load(fh)
+                meta = rec.get("meta") or {}
+                got = fingerprint(rec["config"], rec.get("build")) if rec.get("config") else meta.get("fingerprint")
+            except (OSError, ValueError, AttributeError, TypeError):
                 continue
-            if meta.get("fingerprint") == fp:
+            if got == fp:
                 hits.append(f"{os.path.normpath(dirpath)} ({meta.get('time', '?')})")
     return sorted(hits)
 

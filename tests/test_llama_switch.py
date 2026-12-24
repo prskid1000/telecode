@@ -12,6 +12,7 @@ import logging
 import subprocess
 from types import SimpleNamespace
 
+import aiohttp.web
 import pytest
 
 import process
@@ -354,3 +355,55 @@ async def test_run_exclusive_drains_unloads_and_holds_requests(sup):
     assert await excl == 42
     assert await b == "B"
     assert sup.t.spawns == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_vram_guard_keeps_killing_until_the_server_is_gone(sup, monkeypatch):
+    await sup.ensure_model("A")
+    pid = sup.t.procs[0].pid
+    sup.t.taskkill_hangs.add(pid)
+    sup.t.unkillable.add(pid)
+    monkeypatch.setattr(process.cfg, "vram_ceiling_mib", lambda: 1000)   # the fake server holds 8000
+    guard = asyncio.create_task(sup._vram_guard_loop())
+    while sup.t.order.count(("terminate", pid)) < 2:                     # the first kill did nothing: it tries again
+        assert not guard.done()
+        await asyncio.sleep(0.05)
+    sup.t.unkillable.discard(pid)
+    await asyncio.wait_for(guard, 10)
+    assert sup.t.procs[0].poll() is not None
+
+
+@pytest.mark.asyncio
+async def test_watchdog_spares_a_server_that_recovered_during_the_snapshot(sup, monkeypatch):
+    await sup.ensure_model("A")
+    health = {"ok": False}
+
+    async def handler(_req):
+        return aiohttp.web.Response(status=200 if health["ok"] else 500)
+
+    app = aiohttp.web.Application()
+    app.router.add_get("/health", handler)
+    runner = aiohttp.web.AppRunner(app)
+    await runner.setup()
+    site = aiohttp.web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    monkeypatch.setattr(process.cfg, "upstream_url", lambda: f"http://127.0.0.1:{port}")
+    monkeypatch.setattr(process.cfg, "watchdog_sec", lambda: 0.01)
+    snapshots = []
+
+    async def snapshot(pid, when):
+        snapshots.append(when)
+        if when == "before the restart":
+            health["ok"] = True
+    monkeypatch.setattr(sup, "_log_stall_snapshot", snapshot)
+    dog = asyncio.create_task(sup._watchdog_loop())
+    try:
+        while "before the restart" not in snapshots:
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.5)
+        assert sup.alive() and not dog.done()
+    finally:
+        dog.cancel()
+        await asyncio.gather(dog, return_exceptions=True)
+        await runner.cleanup()

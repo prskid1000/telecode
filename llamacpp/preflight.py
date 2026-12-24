@@ -64,6 +64,9 @@ def _cache_key(argv: list[str], env: Optional[dict]) -> str:
                 parts.append(f"{a}|{st.st_size}|{st.st_mtime_ns}")
         except (OSError, ValueError):
             pass
+    if argv:
+        from llamacpp.argv import build_stamp
+        parts.append(repr(build_stamp(argv[0])))
     for k in sorted((env or {}).keys()):
         if k.startswith(("GGML_", "LLAMA_", "CUDA_")):
             parts.append(f"{k}={env[k]}")

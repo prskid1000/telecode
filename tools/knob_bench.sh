@@ -12,6 +12,7 @@
 # A variant is one name from sets() / envs() or several joined with "+" (e.g. pd+sprof): sets() gives --set edits, envs() environment
 # variables for llama-server. Variants that only switch an environment variable or a runtime knob can also be measured inside one loaded
 # server (AB=1 below), which saves the prefill of every run. Read the result with: python tools/step_times.py <dir>
+# CHECK=1 only checks the variant names and that the binary reads their variables, and exits.
 # The CPU is not waited for by default (2026-12-14: real agent runs share the machine with other work); the load at the start of each run
 # is logged next to it. QUIET=1 waits for three readings under 35 % first (no time limit).
 export PYTHONIOENCODING=utf-8
@@ -71,6 +72,7 @@ sets() {
     mt128)  echo "--set moe_hybrid_max_tokens=128" ;;
     sfx)    echo "--set spec_type=draft-dflash2,ngram-suffix" ;;  # suffix drafter instead of ngram-mod
     sfxmod) echo "--set spec_type=draft-dflash2,ngram-mod,ngram-suffix" ;;  # all three: suffix first, then ngram-mod, then DFlash2
+    *) return 1 ;;
   esac
 }
 # environment variables for llama-server (inherited through the bench; the profile's own extras are added on top)
@@ -92,13 +94,31 @@ envs() {
     async)    echo "LLAMA_SERVER_ASYNC_DECODE=1" ;;         # deferred decode sync
     small)    echo "LLAMA_MOE_LEND_SMALL_POOLS=1" ;;        # lend keeps free only what a small batch needs, not a full pool rebuild
     toklazy)  echo "LLAMA_TOK_EMBD_LAZY=1" ;;               # token table read a row per token on demand (lazy read)
+    *) return 1 ;;
   esac
 }
 # "a+b": the --set edits and environment variables of every part
 vsets() { local o=""; for p in ${1//+/ }; do o="$o $(sets $p)"; done; echo $o; }
 venvs() { local o=""; for p in ${1//+/ }; do o="$o $(envs $p)"; done; echo $o; }
+# an unknown name, or a variable this build does not read, would run as plain base and be recorded under the variant's name
+VARIANTS=${VARIANTS:-base kvpool inpl nopack nox4 ub4096 defer16 base}
+EXE=${EXE:-llama/llama-server.exe}
+reads() { grep -aqE "$1([^A-Za-z0-9_]|\$)" "$(dirname "$EXE")"/*.dll "$EXE" 2>/dev/null; }
+for V in $VARIANTS ${AB:+${ABV:?set ABV with AB}}; do
+  for p in ${V//+/ }; do
+    sets $p >/dev/null || envs $p >/dev/null || { echo "unknown variant: $p" >&2; exit 2; }
+  done
+  for e in $(venvs $V); do
+    reads "${e%%=*}" || { echo "variant $V: $EXE does not read ${e%%=*}" >&2; exit 2; }
+  done
+done
+if [ -n "${AB:-}" ]; then
+  [ -n "$(venvs $ABV)" ] && [ -z "$(vsets $ABV)" ] || { echo "ABV=$ABV: only environment variables can switch inside one server" >&2; exit 2; }
+  reads GGML_AB || { echo "AB: $EXE has no in-server A/B switch (GGML_AB): both variants would be the same" >&2; exit 2; }
+fi
+[ -n "${CHECK:-}" ] && { echo "variants ok: $VARIANTS"; exit 0; }
 i=0
-for V in ${VARIANTS:-base bell kvpool inpl nopack nox4 ub4096 defer16 base}; do
+for V in $VARIANTS; do
   i=$((i+1)); quiet
   st=$(powershell -NoProfile -ExecutionPolicy Bypass -File $D/state.ps1 | tr -d "\r")
   E=$(venvs $V); L=$V; ABA=""
@@ -106,7 +126,7 @@ for V in ${VARIANTS:-base bell kvpool inpl nopack nox4 ub4096 defer16 base}; do
   env BENCH_VARIANT=$V $E telecode-venv/Scripts/python.exe tools/moe_cache_bench.py --model qwen4-35b-a3b --no-safe --ctx 1000000 --slots ${SLOTS:-5} \
     --pad-tokens ${PAD:-150000} --cache-prompt --pad-file proxy/server.py --pad-file proxy/translate.py --pad-file tray/qt_sections.py \
     --prompts ${PROMPTS:-2} --n-predict ${NPRED:-768} --sampling ${SAMPLING:-greedy} --vram-limit 11650 --ready-timeout 300 \
-    --exe ${EXE:-llama/llama-server.exe} --out $D/r${i}_$L --set moe_hybrid_auto=false --set moe_hybrid_mib=${MIB:-5952} --set trace_steps=true \
+    --exe $EXE --out $D/r${i}_$L --set moe_hybrid_auto=false --set moe_hybrid_mib=${MIB:-5952} --set trace_steps=true \
     ${SLOTCACHE:+--slot-cache $SLOTCACHE} ${EXTRA:-} $ABA $(vsets $V) --label $L > $D/r${i}_$L.txt 2>&1
   rc=$?; echo "run $i $L exit $rc [$st] env [$E]: $(tail -1 $D/r${i}_$L.txt | cut -c1-160)"
   # the batch index: one line per run, its record is $D/r${i}_$L/run.json (docs/dev/bench-record.md)

@@ -1,0 +1,916 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Prithwiraj Samanta <prskid1000@gmail.com>
+Date: Thu, 24 Dec 2026 11:41:37 +0530
+Subject: [PATCH] telecode: save before leaving a document, checked canvas
+ writes, slots of nested instances
+
+Switching documents saves first and stays put when it cannot (host "open"
+and telecode_doc_open); telecode_doc_save writes unsaved edits on request;
+autosave runs at least every 15 s while edits keep coming. A canvas write
+names the revision it is based on (X-Canvas-Base / X-Canvas-Rev): when the
+server holds another one (a restored version, another tab) it refuses and
+the page asks (td-editor:conflict -> reload / overwrite / ask-again).
+
+Slots filled in an instance nested in another instance were lost in the
+.fig: the outer instance now carries their state and content. Resetting
+such a slot brings back what the enclosing component shows.
+---
+ packages/core/src/kiwi/fig/import.ts        | 100 ++++++++++++++++++--
+ packages/fig/src/node-change/export-node.ts |  21 +++-
+ packages/scene-graph/src/index.ts           |   1 +
+ packages/scene-graph/src/instances.ts       |  16 +++-
+ packages/scene-graph/src/slots.ts           |  81 +++++++++++++++-
+ src/app/document/autosave/create.ts         |   3 +-
+ src/app/document/close/exit.ts              |   8 ++
+ src/app/integrations/telecode/commands.ts   |  10 +-
+ src/app/integrations/telecode/host.ts       |  43 ++++++++-
+ src/app/integrations/telecode/leave.ts      |  20 ++++
+ src/app/integrations/telecode/slots.ts      |   5 +-
+ src/app/integrations/telecode/storage.ts    |  93 +++++++++++++++---
+ tests/engine/app/telecode/leave.test.ts     |  82 ++++++++++++++++
+ tests/engine/app/telecode/slots.test.ts     |  73 ++++++++++++++
+ 14 files changed, 526 insertions(+), 30 deletions(-)
+ create mode 100644 src/app/integrations/telecode/leave.ts
+ create mode 100644 tests/engine/app/telecode/leave.test.ts
+
+diff --git a/packages/core/src/kiwi/fig/import.ts b/packages/core/src/kiwi/fig/import.ts
+index 2418925..6a3313b 100644
+--- a/packages/core/src/kiwi/fig/import.ts
++++ b/packages/core/src/kiwi/fig/import.ts
+@@ -16,7 +16,21 @@ import {
+   setVariableColorResolver
+ } from '@open-pencil/fig/node-change'
+ import type { NodeChange, VariableDataValuesEntry, Color, GUID } from '@open-pencil/kiwi/fig/codec'
+-import { inSlotOf, prepareFilledSlot, SceneGraph } from '@open-pencil/scene-graph'
++import {
++  filledSlotsOf,
++  IN_SLOT_PATH_FIELD,
++  inSlotOf,
++  NESTED_SLOTS_FIELD,
++  nestedInstanceAt,
++  nestedSlotStates,
++  prepareFilledSlot,
++  restoreSlotDefault,
++  SceneGraph,
++  setFilledSlots,
++  SLOT_NAMESPACE,
++  slotClones,
++  takeNestedSlots
++} from '@open-pencil/scene-graph'
+ import type {
+   ComponentPropertyDefinition,
+   SceneNode,
+@@ -599,7 +613,7 @@ export function importNodeChanges(
+   // Link imported instance children after population so linkage operates on the final tree state.
+   linkImportedInstanceChildren(graph)
+ 
+-  if (pendingSlotContent.length > 0) {
++  if (pendingSlotContent.length > 0 || hasNestedSlots(changeMap)) {
+     attachImportedSlotContent(graph, pendingSlotContent, changeMap, guidToNodeId, blobs, createSceneNode)
+   }
+ 
+@@ -611,6 +625,17 @@ export function importNodeChanges(
+   return graph
+ }
+ 
++const isSlotField = (e: { pluginId: string; key: string }, field: string) =>
++  e.pluginId === SLOT_NAMESPACE && (e.key === `${SLOT_NAMESPACE}/${field}` || e.key === field)
++
++function hasNestedSlots(changeMap: Map<string, NodeChange>): boolean {
++  for (const nc of changeMap.values()) {
++    const data = (nc as { pluginData?: Array<{ pluginID: string; key: string }> }).pluginData
++    if (data?.some((e) => isSlotField({ pluginId: e.pluginID, key: e.key }, NESTED_SLOTS_FIELD))) return true
++  }
++  return false
++}
++
+ /**
+  * Put filled-slot content (telecode slots) back into the instances it belongs
+  * to: populate the instance if the lazy import skipped it, empty the slot clone
+@@ -626,6 +651,14 @@ function attachImportedSlotContent(
+ ): void {
+   const prepared = new Map<string, SceneNode | null>()
+   const created: string[] = []
++  const restored = new Set<string>()
++  const populate = (instance: SceneNode) => {
++    if (instance.childIds.length > 0) return
++    graph.preserveSourceMetadataDuring(() => {
++      populateAndApplyOverrides(graph, changeMap as Map<string, InstanceNodeChange>, guidToNodeId, blobs, [instance.id])
++    })
++    linkImportedInstanceChildren(graph)
++  }
+   for (const { ncId, instanceId } of pending) {
+     const instance = graph.getNode(instanceId)
+     const nc = changeMap.get(ncId) as NodeChange & { pluginData?: Array<{ pluginID: string; key: string; value: string }> }
+@@ -634,14 +667,15 @@ function attachImportedSlotContent(
+       pluginData: (nc.pluginData ?? []).map((e) => ({ pluginId: e.pluginID, key: e.key, value: e.value }))
+     })
+     if (!slot) continue
+-    if (instance.childIds.length === 0) {
+-      graph.preserveSourceMetadataDuring(() => {
+-        populateAndApplyOverrides(graph, changeMap as Map<string, InstanceNodeChange>, guidToNodeId, blobs, [instanceId])
+-      })
+-      linkImportedInstanceChildren(graph)
++    populate(instance)
++    const path = nc.pluginData?.find((e) => isSlotField({ pluginId: e.pluginID, key: e.key }, IN_SLOT_PATH_FIELD))?.value
++    const key = `${instanceId}\u0000${path ?? ''}\u0000${slot}`
++    if (!prepared.has(key)) {
++      const owner = path ? nestedInstanceAt(graph, instance, path.split('.').map(Number)) : instance
++      if (owner && path) setFilledSlots(owner, [...new Set([...filledSlotsOf(owner), slot])])
++      prepared.set(key, owner ? prepareFilledSlot(graph, owner, slot) : null)
++      if (owner) restored.add(`${owner.id}\u0000${slot}`)
+     }
+-    const key = `${instanceId}\u0000${slot}`
+-    if (!prepared.has(key)) prepared.set(key, prepareFilledSlot(graph, instance, slot))
+     const clone = prepared.get(key)
+     if (!clone) continue
+     createSceneNode(ncId, clone.id)
+@@ -649,7 +683,9 @@ function attachImportedSlotContent(
+     const node = root ? graph.getNode(root) : undefined
+     if (!node) continue
+     // The slot name was only the file's link; the node is ordinary content now.
+-    node.pluginData = node.pluginData.filter((e) => inSlotOf({ pluginData: [e] }) === null)
++    node.pluginData = node.pluginData.filter(
++      (e) => inSlotOf({ pluginData: [e] }) === null && !isSlotField(e, IN_SLOT_PATH_FIELD)
++    )
+     created.push(node.id)
+   }
+   // Content may hold instances of its own.
+@@ -658,4 +694,48 @@ function attachImportedSlotContent(
+       populateAndApplyOverrides(graph, changeMap as Map<string, InstanceNodeChange>, guidToNodeId, blobs, created)
+     })
+   }
++  // Nested instances are clones: which of their slots are filled, and the ones
++  // filled with nothing, come from the list their outer instance carries. Only
++  // the instances of the file hold a current one (clones copied it along).
++  const fileNodes = new Set(guidToNodeId.values())
++  const outer = [...graph.getAllNodes()].filter((n) => n.type === 'INSTANCE')
++  const lists = outer.map((n) => ({ node: n, nested: takeNestedSlots(n) }))
++  // Slots that follow their source: cloned before the source got its own content.
++  const follow = new Map<string, Set<string>>()
++  const follows = (instance: SceneNode, slots: string[]) => {
++    if (slots.length) follow.set(instance.id, new Set([...(follow.get(instance.id) ?? []), ...slots]))
++  }
++  for (const { node, nested } of lists) {
++    if (!fileNodes.has(node.id)) continue
++    if (!nested.length) {
++      // Saved before the list existed: the copied "filled" mark has no content behind it.
++      for (const { node: inner, filled } of nestedSlotStates(graph, node)) {
++        const lost = filled.filter((slot) => !restored.has(`${inner.id}\u0000${slot}`))
++        setFilledSlots(inner, filled.filter((slot) => !lost.includes(slot)))
++        follows(inner, lost)
++      }
++      continue
++    }
++    populate(node)
++    for (const { path, filled } of nested) {
++      const inner = nestedInstanceAt(graph, node, path)
++      if (!inner) continue
++      setFilledSlots(inner, filled)
++      for (const [slot, clone] of slotClones(graph, inner)) {
++        if (!filled.includes(slot)) follows(inner, [slot])
++        else if (!restored.has(`${inner.id}\u0000${slot}`)) {
++          for (const id of [...clone.childIds]) graph.deleteNode(id)
++        }
++      }
++    }
++  }
++  const refill = (id: string) => {
++    const slots = follow.get(id)
++    const inner = graph.getNode(id)
++    if (!slots || !inner) return
++    follow.delete(id)
++    if (inner.componentId) refill(inner.componentId)
++    for (const slot of slots) restoreSlotDefault(graph, inner, slot)
++  }
++  for (const id of [...follow.keys()]) refill(id)
+ }
+diff --git a/packages/fig/src/node-change/export-node.ts b/packages/fig/src/node-change/export-node.ts
+index e643de1..405cf6d 100644
+--- a/packages/fig/src/node-change/export-node.ts
++++ b/packages/fig/src/node-change/export-node.ts
+@@ -10,6 +10,9 @@ import {
+   DEFAULT_STROKE_MITER_LIMIT,
+   forEachInstanceOverride,
+   IN_SLOT_FIELD,
++  IN_SLOT_PATH_FIELD,
++  NESTED_SLOTS_FIELD,
++  nestedSlotStates,
+   SLOT_NAMESPACE,
+   slotContentRoots,
+   slotNameOf
+@@ -1052,6 +1055,13 @@ export function sceneNodeToKiwiWithContext(
+     // of slots it filled (telecode slots), which only exists here. Those subtrees
+     // are written under the instance with the schema's own `isSlotContent` flag
+     // and the slot name; the reader puts them back into the slot after population.
++    const nested = nestedSlotStates(context.graph, node).map(({ path, filled }) => ({ path, filled }))
++    if (nested.length > 0) {
++      nc.pluginData = [
++        ...((nc.pluginData as KiwiNodeChange['pluginData']) ?? []),
++        { pluginID: SLOT_NAMESPACE, key: `${SLOT_NAMESPACE}/${NESTED_SLOTS_FIELD}`, value: JSON.stringify(nested) }
++      ] as KiwiNodeChange['pluginData']
++    }
+     const roots = slotContentRoots(context.graph, node)
+     for (let i = 0; i < roots.length; i++) {
+       const [head, ...rest] = context.sceneNodeToKiwi(roots[i].node, guid, i, localIdCounter, context)
+@@ -1062,7 +1072,16 @@ export function sceneNodeToKiwiWithContext(
+         ...((tagged.pluginData as KiwiNodeChange['pluginData']) ?? []).filter(
+           (e) => !(e.pluginID === SLOT_NAMESPACE && e.key === `${SLOT_NAMESPACE}/${IN_SLOT_FIELD}`)
+         ),
+-        { pluginID: SLOT_NAMESPACE, key: `${SLOT_NAMESPACE}/${IN_SLOT_FIELD}`, value: roots[i].slot }
++        { pluginID: SLOT_NAMESPACE, key: `${SLOT_NAMESPACE}/${IN_SLOT_FIELD}`, value: roots[i].slot },
++        ...(roots[i].path.length > 0
++          ? [
++              {
++                pluginID: SLOT_NAMESPACE,
++                key: `${SLOT_NAMESPACE}/${IN_SLOT_PATH_FIELD}`,
++                value: roots[i].path.join('.')
++              }
++            ]
++          : [])
+       ] as KiwiNodeChange['pluginData']
+       result.push(tagged, ...rest)
+     }
+diff --git a/packages/scene-graph/src/index.ts b/packages/scene-graph/src/index.ts
+index a207c17..d4e33ed 100644
+--- a/packages/scene-graph/src/index.ts
++++ b/packages/scene-graph/src/index.ts
+@@ -12,6 +12,7 @@ export {
+   INSTANCE_SYNC_TEXT_PROPS,
+   recordInstanceOverride
+ } from './instances'
++export { restoreSlotDefault } from './instances'
+ export {
+   clearInstanceOverrides,
+   cloneInstanceOverrideState,
+diff --git a/packages/scene-graph/src/instances.ts b/packages/scene-graph/src/instances.ts
+index e915723..fface75 100644
+--- a/packages/scene-graph/src/instances.ts
++++ b/packages/scene-graph/src/instances.ts
+@@ -1,7 +1,7 @@
+ import type { SceneGraph, SceneNode } from './'
+ import { cloneNodeProps, copyEffects, copyFills, copyStrokes, copyStyleRuns } from './copy'
+ import type { NodeCloneMode } from './copy'
+-import { isFilledSlotClone } from './slots'
++import { isFilledSlotClone, slotClones } from './slots'
+ import {
+   clearInstanceOverrides,
+   getInstanceOverride,
+@@ -376,6 +376,20 @@ export function swapInstanceComponent(
+ 
+ const syncingComponentsByGraph = new WeakMap<SceneGraph, Set<string>>()
+ 
++/**
++ * Refill an unfilled slot of `instance` from what it is a copy of: the component,
++ * or for an instance nested in another one, the same instance inside that one's
++ * component (`syncInstances` only starts from components, so it never gets there).
++ */
++export function restoreSlotDefault(graph: SceneGraph, instance: SceneNode, slot: string): void {
++  const clone = slotClones(graph, instance).get(slot)
++  const source = instance.componentId ? graph.nodes.get(instance.componentId) : undefined
++  const from = source && slotClones(graph, source).get(slot)
++  if (!clone || !from || isCyclicSync(graph, from.id, clone.id)) return
++  for (const childId of [...clone.childIds]) graph.deleteNode(childId)
++  cloneChildrenWithMapping(graph, from.id, clone.id)
++}
++
+ export function syncInstances(graph: SceneGraph, componentId: string): void {
+   const component = graph.nodes.get(componentId)
+   if (component?.type !== 'COMPONENT') return
+diff --git a/packages/scene-graph/src/slots.ts b/packages/scene-graph/src/slots.ts
+index 1aa024d..8508422 100644
+--- a/packages/scene-graph/src/slots.ts
++++ b/packages/scene-graph/src/slots.ts
+@@ -20,6 +20,10 @@ export const SLOT_NAMESPACE = 'telecode'
+ export const SLOT_FIELD = 'slot'
+ export const SLOTS_FIELD = 'slots'
+ export const IN_SLOT_FIELD = 'in-slot'
++/** File only: where, inside the written instance, the nested instance a slot's content belongs to sits. */
++export const IN_SLOT_PATH_FIELD = 'in-slot-path'
++/** File only: which slots the nested instances of a written instance have filled. */
++export const NESTED_SLOTS_FIELD = 'nested-slots'
+ 
+ function pluginValue(node: SceneNode | undefined, field: string): string | null {
+   if (!node) return null
+@@ -88,8 +92,81 @@ export function slotClones(graph: SceneGraph, instance: SceneNode): Map<string,
+   return out
+ }
+ 
+-/** For the .fig writer: {root node, slot name} for every filled slot's content of `instance`. */
+-export function slotContentRoots(graph: SceneGraph, instance: SceneNode): Array<{ node: SceneNode; slot: string }> {
++export type NestedSlots = { path: number[]; filled: string[] }
++
++const visibleChildren = (graph: SceneGraph, node: SceneNode): SceneNode[] =>
++  node.childIds.map((id) => graph.getNode(id)).filter((n): n is SceneNode => !!n && !n.internalOnly)
++
++/**
++ * The instances nested in `instance` that filled a slot, or whose source instance
++ * did (so a slot set back to its default stays that way). They are clones, which
++ * the .fig file does not hold, so the outer instance has to carry their state.
++ * Content of a filled slot is written as real nodes and looks after its own.
++ */
++export function nestedSlotStates(graph: SceneGraph, instance: SceneNode): Array<NestedSlots & { node: SceneNode }> {
++  const out: Array<NestedSlots & { node: SceneNode }> = []
++  const walk = (parent: SceneNode, path: number[]) => {
++    visibleChildren(graph, parent).forEach((child, i) => {
++      const at = [...path, i]
++      if (child.type === 'INSTANCE') {
++        const filled = filledSlotsOf(child)
++        const source = child.componentId ? graph.getNode(child.componentId) : undefined
++        if (filled.length || filledSlotsOf(source).length) out.push({ path: at, filled, node: child })
++      } else if (isFilledSlotClone(graph, child)) return
++      walk(child, at)
++    })
++  }
++  walk(instance, [])
++  return out
++}
++
++/** The nested instance at `path` (see `nestedSlotStates`), or null when the component changed shape. */
++export function nestedInstanceAt(graph: SceneGraph, instance: SceneNode, path: number[]): SceneNode | null {
++  let current: SceneNode | undefined = instance
++  for (const i of path) current = current && visibleChildren(graph, current)[i]
++  return current?.type === 'INSTANCE' ? current : null
++}
++
++/** Read and remove the nested slot states the .fig writer left on `instance`. */
++export function takeNestedSlots(instance: SceneNode): NestedSlots[] {
++  const raw = pluginValue(instance, NESTED_SLOTS_FIELD)
++  if (!raw) return []
++  const encoded = `${SLOT_NAMESPACE}/${NESTED_SLOTS_FIELD}`
++  instance.pluginData = instance.pluginData.filter(
++    (e) => !(e.pluginId === SLOT_NAMESPACE && (e.key === encoded || e.key === NESTED_SLOTS_FIELD))
++  )
++  try {
++    const parsed = JSON.parse(raw) as NestedSlots[]
++    return Array.isArray(parsed) ? parsed.filter((x) => Array.isArray(x?.path) && Array.isArray(x.filled)) : []
++  } catch {
++    return []
++  }
++}
++
++export function setFilledSlots(instance: SceneNode, filled: string[]): void {
++  const encoded = `${SLOT_NAMESPACE}/${SLOTS_FIELD}`
++  const rest = instance.pluginData.filter(
++    (e) => !(e.pluginId === SLOT_NAMESPACE && (e.key === encoded || e.key === SLOTS_FIELD))
++  )
++  instance.pluginData = filled.length
++    ? [...rest, { pluginId: SLOT_NAMESPACE, key: encoded, value: JSON.stringify({ filled }) }]
++    : rest
++}
++
++/** For the .fig writer: {root node, slot name} for every filled slot's content of `instance`, nested instances included. */
++export function slotContentRoots(
++  graph: SceneGraph,
++  instance: SceneNode
++): Array<{ node: SceneNode; slot: string; path: number[] }> {
++  return [
++    ...ownSlotContent(graph, instance).map((r) => ({ ...r, path: [] as number[] })),
++    ...nestedSlotStates(graph, instance).flatMap(({ node, path }) =>
++      ownSlotContent(graph, node).map((r) => ({ ...r, path }))
++    )
++  ]
++}
++
++function ownSlotContent(graph: SceneGraph, instance: SceneNode): Array<{ node: SceneNode; slot: string }> {
+   const filled = new Set(filledSlotsOf(instance))
+   if (!filled.size) return []
+   const out: Array<{ node: SceneNode; slot: string }> = []
+diff --git a/src/app/document/autosave/create.ts b/src/app/document/autosave/create.ts
+index 5c7ae5f..0d0c13d 100644
+--- a/src/app/document/autosave/create.ts
++++ b/src/app/document/autosave/create.ts
+@@ -58,7 +58,8 @@ export function createAutosave({
+     (version) => {
+       void requestSave(version).catch(reportFailure)
+     },
+-    { debounce: 3000 }
++    // An agent editing without a pause must not postpone the save for ever.
++    { debounce: 3000, maxWait: 15000 }
+   )
+ 
+   return {
+diff --git a/src/app/document/close/exit.ts b/src/app/document/close/exit.ts
+index eb0c84e..3d938b7 100644
+--- a/src/app/document/close/exit.ts
++++ b/src/app/document/close/exit.ts
+@@ -7,6 +7,9 @@ export function createExitApproval(confirmDocuments: () => Promise<boolean>) {
+ 
+   return {
+     isApproved: () => approved,
++    approve: () => {
++      approved = true
++    },
+     confirm: async (): Promise<boolean> => {
+       if (approved) return true
+       confirmation ??= confirmDocuments()
+@@ -29,6 +32,11 @@ export function isExitApproved(): boolean {
+   return approval.isApproved()
+ }
+ 
++/** The embedding page already asked: leave without another prompt. */
++export function approveExit(): void {
++  approval.approve()
++}
++
+ export function confirmAppExit(): Promise<boolean> {
+   return approval.confirm()
+ }
+diff --git a/src/app/integrations/telecode/commands.ts b/src/app/integrations/telecode/commands.ts
+index 6bd1ed7..0277cc8 100644
+--- a/src/app/integrations/telecode/commands.ts
++++ b/src/app/integrations/telecode/commands.ts
+@@ -14,7 +14,8 @@
+  *   telecode_placeholder_set   {node_id, label?}  mark a frame "working…"
+  *   telecode_placeholder_clear {node_id?}         unmark one frame, or all
+  *   telecode_placeholder_list  {}
+- *   telecode_doc_open          {doc}              reload this page on another canvas document
++ *   telecode_doc_open          {doc}              save, then reload this page on another canvas document
++ *   telecode_doc_save          {}                 write unsaved edits now → {saved}
+  *   telecode_script_create     {file, source?, name?, x?, y?, width?, height?, inputs?, seed?, parent_id?}
+  *   telecode_script_set        {node_id, inputs?, file?, seed?}   merge + re-run
+  *   telecode_script_run        {node_id?}                         re-run one / every script node
+@@ -53,6 +54,7 @@ import {
+   setProceduralFill,
+   setShaderUniforms
+ } from './fills'
++import { saveBeforeLeaving } from './leave'
+ import { exportHTML, importHTML, importLayout, type LayoutSnapshot } from './html-layers'
+ import { clearPlaceholders, listPlaceholders, setPlaceholder } from './placeholders'
+ import {
+@@ -390,11 +392,15 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+   async telecode_fill_presets() {
+     return { ok: true, result: { presets: listShaderPresets() } }
+   },
+-  async telecode_doc_open(_target, args) {
++  async telecode_doc_save(target) {
++    return { ok: true, result: await saveBeforeLeaving(target.store) }
++  },
++  async telecode_doc_open(target, args) {
+     const { doc } = record(args)
+     if (typeof doc !== 'string' || !DOC_ID.test(doc)) throw new Error('Missing or invalid "doc"')
+     const config = readTelecodeConfig()
+     if (!config) throw new Error('Not embedded in TeleDesign')
++    await saveBeforeLeaving(target.store)
+     // Reply first, then navigate: the page (and its bridge socket) is per document.
+     window.setTimeout(() => {
+       const params = new URLSearchParams(window.location.search)
+diff --git a/src/app/integrations/telecode/host.ts b/src/app/integrations/telecode/host.ts
+index db9ef59..2b4c384 100644
+--- a/src/app/integrations/telecode/host.ts
++++ b/src/app/integrations/telecode/host.ts
+@@ -75,7 +75,13 @@ import {
+ import { installExtras } from './extras-host'
+ import { listPlaceholders, onPlaceholdersChanged } from './placeholders'
+ import { DOC_ID } from './config'
+-import { onTelecodeCanvasSaved, telecodeDocumentId } from './storage'
++import { reloadDiscarding, saveBeforeLeaving } from './leave'
++import {
++  forgetTelecodeRevision,
++  onTelecodeCanvasConflict,
++  onTelecodeCanvasSaved,
++  telecodeDocumentId
++} from './storage'
+ 
+ type Boards = Record<string, { src?: string; width?: number; height?: number }>
+ 
+@@ -156,6 +162,9 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+   // The canvas document this page has open (the project's default when ?doc= is absent).
+   let openDocId: string | null = config.docId
+ 
++  // One question per conflict, not one per autosave.
++  let conflictShown = false
++
+   const handlers = createAutomationCommandHandlers(makeFigmaFromStore)
+   // Empty-slot overlays, slot adoption, animated shader fills, export rasteriser.
+   const extras = installExtras(post, canvasRect)
+@@ -483,6 +492,15 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+         }
+         // One document per page load: the bridge socket and storage binding are
+         // both keyed by it, so switching is a navigation.
++        try {
++          if (store) await saveBeforeLeaving(store)
++        } catch (error) {
++          post('open-failed', {
++            doc_id: openDocId,
++            message: error instanceof Error ? error.message : String(error)
++          })
++          return
++        }
+         const params = new URLSearchParams(window.location.search)
+         params.set('project', pid)
+         if (doc) params.set('doc', doc)
+@@ -490,6 +508,22 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+         window.location.search = params.toString()
+         return
+       }
++      case 'reload':
++        reloadDiscarding()
++        return
++      case 'ask-again':
++        conflictShown = false
++        return
++      case 'overwrite':
++        // The user chose this page's canvas over the one on the server.
++        forgetTelecodeRevision(telecodeDocumentId(config.projectId, config.docId))
++        conflictShown = false
++        try {
++          if (store) await store.saveFigFile()
++        } catch (error) {
++          post('error', { message: error instanceof Error ? error.message : String(error) })
++        }
++        return
+       case 'focus': {
+         const id = typeof msg.node_id === 'string' ? msg.node_id : ''
+         if (!focusNode(id)) post('error', { message: `Node not found: ${id}` })
+@@ -544,6 +578,13 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+       }
+     })
+   )
++  cleanups.push(
++    onTelecodeCanvasConflict((projectId, docId) => {
++      if (projectId !== config.projectId || docId !== config.docId || conflictShown) return
++      conflictShown = true
++      post('conflict', { project_id: projectId, doc_id: openDocId })
++    })
++  )
+   // A board was (un)marked — possibly by the proxy over the bridge, which also
+   // rewrote boards.json — so re-read the registry.
+   cleanups.push(
+diff --git a/src/app/integrations/telecode/leave.ts b/src/app/integrations/telecode/leave.ts
+new file mode 100644
+index 0000000..b62bb4e
+--- /dev/null
++++ b/src/app/integrations/telecode/leave.ts
+@@ -0,0 +1,20 @@
++/** Leaving the open canvas document: the page is per document, so every switch is a navigation. */
++import { approveExit } from '@/app/document/close/exit'
++
++type Saveable = { hasUnsavedChanges(): boolean; saveFigFile(): Promise<boolean> }
++
++/** Save until nothing is pending (edits can land while a save runs); throws when it cannot. */
++export async function saveBeforeLeaving(store: Saveable): Promise<{ saved: boolean }> {
++  if (!store.hasUnsavedChanges()) return { saved: false }
++  for (let i = 0; i < 4; i++) {
++    if (!(await store.saveFigFile())) throw new Error('The canvas could not be saved')
++    if (!store.hasUnsavedChanges()) return { saved: true }
++  }
++  throw new Error('The canvas is still being edited')
++}
++
++/** Load the page again from the server, dropping what is not saved. */
++export function reloadDiscarding(): void {
++  approveExit()
++  window.location.reload()
++}
+diff --git a/src/app/integrations/telecode/slots.ts b/src/app/integrations/telecode/slots.ts
+index 1715432..0344828 100644
+--- a/src/app/integrations/telecode/slots.ts
++++ b/src/app/integrations/telecode/slots.ts
+@@ -26,6 +26,7 @@
+ import {
+   filledSlotsOf,
+   owningInstance,
++  restoreSlotDefault,
+   slotClones,
+   slotNameOf,
+   SLOT_FIELD,
+@@ -383,7 +384,9 @@ export function resetSlot(graph: SceneGraph, instanceId: string, slot?: string)
+     for (const childId of [...clone.childIds]) graph.deleteNode(childId)
+   }
+   // Sync clones the component's default content back into the emptied clones.
+-  if (instance.componentId) graph.syncInstances(instance.componentId)
++  const source = instance.componentId ? graph.getNode(instance.componentId) : undefined
++  if (source?.type === 'INSTANCE') for (const name of names) restoreSlotDefault(graph, instance, name)
++  else if (source) graph.syncInstances(source.id)
+   return describeSlots(graph, instance.id)
+ }
+ 
+diff --git a/src/app/integrations/telecode/storage.ts b/src/app/integrations/telecode/storage.ts
+index 12e9d91..a84569c 100644
+--- a/src/app/integrations/telecode/storage.ts
++++ b/src/app/integrations/telecode/storage.ts
+@@ -26,6 +26,36 @@ type ProjectRecord = { id: string; title?: string; updated_at?: string; archived
+ type SavedListener = (projectId: string, bytes: number, docId: string | null) => void
+ const savedListeners = new Set<SavedListener>()
+ 
++type ConflictListener = (projectId: string, docId: string | null) => void
++const conflictListeners = new Set<ConflictListener>()
++
++/** The canvas on the server is not the one this page opened or last saved. */
++export class TelecodeCanvasConflict extends Error {
++  constructor() {
++    super('The canvas was changed elsewhere (a restored version, or another tab)')
++    this.name = 'TelecodeCanvasConflict'
++  }
++}
++
++export function onTelecodeCanvasConflict(listener: ConflictListener): () => void {
++  conflictListeners.add(listener)
++  return () => conflictListeners.delete(listener)
++}
++
++const REV_HEADER = 'X-Canvas-Rev'
++const BASE_HEADER = 'X-Canvas-Base'
++/** Revision each open document is based on ('none' = no canvas yet). Absent = unknown, saved unchecked. */
++const revisions = new Map<string, string>()
++/** Bytes whose save got no answer: the server may or may not hold them. */
++const unanswered = new Map<string, Uint8Array>()
++const writes = new Map<string, Promise<unknown>>()
++
++/** Let the next save replace whatever the server holds. */
++export function forgetTelecodeRevision(id: string): void {
++  revisions.delete(id)
++  unanswered.delete(id)
++}
++
+ /** Notified after every successful PUT of a project's canvas. */
+ export function onTelecodeCanvasSaved(listener: SavedListener): () => void {
+   savedListeners.add(listener)
+@@ -78,8 +108,14 @@ function toDocument(project: ProjectRecord): StorageDocument {
+ export async function fetchTelecodeCanvas(
+   id: string,
+   onProgress?: (progress: StorageTransferProgress) => void,
+-  signal?: AbortSignal
++  signal?: AbortSignal,
++  track = true
+ ): Promise<Uint8Array | null> {
++  const remember = (rev: string | null) => {
++    if (!track) return
++    forgetTelecodeRevision(id)
++    if (rev) revisions.set(id, rev)
++  }
+   const { docId } = parseTelecodeDocumentId(id)
+   // Ask first whether a canvas exists, so a never-saved document does not log a
+   // failed request (a 404) in the console on every open.
+@@ -88,36 +124,70 @@ export async function fetchTelecodeCanvas(
+   if (probe.status === 404) throw new Error('TeleDesign project or document not found')
+   if (probe.ok) {
+     const { editor } = (await probe.json()) as { editor?: { has_canvas?: boolean } }
+-    if (editor?.has_canvas === false) return null
++    if (editor?.has_canvas === false) {
++      remember('none')
++      return null
++    }
+   }
+   const res = await fetch(apiURL(canvasPath(id)), { signal, cache: 'no-store' })
+   if (res.status === 404) {
+     // 404 means either "no canvas yet" or "no such project"; tell them apart.
+     const project = await fetch(apiURL(projectPath(id)), { signal, cache: 'no-store' })
+     if (project.status === 404) throw new Error('TeleDesign project not found')
++    remember('none')
+     return null
+   }
+   if (!res.ok) throw new Error(`Canvas download failed: HTTP ${res.status}`)
+   const bytes = new Uint8Array(await res.arrayBuffer())
++  remember(res.headers.get(REV_HEADER))
+   onProgress?.({ transferredBytes: bytes.byteLength, totalBytes: bytes.byteLength })
+   return bytes
+ }
+ 
+-export async function putTelecodeCanvas(
++/** Saves of one document run one after the other: each is checked against the revision the last one left. */
++export function putTelecodeCanvas(
+   id: string,
+   bytes: Uint8Array,
+   onProgress?: (progress: StorageTransferProgress) => void
+ ): Promise<void> {
++  const run = (writes.get(id) ?? Promise.resolve()).then(async () => {
++    const lost = unanswered.get(id)
++    if (lost) await sendCanvas(id, lost)
++    await sendCanvas(id, bytes)
++    const { projectId, docId } = parseTelecodeDocumentId(id)
++    onProgress?.({ transferredBytes: bytes.byteLength, totalBytes: bytes.byteLength })
++    for (const listener of savedListeners) listener(projectId, bytes.byteLength, docId)
++  })
++  writes.set(
++    id,
++    run.catch(() => undefined)
++  )
++  return run
++}
++
++async function sendCanvas(id: string, bytes: Uint8Array): Promise<void> {
+   const { projectId, docId } = parseTelecodeDocumentId(id)
++  const base = revisions.get(id)
+   const body = new Uint8Array(bytes.byteLength)
+   body.set(bytes)
+   // application/octet-stream is not CORS-simple: the proxy relies on that so a
+   // page from the preview origin cannot forge this write.
+-  const res = await fetch(apiURL(canvasPath(id)), {
+-    method: 'PUT',
+-    headers: { 'Content-Type': 'application/octet-stream' },
+-    body
+-  })
++  let res: Response
++  try {
++    res = await fetch(apiURL(canvasPath(id)), {
++      method: 'PUT',
++      headers: { 'Content-Type': 'application/octet-stream', ...(base ? { [BASE_HEADER]: base } : {}) },
++      body
++    })
++  } catch (error) {
++    if (base) unanswered.set(id, bytes)
++    throw error
++  }
++  unanswered.delete(id)
++  if (res.status === 409) {
++    for (const listener of conflictListeners) listener(projectId, docId)
++    throw new TelecodeCanvasConflict()
++  }
+   if (!res.ok) {
+     let detail = `${res.status}`
+     try {
+@@ -127,8 +197,9 @@ export async function putTelecodeCanvas(
+     }
+     throw new Error(`Canvas save failed: ${detail}`)
+   }
+-  onProgress?.({ transferredBytes: bytes.byteLength, totalBytes: bytes.byteLength })
+-  for (const listener of savedListeners) listener(projectId, bytes.byteLength, docId)
++  const rev = res.headers.get(REV_HEADER)
++  if (rev) revisions.set(id, rev)
++  else revisions.delete(id)
+ }
+ 
+ export function createTelecodeStorageAdapter(): StorageAdapter {
+@@ -149,7 +220,7 @@ export function createTelecodeStorageAdapter(): StorageAdapter {
+       return projects.filter((project) => !project.archived).map(toDocument)
+     },
+     async getDocument(id, onProgress, signal) {
+-      const bytes = await fetchTelecodeCanvas(id, onProgress, signal)
++      const bytes = await fetchTelecodeCanvas(id, onProgress, signal, false)
+       if (!bytes) throw new Error('This project has no saved canvas yet')
+       return bytes
+     },
+diff --git a/tests/engine/app/telecode/leave.test.ts b/tests/engine/app/telecode/leave.test.ts
+new file mode 100644
+index 0000000..4b0b983
+--- /dev/null
++++ b/tests/engine/app/telecode/leave.test.ts
+@@ -0,0 +1,82 @@
++import { afterEach, describe, expect, test } from 'bun:test'
++
++import { saveBeforeLeaving } from '@/app/integrations/telecode/leave'
++import {
++  fetchTelecodeCanvas,
++  onTelecodeCanvasConflict,
++  putTelecodeCanvas
++} from '@/app/integrations/telecode/storage'
++
++const realFetch = globalThis.fetch
++const hadWindow = 'window' in globalThis
++afterEach(() => {
++  globalThis.fetch = realFetch
++  if (!hadWindow) delete (globalThis as { window?: unknown }).window
++})
++
++/** The proxy's half: a canvas with a revision, checked against X-Canvas-Base. */
++function server(initial: string | null) {
++  if (!hadWindow) (globalThis as { window?: unknown }).window = { location: { origin: 'http://t' } }
++  const state = { canvas: initial, dropAnswer: false, bases: [] as Array<string | null> }
++  const rev = () => (state.canvas === null ? 'none' : `rev-${state.canvas}`)
++  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
++    if (String(_url).includes('/editor')) return Response.json({ editor: { has_canvas: state.canvas !== null } })
++    if (init?.method !== 'PUT') return new Response(state.canvas, { headers: { 'X-Canvas-Rev': rev() } })
++    const base = new Headers(init.headers).get('X-Canvas-Base')
++    state.bases.push(base)
++    const data = new TextDecoder().decode(init.body as Uint8Array)
++    if (base && base !== rev() && data !== state.canvas) return Response.json({ error: 'x' }, { status: 409 })
++    state.canvas = data
++    if (state.dropAnswer) {
++      state.dropAnswer = false
++      throw new TypeError('network')
++    }
++    return Response.json({ ok: true }, { headers: { 'X-Canvas-Rev': rev() } })
++  }) as unknown as typeof fetch
++  return state
++}
++const bytes = (s: string) => new TextEncoder().encode(s)
++const pid = (n: number) => String(n).padStart(32, '0')
++
++describe('canvas saves', () => {
++  test('follow each other, and stop when the server has another canvas', async () => {
++    const s = server(null)
++    await fetchTelecodeCanvas(pid(1))
++    await Promise.all([putTelecodeCanvas(pid(1), bytes('a')), putTelecodeCanvas(pid(1), bytes('b'))])
++    expect(s.canvas).toBe('b')
++    expect(s.bases).toEqual(['none', 'rev-a'])
++    s.canvas = 'restored'
++    const seen: string[] = []
++    const off = onTelecodeCanvasConflict((id) => seen.push(id))
++    await expect(putTelecodeCanvas(pid(1), bytes('c'))).rejects.toThrow('changed elsewhere')
++    off()
++    expect(seen).toEqual([pid(1)])
++    expect(s.canvas).toBe('restored')
++  })
++
++  test('a save whose answer was lost is not mistaken for a conflict', async () => {
++    const s = server('a')
++    await fetchTelecodeCanvas(pid(2))
++    s.dropAnswer = true
++    await expect(putTelecodeCanvas(pid(2), bytes('b'))).rejects.toThrow('network')
++    await putTelecodeCanvas(pid(2), bytes('c'))
++    expect(s.canvas).toBe('c')
++  })
++})
++
++describe('leaving a document', () => {
++  const doc = (saves: boolean[], dirtyAfter: number) => {
++    let n = 0
++    return { hasUnsavedChanges: () => n < dirtyAfter, saveFigFile: async () => saves[n++] ?? true, count: () => n }
++  }
++  test('saves until nothing is pending', async () => {
++    const d = doc([], 2)
++    expect(await saveBeforeLeaving(d)).toEqual({ saved: true })
++    expect(d.count()).toBe(2)
++    expect(await saveBeforeLeaving(doc([], 0))).toEqual({ saved: false })
++  })
++  test('refuses when it cannot save or edits keep coming', async () => {
++    await expect(saveBeforeLeaving(doc([false], 1))).rejects.toThrow('could not be saved')
++    await expect(saveBeforeLeaving(doc([], 99))).rejects.toThrow('still being edited')
++  })
++})
+diff --git a/tests/engine/app/telecode/slots.test.ts b/tests/engine/app/telecode/slots.test.ts
+index 36e2d4e..1669eac 100644
+--- a/tests/engine/app/telecode/slots.test.ts
++++ b/tests/engine/app/telecode/slots.test.ts
+@@ -163,3 +163,76 @@ describe('component slots', () => {
+     }
+   })
+ })
++
++describe('slots of nested instances', () => {
++  async function panel(fillInComponent: boolean) {
++    const { graph, page, comp, body } = card()
++    createSlot(graph, body.id)
++    const outer = graph.createNode('COMPONENT', page.id, { name: 'Panel', width: 400, height: 300 })
++    graph.createNode('TEXT', outer.id, { name: 'Heading', width: 100, height: 20 })
++    const inner = graph.createInstance(comp.id, outer.id, { name: 'Inner' })!
++    if (fillInComponent) await fillInner(graph, inner.id, 'Shared')
++    const use = graph.createInstance(outer.id, page.id, { name: 'Use', x: 900 })!
++    return { graph, use, nested: () => innerOf(graph, 'Use') }
++  }
++  const innerOf = (g: SceneGraph, name: string) => {
++    const use = [...g.getAllNodes()].find((n) => n.name === name && n.type === 'INSTANCE')!
++    return use.childIds.map((id) => g.getNode(id)!).find((n) => n.type === 'INSTANCE')!
++  }
++  const fillInner = (g: SceneGraph, id: string, name: string) =>
++    fillSlot(g, id, 'Body', { jsx: `<Rectangle name="${name}" w={10} h={10} />` }, renderJSX)
++
++  for (const populate of ['all', 'first-page'] as const) {
++    test(`content of a nested instance survives two round trips (${populate})`, async () => {
++      const { graph, nested } = await panel(false)
++      await fillInner(graph, nested().id, 'Mine')
++      const before = text(graph, nested().id)
++      expect(before).toContain('Mine')
++      let g = await roundTrip(graph, populate)
++      expect(text(g, innerOf(g, 'Use').id)).toBe(before)
++      expect(describeSlots(g, innerOf(g, 'Use').id).slots[0].filled).toBe(true)
++      g = await roundTrip(g, populate)
++      expect(text(g, innerOf(g, 'Use').id)).toBe(before)
++    })
++
++    test(`content filled inside a component reaches its instances (${populate})`, async () => {
++      const { graph, nested } = await panel(true)
++      expect(text(graph, nested().id)).toContain('Shared')
++      const g = await roundTrip(graph, populate)
++      expect(text(g, innerOf(g, 'Use').id)).toBe(text(graph, nested().id))
++    })
++  }
++
++  test('a nested slot set back to its default stays so', async () => {
++    const { graph, nested } = await panel(true)
++    resetSlot(graph, nested().id, 'Body')
++    const g = await roundTrip(graph)
++    expect(text(g, innerOf(g, 'Use').id)).toBe(text(graph, nested().id))
++    expect(describeSlots(g, innerOf(g, 'Use').id).slots[0].filled).toBe(false)
++  })
++
++  test('a file saved before nested slots were stored shows the component content', async () => {
++    const { graph, nested } = await panel(true)
++    const bytes = await exportFigFile(graph)
++    const parsed = parseFigBuffer(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
++    type Entry = { key: string }
++    const has = (nc: unknown, key: string) =>
++      ((nc as { pluginData?: Entry[] }).pluginData ?? []).some((e) => e.key === key)
++    const old = parsed.nodeChanges.filter((nc) => !has(nc, 'telecode/in-slot-path'))
++    expect(old.length).toBeLessThan(parsed.nodeChanges.length)
++    for (const nc of old as Array<{ pluginData?: Entry[] }>) {
++      nc.pluginData = nc.pluginData?.filter((e) => e.key !== 'telecode/nested-slots')
++    }
++    const g = importNodeChanges(old, parsed.blobs, undefined, { populate: 'all' })
++    expect(text(g, innerOf(g, 'Use').id)).toBe(text(graph, nested().id))
++  })
++
++  test('a nested slot filled with nothing stays empty', async () => {
++    const { graph, nested } = await panel(false)
++    await fillInner(graph, nested().id, 'Gone')
++    const clone = graph.getNode(describeSlots(graph, nested().id).slots[0].node_id)!
++    for (const id of [...clone.childIds]) graph.deleteNode(id)
++    const g = await roundTrip(graph)
++    expect(describeSlots(g, innerOf(g, 'Use').id).slots[0]).toMatchObject({ filled: true, empty: true })
++  })
++})
+-- 
+2.55.0.windows.2
+

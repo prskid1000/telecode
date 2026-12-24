@@ -3,7 +3,7 @@ Add-on: The ngram-suffix drafter (common/spec-suffix.*, SuffixDecoding) drafts f
 Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..1069658bf6a96c11120324878605cd904ab9c6b3 100644
+index c454f6bb3..1069658bf 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
 @@ -111,6 +111,12 @@ add_library(${TARGET}
@@ -20,7 +20,7 @@ index c454f6bb3c60ea339b2f8f5ed2177056691eae2a..1069658bf6a96c11120324878605cd90
      subproc.h
      trie.cpp
 diff --git a/common/arg.cpp b/common/arg.cpp
-index fba91052e11f7c59fde107aba9c070e80537fa13..61994637cd0467955a7b4826aa557486b9cb4c4d 100644
+index fba91052e..61994637c 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -4366,6 +4366,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -158,7 +158,7 @@ index fba91052e11f7c59fde107aba9c070e80537fa13..61994637cd0467955a7b4826aa557486
          {"--spec-ngram-simple-size-n"}, "N",
          string_format("ngram size N for ngram-simple speculative decoding, length of lookup n-gram (default: %d)", params.speculative.ngram_simple.size_n),
 diff --git a/common/common.h b/common/common.h
-index ae99a08097aab7e27e1c5c6a4bd5e956bfba78e3..410ab00a1e0593319a852e434da15eeabd449494 100644
+index ae99a0809..410ab00a1 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -192,6 +192,7 @@ enum common_speculative_type {
@@ -207,7 +207,7 @@ index ae99a08097aab7e27e1c5c6a4bd5e956bfba78e3..410ab00a1e0593319a852e434da15eea
          return !draft.mparams.empty();
      }
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd984f424573199841633a7fb419ea5d5591..98e6f7a1abba80e618269d6a2e9a19b0faa88413 100644
+index 078bfd984..edb1e194c 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -1,4 +1,5 @@
@@ -216,14 +216,16 @@ index 078bfd984f424573199841633a7fb419ea5d5591..98e6f7a1abba80e618269d6a2e9a19b0
  
  #include "common.h"
  #include "fit.h"
-@@ -847,6 +848,78 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+@@ -847,6 +848,91 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
      return result;
  }
  
 +// --spec-verify block: the target distribution after every draft prefix is read on copies of the sampler state (chain,
 +// reasoning budget, history), then common_spec_block_verify picks the kept prefix and the next token, and only those are
-+// accepted. A grammar decides token by token and a sampler that cannot be copied has state we would corrupt: token
-+// rejection for both.
++// accepted. An active grammar decides token by token, and a sampler that cannot be copied has state we would corrupt: token
++// rejection for both. A lazy grammar (tool calls) that still waits for its trigger restricts nothing, so the draft is verified
++// without it; the output then ends with the token that triggers it. Up to and including that token the tokens are distributed as
++// the target's own, and where to stop depends on nothing later, so the distribution stays exact.
 +static bool sampler_can_clone(const struct llama_sampler * smpl) {
 +    if (smpl == nullptr) {
 +        return true;
@@ -237,6 +239,12 @@ index 078bfd984f424573199841633a7fb419ea5d5591..98e6f7a1abba80e618269d6a2e9a19b0
 +        }
 +        return true;
 +    }
++    // these change their state when applied, which would be lost with the copy
++    for (const char * name : { "xtc", "mirostat", "mirostat-v2", "adaptive-p" }) {
++        if (std::string(llama_sampler_name(smpl)) == name) {
++            return false;
++        }
++    }
 +    return smpl->iface->clone != nullptr || smpl->ctx == nullptr;
 +}
 +
@@ -244,13 +252,17 @@ index 078bfd984f424573199841633a7fb419ea5d5591..98e6f7a1abba80e618269d6a2e9a19b0
 +    GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 +    GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
 +
-+    if (gsmpl->grmr || !sampler_can_clone(gsmpl->chain) || !sampler_can_clone(gsmpl->rbudget)) {
++    const bool grmr_waits = llama_sampler_grammar_awaiting(gsmpl->grmr);
++
++    if ((gsmpl->grmr && !grmr_waits) || !sampler_can_clone(gsmpl->chain) || !sampler_can_clone(gsmpl->rbudget)) {
 +        return common_sampler_sample_and_accept_n_rejection(gsmpl, ctx, idxs, draft, draft_q, grammar_first);
 +    }
 +
 +    struct llama_sampler * chain0 = gsmpl->chain;
 +    struct llama_sampler * rb0    = gsmpl->rbudget;
++    struct llama_sampler * grmr0  = gsmpl->grmr;
 +    const auto             prev0  = gsmpl->prev;
++    gsmpl->grmr    = nullptr; // still waiting, see above
 +    gsmpl->chain   = llama_sampler_clone(chain0);
 +    gsmpl->rbudget = rb0 ? llama_sampler_clone(rb0) : nullptr;
 +
@@ -270,6 +282,7 @@ index 078bfd984f424573199841633a7fb419ea5d5591..98e6f7a1abba80e618269d6a2e9a19b0
 +        llama_sampler_free(gsmpl->rbudget);
 +        gsmpl->rbudget = rb0;
 +    }
++    gsmpl->grmr = grmr0;
 +    gsmpl->prev = prev0;
 +
 +    const common_spec_block_result r = common_spec_block_verify(p, draft_q, draft, gsmpl->rng);
@@ -281,8 +294,8 @@ index 078bfd984f424573199841633a7fb419ea5d5591..98e6f7a1abba80e618269d6a2e9a19b0
 +    for (int i = 0; i < r.n_accept; ++i) {
 +        common_sampler_accept(gsmpl, draft[i], true);
 +        result.push_back(draft[i]);
-+        // nothing after an end of generation is output, as in the token verifiers
-+        if (llama_vocab_is_eog(vocab, draft[i])) {
++        // nothing after an end of generation is output, as in the token verifiers; and what follows a trigger is the grammar's
++        if (llama_vocab_is_eog(vocab, draft[i]) || (grmr_waits && !llama_sampler_grammar_awaiting(gsmpl->grmr))) {
 +            return result;
 +        }
 +    }
@@ -296,7 +309,7 @@ index 078bfd984f424573199841633a7fb419ea5d5591..98e6f7a1abba80e618269d6a2e9a19b0
      std::vector<int> idxs(draft.size() + 1);
      for (size_t i = 0; i < idxs.size(); ++i) {
 diff --git a/common/sampling.h b/common/sampling.h
-index f19bd27c40f8b41de21d409caaa9e343a1eb7d5b..9113d4e5f6fe6f30876c70bba7fd3c751dad0383 100644
+index f19bd27c4..9113d4e5f 100644
 --- a/common/sampling.h
 +++ b/common/sampling.h
 @@ -88,6 +88,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
@@ -311,7 +324,7 @@ index f19bd27c40f8b41de21d409caaa9e343a1eb7d5b..9113d4e5f6fe6f30876c70bba7fd3c75
  
 diff --git a/common/spec-block.cpp b/common/spec-block.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..280f04175ee5baf2807213ae4a87ecd96553f20a
+index 000000000..280f04175
 --- /dev/null
 +++ b/common/spec-block.cpp
 @@ -0,0 +1,95 @@
@@ -412,7 +425,7 @@ index 0000000000000000000000000000000000000000..280f04175ee5baf2807213ae4a87ecd9
 +}
 diff --git a/common/spec-block.h b/common/spec-block.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..1b3c15c0710f32bb088af5a32129da615c5b3665
+index 000000000..1b3c15c07
 --- /dev/null
 +++ b/common/spec-block.h
 @@ -0,0 +1,26 @@
@@ -444,7 +457,7 @@ index 0000000000000000000000000000000000000000..1b3c15c0710f32bb088af5a32129da61
 +        std::mt19937                                     & rng);
 diff --git a/common/spec-farpage.cpp b/common/spec-farpage.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..69d967019536112fdbcfb1705f656097c6360edc
+index 000000000..69d967019
 --- /dev/null
 +++ b/common/spec-farpage.cpp
 @@ -0,0 +1,274 @@
@@ -724,7 +737,7 @@ index 0000000000000000000000000000000000000000..69d967019536112fdbcfb1705f656097
 +}
 diff --git a/common/spec-farpage.h b/common/spec-farpage.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..7b5fe656e3247c82ce5678f914306ae373c9a29a
+index 000000000..7b5fe656e
 --- /dev/null
 +++ b/common/spec-farpage.h
 @@ -0,0 +1,127 @@
@@ -857,7 +870,7 @@ index 0000000000000000000000000000000000000000..7b5fe656e3247c82ce5678f914306ae3
 +using common_farpage_ptr = std::unique_ptr<common_farpage>;
 diff --git a/common/spec-suffix.cpp b/common/spec-suffix.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..62ecd95fbabf17cbc68ef7d4d7c2904490bce983
+index 000000000..62ecd95fb
 --- /dev/null
 +++ b/common/spec-suffix.cpp
 @@ -0,0 +1,513 @@
@@ -1376,7 +1389,7 @@ index 0000000000000000000000000000000000000000..62ecd95fbabf17cbc68ef7d4d7c29044
 +}
 diff --git a/common/spec-suffix.h b/common/spec-suffix.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..011d3b48a4e11e4cf6cc3f5b808fdf9dbf86f5f8
+index 000000000..011d3b48a
 --- /dev/null
 +++ b/common/spec-suffix.h
 @@ -0,0 +1,144 @@
@@ -1525,7 +1538,7 @@ index 0000000000000000000000000000000000000000..011d3b48a4e11e4cf6cc3f5b808fdf9d
 +    void commit_global(llama_seq_id seq, const std::vector<llama_token> & prompt);
 +};
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 6c3536279086c754786af717a98d83a2ce1ca1ff..ce17ba36f1fd9d8382f593257e80200c6ac617af 100644
+index 6c3536279..ce17ba36f 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -9,6 +9,8 @@
@@ -1975,7 +1988,7 @@ index 6c3536279086c754786af717a98d83a2ce1ca1ff..ce17ba36f1fd9d8382f593257e80200c
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
      if (spec == nullptr) {
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f356096c5e54352783ad279ed3fba96819..cf5cb911f1a7db57bf82472355ddff98839aa3ab 100644
+index 949114f35..cf5cb911f 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
 @@ -95,6 +95,9 @@ void common_speculative_draft(common_speculative * spec);
@@ -1990,7 +2003,7 @@ index 949114f356096c5e54352783ad279ed3fba96819..cf5cb911f1a7db57bf82472355ddff98
  void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 diff --git a/include/llama-hidraft.h b/include/llama-hidraft.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..74441cc918724ff0ee340926378c542a2bdccfa2
+index 000000000..74441cc91
 --- /dev/null
 +++ b/include/llama-hidraft.h
 @@ -0,0 +1,65 @@
@@ -2059,8 +2072,22 @@ index 0000000000000000000000000000000000000000..74441cc918724ff0ee340926378c542a
 +#ifdef __cplusplus
 +}
 +#endif
+diff --git a/include/llama.h b/include/llama.h
+index 3fb2bb3cc..fdd681aa8 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1566,6 +1566,9 @@ extern "C" {
+     /// @param vocab The vocabulary that this grammar will be used with.
+     /// @param grammar_str The production rules for the grammar, encoded as a string. Returns an empty grammar if empty. Returns NULL if parsing of grammar_str fails.
+     /// @param grammar_root The name of the start symbol for the grammar.
++    /// True while a lazy grammar still waits for its trigger, i.e. restricts nothing yet (false for every other sampler).
++    LLAMA_API bool llama_sampler_grammar_awaiting(const struct llama_sampler * smpl);
++
+     LLAMA_API struct llama_sampler * llama_sampler_init_grammar(
+             const struct llama_vocab * vocab,
+                           const char * grammar_str,
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..7a0544778ca05aab7af9df45b4d68c4f3a5c639d 100644
+index 426c48741..7a0544778 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -18,6 +18,9 @@ set(LLAMA_CORE_SOURCES
@@ -2074,7 +2101,7 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..7a0544778ca05aab7af9df45b4d68c4f
      llama-impl.cpp
      llama-io.cpp
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index b13a81a970a590a33f2772495ee6237a5f4e34fd..362917dba2005fc0d6f2f1ec210188f96e7bbb78 100644
+index b13a81a97..362917dba 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
 @@ -6,6 +6,7 @@
@@ -2095,7 +2122,7 @@ index b13a81a970a590a33f2772495ee6237a5f4e34fd..362917dba2005fc0d6f2f1ec210188f9
      }
  
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index cb3c929603d98be512a3dd8405fa75fc0070d2ea..7adcfa88b7ab54bfb078b9e6af8cf8e26db92702 100644
+index cb3c92960..7adcfa88b 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1826,6 +1826,11 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
@@ -2134,7 +2161,7 @@ index cb3c929603d98be512a3dd8405fa75fc0070d2ea..7adcfa88b7ab54bfb078b9e6af8cf8e2
          ggml_tensor * src = res->t_layer_inp[il];
          GGML_ASSERT(src != nullptr && "layer input tensor is null");
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index af382cc3e315edbbcf10a7b35afd59d857b296de..08fc14b1d1e82fa5beb3b4c287fa615ac6d7c62b 100644
+index af382cc3e..08fc14b1d 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -1625,6 +1625,15 @@ struct llm_graph_context {
@@ -2155,7 +2182,7 @@ index af382cc3e315edbbcf10a7b35afd59d857b296de..08fc14b1d1e82fa5beb3b4c287fa615a
  
 diff --git a/src/llama-hidraft-graph.h b/src/llama-hidraft-graph.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..24aae573d1ab5aa7ff269587dc5c905a422db461
+index 000000000..24aae573d
 --- /dev/null
 +++ b/src/llama-hidraft-graph.h
 @@ -0,0 +1,32 @@
@@ -2193,7 +2220,7 @@ index 0000000000000000000000000000000000000000..24aae573d1ab5aa7ff269587dc5c905a
 +        int           il);
 diff --git a/src/llama-hidraft-layout.h b/src/llama-hidraft-layout.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..e5898bc5d66c7d568ceb3498bbc3a20ec4719f89
+index 000000000..e5898bc5d
 --- /dev/null
 +++ b/src/llama-hidraft-layout.h
 @@ -0,0 +1,129 @@
@@ -2328,7 +2355,7 @@ index 0000000000000000000000000000000000000000..e5898bc5d66c7d568ceb3498bbc3a20e
 +}
 diff --git a/src/llama-hidraft.cpp b/src/llama-hidraft.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..199b6578e0d76bd2e4e921df3cc18b0becbbd4be
+index 000000000..199b6578e
 --- /dev/null
 +++ b/src/llama-hidraft.cpp
 @@ -0,0 +1,822 @@
@@ -3154,9 +3181,28 @@ index 0000000000000000000000000000000000000000..199b6578e0d76bd2e4e921df3cc18b0b
 +    hidraft_state * st = ctx_dft ? find_state(llama_get_model(ctx_dft)) : nullptr;
 +    return st ? st->stats : llama_hidraft_stats{};
 +}
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index d8cd441a5..4f2d61890 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -2806,6 +2806,14 @@ static struct llama_sampler * llama_sampler_init_grammar_impl(
+     );
+ }
+ 
++bool llama_sampler_grammar_awaiting(const struct llama_sampler * smpl) {
++    if (smpl == nullptr || smpl->iface != &llama_sampler_grammar_i || smpl->ctx == nullptr) {
++        return false;
++    }
++    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
++    return ctx->grammar != nullptr && ctx->grammar->awaiting_trigger;
++}
++
+ struct llama_sampler * llama_sampler_init_grammar(
+         const struct llama_vocab * vocab,
+                       const char * grammar_str,
 diff --git a/src/llama-spec-split.cpp b/src/llama-spec-split.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..1965d0e0527e6f6de879f8e0de4cc245c96439fa
+index 000000000..1965d0e05
 --- /dev/null
 +++ b/src/llama-spec-split.cpp
 @@ -0,0 +1,65 @@
@@ -3227,7 +3273,7 @@ index 0000000000000000000000000000000000000000..1965d0e0527e6f6de879f8e0de4cc245
 +}
 diff --git a/src/llama-spec-split.h b/src/llama-spec-split.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..072266d449c3d4d5af9fd680c24d074a8824062d
+index 000000000..072266d44
 --- /dev/null
 +++ b/src/llama-spec-split.h
 @@ -0,0 +1,20 @@
@@ -3253,7 +3299,7 @@ index 0000000000000000000000000000000000000000..072266d449c3d4d5af9fd680c24d074a
 +        uint32_t n_keep_tail);
 diff --git a/src/llama-spec-tap.cpp b/src/llama-spec-tap.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0121630b187a0ec61f6a4b71b06b2aa18173f51c
+index 000000000..0121630b1
 --- /dev/null
 +++ b/src/llama-spec-tap.cpp
 @@ -0,0 +1,70 @@
@@ -3328,7 +3374,7 @@ index 0000000000000000000000000000000000000000..0121630b187a0ec61f6a4b71b06b2aa1
 +    return false;
 +}
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index 547640ff38b822360e532df2ddc2d7dc579b5f82..b73a074b309879233885374502d0f6c040233bd3 100644
+index 547640ff3..b73a074b3 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
 @@ -3,6 +3,7 @@
@@ -3372,7 +3418,7 @@ index 547640ff38b822360e532df2ddc2d7dc579b5f82..b73a074b309879233885374502d0f6c0
              : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
          if (layer.wqkv_gate) {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..6ac012098fbbb9013d2c62751bdc7aabe8e07d5d 100644
+index f8b5b05dc..6ac012098 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -531,6 +531,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
@@ -3392,7 +3438,7 @@ index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..6ac012098fbbb9013d2c62751bdc7aab
  
          if (hparams.is_recr(il)) {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 263e20b62d2c977d83f17c0024a28f1140bf5d60..118bc262182690ea95c5eeab07316ede59958312 100644
+index 263e20b62..118bc2621 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -181,6 +181,15 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -3412,7 +3458,7 @@ index 263e20b62d2c977d83f17c0024a28f1140bf5d60..118bc262182690ea95c5eeab07316ede
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
 diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
-index 89ede6a829b414b24bff595010530a249abc4df1..6b8aa133f9e1bf47a61b1420e41bea08125e6e2a 100644
+index 89ede6a82..6b8aa133f 100644
 --- a/tests/test-batch-alloc.cpp
 +++ b/tests/test-batch-alloc.cpp
 @@ -8,6 +8,7 @@
@@ -3453,10 +3499,10 @@ index 89ede6a829b414b24bff595010530a249abc4df1..6b8aa133f9e1bf47a61b1420e41bea08
  static void test_mrope(testing & t) {
 diff --git a/tests/test-spec-block.cpp b/tests/test-spec-block.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..f101e6bd56f966f6191b39e4e355d464d2248333
+index 000000000..230c0a35b
 --- /dev/null
 +++ b/tests/test-spec-block.cpp
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,196 @@
 +// block verification (--spec-verify block, common/spec-block.h), no model needed: on a Markov target the generated
 +// stream must follow the target's transitions exactly, and block keeps at least as many tokens per step as token rejection
 +
@@ -3535,7 +3581,8 @@ index 0000000000000000000000000000000000000000..f101e6bd56f966f6191b39e4e355d464
 +}
 +
 +// generate a stream with drafts of length n; returns tokens per step, fills the transition counts
-+static double run(bool block, int n, int steps, const double (*P)[V], const double (*Q)[V], std::vector<std::vector<double>> & cnt, uint32_t seed) {
++// stop >= 0: a step ends with the first such token, as when it triggers a lazy grammar
++static double run(bool block, int n, int steps, const double (*P)[V], const double (*Q)[V], std::vector<std::vector<double>> & cnt, uint32_t seed, int stop = -1) {
 +    std::mt19937 rng(seed);
 +    int prev = 0;
 +    long produced = 0;
@@ -3566,8 +3613,11 @@ index 0000000000000000000000000000000000000000..f101e6bd56f966f6191b39e4e355d464
 +        for (const int x : out) {
 +            cnt[prev][x] += 1.0;
 +            prev = x;
++            ++produced;
++            if (x == stop) {
++                break;
++            }
 +        }
-+        produced += (long) out.size();
 +    }
 +    return (double) produced / steps;
 +}
@@ -3615,6 +3665,25 @@ index 0000000000000000000000000000000000000000..f101e6bd56f966f6191b39e4e355d464
 +        }
 +    }
 +
++    // cut after a trigger token: what is kept still follows P
++    for (int stop = 0; stop < V; ++stop) {
++        std::vector<std::vector<double>> cb(V, std::vector<double>(V, 0.0));
++        const double tb = run(true, 7, 400000, P, Q, cb, 99u + stop, stop);
++        double worst = 0.0;
++        for (int a = 0; a < V; ++a) {
++            double tot = 0.0;
++            for (int b = 0; b < V; ++b) {
++                tot += cb[a][b];
++            }
++            CHECK(tot > 1000.0);
++            for (int b = 0; b < V; ++b) {
++                worst = std::max(worst, std::fabs(cb[a][b]/tot - P[a][b]));
++            }
++        }
++        printf("stop at %d: block %.4f tokens per step, worst transition error %.4f\n", stop, tb, worst);
++        CHECK(worst < 0.01);
++    }
++
 +    // a point-mass draft: block equals token
 +    {
 +        static const double G[V][V] = {
@@ -3632,7 +3701,7 @@ index 0000000000000000000000000000000000000000..f101e6bd56f966f6191b39e4e355d464
 +}
 diff --git a/tests/test-spec-farpage.cpp b/tests/test-spec-farpage.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..2fb47a2ed08d31a2a4a5d858c143c8a8a14bb987
+index 000000000..2fb47a2ed
 --- /dev/null
 +++ b/tests/test-spec-farpage.cpp
 @@ -0,0 +1,198 @@
@@ -3836,7 +3905,7 @@ index 0000000000000000000000000000000000000000..2fb47a2ed08d31a2a4a5d858c143c8a8
 +}
 diff --git a/tests/test-spec-suffix-global.cpp b/tests/test-spec-suffix-global.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e6b33b5a4652a41e8cc06e49891bc901191b10b
+index 000000000..4e6b33b5a
 --- /dev/null
 +++ b/tests/test-spec-suffix-global.cpp
 @@ -0,0 +1,190 @@
@@ -4032,7 +4101,7 @@ index 0000000000000000000000000000000000000000..4e6b33b5a4652a41e8cc06e49891bc90
 +}
 diff --git a/tests/test-spec-suffix.cpp b/tests/test-spec-suffix.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..2d5965201739bd3346dea453bd38109874f5799a
+index 000000000..2d5965201
 --- /dev/null
 +++ b/tests/test-spec-suffix.cpp
 @@ -0,0 +1,74 @@
@@ -4111,7 +4180,7 @@ index 0000000000000000000000000000000000000000..2d5965201739bd3346dea453bd381098
 +    return 0;
 +}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index e04a99a95f64c622f735977512d0ebbf61eca3f1..c56d13a18a2baf11cba42ce64313619f33e5afce 100644
+index e04a99a95..c56d13a18 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -834,6 +834,10 @@ struct server_slot {

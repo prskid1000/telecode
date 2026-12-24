@@ -366,12 +366,12 @@ def test_editor_tools_json_carries_the_canvas_feature_tools():
     assert "preferred" in by["telecode_slot_create"]["input_schema"]["properties"]
 
 
-def test_patch_series_carries_0013_to_0021():
+def test_patch_series_carries_0013_to_0023():
     names = sorted(p.name for p in (REPO / "patches" / "open-pencil").glob("*.patch"))
-    assert [n[:4] for n in names] == [f"{i:04d}" for i in range(1, 22)]
+    assert [n[:4] for n in names] == [f"{i:04d}" for i in range(1, 24)]
     tail = "\n".join(names[12:])
     for word in ("several-canvas-documents", "JSON-mirror", "script-nodes", "theme-axes", "slots", "mesh-gradient",
-                 "shader-fill-inputs-GLSL", "per-instance-slot-content", "slots-edited-in-place"):
+                 "shader-fill-inputs-GLSL", "per-instance-slot-content", "slots-edited-in-place", "save-before-leaving"):
         assert word in tail, word
     for p in names[12:]:
         raw = (REPO / "patches" / "open-pencil" / p).read_bytes()
@@ -426,3 +426,75 @@ def test_shell_wires_the_canvas_extras():
     assert "extras.onMessage(d.type, p)" in canvas
     ws = (app / "workspace.js").read_text(encoding="utf-8")
     assert "isInternal" in ws and "docs/canvases.json" in ws
+
+
+def test_a_page_with_an_old_canvas_cannot_overwrite_a_restored_one(td):
+    pid, d = _project(td)
+    url = f"/api/design/projects/{pid}/docs/main/canvas"
+    octet = {"Content-Type": "application/octet-stream"}
+    from services.design import versions
+
+    async def go(client):
+        async def put(data, base=None):
+            r = await client.put(url, data=data, headers={**octet, **({"X-Canvas-Base": base} if base else {})})
+            return r.status, r.headers.get("X-Canvas-Rev")
+        td.list_docs(pid)
+        status, first = await put(FIG, "none")
+        assert status == 200 and first
+        v1, _ = versions.snapshot(pid, "user")
+        status, second = await put(FIG + b"2", first)
+        assert status == 200 and second != first
+        assert (await client.get(url)).headers["X-Canvas-Rev"] == second
+        # The answer to a save got lost: the same bytes again are fine.
+        assert await put(FIG + b"2", first) == (200, second)
+        r = await client.post(f"/api/design/projects/{pid}/versions/{v1['v']}/restore", json={})
+        assert r.status == 200
+        assert td.get_canvas(pid, "main") == FIG
+        assert (await put(FIG + b"3", second))[0] == 409
+        assert (await put(FIG + b"3", "none"))[0] == 409
+        assert td.get_canvas(pid, "main") == FIG
+        assert (await put(FIG + b"3", first))[0] == 200        # based on the restored canvas
+        assert (await put(FIG + b"4"))[0] == 200               # no base: the user chose to replace it
+        r = await client.put(f"/api/design/projects/{pid}/canvas", data=FIG, headers={**octet, "X-Canvas-Base": first})
+        assert r.status == 409
+    _run_app(go)
+    # The canvas that was never a version is in the history, from just before the restore.
+    kept = [versions.file_at(pid, r["v"], "docs/main.fig") for r in versions._read_manifest(d)["versions"]]
+    assert FIG + b"2" in kept
+
+
+def test_bridge_close_codes_tell_the_page_what_to_do(td):
+    """4401 = read the token again, 4409 = another page took over (the editor acts on both)."""
+    from services.design import editor_bridge as eb
+    pid, _ = _project(td)
+    url = f"/api/design/editor-bridge?project={pid}"
+
+    async def register(client, token):
+        ws = await client.ws_connect(url)
+        assert (await ws.receive_json())["type"] == "register"
+        await ws.send_json({"type": "register", "token": token})
+        return ws
+
+    async def closed(ws):
+        await asyncio.wait_for(ws.receive(), 5)
+        return ws.close_code
+
+    async def attached():
+        for _ in range(100):
+            if eb.status(pid)["connected"]:
+                return
+            await asyncio.sleep(0.02)
+        raise AssertionError("page never registered")
+
+    async def go(client):
+        refused = await register(client, "stale")
+        assert await closed(refused) == eb.CLOSE_BAD_TOKEN == 4401
+        assert not eb.status(pid)["connected"]
+        first = await register(client, eb.token())
+        await attached()
+        second = await register(client, eb.token())
+        assert await closed(first) == eb.CLOSE_REPLACED == 4409
+        assert eb.status(pid)["connected"]
+        await second.close()
+
+    _run_app(go)

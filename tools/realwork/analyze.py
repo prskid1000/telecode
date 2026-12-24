@@ -1,4 +1,4 @@
-"""Cache analysis of a real-session run: python tools/realwork/analyze.py <OUT dir> (right after the run: it reads the live logs)
+"""Cache analysis of a real-session run: python tools/realwork/analyze.py <OUT dir> (reads the copies of the logs in <OUT dir>, else the live ones)
 
 Reads the byte ranges of proxy.log / llama_prefix.jsonl / llama.log that rounds.txt marks for each round.
 Per conversation round (proxy prefix line): the cache should serve the previous prompt when break=append;
@@ -17,7 +17,9 @@ PFX = re.compile(r"^(\S+ \S+) .*prefix conv=(\S+) round=(\d+) msgs=(\d+) break=(
 
 
 def read_range(name, a, b):
-    p = LOGS / name
+    p = out / name   # the run's own copy: a Telecode or server restart since then began the live log again
+    if not p.exists():
+        p = LOGS / name
     if not p.exists():
         return ""
     with open(p, "rb") as f:

@@ -338,7 +338,7 @@ Specimen cards render through the preview origin: W5 adds nothing there; the fro
 ## 10. W6 canvas editor (open-pencil) — as built
 
 `python tools/build_open_pencil.py` (`--check` = patches still apply; `--tag` = try another release) →
-clones into `data/design/.open-pencil-src`, applies `patches/open-pencil/0001…0021`, bun install + build,
+clones into `data/design/.open-pencil-src`, applies `patches/open-pencil/0001…0023`, bun install + build,
 vendors `proxy/static/design/editor/` (+ `NOTICE`, `BUILD_INFO.json`) and dumps
 `services/design/editor_tools.json`. Never edit inside the source dir — every build hard-resets it.
 
@@ -374,7 +374,16 @@ vendors `proxy/static/design/editor/` (+ `NOTICE`, `BUILD_INFO.json`) and dumps
   `GET/PUT …/canvas` is the default document. Tools: `telecode_doc_list {}` / `telecode_doc_create {name?,
   copy_from?, open?}` (answered by the proxy) and `telecode_doc_open {doc}` (the page reloads on it; the call
   returns once it has registered again). Editor → host `td-editor:ready` / `saved` carry `doc_id`; host →
-  editor `td-editor:open {pid, doc?}`.
+  editor `td-editor:open {pid, doc?}` (saves first; `td-editor:open-failed {doc_id, message}` when it cannot, and the page stays).
+  A canvas GET / PUT answers `X-Canvas-Rev`; a PUT with `X-Canvas-Base` that is not the stored revision → 409, and the editor posts
+  `td-editor:conflict` (host answers `reload`, `overwrite` or `ask-again`).
+- **Failures (0023).** Bridge close codes: `4401` token refused (the page reads it again from `index.html` and
+  reconnects), `4409` another page registered for the project (it waits until the health endpoint reports nobody
+  attached), `4400` bad message. Editor → host: `td-editor:load-failed {project_id, doc_id|null, message}` (the canvas
+  could not be opened; the page does not attach to the bridge), `td-editor:save-failed {project_id, doc_id, message,
+  local_copy}` (sent per failed save, conflicts excepted; retried in the background, and a copy is kept in the
+  browser), `td-editor:unsaved-copy {project_id, doc_id, at}` (such a copy exists on load). Host → editor:
+  `td-editor:restore-copy`, `td-editor:drop-copy`.
 - **Script nodes (0015):** `telecode_script_create {file, source?, name?, x?, y?, width?, height?, inputs?,
   seed?, parent_id?}` · `telecode_script_set {node_id, inputs?, file?, seed?: n|"new"}` · `telecode_script_run
   {node_id?}` · `telecode_script_list` · `telecode_script_convert {node_id}`; the page polls

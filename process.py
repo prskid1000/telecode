@@ -41,7 +41,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 import aiohttp
 
@@ -511,6 +511,18 @@ class ModelLoadError(RuntimeError):
     """A model could not be made active: spawn failed, not ready in time, or the previous server still holds the GPU."""
 
 
+# Called (no arguments) whenever llama-server's memory of past prompts is gone: a model was loaded or unloaded.
+SERVER_CHANGE_HOOKS: list[Callable[[], None]] = []
+
+
+def _server_changed() -> None:
+    for hook in SERVER_CHANGE_HOOKS:
+        try:
+            hook()
+        except Exception as exc:
+            _LLAMA_LOG.debug("server change hook failed: %s", exc)
+
+
 class LlamaSupervisor:
     """One active llama-server process at a time.
 
@@ -817,8 +829,17 @@ class LlamaSupervisor:
             if used is not None and used > ceiling:
                 _LLAMA_LOG.error("llama.cpp: GPU memory in use %d MiB passed llamacpp.vram_ceiling_mib %d MiB, killing llama-server (pid %d)",
                                  used, ceiling, proc.pid)
-                kill_process_tree(proc.pid, force=True)
-                return
+                # End our own child directly first: taskkill can time out on a loaded machine (2026-12-17), and a guard that
+                # gives up then leaves the server growing towards the level that hard-crashes the machine.
+                _terminate_child(proc)
+                for _ in range(20):
+                    if proc.poll() is not None:
+                        return
+                    await asyncio.sleep(0.1)
+                await loop.run_in_executor(None, lambda: kill_process_tree(proc.pid, force=True))
+                if proc.poll() is not None:
+                    return
+                _LLAMA_LOG.error("llama.cpp: pid %d is still running after the VRAM guard's kill, trying again", proc.pid)
 
     def _ensure_ram_floor(self) -> None:
         if not cfg.ram_floor() or sys.platform != "win32":
@@ -879,6 +900,13 @@ class LlamaSupervisor:
         failing_since: Optional[float] = None
         watched_pid = 0
         async with aiohttp.ClientSession() as session:
+            async def answers() -> bool:
+                try:
+                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                        return resp.status in (200, 503)  # 503 = still loading a model
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    return False
+
             while True:
                 limit = cfg.watchdog_sec()
                 if limit <= 0:
@@ -896,12 +924,7 @@ class LlamaSupervisor:
                 limit = cfg.watchdog_sec()
                 if limit <= 0:
                     return
-                ok = False
-                try:
-                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                        ok = resp.status in (200, 503)  # 503 = still loading a model
-                except (aiohttp.ClientError, asyncio.TimeoutError):
-                    ok = False
+                ok = await answers()
                 now = time.time()
                 if ok:
                     failing_since = None
@@ -910,8 +933,13 @@ class LlamaSupervisor:
                     failing_since = now
                     await self._log_stall_snapshot(pid, "first missed /health")
                 if now - failing_since >= limit:
-                    _LLAMA_LOG.error("llama.cpp: /health has not answered for %.0fs, restarting llama-server", now - failing_since)
                     await self._log_stall_snapshot(pid, "before the restart")
+                    # the snapshot takes up to ~30 s: a server that recovered meanwhile keeps its requests
+                    if await answers():
+                        _LLAMA_LOG.warning("llama.cpp: /health answers again after %.0fs, not restarting", time.time() - failing_since)
+                        failing_since = None
+                        continue
+                    _LLAMA_LOG.error("llama.cpp: /health has not answered for %.0fs, restarting llama-server", time.time() - failing_since)
                     try:
                         async with self._lock:
                             # a swap or spawn may have held the lock meanwhile: only stop the very server that stopped answering
@@ -1120,6 +1148,7 @@ class LlamaSupervisor:
             llama_caps.invalidate()
         except Exception as exc:
             _LLAMA_LOG.debug("llama_caps.invalidate failed: %s", exc)
+        _server_changed()
 
         _LLAMA_LOG.info("llama.cpp: '%s' ready (pid %d)", model_name, self._proc.pid)
         self._ensure_ram_floor()
@@ -1203,6 +1232,7 @@ class LlamaSupervisor:
                 self._log_fp = None
             return
 
+        _server_changed()
         from llamacpp import ram, vram
         loop = asyncio.get_running_loop()
         used_before: Optional[int] = None

@@ -67,7 +67,7 @@ def main():
                     lmc_mib += float(m[2])
                 if "evicting context checkpoint" in ln:
                     evict += 1
-                if "prompt share" in ln.lower() or "copy_seq" in ln:
+                if ("prompt-share: slot" in ln and " copied " in ln) or "copy_seq" in ln:
                     share += 1
         except OSError:
             pass

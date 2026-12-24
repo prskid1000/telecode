@@ -12,7 +12,8 @@ Key: the client's session id when it sends one (Claude Code: metadata.user_id
 -> session_id) plus a hash of the first user message as translated, so a
 subagent or a side call in the same session (another first message) gets its
 own entry, and a compaction (a new first message) starts a fresh one. Clients
-without a session id are keyed on the first user message alone.
+without a session id are keyed on the first user message alone; for them a first turn (nothing answered yet)
+starts the entry afresh (restart), or the same prompt sent every day would keep the first day's date.
 
 Persisted to data/proxy_conv_state.json (write-behind, at most every 2 s) so a
 proxy restart does not break every open conversation once more; LRU-capped and
@@ -150,6 +151,26 @@ class ConvStore:
                 self._convs.popitem(last=False)
             self._dirty = True
             return st
+
+    def restart(self, key: str | None, keep: tuple[str, ...] = ()) -> dict[str, Any] | None:
+        """A new state dict for `key`, with only the `keep` entries carried over. A request that still holds the
+        old dict goes on with it undisturbed."""
+        if not key:
+            return None
+        with self._lock:
+            self._load()
+            old = self._convs.pop(key, None) or {}
+            self._convs[key] = {k: old[k] for k in keep if k in old}
+        return self.get(key)
+
+    def drop_fields(self, *fields: str) -> None:
+        """Remove these entries from every conversation (what they described is gone)."""
+        with self._lock:
+            self._load()
+            for st in self._convs.values():
+                for f in fields:
+                    if st.pop(f, None) is not None:
+                        self._dirty = True
 
     def peek(self, key: str | None) -> dict[str, Any]:
         if not key:

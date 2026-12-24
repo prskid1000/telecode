@@ -12,6 +12,8 @@ import re
 import statistics as st
 import sys
 
+from bench_record import energy_wh
+
 STEP = re.compile(r"step: (\d+) tokens \((\d+) generated\), (\d+) slots busy, draft ([\d.]+) ms, target ([\d.]+) ms, "
                   r"draft ctx ([\d.]+) ms, per slot (.*)$")
 ACC = re.compile(r"task (\d+) \| draft acceptance = [\d.]+ \(\s*(\d+) accepted /\s*(\d+) generated\), mean len =\s*([\d.]+)")
@@ -58,7 +60,7 @@ def summarize(run_dir, ab=None):
             rows = json.load(open(rj, encoding="utf-8")).get("samples") or []
             if len(rows) >= 2:
                 res["_energy"] = {"w": st.mean(r.get("power_w", 0) for r in rows),
-                                  "wh": sum(r.get("power_w", 0) for r in rows) * 2 / 3600,
+                                  "wh": energy_wh(rows, "power_w"),
                                   "util": st.mean(r.get("gpu_util", 0) for r in rows),
                                   "temp": max(r.get("temp_c", 0) for r in rows),
                                   "cpu_s": max(r.get("srv_cpu_s", 0) for r in rows)}
@@ -69,7 +71,7 @@ def summarize(run_dir, ab=None):
                 cpu = [r for r in rows if "cpu_pkg_w" in r]
                 if cpu:
                     res["_energy"]["cpu_w"] = st.mean(r["cpu_pkg_w"] for r in cpu)
-                    res["_energy"]["cpu_wh"] = sum(r["cpu_pkg_w"] for r in cpu) * 2 / 3600
+                    res["_energy"]["cpu_wh"] = energy_wh(cpu, "cpu_pkg_w")
                     res["_energy"]["cpu_util"] = st.mean(r.get("cpu_util_pct", 0) for r in cpu)
         except (ValueError, OSError):
             pass

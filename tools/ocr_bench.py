@@ -289,7 +289,7 @@ def main() -> int:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=child_env,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         rec.start_samples(proc.pid)
-        peak.kill = lambda: kill_process_tree(proc.pid)
+        peak.kill = lambda: B.force_stop(proc)
         peak.start()
         t0 = time.time()
         while True:

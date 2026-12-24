@@ -589,6 +589,17 @@ def _is_structured_request(body: dict[str, Any]) -> bool:
     return False
 
 
+def output_limit(body: dict[str, Any]) -> int:
+    """The request's output token limit, 0 for none. llama-server reads max_completion_tokens before max_tokens."""
+    for key in ("max_completion_tokens", "max_tokens", "max_output_tokens"):
+        if body.get(key) is not None:
+            try:
+                return max(0, int(body[key]))
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
 def reserve_structured_thinking_headroom(body: dict[str, Any]) -> None:
     """Ensure bounded structured-output requests keep >= 50% of max_tokens for JSON output.
 
@@ -597,11 +608,7 @@ def reserve_structured_thinking_headroom(body: dict[str, Any]) -> None:
     """
     if not _is_structured_request(body):
         return
-    mt_raw = body.get("max_tokens") if body.get("max_tokens") is not None else body.get("max_output_tokens")
-    try:
-        mt = int(mt_raw) if mt_raw is not None else 0
-    except (TypeError, ValueError):
-        return
+    mt = output_limit(body)
     if mt <= 0:
         return
     ctk = body.get("chat_template_kwargs")
@@ -1731,7 +1738,6 @@ class AnthropicStreamState:
                 self._think_chars + self.reasoning.thinking_chars,
                 self._visible_chars,
             )
-        out = bytearray()
         delta_payload: dict[str, Any] = {
             "type": "message_delta",
             "delta": {"stop_reason": self._stop_reason, "stop_sequence": None},
@@ -2554,17 +2560,17 @@ def _usage_to_gemini(
     completion = int(usage.get("completion_tokens", 0) or 0)
     pd = usage.get("prompt_tokens_details") or {}
     cd = usage.get("completion_tokens_details") or {}
+    thoughts = estimate_thinking_tokens(
+        completion, int(cd.get("reasoning_tokens", 0) or 0), think_chars, visible_chars
+    )
     out = {
         "promptTokenCount": prompt,
-        "candidatesTokenCount": completion,
+        "candidatesTokenCount": max(0, completion - thoughts),  # Gemini counts thoughts apart; the total has both
         "totalTokenCount": prompt + completion,
     }
     cached = int(pd.get("cached_tokens", 0) or 0)
     if cached:
         out["cachedContentTokenCount"] = cached
-    thoughts = estimate_thinking_tokens(
-        completion, int(cd.get("reasoning_tokens", 0) or 0), think_chars, visible_chars
-    )
     if thoughts:
         out["thoughtsTokenCount"] = thoughts
     return out

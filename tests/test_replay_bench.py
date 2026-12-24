@@ -371,3 +371,91 @@ def test_http_concurrent_run_score_report_baseline_diff_and_judge(tmp_path: Path
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+class _Sse:
+    """A canned SSE reply for urlopen: strings are data lines, numbers are pauses in seconds."""
+
+    def __init__(self, *steps):
+        self.steps = steps
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def __iter__(self):
+        for s in self.steps:
+            if isinstance(s, (int, float)):
+                time.sleep(s)
+            else:
+                yield ("data: " + (s if isinstance(s, str) else json.dumps(s)) + "\n").encode()
+
+
+def _d(**delta):
+    return {"choices": [{"delta": delta}]}
+
+
+def test_metrics_count_thinking_as_generation_and_the_whole_prompt(monkeypatch):
+    usage = {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 40, "prompt_tokens_details": {"cached_tokens": 900}}}
+    reply = _Sse(_d(reasoning_content="hm"), 0.4, _d(content="{"), _d(content="}"), usage, "[DONE]")
+    monkeypatch.setattr(rb.urllib.request, "urlopen", lambda *a, **k: reply)
+    text, m = rb._http_chat("http://x", "m", [])
+    assert text == "{}" and m["ttft_ms"] < 300 < m["ttft_visible_ms"]
+    assert m["tg_tok_s"] <= 100                     # 40 tokens over >= 0.4 s, not over the visible part
+    assert (m["prompt_tokens"], m["cached_tokens"]) == (1000, 900)
+
+    timed = {"choices": [], "timings": {"prompt_n": 4, "cache_n": 996, "predicted_n": 2, "predicted_per_second": 20.0}}
+    monkeypatch.setattr(rb.urllib.request, "urlopen", lambda *a, **k: _Sse(_d(content="a"), timed, "[DONE]"))
+    _, m = rb._http_chat("http://x", "m", [])
+    assert (m["prompt_tokens"], m["cached_tokens"], m["tg_tok_s"]) == (1000, 996, 20.0)
+
+    # everything in one piece: there is no rate to measure
+    monkeypatch.setattr(rb.urllib.request, "urlopen", lambda *a, **k: _Sse(_d(content="a"), usage, "[DONE]"))
+    assert rb._http_chat("http://x", "m", [])[1]["tg_tok_s"] is None
+
+
+def test_a_count_inside_another_count_is_no_match():
+    cloud = {"ok": True, "output": "1/2 passed"}
+    assert not rb.outcome({"ok": True, "output": "11/20 failed"}, cloud)[0]
+    assert rb.outcome({"ok": True, "output": "ran it: 1/2 passed."}, cloud)[0]
+    url = {"ok": True, "output": "http://127.0.0.1:1235"}
+    assert rb.outcome({"ok": True, "output": "up at http://127.0.0.1:1235/health"}, url)[0]
+    assert not rb.outcome({"ok": True, "output": "up at http://127.0.0.1:12350"}, url)[0]
+
+
+def _scored(root: Path, model: str, rows: dict) -> None:
+    d = rb.bench_dir(root, "s", model, create=True)
+    (d / "score.json").write_text(json.dumps({i: {
+        "id": i, "role": "r", "tier": "t", "rc": rc, "sec": 1.0, "strict": True, "repairable": True, "toolText": False,
+        "outcome": None if rc not in ("0", "timeout") else ok, "accepted": ok, "ttft_ms": 5.0} for i, (rc, ok) in rows.items()}), encoding="utf-8")
+
+
+def test_diff_compares_only_tasks_rated_on_both_sides(tmp_path, capsys):
+    _scored(tmp_path, "new", {"a": ("0", True), "b": ("1", False)})
+    _scored(tmp_path, "base", {"a": ("0", True), "b": ("0", False)})
+    assert rb.main(["diff", "--bench-dir", str(tmp_path), "--set", "s", "--model", "new", "--against", "base"]) == 0
+    out = capsys.readouterr().out
+    assert "1 ids, 1 left out" in out and out.count("100% ") == 2
+    assert "older ttft / tg numbers" in out          # rows without a metrics version
+
+
+def test_managed_runs_keep_their_own_folder_and_report_the_guard(tmp_path, monkeypatch):
+    t = tmp_path / "s" / "tasks" / "t1"
+    t.mkdir(parents=True)
+    (t / "prompt.md").write_text("q", encoding="utf-8")
+    (t / "meta.json").write_text(json.dumps({"role": "r", "promptSha": "p"}), encoding="utf-8")
+    seen = []
+
+    def start(a, out_dir):
+        seen.append(out_dir)
+
+        def cleanup(summary):
+            summary["error"] = "stopped by the VRAM guard"
+            return out_dir / "run.json"
+        return "http://x", cleanup
+    monkeypatch.setattr(rb, "_start_managed_server", start)
+    monkeypatch.setattr(rb, "_http_chat", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cut")))
+    assert rb.main(["run", "--bench-dir", str(tmp_path), "--set", "s", "--model", "m", "--managed"]) == 1
+    assert seen[0].parent.name == rb.RECORDS and seen[0].parent.parent == rb.bench_dir(tmp_path, "s", "m")

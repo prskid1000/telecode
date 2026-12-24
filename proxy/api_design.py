@@ -31,7 +31,7 @@ from services.design import assets as dassets
 from services.design import chats as dchats
 from services.design import comments as dcomments
 from services.design import edits as dedits
-from services.design import events, generate, preview, share, store, templates, versions
+from services.design import editor_bridge, events, generate, preview, share, store, templates, versions
 from services.design import files as dfiles
 
 logger = logging.getLogger("telecode.proxy.api_design")
@@ -216,7 +216,8 @@ async def get_canvas(request: web.Request) -> web.Response:
     data = store.get_canvas(request.match_info["project_id"])
     if data is None:
         return _err("No canvas saved yet", 404)
-    return web.Response(body=data, content_type="application/octet-stream")
+    return web.Response(body=data, content_type="application/octet-stream",
+                        headers={"X-Canvas-Rev": store.canvas_rev(data)})
 
 
 async def put_canvas(request: web.Request) -> web.Response:
@@ -227,9 +228,13 @@ async def put_canvas(request: web.Request) -> web.Response:
     if (request.content_length or 0) > store.MAX_CANVAS_BYTES:
         return _err("Canvas too large", 413)
     data = await request.read()
-    if not store.save_canvas(request.match_info["project_id"], data):
+    try:
+        saved = store.save_canvas(request.match_info["project_id"], data, base=request.headers.get("X-Canvas-Base"))
+    except store.CanvasConflict:
+        return _err("The canvas was changed elsewhere", 409)
+    if not saved:
         return _err("Invalid canvas or project")
-    return web.json_response({"ok": True})
+    return web.json_response({"ok": True}, headers={"X-Canvas-Rev": store.canvas_rev(data)})
 
 
 async def get_boards(request: web.Request) -> web.Response:
@@ -537,9 +542,10 @@ async def restore_version(request: web.Request) -> web.Response:
     if paths is not None and (not isinstance(paths, list) or not all(isinstance(p, str) and store.safe_relpath(p)
                                                                       for p in paths)):
         return _err("paths must be a list of project paths")
+    await editor_bridge.save_open(pid)   # its edits belong in the version taken before the restore
     rec = await asyncio.to_thread(versions.restore, pid, v, paths)
     if rec:
-        events.publish(pid, "files", {"changed": rec.get("changed") or [], "version": rec["v"]})
+        events.publish(pid, "files", {"changed": rec.get("changed") or [], "version": rec["v"], "restored": True})
     return web.json_response({"version": rec})
 
 

@@ -2939,13 +2939,14 @@ def _llama_patch_build_card(window) -> QWidget:
             loop = getattr(window, "bot_loop", None)
             try:
                 from process import _SUPERVISOR  # type: ignore
-                if _SUPERVISOR and loop is not None and _SUPERVISOR.alive():
-                    progress("stopping llama-server (its exe and DLLs are locked while it runs)")
-                    import asyncio as _a
-                    _a.run_coroutine_threadsafe(_SUPERVISOR.stop(), loop).result(timeout=30)
-            except Exception as exc:
-                progress(f"!! could not stop llama-server: {exc}")
-            return patcher.install(progress)
+            except Exception:
+                _SUPERVISOR = None
+            if _SUPERVISOR is None or loop is None:
+                return patcher.install(progress)
+            # Exclusive: running requests finish first, and none can start llama-server again on half-copied files.
+            progress("waiting for running requests, then stopping llama-server (its exe and DLLs are locked while it runs)")
+            import asyncio as _a
+            return _a.run_coroutine_threadsafe(_SUPERVISOR.run_exclusive(patcher.install, progress), loop).result()
         _run("install", _job)
 
     install_btn.clicked.connect(_install)

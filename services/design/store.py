@@ -27,6 +27,7 @@ the other (HTML → layers, layers → code).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -461,7 +462,18 @@ def get_canvas(pid: str, doc_id: Optional[str] = None) -> Optional[bytes]:
         return None
 
 
-def save_canvas(pid: str, data: bytes, doc_id: Optional[str] = None) -> bool:
+class CanvasConflict(Exception):
+    """The stored canvas is not the revision the writer started from."""
+
+
+def canvas_rev(data: Optional[bytes]) -> str:
+    """Revision of a canvas: a hash of its bytes, `none` when there is none yet."""
+    return hashlib.sha256(data).hexdigest()[:32] if data else "none"
+
+
+def save_canvas(pid: str, data: bytes, doc_id: Optional[str] = None, base: Optional[str] = None) -> bool:
+    """Store a document's .fig. With `base`, only over that revision (or over the same bytes): a page that
+    was open while a version was restored must not write its old canvas back. Raises CanvasConflict."""
     if not data or len(data) > MAX_CANVAS_BYTES or not data.startswith(_ZIP_MAGIC):
         return False
     with _lock:
@@ -470,6 +482,8 @@ def save_canvas(pid: str, data: bytes, doc_id: Optional[str] = None) -> bool:
             return False
         d, want, idx = found
         target = d / canvas_rel(want)
+        if base and canvas_rev(target.read_bytes() if target.is_file() else None) not in (base, canvas_rev(data)):
+            raise CanvasConflict(want)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".tmp")
         tmp.write_bytes(data)

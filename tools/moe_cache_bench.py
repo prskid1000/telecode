@@ -21,6 +21,7 @@ nothing and can exhaust memory), and always kills its own server on the way out.
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -70,6 +71,31 @@ def _port_in_use(port: int) -> bool:
         return s.connect_ex((BENCH_HOST, port)) == 0
 
 
+def _blank_secrets(node: object) -> None:
+    """Empty every token / key / password string: the copy sits in %TEMP% and no bench needs them."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if isinstance(v, str) and str(k).lower().endswith(("token", "api_key", "apikey", "secret", "password")):
+                node[k] = ""
+            else:
+                _blank_secrets(v)
+    elif isinstance(node, list):
+        for v in node:
+            _blank_secrets(v)
+
+
+def force_stop(proc: subprocess.Popen) -> None:
+    """End a server we spawned, for good: TerminateProcess first (it needs no helper and cannot time out), then its tree."""
+    from process import kill_process_tree
+    if proc.poll() is not None:
+        return
+    try:
+        proc.kill()
+        proc.wait(timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        kill_process_tree(proc.pid, force=True)
+
+
 def _make_settings(args: argparse.Namespace) -> str:
     """Temp copy of settings.json with the bench edits applied; returns its path."""
     src = os.environ.get("TELECODE_SETTINGS") or str(ROOT / "settings.json")
@@ -112,8 +138,13 @@ def _make_settings(args: argparse.Namespace) -> str:
         m["ctx_size"] = args.ctx
         m["ctx_size_spec"] = 0
 
-    f = os.path.join(tempfile.mkdtemp(prefix="moe_bench_"), "settings.json")
-    json.dump(s, open(f, "w", encoding="utf-8"))
+    _blank_secrets(s)
+    folder = tempfile.mkdtemp(prefix="moe_bench_")
+    # the server's relative data folders (LMCache, expert state) land in it too: nothing reads them after the run
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    f = os.path.join(folder, "settings.json")
+    with open(f, "w", encoding="utf-8") as fh:
+        json.dump(s, fh)
     return f
 
 
@@ -164,12 +195,24 @@ class _VramPeak(threading.Thread):
 
     def run(self) -> None:
         from llamacpp import vram
+        unreadable = 0
         while not self._stop_evt.is_set():
             used = vram.used_vram_mib()
+            if used is None and self.limit_mib > 0 and self.peak is not None:
+                # it was readable before: after ~10 s without a reading the limit is not being watched any more
+                unreadable += 1
+                if unreadable >= 40:
+                    print("VRAM guard: GPU memory cannot be read any more, stopping the server", file=sys.stderr)
+                    self.exceeded = True
+                    if self.kill is not None:
+                        self.kill()
+            else:
+                unreadable = 0
             if used is not None and (self.peak is None or used > self.peak):
                 self.peak = used
-            if used is not None and self.limit_mib > 0 and used > self.limit_mib and not self.exceeded:
-                # this laptop hard-crashes when the GPU memory runs full: stop the server before that
+            if used is not None and self.limit_mib > 0 and used > self.limit_mib:
+                # this laptop hard-crashes when the GPU memory runs full: stop the server before that, and keep trying
+                # until the memory is back (a kill can fail or time out on a loaded machine)
                 self.exceeded = True
                 if self.kill is not None:
                     self.kill()
@@ -304,8 +347,8 @@ def main() -> int:
                                 env=child_env,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         rec.start_samples(proc.pid)
-        # force: nothing graceful ends a windowless llama-server (a run once went on to 11,895 MiB past the limit)
-        peak.kill = lambda: kill_process_tree(proc.pid, force=True)
+        # forced: nothing graceful ends a windowless llama-server (a run once went on to 11,895 MiB past the limit)
+        peak.kill = lambda: force_stop(proc)
         peak.start()
         t0 = time.time()
         while True:
@@ -393,7 +436,9 @@ def main() -> int:
                 ab_rounds = []
                 for j in range(2 * max(0, args.ab)):
                     v = (0, 1, 1, 0)[j % 4]
-                    i = max(1, args.prompts) + j
+                    # A B B A and the prompt rotation both repeat every 4 rounds: shift by 2 after each four, so that over
+                    # 4 pairs both variants see every prompt equally often
+                    i = max(1, args.prompts) + j + 2 * (j // 4)
                     t1 = time.time()
                     rs = list(ex.map(lambda k: one(k, i, v), range(args.slots)))
                     dt = time.time() - t1

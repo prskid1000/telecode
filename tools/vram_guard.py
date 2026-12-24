@@ -10,7 +10,8 @@ usage: python tools/vram_guard.py --limit-mib 11750 [--ram-limit-mib 25000] [--k
   --limit-mib       kill above this many MiB of GPU memory in use (nvidia-smi MiB; Task Manager shows GiB: 11.5 GiB = 11776 MiB)
   --ram-limit-mib   kill a --kill process whose working set passes this many MiB (Windows: tasklist "Mem Usage")
   --kill        image name to kill (default llama-server.exe)
-  --stop-file   the guard ends when this file exists
+  --stop-file   the guard ends when this file appears (one left over from an earlier run is removed at the start)
+Ten readings in a row without an answer print an alarm: the limit is not being watched then.
 """
 import argparse
 import os
@@ -79,6 +80,9 @@ def main() -> int:
     if a.limit_mib and used_mib() is None:
         print("nvidia-smi is not available", file=sys.stderr)
         return 2
+    if a.stop_file and os.path.exists(a.stop_file):
+        os.remove(a.stop_file)
+        print(f"removed a stale stop file: {a.stop_file}", file=sys.stderr, flush=True)
     log = open(a.log, "a", encoding="utf-8") if a.log else None
 
     def emit(line: str, alarm: bool) -> None:
@@ -89,10 +93,17 @@ def main() -> int:
             print(line, flush=True)
 
     peak = 0
+    unread = 0
     ram_peak: dict[int, int] = {}
     while not (a.stop_file and os.path.exists(a.stop_file)):
         if a.limit_mib:
             used = used_mib()
+            unread = unread + 1 if used is None else 0
+            if unread and unread % 10 == 0:
+                msg = f"{time.strftime('%H:%M:%S')} ALARM: no GPU memory reading for {unread} samples, the limit is not being watched"
+                emit(msg, True)
+                if log:
+                    print(msg, flush=True)
             if used is not None:
                 peak = max(peak, used)
                 line = f"{time.strftime('%H:%M:%S')} used {used} MiB peak {peak} MiB"

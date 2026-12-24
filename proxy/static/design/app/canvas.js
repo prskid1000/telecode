@@ -6,7 +6,7 @@
 // pan/zoom canvas lays every HTML file out as a board.
 //
 // The editor protocol is documented above renderEditor().
-import { h, icon, btn, mount, clear, bus, prefs, api, toast, toastError, emptyState, P_, isHtml, promptDialog, menu, modal, isTyping } from "./core.js";
+import { h, icon, btn, mount, clear, bus, prefs, api, toast, toastError, emptyState, P_, isHtml, promptDialog, confirmDialog, menu, modal, isTyping } from "./core.js";
 import { S, htmlFiles, assetFor, previewUrl, loadBoards, writeUrl, chatRunning } from "./state.js";
 import { makePreviewFrame, unregisterFrame, post } from "./bridge.js";
 import { modeToolbar, openFile, setView } from "./workspace.js";
@@ -266,7 +266,13 @@ function renderEditor(body, bar) {
   const send = (type, payload = {}) => { try { frame.contentWindow.postMessage({ type: "td-editor:" + type, payload }, location.origin); } catch {} };
   const gaps = mountCanvasGaps({ pid, body, bar, layer, send, vp: () => vp, selection: () => selNodes });
   // Several canvas documents per project (0013) and script nodes (0015).
-  const docs = mountDocs({ pid, bar, anchor: tb, reload: (doc) => { ready = false; status.textContent = "Loading the canvas…"; frame.src = editorUrl(doc); } });
+  const docs = mountDocs({ pid, bar, anchor: tb, reload: (doc) => {
+    status.textContent = "Loading the canvas…";
+    // The editor saves its canvas before it leaves; only a page that never came up is replaced from here.
+    if (ready) send("open", { pid, doc }); else frame.src = editorUrl(doc);
+  } });
+  let unsaved = false;   // the last save failed; the editor keeps trying
+  const reloadSaved = () => { if (!ready) return; ready = false; status.textContent = "Loading the canvas…"; send("reload"); };
   const scriptsUi = mountScripts({ pid, body, bar, layer, send, vp: () => vp });
   // Theme axes (0016), slots and shader / mesh fills (0017–0021): canvas tools over /editor/call.
   const extras = mountExtras({ pid, body, bar, layer, vp: () => vp,
@@ -396,7 +402,37 @@ function renderEditor(body, bar) {
         extras.onSelection(selNodes);
         break;
       }
-      case "td-editor:saved": status.textContent = "Saved"; setTimeout(() => (status.textContent = "Canvas"), 1500); gaps.onSaved(); break;
+      case "td-editor:load-failed":
+        status.textContent = "Canvas not opened";
+        if (await confirmDialog("The canvas could not be opened", (p.message || "Something went wrong") + ". Nothing is open, so agents cannot edit it either.", { confirm: "Try again", cancel: "Close" })) {
+          status.textContent = "Loading the canvas…"; send("reload");
+        }
+        break;
+      case "td-editor:save-failed":
+        status.textContent = "Not saved, trying again";
+        status.title = p.message || "";
+        if (!unsaved) toast("The canvas could not be saved: " + (p.message || "no answer") + ". It is tried again" + (p.local_copy ? ", and a copy is kept in this browser." : "."), { kind: "error" });
+        unsaved = true;
+        break;
+      case "td-editor:unsaved-copy":
+        switch (await confirmDialog("Unsaved canvas edits", `Edits from ${p.at ? new Date(p.at).toLocaleString() : "an earlier visit"} never reached the server, but this browser kept them. Restoring replaces the canvas open now.`, { confirm: "Restore them", cancel: "Discard them" })) {
+          case true: send("restore-copy"); break;
+          case false: send("drop-copy"); break;   // dismissed: asked again the next time the canvas opens
+        }
+        break;
+      case "td-editor:saved": unsaved = false; status.title = ""; status.textContent = "Saved"; setTimeout(() => (status.textContent = "Canvas"), 1500); gaps.onSaved(); break;
+      case "td-editor:open-failed":
+        status.textContent = "Canvas"; docs.onStay(p.doc_id || null);
+        toast("Stayed on this canvas: " + (p.message || "it could not be saved"), { kind: "error" });
+        break;
+      case "td-editor:conflict":
+        if (!ready) break;   // already loading the saved one
+        switch (await confirmDialog("Canvas changed elsewhere", "The saved canvas is not the one open here (a version was restored, or another tab saved). Load the saved one and drop the edits made here, or keep yours and replace it.", { confirm: "Load the saved canvas", cancel: "Keep mine" })) {
+          case true: reloadSaved(); break;
+          case false: send("overwrite"); break;
+          default: send("ask-again");   // dismissed: nothing is replaced, the next save asks again
+        }
+        break;
       case "td-editor:board-marked":
       case "td-editor:frame-created": {
         const spec = pending.get(p.request_id) || (pending.size === 1 ? [...pending.values()][0] : null);
@@ -414,13 +450,14 @@ function renderEditor(body, bar) {
   });
   const offMode = bus.on("mode", place);
   const offReload = bus.on("reload-previews", (paths) => { for (const o of overlays.values()) if (!paths.length || paths.includes(o.src)) o.iframe.src = previewUrl(pid, o.src, "&r=" + Date.now()); });
+  const offRestored = bus.on("ev:files", (d) => { if (d.restored && (d.changed || []).some((p) => /\.fig$/.test(p))) reloadSaved(); });
   const offBoards = bus.on("boards", () => { send("boards", { boards: S.boards }); drawPlaceBtn(); });
   const offFiles = bus.on("files-changed", drawPlaceBtn);
   const offFocus = bus.on("canvas-focus", (key) => send("focus", { node_id: key }));
   const ro = new ResizeObserver(() => send("get-state"));
   ro.observe(body);
   loadBoards();
-  return () => { off(); offMode(); offReload(); offBoards(); offFiles(); offFocus(); ro.disconnect(); gaps.cleanup(); docs.cleanup(); scriptsUi.cleanup(); extras.cleanup(); tb._cleanup && tb._cleanup(); for (const o of overlays.values()) unregisterFrame(o.iframe); };
+  return () => { off(); offMode(); offReload(); offRestored(); offBoards(); offFiles(); offFocus(); ro.disconnect(); gaps.cleanup(); docs.cleanup(); scriptsUi.cleanup(); extras.cleanup(); tb._cleanup && tb._cleanup(); for (const o of overlays.values()) unregisterFrame(o.iframe); };
 }
 
 // ── Canvas parity: Convert, Preview, Tokens, Slides/Present, "working…" ─────

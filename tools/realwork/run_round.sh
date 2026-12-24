@@ -39,7 +39,10 @@ round() {  # $1 round name; then pairs of label|ws|tools|prompt|resume-label
   local name=$1; shift
   echo "$name start $(date +%T) $(marks | tr '\n' ' ')" >> "$OUT/rounds.txt"
   for spec in "$@"; do
-    IFS='|' read -r lbl ws tk prompt rl <<< "$spec"
+    # the prompt may hold newlines and "|": cut the fixed fields off both ends
+    local lbl ws tk prompt rl
+    lbl=${spec%%|*}; prompt=${spec#*|}; ws=${prompt%%|*}; prompt=${prompt#*|}; tk=${prompt%%|*}; prompt=${prompt#*|}
+    rl=${prompt##*|}; prompt=${prompt%|*}
     local tools=$TOOLS_TC; [ "$tk" = hm ] && tools=$TOOLS_HM
     local rid=""; [ -n "$rl" ] && rid=$(sid "$rl")
     session "$lbl" "$ws" "$tools" "$prompt" "$rid" &
@@ -78,4 +81,4 @@ round C \
  ${HM:+"c5|hm|hm|$HMQ2|"}
 
 echo DONE >> "$OUT/rounds.txt"
-[ -f "$TC/data/logs/llama.log" ] && cp "$TC/data/logs/llama.log" "$OUT/llama.log"
+for f in llama.log proxy.log llama_prefix.jsonl; do [ -f "$TC/data/logs/$f" ] && cp "$TC/data/logs/$f" "$OUT/$f"; done

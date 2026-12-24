@@ -1050,7 +1050,6 @@ def test_lane_limits_auto_scale_from_parallel_and_reserve_fast_slot(monkeypatch)
 
 
 def test_effort_unified_across_subagents_on_same_model(_store):
-    srv._MODEL_EFFORT.clear()
     st_main = _store.get("main_conv")
     st_sub = _store.get("sub_conv")
     b_main = {"chat_template_kwargs": {"reasoning_effort": "low"}, "thinking_budget_tokens": 1024}
@@ -1059,8 +1058,48 @@ def test_effort_unified_across_subagents_on_same_model(_store):
     srv._freeze_effort(b_main, INF, st_main, model_key="qwen4-test")
     srv._freeze_effort(b_sub, INF, st_sub, model_key="qwen4-test")
 
-    assert b_sub["chat_template_kwargs"]["reasoning_effort"] == "low"
+    # one value for the whole model, and it comes from the config / template, never from the first caller
+    assert "chat_template_kwargs" not in b_main and "chat_template_kwargs" not in b_sub
     assert b_sub["thinking_budget_tokens"] == 4096
+
+
+def test_effort_model_wide_uses_the_configured_default_not_the_first_request(_store):
+    inf = {"reasoning_effort": {**INF["reasoning_effort"], "default": "high"}}
+    off = {"chat_template_kwargs": {"reasoning_effort": "off"}, "thinking_budget_tokens": 1}
+    srv._freeze_effort(off, inf, _store.get("first"), model_key="m")
+    later = {"chat_template_kwargs": {"reasoning_effort": "xhigh"}, "thinking_budget_tokens": 9000}
+    srv._freeze_effort(later, inf, _store.get("second"), model_key="m")
+    assert later["chat_template_kwargs"]["reasoning_effort"] == "high"
+    # thinking off without a budget can only be done by the template: kept, and not remembered for the conversation
+    st = _store.get("third")
+    bare = {"chat_template_kwargs": {"reasoning_effort": "off"}}
+    srv._freeze_effort(bare, inf, st, model_key="m")
+    assert bare["chat_template_kwargs"]["reasoning_effort"] == "off" and "effort" not in st
+
+
+def test_gate_gives_the_permit_back_when_a_granted_waiter_is_cancelled():
+    async def _run():
+        gate = srv._UpstreamGate()
+        release = asyncio.Event()
+
+        async def hold():
+            async with gate.slot(1, 0):
+                await release.wait()
+
+        first = asyncio.create_task(hold())
+        await asyncio.sleep(0)
+        waiter = asyncio.create_task(hold())
+        await asyncio.sleep(0)
+        release.set()
+        while not first.done():   # first leaves: the waiter is granted but has not run yet
+            if gate.waiters == [] and gate.in_flight == 1:
+                break
+            await asyncio.sleep(0)
+        waiter.cancel()
+        await asyncio.gather(first, waiter, return_exceptions=True)
+        assert (gate.in_flight, gate.warm_active, gate.heavy_active) == (0, 0, 0)
+
+    asyncio.run(_run())
 
 
 def test_tools_web_read_before_edit():
@@ -1181,6 +1220,19 @@ def test_volatile_system_tags_move_to_end():
     assert cleaned.index("# Memory folder\n`/tmp/proj-a/memory`") > idx_tail
 
 
+def test_a_conversation_the_running_server_holds_is_not_read_ahead(monkeypatch):
+    import process
+
+    class Sup:
+        def loaded_at(self): return 100.0
+    monkeypatch.setattr(process, "_SUPERVISOR", Sup())
+    monkeypatch.setitem(srv._WARM_CONVS, "since", 150.0)
+    monkeypatch.setitem(srv._WARM_CONVS, "before", 50.0)      # the server was unloaded and started again
+    assert srv._held_by_running_server("since")
+    assert not srv._held_by_running_server("before")
+    assert not srv._held_by_running_server("never") and not srv._held_by_running_server(None)
+
+
 def test_queued_request_triggers_lmcache_prefetch(monkeypatch):
     async def _run():
         monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 1)
@@ -1194,8 +1246,10 @@ def test_queued_request_triggers_lmcache_prefetch(monkeypatch):
         monkeypatch.setattr(
             srv.config,
             "get_nested",
-            lambda k, default=None: True if k in ("llamacpp.lmcache", "llamacpp.lmcache_disk") else default,
+            # only the model's own entry turns the disk tier on, as in the live settings
+            lambda k, default=None: {"lmcache": True, "lmcache_disk": False} if k == "llamacpp" else default,
         )
+        monkeypatch.setattr(srv.llama_cfg, "model_cfg", lambda _m: {"lmcache_disk": True})
 
         big_req = {"model": "m", "messages": [{"role": "user", "content": "x" * 13000}]}
         entered = asyncio.Event()
@@ -1465,3 +1519,144 @@ def test_caller_reuse_oracle_filters_oneshots_across_protocols():
 
 
 
+
+
+# -- clients without a session id, warm state, gate aging, limits --
+
+def _prep(monkeypatch, body, day="2026-12-01 (Tuesday)"):
+    async def loc(): return ""
+    async def yes(*a, **k): return True
+    from proxy import llama_caps
+    monkeypatch.setattr(srv, "_get_location", loc)
+    monkeypatch.setattr(srv, "_today", lambda: day)
+    monkeypatch.setattr(srv.llama_cfg, "resolve_model", lambda m: "m")
+    monkeypatch.setattr(srv.llama_cfg, "inference_for", lambda m: {})
+    monkeypatch.setattr(srv, "_match_profile", lambda h: {"system_instruction": "", "tool_search": False, "inject_managed": []})
+    monkeypatch.setattr(llama_caps, "supports_defer_loading", yes)
+
+    class Req:
+        headers: dict = {}
+    return asyncio.run(srv._prepare_internal_body(copy.deepcopy(body), Req(), "openai"))
+
+
+def _said(prep) -> str:
+    return json.dumps(prep["body"]["messages"])
+
+
+def test_a_new_conversation_without_session_id_does_not_inherit_the_old_date(_store, monkeypatch):
+    first = {"model": "m", "messages": [{"role": "user", "content": "daily report"}]}
+    _prep(monkeypatch, first)
+    day2 = _prep(monkeypatch, first, "2026-12-02 (Wednesday)")
+    assert "Current date: 2026-12-02" in _said(day2) and "2026-12-01" not in _said(day2) and "is now" not in _said(day2)
+
+    # its later turns keep the prefix they started with, also after midnight
+    turn2 = {"model": "m", "messages": [*first["messages"], {"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}]}
+    day3 = _prep(monkeypatch, turn2, "2026-12-03 (Thursday)")
+    assert day3["body"]["messages"][:2] == day2["body"]["messages"][:2]
+    assert "Current date is now 2026-12-03" in day3["body"]["messages"][-1]["content"]
+
+
+def test_a_repeated_first_turn_with_a_session_id_keeps_its_prefix(_store, monkeypatch):
+    body = {"model": "m", "metadata": {"user_id": "u1"}, "messages": [{"role": "user", "content": "hi"}]}
+    a = _prep(monkeypatch, body)
+    b = _prep(monkeypatch, body, "2026-12-02 (Wednesday)")
+    assert a["body"]["messages"][0] == b["body"]["messages"][0]
+
+
+def test_prompt_size_is_remembered_only_once_served(_store, monkeypatch):
+    body = {"model": "m", "messages": [{"role": "user", "content": "x" * 50000}]}
+    first = _prep(monkeypatch, body)
+    srv._note_served(first, {})                       # the server failed: nothing was read
+    again = _prep(monkeypatch, body)
+    assert again["delta_chars"] == again["total_chars"] > 50000 and not again["warm"]
+    srv._note_served(again, {"finish_reason": "stop"})
+    third = _prep(monkeypatch, body)
+    assert third["delta_chars"] == 0 and third["warm"]
+
+
+def test_loading_or_unloading_a_model_forgets_what_was_warm(_store, monkeypatch):
+    import process
+    monkeypatch.setattr(srv, "_WARM_CONVS", type(srv._WARM_CONVS)())
+    st = _store.get("c")
+    st["last_chars"] = 9
+    srv._mark_conv_warm("c")
+    prep = {"conv_key": "c", "warm": srv._is_conv_warm("c", st)}
+    assert srv._still_warm(prep)
+    process._server_changed()
+    assert not srv._still_warm(prep) and not srv._is_conv_warm("c", st)
+    assert "warm" not in st and "last_chars" not in st
+
+
+def test_gate_aging_lets_an_old_low_priority_request_pass_new_warm_ones(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(srv.time, "monotonic", lambda: now[0])
+
+    async def _run():
+        gate = srv._UpstreamGate()
+        order: list[str] = []
+        release = asyncio.Event()
+
+        async def go(name, prio, wait=False):
+            async with gate.slot(1, prio):
+                if wait:
+                    await release.wait()
+                order.append(name)
+
+        tasks = [asyncio.create_task(go("holder", 0, True))]
+        await asyncio.sleep(0)
+        for at, name, prio in ((0.0, "side", 3), (10.0, "warm early", 0), (3 * gate.AGING_SEC + 1, "warm late", 0)):
+            now[0] = at
+            tasks.append(asyncio.create_task(go(name, prio)))
+            await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(*tasks)
+        assert order == ["holder", "warm early", "side", "warm late"]
+
+    asyncio.run(_run())
+
+
+def test_cold_locks_do_not_pile_up(_store, monkeypatch):
+    monkeypatch.setattr(srv, "_upstream_limit", lambda _m: 5)
+    srv._CONV_COLD_LOCKS.clear()
+
+    async def _run():
+        for i in range(5):
+            async with srv._acquire_upstream_slot({"model": "m", "messages": [{"role": "user", "content": "x" * 13000}]},
+                                                  warm=False, conv_key=f"pile{i}"):
+                assert len(srv._CONV_COLD_LOCKS) >= 1
+    asyncio.run(_run())
+    import gc
+    gc.collect()
+    assert len(srv._CONV_COLD_LOCKS) == 0
+
+
+def test_conv_state_is_written_at_shutdown(tmp_path, monkeypatch):
+    st = conv_state.ConvStore(tmp_path / "c.json")
+    monkeypatch.setattr(conv_state, "STORE", st)
+    st.get("a")["date"] = "d1"
+    st.save()
+    st.get("b")["date"] = "d2"
+    st.save()   # held back by the throttle
+    assert conv_state.ConvStore(tmp_path / "c.json").peek("b") == {}
+    asyncio.run(srv._flush_conv_state(None))
+    assert conv_state.ConvStore(tmp_path / "c.json").peek("b")["date"] == "d2"
+    assert srv._flush_conv_state in srv.create_app().on_cleanup
+
+
+def test_tool_choice_none_keeps_the_schema():
+    rf = {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}
+    body, _ = srv._apply_tool_transforms({"tools": [_tool("Bash")], "tool_choice": "none", "response_format": rf}, None, False, [])
+    assert body["response_format"] == rf and [t["function"]["name"] for t in body["tools"]] == ["Bash"]
+    assert "_telecode_synthetic_so" not in body
+
+
+def test_thinking_headroom_reads_max_completion_tokens():
+    # llama-server reads max_completion_tokens before max_tokens
+    body = {"response_format": {"type": "json_object"}, "max_completion_tokens": 1000, "max_tokens": 9000}
+    xlate.reserve_structured_thinking_headroom(body)
+    assert body["thinking_budget_tokens"] == 500
+
+
+def test_gemini_counts_thoughts_apart_from_the_answer():
+    u = xlate._usage_to_gemini({"prompt_tokens": 10, "completion_tokens": 50, "completion_tokens_details": {"reasoning_tokens": 30}})
+    assert (u["candidatesTokenCount"], u["thoughtsTokenCount"], u["totalTokenCount"]) == (20, 30, 60)

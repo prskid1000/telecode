@@ -9,7 +9,7 @@ usage: python tools/bench_matrix.py CASES.json [--out DIR] [--baseline RESULTS.j
 CASES.json
   {
     "model": "qwen3.6-35b-a3b",                    model name of llamacpp.models in settings.json
-    "exe": "build/test-bin-0015/llama-server.exe",  binary to test (default: llamacpp.binary)
+    "exe": "build/llama.cpp/build-telecode/bin/llama-server.exe",  binary to test (default: llamacpp.binary)
     "defaults": {"ctx": 8192, "pad": 0, "prompts": 4, "n_predict": 128, "probs": 0, "vram_limit": 11600, "max_threads": 8, "ready_timeout": 400},
     "cases": [
       {"label": "static"},

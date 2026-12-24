@@ -4,7 +4,7 @@ Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with
 
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc b/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..5f3a16b98f0609e94de6e0a293896a260c26f93b
+index 000000000..5f3a16b98
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/arch/x86/quants-q8k.inc
 @@ -0,0 +1,90 @@
@@ -100,7 +100,7 @@ index 0000000000000000000000000000000000000000..5f3a16b98f0609e94de6e0a293896a26
 +#endif // __AVX2__
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants-x4.inc b/ggml/src/ggml-cpu/arch/x86/quants-x4.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..98d0974b0e030d7d1f1a9043e204945398d6dc74
+index 000000000..98d0974b0
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/arch/x86/quants-x4.inc
 @@ -0,0 +1,468 @@
@@ -574,7 +574,7 @@ index 0000000000000000000000000000000000000000..98d0974b0e030d7d1f1a9043e2049453
 +#endif // __AVX2__
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants-xn.inc b/ggml/src/ggml-cpu/arch/x86/quants-xn.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..8cf1132a3c6ddd0eb480961a66c6e0dc1d3f971f
+index 000000000..8cf1132a3
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/arch/x86/quants-xn.inc
 @@ -0,0 +1,13509 @@
@@ -14088,7 +14088,7 @@ index 0000000000000000000000000000000000000000..8cf1132a3c6ddd0eb480961a66c6e0dc
 +
 +#endif // __AVX2__
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
-index 72a75191f21e4dbc6c9ccdf1f4b471193621930e..607752ee9de088b2c80dae04e1a24730ebbc716c 100644
+index 72a75191f..607752ee9 100644
 --- a/ggml/src/ggml-cpu/arch/x86/quants.c
 +++ b/ggml/src/ggml-cpu/arch/x86/quants.c
 @@ -501,8 +501,15 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
@@ -14280,7 +14280,7 @@ index 72a75191f21e4dbc6c9ccdf1f4b471193621930e..607752ee9de088b2c80dae04e1a24730
 +// multi-token kernels (one weight row, several activation vectors) for every type with an AVX2 single-row kernel, and their dispatch
 +#include "quants-xn.inc"
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 425aaf318e581a1e8ed679b1cf4f977669fdc325..7465c4fed990d171ab121e2d4f67490f49df5074 100644
+index 425aaf318..7465c4fed 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1602,6 +1602,156 @@ struct mmid_row_mapping {
@@ -14539,7 +14539,7 @@ index 425aaf318e581a1e8ed679b1cf4f977669fdc325..7465c4fed990d171ab121e2d4f67490f
              continue;
          }
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
-index a3059af2acb0cb58064d28de95240514f107bdbe..f8618b04a2cdbbbfb1d411540ae78becc7cf2fa4 100644
+index a3059af2a..f8618b04a 100644
 --- a/ggml/src/ggml-cpu/quants.h
 +++ b/ggml/src/ggml-cpu/quants.h
 @@ -54,6 +54,22 @@ void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
@@ -14775,7 +14775,7 @@ index bb8bbac86..000edc58b 100644
          /* .device  = */ dev,
 diff --git a/include/llama-fast-read.h b/include/llama-fast-read.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..331228b6bb827348a5b5e8bd7d61ee3d9db896d7
+index 000000000..331228b6b
 --- /dev/null
 +++ b/include/llama-fast-read.h
 @@ -0,0 +1,70 @@
@@ -14850,7 +14850,7 @@ index 0000000000000000000000000000000000000000..331228b6bb827348a5b5e8bd7d61ee3d
 +}
 +#endif
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..f81477e3fe76eded9c181e02a877fddedd160194 100644
+index 426c48741..f81477e3f 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -34,6 +34,7 @@ set(LLAMA_CORE_SOURCES
@@ -14863,10 +14863,10 @@ index 426c487411eeead95e75076f936ab4c1e2518e2a..f81477e3fe76eded9c181e02a877fdde
      llama-model.cpp
 diff --git a/src/llama-fast-read.cpp b/src/llama-fast-read.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..84b6249a8d5108115a0ef328cfcd8180a1d1ec31
+index 000000000..28f815c5e
 --- /dev/null
 +++ b/src/llama-fast-read.cpp
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,386 @@
 +#include "llama-fast-read.h"
 +
 +#include "llama-impl.h"
@@ -15003,7 +15003,8 @@ index 0000000000000000000000000000000000000000..84b6249a8d5108115a0ef328cfcd8180
 +        return LLAMA_FAST_READ_UNAVAILABLE;
 +    }
 +
-+    uint64_t chunk_size = (uint64_t) std::max(1L, fast_read_env_long("LLAMA_FAST_READ_CHUNK_MB", 32)) * 1024 * 1024;
++    // at most 1 GiB: one read takes a 32-bit size
++    uint64_t chunk_size = (uint64_t) std::min(1024L, std::max(1L, fast_read_env_long("LLAMA_FAST_READ_CHUNK_MB", 32))) * 1024 * 1024;
 +    chunk_size = (chunk_size + align - 1) & ~(align - 1);
 +
 +    // spans of needed bytes (gaps up to 1 MiB are read through), cut into aligned chunks in file order
@@ -15253,7 +15254,7 @@ index 0000000000000000000000000000000000000000..84b6249a8d5108115a0ef328cfcd8180
 +
 +#endif
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index d076412eb98b49cb848f9ceb1562092a871eff2b..ae4bad76dcadfa3decce837741940840b3fcd261 100644
+index d076412eb..ae4bad76d 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -5,6 +5,7 @@
@@ -15409,7 +15410,7 @@ index d076412eb98b49cb848f9ceb1562092a871eff2b..ae4bad76dcadfa3decce837741940840
          if (weight == nullptr) {
              // this can happen with split experts models
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..9b3e8d09df475cf4f67ed46ee4f2245add0c81d2 100644
+index e2db7395b..9b3e8d09d 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
 @@ -117,6 +117,7 @@ struct llama_model_loader {
@@ -15421,7 +15422,7 @@ index e2db7395bcf7db282b8b34d744a65b9ed9e1292d..9b3e8d09df475cf4f67ed46ee4f2245a
      llama_fver  fver;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 0cc4421fe51c9390df2a7b7e7a27d1691124209b..fa11397f8a8522f25f838ce9c17c28e2c52f5723 100644
+index 0cc4421fe..fa11397f8 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -2112,6 +2112,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -15441,7 +15442,7 @@ index 0cc4421fe51c9390df2a7b7e7a27d1691124209b..fa11397f8a8522f25f838ce9c17c28e2
                      auto & mlock_buf = pimpl->mlock_bufs.back();
                      mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..92ad7698f6007e13373e79dfd8f38feafaad3f0e 100644
+index f8b5b05dc..92ad7698f 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -185,7 +185,14 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
@@ -15461,7 +15462,7 @@ index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..92ad7698f6007e13373e79dfd8f38fea
      // there is no output_norm: the final hyper-connection mixer carries it
      // the gammas load as [n_embd, hc] so the grouped norm multiplies them without a graph reshape
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 263e20b62d2c977d83f17c0024a28f1140bf5d60..882c5322dd212be1be8a4072248e9b502afbe72b 100644
+index 263e20b62..882c5322d 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -181,6 +181,12 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -15479,7 +15480,7 @@ index 263e20b62d2c977d83f17c0024a28f1140bf5d60..882c5322dd212be1be8a4072248e9b50
      llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
 diff --git a/tests/test-quantize-q8k.cpp b/tests/test-quantize-q8k.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..45adecaf9df088b77d819f466a1437a23f315e85
+index 000000000..45adecaf9
 --- /dev/null
 +++ b/tests/test-quantize-q8k.cpp
 @@ -0,0 +1,189 @@
@@ -15674,7 +15675,7 @@ index 0000000000000000000000000000000000000000..45adecaf9df088b77d819f466a1437a2
 +}
 diff --git a/tests/test-vec-dot-x4.cpp b/tests/test-vec-dot-x4.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b43ea71ede7650b2fb020597a8d0519536fe880
+index 000000000..5b43ea71e
 --- /dev/null
 +++ b/tests/test-vec-dot-x4.cpp
 @@ -0,0 +1,198 @@
@@ -15877,7 +15878,7 @@ index 0000000000000000000000000000000000000000..5b43ea71ede7650b2fb020597a8d0519
 +    return bad == 0 ? 0 : 1;
 +}
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
-index d1594d5cd31de282ab67ef6ba64b35e398b5b555..ddf3a4d4d2d32b4fc4df6e08b6753e6f54edb0c3 100644
+index d1594d5cd..ddf3a4d4d 100644
 --- a/tools/mtmd/mtmd-model.cpp
 +++ b/tools/mtmd/mtmd-model.cpp
 @@ -7,6 +7,7 @@

@@ -532,6 +532,8 @@ async def docs_create(request: web.Request) -> web.Response:
     copy_from = data.get("copy_from")
     if copy_from is not None and not store.valid_doc_id(copy_from):
         return web.json_response({"ok": False, "error": "copy_from must be a document id"}, status=400)
+    if copy_from is not None and copy_from == editor_bridge.open_doc(pid):
+        await editor_bridge.save_open(pid)
     doc = store.create_doc(pid, data.get("name"), copy_from=copy_from, make_default=data.get("default") is True)
     if not doc:
         return web.json_response({"ok": False, "error": "Could not create the document (unknown copy_from, "
@@ -578,7 +580,7 @@ async def doc_canvas_get(request: web.Request) -> web.Response:
     if data is None:
         return web.json_response({"error": "No canvas saved yet"}, status=404)
     return web.Response(body=data, content_type="application/octet-stream",
-                        headers={"Cache-Control": "no-store"})
+                        headers={"Cache-Control": "no-store", "X-Canvas-Rev": store.canvas_rev(data)})
 
 
 async def doc_canvas_put(request: web.Request) -> web.Response:
@@ -593,9 +595,13 @@ async def doc_canvas_put(request: web.Request) -> web.Response:
     if not store.valid_doc_id(doc_id):
         return web.json_response({"error": "Document not found"}, status=404)
     data = await request.read()
-    if not store.save_canvas(pid, data, doc_id):
+    try:
+        saved = store.save_canvas(pid, data, doc_id, base=request.headers.get("X-Canvas-Base"))
+    except store.CanvasConflict:
+        return web.json_response({"error": "The canvas was changed elsewhere"}, status=409)
+    if not saved:
         return web.json_response({"error": "Invalid canvas, project or document"}, status=400)
-    return web.json_response({"ok": True})
+    return web.json_response({"ok": True}, headers={"X-Canvas-Rev": store.canvas_rev(data)})
 
 
 async def doc_mirror_get(request: web.Request) -> web.Response:

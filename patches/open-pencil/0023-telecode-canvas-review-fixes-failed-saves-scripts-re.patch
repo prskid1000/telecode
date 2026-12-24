@@ -1,0 +1,3545 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Prithwiraj Samanta <prskid1000@gmail.com>
+Date: Thu, 24 Dec 2026 15:15:05 +0530
+Subject: [PATCH] telecode: canvas review fixes - failed saves, scripts,
+ repaints, undo, shader exports
+
+Saving: a failed autosave is retried and reported, and its bytes are kept in
+the browser until a save succeeds. A canvas that cannot be opened says so and
+never attaches to the bridge. The bridge reads a refused token again (4401)
+and waits while another page is attached (4409).
+
+Scripts: runs of a node never overlap, a result whose binding changed is
+dropped, a render error keeps the previous output, polling asks for 50 files
+at a time, and script data cannot replace the result type.
+
+Repaints: theme, active-mode and variable changes redraw cached descendants;
+@backdrop fills follow the layers behind them; mouse-only shaders are redrawn
+on pointer movement only.
+
+Undo: slot adoption is part of the edit that caused it; steps made on another
+page restore that page. Creating a collection keeps the others' active mode.
+
+Shaders: self-referencing macros end, sdf() follows per-corner radii and
+vector edits, exports honour device pixel ratio and fill opacity. The JSON
+mirror maps ids in reference fields only.
+---
+ packages/core/src/canvas/fills.ts                  |   4 +-
+ packages/core/src/canvas/gradients/glsl.ts         |  71 +++++--
+ packages/core/src/canvas/gradients/procedural.ts   |  51 ++++-
+ packages/core/src/editor/create.ts                 |   7 +
+ packages/core/src/editor/graph-events.ts           |  41 ++++
+ packages/core/src/editor/history/snapshot.ts       |  10 +-
+ packages/core/src/editor/types.ts                  |   2 +
+ packages/core/src/editor/undo.ts                   |   4 +-
+ packages/core/src/editor/variables.ts              |  80 ++++----
+ packages/scene-graph/src/undo.ts                   |  15 +-
+ src/app/automation/bridge/server.ts                |  61 +++++-
+ src/app/automation/bridge/tool-handlers.ts         |   2 +
+ src/app/document/autosave/create.ts                |  46 ++++-
+ src/app/document/io/source.ts                      |   2 +
+ src/app/document/io/write.ts                       |  16 +-
+ src/app/integrations/telecode/automation.ts        |  11 +-
+ src/app/integrations/telecode/commands.ts          |  49 +++--
+ src/app/integrations/telecode/config.ts            |  11 +-
+ src/app/integrations/telecode/extras-host.ts       |  70 ++++---
+ src/app/integrations/telecode/fills.ts             |  18 +-
+ src/app/integrations/telecode/fx-export.ts         |  20 +-
+ src/app/integrations/telecode/host.ts              |  59 +++++-
+ src/app/integrations/telecode/html-layers.ts       |  16 +-
+ src/app/integrations/telecode/mirror.ts            |  65 +++++--
+ src/app/integrations/telecode/script-sandbox.ts    |   7 +-
+ src/app/integrations/telecode/scripts.ts           | 212 ++++++++++++++-------
+ src/app/integrations/telecode/slides.ts            |  10 +-
+ src/app/integrations/telecode/slot-adoption.ts     |  71 +++++++
+ src/app/integrations/telecode/slots-editor.ts      |  20 +-
+ src/app/integrations/telecode/slots.ts             |  50 ++++-
+ src/app/integrations/telecode/themes.ts            |  13 +-
+ src/app/integrations/telecode/undo-step.ts         |  40 ++++
+ src/app/integrations/telecode/unsaved-copy.ts      |  88 +++++++++
+ src/app/integrations/telecode/variables.ts         |   5 +-
+ src/app/tabs/index.ts                              |   9 +
+ src/views/WorkspaceView.vue                        |   5 +-
+ tests/engine/app/document/autosave/create.test.ts  |  26 ++-
+ .../engine/app/telecode/bridge-connection.test.ts  |  75 ++++++++
+ tests/engine/app/telecode/fills.test.ts            |   2 +-
+ tests/engine/app/telecode/mirror.test.ts           |  25 +++
+ tests/engine/app/telecode/repaint.test.ts          | 148 ++++++++++++++
+ tests/engine/app/telecode/scripts.test.ts          | 157 +++++++++++++++
+ tests/engine/app/telecode/slot-adoption.test.ts    |  82 ++++++++
+ tests/engine/app/telecode/slots.test.ts            |   2 +-
+ tests/engine/app/telecode/undo-step.test.ts        |  45 +++++
+ tests/engine/app/telecode/unsaved-copy.test.ts     |  53 ++++++
+ .../engine/render/canvas/procedural-inputs.test.ts |  83 +++++++-
+ 47 files changed, 1667 insertions(+), 292 deletions(-)
+ create mode 100644 src/app/integrations/telecode/slot-adoption.ts
+ create mode 100644 src/app/integrations/telecode/undo-step.ts
+ create mode 100644 src/app/integrations/telecode/unsaved-copy.ts
+ create mode 100644 tests/engine/app/telecode/bridge-connection.test.ts
+ create mode 100644 tests/engine/app/telecode/repaint.test.ts
+ create mode 100644 tests/engine/app/telecode/scripts.test.ts
+ create mode 100644 tests/engine/app/telecode/slot-adoption.test.ts
+ create mode 100644 tests/engine/app/telecode/undo-step.test.ts
+ create mode 100644 tests/engine/app/telecode/unsaved-copy.test.ts
+
+diff --git a/packages/core/src/canvas/fills.ts b/packages/core/src/canvas/fills.ts
+index 3487890fb..7cb973ddb 100644
+--- a/packages/core/src/canvas/fills.ts
++++ b/packages/core/src/canvas/fills.ts
+@@ -7,7 +7,7 @@ import { figmaBlendModeToSkia } from './blend'
+ import { makeDiamondGradient } from './gradients/diamond'
+ import { applyProceduralFill } from './gradients/procedural'
+ import type { SkiaRenderer } from './renderer'
+-import { makeSmoothRRectPath, nodeHasSmoothCorners } from './shapes'
++import { makeSmoothRRectPath, nodeHasRadius, nodeHasSmoothCorners } from './shapes'
+ 
+ interface PaintFillsOptions {
+   readonly bindToNodeFills?: boolean
+@@ -131,7 +131,7 @@ export function drawNodeShape(r: SkiaRenderer, canvas: Canvas, node: SceneNode):
+   r.fillPaint.setColor(r.ck.Color4f(1, 1, 1, 1))
+   r.fillPaint.setAlphaf(1)
+   const rect = r.ck.LTRBRect(0, 0, node.width, node.height)
+-  drawNodeFill(r, canvas, node, rect, nodeHasSmoothCorners(node) || node.cornerRadius > 0)
++  drawNodeFill(r, canvas, node, rect, nodeHasRadius(node))
+ }
+ 
+ export function applyFill(
+diff --git a/packages/core/src/canvas/gradients/glsl.ts b/packages/core/src/canvas/gradients/glsl.ts
+index f944ecae4..043fe9dd2 100644
+--- a/packages/core/src/canvas/gradients/glsl.ts
++++ b/packages/core/src/canvas/gradients/glsl.ts
+@@ -137,30 +137,49 @@ interface Macro {
+   body: string
+ }
+ 
+-function expandMacros(line: string, macros: Map<string, Macro>, lineNo: number, depth = 0): string {
+-  if (!macros.size || depth > 16) return line
+-  let changed = false
++/** Text macros may expand to over a whole source: nested doubling grows without bound. */
++const MAX_MACRO_OUTPUT = 200_000
++
++/**
++ * Expand macros as the C preprocessor does: arguments first, then the body, in which
++ * the macro being expanded is not expanded again (`#define A A+1` is legal and finite).
++ */
++function expandMacros(
++  line: string,
++  macros: Map<string, Macro>,
++  lineNo: number,
++  budget: { left: number },
++  active: ReadonlySet<string> = new Set()
++): string {
++  if (!macros.size) return line
++  const expandBody = (name: string, body: string) => {
++    const text = `(${expandMacros(body, macros, lineNo, budget, new Set([...active, name]))})`
++    budget.left -= text.length
++    if (budget.left < 0) {
++      throw new ShaderTranslateError(`macro ${name} expands to too much code`, lineNo)
++    }
++    return text
++  }
+   let out = ''
+   let i = 0
+   while (i < line.length) {
+     const m = /[A-Za-z_]\w*/y
+     m.lastIndex = i
+     const word = m.exec(line)
+-    if (!word || word.index !== i || (i > 0 && /\w/.test(line[i - 1]))) {
++    if (!word || (i > 0 && /\w/.test(line[i - 1]))) {
+       out += line[i]
+       i++
+       continue
+     }
+     const name = word[0]
+-    const macro = macros.get(name)
++    const macro = active.has(name) ? undefined : macros.get(name)
+     i += name.length
+     if (!macro) {
+       out += name
+       continue
+     }
+     if (macro.params === null) {
+-      out += `(${macro.body})`
+-      changed = true
++      out += expandBody(name, macro.body)
+       continue
+     }
+     let j = i
+@@ -188,24 +207,27 @@ function expandMacros(line: string, macros: Map<string, Macro>, lineNo: number,
+     }
+     if (level !== 0) throw new ShaderTranslateError(`unbalanced parentheses in a call to macro ${name}`, lineNo)
+     if (cur.trim() || args.length) args.push(cur)
+-    if (args.length !== macro.params.length) {
+-      throw new ShaderTranslateError(`macro ${name} takes ${macro.params.length} argument(s), got ${args.length}`, lineNo)
++    const params = macro.params
++    if (args.length !== params.length) {
++      throw new ShaderTranslateError(`macro ${name} takes ${params.length} argument(s), got ${args.length}`, lineNo)
+     }
+-    let body = macro.body
+-    macro.params.forEach((p, idx) => {
+-      body = body.replace(new RegExp(`\\b${p}\\b`, 'g'), `(${args[idx].trim()})`)
++    const values = args.map((arg) => `(${expandMacros(arg.trim(), macros, lineNo, budget, active)})`)
++    // All at once: a value may contain another parameter's name.
++    const body = macro.body.replace(/[A-Za-z_]\w*/g, (w) => {
++      const index = params.indexOf(w)
++      return index < 0 ? w : values[index]
+     })
+-    out += `(${body})`
++    out += expandBody(name, body)
+     i = k + 1
+-    changed = true
+   }
+-  return changed ? expandMacros(out, macros, lineNo, depth + 1) : out
++  return out
+ }
+ 
+ /** Run the preprocessor; returns one output line per input line (line numbers stay). */
+ function preprocess(source: string): string[] {
+   const lines = source.replace(/\r\n?/g, '\n').split('\n')
+   const macros = new Map<string, Macro>()
++  const budget = { left: MAX_MACRO_OUTPUT }
+   const out: string[] = []
+   const skip: boolean[] = []
+   for (let n = 0; n < lines.length; n++) {
+@@ -251,7 +273,7 @@ function preprocess(source: string): string[] {
+       out.push('')
+       continue
+     }
+-    out.push(expandMacros(line, macros, lineNo))
++    out.push(expandMacros(line, macros, lineNo, budget))
+   }
+   if (skip.length) throw new ShaderTranslateError('#ifdef without #endif', lines.length)
+   return out
+@@ -422,7 +444,9 @@ const SKSL_TYPES: Array<[RegExp, string]> = [
+ /**
+  * A fragment shader for WebGL from an SkSL runtime effect. Children become
+  * sampler2D uniforms (the export ships a picture of each), `x.eval(p)` becomes
+- * a pixel-space sample. Built-in uniforms keep their names. Throws when the
++ * a pixel-space sample. Built-in uniforms keep their names. Sizes are in CSS
++ * pixels while `gl_FragCoord` counts canvas pixels: the runtime sets `_td_dpr`,
++ * the canvas pixels per CSS pixel, and coordinates are divided by it. Throws when the
+  * source uses something with no GLSL ES 1.0 form; the export then keeps the
+  * picture only.
+  */
+@@ -445,12 +469,13 @@ export function skslToGLSL(sksl: string): string {
+   const helpers = children.map((c) => `vec4 _td_sample_${c}(vec2 p) { return texture2D(${c}, vec2(p.x, ${size}.y - p.y) / ${size}); }`)
+   return [
+     'precision highp float;',
++    'uniform float _td_dpr;',
+     size === '_td_size' ? 'uniform vec2 _td_size;' : '',
+     ...src.split('\n').filter((l) => /^\s*uniform\b/.test(l)),
+     ...helpers,
+     ...src.split('\n').filter((l) => !/^\s*uniform\b/.test(l)),
+     // SkSL returns premultiplied colour, which is what WebGL's default blending over the page expects.
+-    `void main() { gl_FragColor = _td_entry(vec2(gl_FragCoord.x, ${size}.y - gl_FragCoord.y)); }`
++    `void main() { gl_FragColor = _td_entry(vec2(gl_FragCoord.x / _td_dpr, ${size}.y - gl_FragCoord.y / _td_dpr)); }`
+   ]
+     .filter((l) => l !== '')
+     .join('\n')
+@@ -463,21 +488,25 @@ export function glslForWebGL(source: string): string {
+   const declared = parseUniforms(body)
+   const has = (name: string) => declared.some((u) => u.name === name)
+   const uses = (name: string) => new RegExp(`\\b${name}\\b`).test(body)
+-  const head = ['precision highp float;']
++  const head = [
++    'precision highp float;',
++    'uniform float _td_dpr;',
++    'vec4 _td_coord() { return vec4(gl_FragCoord.xy / _td_dpr, gl_FragCoord.zw); }'
++  ]
+   if (!has('iResolution') && uses('iResolution')) head.push('uniform vec3 iResolution;')
+   if (!has('iTime') && uses('iTime')) head.push('uniform float iTime;')
+   if (!has('iTimeDelta') && uses('iTimeDelta')) head.push('uniform float iTimeDelta;')
+   if (!has('iMouse') && uses('iMouse')) head.push('uniform vec4 iMouse;')
+   if (!has('iFrame') && uses('iFrame')) head.push('uniform float iFrame;')
+   if (!has('iChannel0') && uses('iChannel0')) head.push('uniform sampler2D iChannel0;')
+-  body = body.replace(/\btexture\s*\(/g, 'texture2D(')
++  body = body.replace(/\btexture\s*\(/g, 'texture2D(').replace(/\bgl_FragCoord\b/g, '_td_coord()')
+   if (needsSdf(body)) {
+     head.push('uniform sampler2D _td_sdf;', 'uniform float _td_sdf_range;', 'uniform vec2 _td_size;')
+     // Textures are uploaded flipped (UNPACK_FLIP_Y), so GL coordinates sample directly.
+     head.push('float sdf(vec2 p) { return (texture2D(_td_sdf, p / _td_size).r - 0.5) * 2.0 * _td_sdf_range; }')
+   }
+   const tail = /\bvoid\s+mainImage\s*\(/.test(body)
+-    ? ['void main() { vec4 c = vec4(0.0); mainImage(c, gl_FragCoord.xy); gl_FragColor = vec4(c.rgb * c.a, c.a); }']
++    ? ['void main() { vec4 c = vec4(0.0); mainImage(c, _td_coord().xy); gl_FragColor = vec4(c.rgb * c.a, c.a); }']
+     : []
+   return [...head, body, ...tail].join('\n')
+ }
+diff --git a/packages/core/src/canvas/gradients/procedural.ts b/packages/core/src/canvas/gradients/procedural.ts
+index d045954f2..9cfd849e3 100644
+--- a/packages/core/src/canvas/gradients/procedural.ts
++++ b/packages/core/src/canvas/gradients/procedural.ts
+@@ -430,6 +430,15 @@ export function isAnimatedFill(def: ProceduralFillDef | null): boolean {
+   return p.usesTime || p.usesMouse
+ }
+ 
++/** Whether a node paints a visible fill that reads what is behind it (`@backdrop`). */
++export function readsBackdrop(node: SceneNode): boolean {
++  return node.fills.some((fill) => {
++    if (!fill.visible || !fill.customEffectId) return false
++    const def = proceduralFillOf(node, fill)
++    return def?.kind === 'shader' && prepareShader(def).usesBackdrop
++  })
++}
++
+ // ── Compilation ──────────────────────────────────────────────────────────
+ 
+ interface CompiledEffect {
+@@ -756,9 +765,36 @@ export function encodeDistanceField(field: { width: number; height: number; sign
+   return out
+ }
+ 
+-function geometryKey(node: SceneNode): string {
+-  const blobs = node.fillGeometry?.reduce((sum, g) => sum + (g.commandsBlob?.length ?? 0), 0) ?? 0
+-  return `${node.id}:${node.type}:${node.width}x${node.height}:${node.cornerRadius}:${blobs}`
++/** FNV-1a over bytes or character codes. */
++function hash(values: ArrayLike<number>, seed = 0x811c9dc5): number {
++  let h = seed
++  for (let i = 0; i < values.length; i++) h = Math.imul(h ^ values[i], 0x01000193)
++  return h >>> 0
++}
++
++const hashText = (text: string) => hash(Array.from(text, (c) => c.codePointAt(0) ?? 0))
++
++/** Everything `drawNodeShape` draws from, so a changed outline is a different key. */
++function geometryKey(r: SkiaRenderer, node: SceneNode): string {
++  const parts: unknown[] = [node.id, node.type, node.width, node.height]
++  if (node.type === 'VECTOR' || node.type === 'ELLIPSE') {
++    parts.push(node.arcData, node.fillGeometry.map((g) => [g.windingRule, hash(g.commandsBlob)]))
++    if (node.vectorNetwork) parts.push(hashText(JSON.stringify(node.vectorNetwork)))
++  } else if (node.type === 'POLYGON' || node.type === 'STAR') {
++    parts.push(node.pointCount, node.starInnerRadius)
++  } else if (node.type === 'TEXT') {
++    const { text, fontSize, fontFamily, fontWeight, italic, letterSpacing, lineHeight, styleRuns } = node
++    const { textAlignHorizontal, textAlignVertical, textCase, textDecoration } = node
++    const look = [text, fontSize, fontFamily, fontWeight, italic, letterSpacing, lineHeight, styleRuns]
++    look.push(textAlignHorizontal, textAlignVertical, textCase, textDecoration)
++    parts.push(r.fontGeneration, hashText(JSON.stringify(look)))
++  } else {
++    const corners = node.independentCorners
++      ? [node.topLeftRadius, node.topRightRadius, node.bottomRightRadius, node.bottomLeftRadius]
++      : node.cornerRadius
++    parts.push(corners, node.cornerSmoothing)
++  }
++  return JSON.stringify(parts)
+ }
+ 
+ function makeSdfShader(r: SkiaRenderer, node: SceneNode): { shader: Shader; range: number } | null {
+@@ -773,7 +809,7 @@ function makeSdfShader(r: SkiaRenderer, node: SceneNode): { shader: Shader; rang
+ }
+ 
+ function makeSdfShaderInner(r: SkiaRenderer, node: SceneNode, at: (step: string) => void): { shader: Shader; range: number } | null {
+-  const key = geometryKey(node)
++  const key = geometryKey(r, node)
+   const sdfCache = sdfCacheFor(r.ck)
+   let entry = sdfCache.get(key)
+   if (!entry) {
+@@ -1008,8 +1044,8 @@ export function applyProceduralFill(r: SkiaRenderer, fill: Fill, node: SceneNode
+ // ── Rasterising (SVG/PDF export, HTML fallback) ──────────────────────────
+ 
+ /**
+- * A PNG of one procedural fill over the node's box (not clipped to its shape —
+- * the caller clips). `scale` multiplies the node size.
++ * A PNG of one procedural fill over the node's box, at the fill's opacity (not
++ * clipped to its shape — the caller clips). `scale` multiplies the node size.
+  */
+ export function rasterizeProceduralFill(
+   r: SkiaRenderer,
+@@ -1026,9 +1062,10 @@ export function rasterizeProceduralFill(
+     const canvas = surface.getCanvas()
+     canvas.scale(w / Math.max(1, node.width), h / Math.max(1, node.height))
+     if (!applyProceduralFill(r, fill, node, graph)) return null
+-    r.fillPaint.setAlphaf(1)
++    r.fillPaint.setAlphaf(fill.opacity)
+     canvas.drawRect(r.ck.LTRBRect(0, 0, node.width, node.height), r.fillPaint)
+     r.fillPaint.setShader(null)
++    r.fillPaint.setAlphaf(1)
+     surface.flush()
+     const image = surface.makeImageSnapshot()
+     try {
+diff --git a/packages/core/src/editor/create.ts b/packages/core/src/editor/create.ts
+index 0abb14a80..71670b12c 100644
+--- a/packages/core/src/editor/create.ts
++++ b/packages/core/src/editor/create.ts
+@@ -114,6 +114,11 @@ export function createEditor(options?: EditorOptions) {
+     })
+   }
+ 
++  /** Drop every renderer's cached pictures: something no node event reports has changed. */
++  function invalidateAllPictures() {
++    for (const renderer of _renderers) renderer.invalidateAllPictures()
++  }
++
+   /** Track an actual live edit independently of history batching. Release is idempotent. */
+   function beginInteractiveEdit() {
+     const token = Symbol('interactive-edit')
+@@ -203,6 +208,7 @@ export function createEditor(options?: EditorOptions) {
+     getTextEditor: () => _textEditor,
+     requestRender,
+     requestRepaint,
++    invalidateAllPictures,
+     beginInteractiveEdit,
+     onEditorEvent,
+     emitEditorEvent,
+@@ -316,6 +322,7 @@ export function createEditor(options?: EditorOptions) {
+     isInteractiveEditing: () => interactiveEdits.size > 0,
+     requestRender,
+     requestRepaint,
++    invalidateAllPictures,
+     onEditorEvent,
+     setCanvasKit,
+     setNavigationPhase,
+diff --git a/packages/core/src/editor/graph-events.ts b/packages/core/src/editor/graph-events.ts
+index a8a93e582..ce3d76ab9 100644
+--- a/packages/core/src/editor/graph-events.ts
++++ b/packages/core/src/editor/graph-events.ts
+@@ -1,5 +1,6 @@
+ import type { SceneGraph, SceneGraphEvents, SceneNode } from '@open-pencil/scene-graph'
+ 
++import { readsBackdrop } from '#core/canvas/gradients/procedural'
+ import type { SkiaRenderer } from '#core/canvas/renderer'
+ 
+ type EmittedGraphEventName = keyof SceneGraphEvents
+@@ -62,7 +63,14 @@ function invalidateRenderersForChange(
+   invalidateNodePicture: boolean
+ ) {
+   const invalidation = rendererInvalidationForChanges(changes, { preview: !invalidateNodePicture })
++  // Every descendant resolves its variables against this node's modes.
++  const themed = 'variableModes' in changes
+   for (const renderer of renderers) {
++    if (themed) {
++      if (invalidation.geometryCache) renderer.invalidateVectorPath(id)
++      renderer.invalidateAllPictures()
++      continue
++    }
+     if (invalidation.geometryCache) renderer.invalidateVectorPath(id)
+     if (invalidation.nodePicture) renderer.invalidateNodePicture(id)
+     if (Object.keys(changes).some((key) => TILED_CHUNK_TOPOLOGY_KEYS.has(key as keyof SceneNode))) {
+@@ -75,8 +83,36 @@ function invalidateRenderersForChange(
+ 
+ export function createGraphEventSubscription(options: GraphEventOptions) {
+   let unbindGraphEvents: (() => void) | null = null
++  // Nodes whose fill reads what is behind them, found once and then kept up to date:
++  // every edit asks, and usually there are none.
++  let backdropNodes: Set<string> | null = null
++
++  function trackBackdrop(node: SceneNode | undefined, id: string) {
++    if (!backdropNodes) return
++    if (node && readsBackdrop(node)) backdropNodes.add(id)
++    else backdropNodes.delete(id)
++  }
++
++  /** A layer changed: what is painted over it from its pixels has to be drawn again. */
++  function refreshBackdrops(changedId: string) {
++    const graph = options.getGraph()
++    if (!backdropNodes) {
++      backdropNodes = new Set()
++      for (const node of graph.getAllNodes()) if (readsBackdrop(node)) backdropNodes.add(node.id)
++    }
++    for (const id of backdropNodes) {
++      // A node's own content is in front of its fill, not behind it.
++      if (id === changedId || !graph.getNode(id) || graph.isDescendant(changedId, id)) continue
++      for (const renderer of options.getRenderers()) {
++        renderer.invalidateNodePicture(id)
++        renderer.tiledScene.invalidateNode(id, graph)
++      }
++    }
++  }
+ 
+   function onNodeUpdated(id: string, changes: Partial<SceneNode>) {
++    if ('fills' in changes || 'pluginData' in changes) trackBackdrop(options.getGraph().getNode(id), id)
++    refreshBackdrops(id)
+     invalidateRenderersForChange(options.getGraph(), options.getRenderers(), id, changes, true)
+     options.emitEditorEvent('node:updated', id, changes)
+     options.scheduleComponentSync(id)
+@@ -84,6 +120,8 @@ export function createGraphEventSubscription(options: GraphEventOptions) {
+   }
+ 
+   function onNodePreviewUpdated(id: string, changes: Partial<SceneNode>) {
++    if ('fills' in changes || 'pluginData' in changes) trackBackdrop(options.getGraph().getNode(id), id)
++    refreshBackdrops(id)
+     const { nodePicture } = rendererInvalidationForChanges(changes, { preview: true })
+     invalidateRenderersForChange(
+       options.getGraph(),
+@@ -96,6 +134,8 @@ export function createGraphEventSubscription(options: GraphEventOptions) {
+   }
+ 
+   function onNodeStructureChanged(nodeId: string) {
++    trackBackdrop(options.getGraph().getNode(nodeId), nodeId)
++    refreshBackdrops(nodeId)
+     for (const renderer of options.getRenderers()) {
+       renderer.invalidateNodePicture(nodeId)
+       renderer.tiledScene.invalidateStructure()
+@@ -106,6 +146,7 @@ export function createGraphEventSubscription(options: GraphEventOptions) {
+ 
+   function subscribeToGraph() {
+     unbindGraphEvents?.()
++    backdropNodes = null
+     unbindGraphEvents = options.getGraph().onNodeEvents({
+       updated: onNodeUpdated,
+       previewUpdated: onNodePreviewUpdated,
+diff --git a/packages/core/src/editor/history/snapshot.ts b/packages/core/src/editor/history/snapshot.ts
+index 94e11a617..baac0aec6 100644
+--- a/packages/core/src/editor/history/snapshot.ts
++++ b/packages/core/src/editor/history/snapshot.ts
+@@ -18,7 +18,9 @@ export function snapshotPage(graph: SceneGraph, pageId: string): PageSnapshot {
+ }
+ 
+ export function restorePageFromSnapshot(ctx: EditorContext, snapshot: PageSnapshot): void {
+-  const pageId = ctx.state.currentPageId
++  // The page the snapshot was taken of (its first entry), whichever one is open now.
++  const pageId = snapshot.keys().next().value
++  if (pageId === undefined) return
+   const page = ctx.graph.getNode(pageId)
+   const pageSnap = snapshot.get(pageId)
+   if (!page || !pageSnap) return
+@@ -28,8 +30,10 @@ export function restorePageFromSnapshot(ctx: EditorContext, snapshot: PageSnapsh
+ 
+   ctx.graph.clearAbsPosCache()
+   computeAllLayouts(ctx.graph, pageId)
+-  ctx.setSelectedIds(new Set())
+-  ctx.state.hoveredNodeId = null
++  if (pageId === ctx.state.currentPageId) {
++    ctx.setSelectedIds(new Set())
++    ctx.state.hoveredNodeId = null
++  }
+   ctx.requestRender()
+ }
+ 
+diff --git a/packages/core/src/editor/types.ts b/packages/core/src/editor/types.ts
+index 7c32269c9..edfdf97de 100644
+--- a/packages/core/src/editor/types.ts
++++ b/packages/core/src/editor/types.ts
+@@ -174,6 +174,8 @@ export interface EditorContext {
+   getTextEditor: () => TextEditor | null
+   requestRender: () => void
+   requestRepaint: () => void
++  /** Drop every renderer's cached pictures (variable values and modes changed). */
++  invalidateAllPictures: () => void
+   beginInteractiveEdit: () => () => void
+   onEditorEvent: <K extends EditorEventName>(event: K, handler: EditorEvents[K]) => () => void
+   emitEditorEvent: <K extends EditorEventName>(
+diff --git a/packages/core/src/editor/undo.ts b/packages/core/src/editor/undo.ts
+index c2665ce3b..82ef88659 100644
+--- a/packages/core/src/editor/undo.ts
++++ b/packages/core/src/editor/undo.ts
+@@ -220,8 +220,8 @@ export function createUndoActions(ctx: EditorContext) {
+     ctx.requestRender()
+   }
+ 
+-  function snapshotPage(): PageSnapshot {
+-    return createPageSnapshot(ctx.graph, ctx.state.currentPageId)
++  function snapshotPage(pageId = ctx.state.currentPageId): PageSnapshot {
++    return createPageSnapshot(ctx.graph, pageId)
+   }
+ 
+   function restorePageFromSnapshot(snapshot: PageSnapshot) {
+diff --git a/packages/core/src/editor/variables.ts b/packages/core/src/editor/variables.ts
+index 33e63331c..2b823abdb 100644
+--- a/packages/core/src/editor/variables.ts
++++ b/packages/core/src/editor/variables.ts
+@@ -10,6 +10,12 @@ import { randomHex } from '#core/random'
+ import type { EditorContext } from './types'
+ 
+ export function createVariableActions(ctx: EditorContext) {
++  /** Cached node pictures hold resolved values, and no node event says a variable changed. */
++  function redraw() {
++    ctx.invalidateAllPictures()
++    ctx.requestRender()
++  }
++
+   function getVariablesByType(type: VariableType) {
+     return ctx.graph.getVariablesByType(type)
+   }
+@@ -56,15 +62,15 @@ export function createVariableActions(ctx: EditorContext) {
+       forward: () => {
+         const c = ctx.graph.variableCollections.get(id)
+         if (c) c.name = newName
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         const c = ctx.graph.variableCollections.get(id)
+         if (c) c.name = prevName
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   function addCollection(collection: VariableCollection) {
+@@ -73,14 +79,14 @@ export function createVariableActions(ctx: EditorContext) {
+       label: 'Add collection',
+       forward: () => {
+         ctx.graph.addCollection(collection)
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         ctx.graph.removeCollection(collection.id)
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   function removeCollection(id: string) {
+@@ -96,15 +102,15 @@ export function createVariableActions(ctx: EditorContext) {
+       label: 'Remove collection',
+       forward: () => {
+         ctx.graph.removeCollection(id)
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         ctx.graph.addCollection(snapshot)
+         for (const v of variables) ctx.graph.addVariable(v)
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   function addVariable(variable: Variable) {
+@@ -113,14 +119,14 @@ export function createVariableActions(ctx: EditorContext) {
+       label: 'Add variable',
+       forward: () => {
+         ctx.graph.addVariable(variable)
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         ctx.graph.removeVariable(variable.id)
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   function removeVariable(id: string) {
+@@ -132,14 +138,14 @@ export function createVariableActions(ctx: EditorContext) {
+       label: 'Remove variable',
+       forward: () => {
+         ctx.graph.removeVariable(id)
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         ctx.graph.addVariable(snapshot)
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   function renameVariable(id: string, newName: string) {
+@@ -152,15 +158,15 @@ export function createVariableActions(ctx: EditorContext) {
+       forward: () => {
+         const v = ctx.graph.variables.get(id)
+         if (v) v.name = newName
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         const v = ctx.graph.variables.get(id)
+         if (v) v.name = prevName
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   function addMode(collectionId: string, name?: string): string | undefined {
+@@ -173,14 +179,14 @@ export function createVariableActions(ctx: EditorContext) {
+       label: 'Add mode',
+       forward: () => {
+         ctx.graph.addMode(collectionId, modeId, modeName)
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         ctx.graph.removeMode(collectionId, modeId)
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+     return modeId
+   }
+ 
+@@ -202,7 +208,7 @@ export function createVariableActions(ctx: EditorContext) {
+       label: 'Remove mode',
+       forward: () => {
+         ctx.graph.removeMode(collectionId, modeId)
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         ctx.graph.addMode(collectionId, modeId, modeName)
+@@ -216,10 +222,10 @@ export function createVariableActions(ctx: EditorContext) {
+           if (v) v.valuesByMode[modeId] = structuredClone(value)
+         }
+         if (wasDefault) ctx.graph.setDefaultMode(collectionId, modeId)
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   function renameMode(collectionId: string, modeId: string, newName: string) {
+@@ -233,14 +239,14 @@ export function createVariableActions(ctx: EditorContext) {
+       label: 'Rename mode',
+       forward: () => {
+         ctx.graph.renameMode(collectionId, modeId, newName)
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         ctx.graph.renameMode(collectionId, modeId, prevName)
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   function setDefaultMode(collectionId: string, modeId: string) {
+@@ -252,14 +258,14 @@ export function createVariableActions(ctx: EditorContext) {
+       label: 'Set default mode',
+       forward: () => {
+         ctx.graph.setDefaultMode(collectionId, modeId)
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         ctx.graph.setDefaultMode(collectionId, prevDefault)
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   function duplicateMode(collectionId: string, sourceModeId: string): string | undefined {
+@@ -274,20 +280,20 @@ export function createVariableActions(ctx: EditorContext) {
+       label: 'Duplicate mode',
+       forward: () => {
+         ctx.graph.addMode(collectionId, modeId, modeName, sourceModeId)
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         ctx.graph.removeMode(collectionId, modeId)
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+     return modeId
+   }
+ 
+   function setActiveMode(collectionId: string, modeId: string) {
+     ctx.graph.setActiveMode(collectionId, modeId)
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   function updateVariableValue(id: string, modeId: string, value: VariableValue) {
+@@ -301,15 +307,15 @@ export function createVariableActions(ctx: EditorContext) {
+       forward: () => {
+         const v = ctx.graph.variables.get(id)
+         if (v) v.valuesByMode[modeId] = structuredClone(newValue)
+-        ctx.requestRender()
++        redraw()
+       },
+       inverse: () => {
+         const v = ctx.graph.variables.get(id)
+         if (v) v.valuesByMode[modeId] = structuredClone(prevValue)
+-        ctx.requestRender()
++        redraw()
+       }
+     })
+-    ctx.requestRender()
++    redraw()
+   }
+ 
+   return {
+diff --git a/packages/scene-graph/src/undo.ts b/packages/scene-graph/src/undo.ts
+index 6d838c6cf..5623ee41e 100644
+--- a/packages/scene-graph/src/undo.ts
++++ b/packages/scene-graph/src/undo.ts
+@@ -11,6 +11,9 @@ export interface UndoManagerOptions {
+   onChange?: () => void
+ }
+ 
++/** Replaces an entry as it is recorded, e.g. to add a consequence of the edit to its step. */
++export type UndoEntryExtension = (entry: UndoEntry) => UndoEntry
++
+ interface UndoBatch {
+   label: string
+   entries: UndoEntry[]
+@@ -25,6 +28,7 @@ export class UndoManager {
+   private batches: UndoBatch[] = []
+   private readonly limit: number
+   private readonly onChange: (() => void) | undefined
++  private extension: UndoEntryExtension | null = null
+ 
+   constructor(options: UndoManagerOptions = {}) {
+     this.limit = options.limit ?? DEFAULT_HISTORY_LIMIT
+@@ -44,7 +48,16 @@ export class UndoManager {
+     this.record(entry)
+   }
+ 
+-  record(entry: UndoEntry): void {
++  /** At most one extension is active; the returned function removes it. */
++  extendEntries(extension: UndoEntryExtension): () => void {
++    this.extension = extension
++    return () => {
++      if (this.extension === extension) this.extension = null
++    }
++  }
++
++  record(recorded: UndoEntry): void {
++    const entry = this.extension ? this.extension(recorded) : recorded
+     const batch = this.currentBatch
+     if (batch) {
+       batch.entries.push(entry)
+diff --git a/src/app/automation/bridge/server.ts b/src/app/automation/bridge/server.ts
+index 789b83f82..34c121dd2 100644
+--- a/src/app/automation/bridge/server.ts
++++ b/src/app/automation/bridge/server.ts
+@@ -10,12 +10,27 @@ import { makeFigmaFromStore } from '@/app/automation/bridge/figma-factory'
+ import { createAutomationCommandHandlers } from '@/app/automation/bridge/handlers'
+ import type { EditorStore } from '@/app/editor/active-store'
+ 
++/** Close codes of the telecode bridge (services/design/editor_bridge.py). */
++export const CLOSE_BAD_TOKEN = 4401
++export const CLOSE_REPLACED = 4409
++
++const RECONNECT_MS = 2000
++const PROBE_MS = 5000
++
++export interface AutomationConnectionOptions {
++  /** Read the token again: a restarted server has a new one. */
++  refreshToken?: () => Promise<string | null>
++  /** Whether another page is attached; asked after this one was replaced. */
++  isTaken?: () => Promise<boolean>
++}
++
+ export function connectAutomation(
+   getStore: () => EditorStore,
+   authToken: string | null = null,
+-  automationURL = __OPENPENCIL_LOCAL_AUTOMATION_URL__
++  automationURL = __OPENPENCIL_LOCAL_AUTOMATION_URL__,
++  { refreshToken, isTaken }: AutomationConnectionOptions = {}
+ ) {
+-  const token = authToken ?? randomHex(32)
++  let token = authToken ?? randomHex(32)
+   let ws: WebSocket | null = null
+   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+   let intentionalDisconnect = false
+@@ -76,8 +91,25 @@ export function connectAutomation(
+     }
+ 
+     socket.onclose = (event) => {
+-      if (ws === socket) ws = null
+-      if (intentionalDisconnect || event.code === 1000) return
++      // A socket this page has replaced itself has nothing left to do.
++      if (intentionalDisconnect || ws !== socket) return
++      ws = null
++      if (event.code === CLOSE_REPLACED && isTaken) {
++        // Another tab has the document now. Taking it back at once would make the two
++        // fight over it; attach again when that one is gone.
++        waitUntilFree(isTaken)
++        return
++      }
++      if (event.code === CLOSE_BAD_TOKEN && refreshToken) {
++        void refreshToken()
++          .then((next) => {
++            if (next) token = next
++          })
++          .catch((error: unknown) => console.warn('[Automation] No new token:', error))
++          .finally(scheduleReconnect)
++        return
++      }
++      if (event.code === 1000) return
+       console.warn('[Automation] WebSocket closed:', `code=${event.code} reason=${event.reason}`)
+       scheduleReconnect()
+     }
+@@ -90,7 +122,19 @@ export function connectAutomation(
+ 
+   function scheduleReconnect() {
+     clearTimeout(reconnectTimer)
+-    reconnectTimer = setTimeout(connect, 2000)
++    if (intentionalDisconnect) return
++    reconnectTimer = setTimeout(connect, RECONNECT_MS)
++  }
++
++  function waitUntilFree(taken: () => Promise<boolean>) {
++    clearTimeout(reconnectTimer)
++    reconnectTimer = setTimeout(async () => {
++      // No answer means the server is away: keep asking.
++      const busy = await taken().catch(() => true)
++      if (intentionalDisconnect) return
++      if (busy) waitUntilFree(taken)
++      else connect()
++    }, PROBE_MS)
+   }
+ 
+   function disconnect() {
+@@ -101,5 +145,10 @@ export function connectAutomation(
+   }
+ 
+   connect()
+-  return { disconnect, token }
++  return {
++    disconnect,
++    get token() {
++      return token
++    }
++  }
+ }
+diff --git a/src/app/automation/bridge/tool-handlers.ts b/src/app/automation/bridge/tool-handlers.ts
+index 459af8c90..02844b7de 100644
+--- a/src/app/automation/bridge/tool-handlers.ts
++++ b/src/app/automation/bridge/tool-handlers.ts
+@@ -75,6 +75,8 @@ export function createAutomationToolHandler(makeFigma: FigmaFactory) {
+     }
+ 
+     if (def.mutates) {
++      // Variable edits raise no node events, and cached pictures hold resolved values.
++      if (/variable|collection/.test(def.name)) store.invalidateAllPictures()
+       store.requestRender()
+       store.flashNodes(extractNodeIds(result))
+     }
+diff --git a/src/app/document/autosave/create.ts b/src/app/document/autosave/create.ts
+index 0d0c13d93..4013b347c 100644
+--- a/src/app/document/autosave/create.ts
++++ b/src/app/document/autosave/create.ts
+@@ -9,17 +9,31 @@ type AutosaveOptions = {
+   getSavedVersion: () => number
+   hasWritableSource: () => boolean
+   saveCurrentDocument: (version: number) => Promise<void>
++  /** Whether saving again can help after this error (default: yes). */
++  canRetry?: (error: unknown) => boolean
++  /** Waits before the retries of a failed autosave; the last one repeats. */
++  retryDelays?: readonly number[]
++  /** How long edits must pause before they are saved. */
++  debounce?: number
+ }
+ 
++const RETRY_DELAYS = [5_000, 15_000, 30_000, 60_000] as const
++
+ export function createAutosave({
+   state,
+   getSavedVersion,
+   hasWritableSource,
+-  saveCurrentDocument
++  saveCurrentDocument,
++  canRetry = () => true,
++  retryDelays = RETRY_DELAYS,
++  debounce = 3000
+ }: AutosaveOptions) {
+   let requestedVersion: number | null = null
+   let saving: Promise<void> | null = null
+   let disposed = false
++  let retryTimer: ReturnType<typeof setTimeout> | undefined
++  let failures = 0
++  let reported: unknown = null
+ 
+   function canSave(version: number) {
+     return version > getSavedVersion() && state.autosaveEnabled && hasWritableSource()
+@@ -35,8 +49,25 @@ export function createAutosave({
+     }
+   }
+ 
+-  function reportFailure(error: unknown) {
+-    console.warn('Autosave failed:', error)
++  /** A save nobody waits for. When it fails it is tried again without waiting for an edit. */
++  function saveInBackground(version: number) {
++    requestSave(version).then(
++      () => {
++        failures = 0
++        clearTimeout(retryTimer)
++      },
++      (error: unknown) => {
++        // Requests made during one save share its outcome.
++        if (error === reported) return
++        reported = error
++        console.warn('Autosave failed:', error)
++        clearTimeout(retryTimer)
++        if (disposed || !canRetry(error)) return
++        const delay = retryDelays[Math.min(failures, retryDelays.length - 1)]
++        failures++
++        retryTimer = setTimeout(() => saveInBackground(state.sceneVersion), delay)
++      }
++    )
+   }
+ 
+   function requestSave(version: number): Promise<void> {
+@@ -46,7 +77,7 @@ export function createAutosave({
+       saving = runSaves().finally(() => {
+         saving = null
+         if (!disposed && requestedVersion !== null) {
+-          void requestSave(requestedVersion).catch(reportFailure)
++          saveInBackground(requestedVersion)
+         }
+       })
+     }
+@@ -55,11 +86,9 @@ export function createAutosave({
+ 
+   const stop = watchDebounced(
+     () => state.sceneVersion,
+-    (version) => {
+-      void requestSave(version).catch(reportFailure)
+-    },
++    saveInBackground,
+     // An agent editing without a pause must not postpone the save for ever.
+-    { debounce: 3000, maxWait: 15000 }
++    { debounce, maxWait: 15000 }
+   )
+ 
+   return {
+@@ -67,6 +96,7 @@ export function createAutosave({
+     disposeAutosave() {
+       disposed = true
+       requestedVersion = null
++      clearTimeout(retryTimer)
+       stop()
+     }
+   }
+diff --git a/src/app/document/io/source.ts b/src/app/document/io/source.ts
+index 0cf0dd115..fac42fcc4 100644
+--- a/src/app/document/io/source.ts
++++ b/src/app/document/io/source.ts
+@@ -14,6 +14,7 @@ import type { DocumentSourceAccess } from '@/app/document/io/types'
+ import { createDocumentRecovery } from '@/app/document/recovery'
+ import { recoveryEnabled } from '@/app/document/recovery/preferences'
+ import type { StorageDocumentBinding } from '@/app/integrations/storage/types'
++import { TelecodeCanvasConflict } from '@/app/integrations/telecode/storage'
+ 
+ type DocumentSourceState = EditorState & {
+   documentName: string
+@@ -99,6 +100,7 @@ export function createDocumentSourceActions({
+     state,
+     getSavedVersion,
+     hasWritableSource: () => !!getFileHandle() || !!getFilePath() || !!getStorageBinding(),
++    canRetry: (error) => !(error instanceof TelecodeCanvasConflict),
+     saveCurrentDocument: async (version) => {
+       const revision = changes.capture()
+       const data = await buildFigFile()
+diff --git a/src/app/document/io/write.ts b/src/app/document/io/write.ts
+index 721ebe9b0..167cfa442 100644
+--- a/src/app/document/io/write.ts
++++ b/src/app/document/io/write.ts
+@@ -4,8 +4,10 @@ import { describeDiagnosticError, recordDocumentFailure } from '@/app/diagnostic
+ import type { StorageDocumentBinding } from '@/app/integrations/storage/types'
+ import {
+   putTelecodeCanvas,
+-  TELECODE_STORAGE_PROVIDER_ID
++  TELECODE_STORAGE_PROVIDER_ID,
++  TelecodeCanvasConflict
+ } from '@/app/integrations/telecode/storage'
++import { saveFailed, saveSucceeded } from '@/app/integrations/telecode/unsaved-copy'
+ import { persistStorageCanvasLocally } from '@/app/storage/sync/persist'
+ import { isTauri } from '@/app/tauri/env'
+ 
+@@ -50,7 +52,17 @@ export function createDocumentWriter({
+       if (storage?.providerId === TELECODE_STORAGE_PROVIDER_ID) {
+         // TeleDesign is authoritative for its canvases (it versions and restores
+         // doc.fig server-side), so skip the local-first mirror and write through.
+-        await putTelecodeCanvas(storage.documentId, data)
++        const { documentId } = storage
++        try {
++          await putTelecodeCanvas(documentId, data)
++        } catch (error) {
++          // A conflict is a question for the user (host.ts), not a save to repeat.
++          if (!(error instanceof TelecodeCanvasConflict)) {
++            await saveFailed(documentId, state.documentName, version, data, error)
++          }
++          throw error
++        }
++        await saveSucceeded(documentId)
+         return await finishWrite(version)
+       }
+       if (storage) {
+diff --git a/src/app/integrations/telecode/automation.ts b/src/app/integrations/telecode/automation.ts
+index 1ef3cfedd..6799abed6 100644
+--- a/src/app/integrations/telecode/automation.ts
++++ b/src/app/integrations/telecode/automation.ts
+@@ -13,13 +13,20 @@ import { setMCPToolDescriptors } from '@/app/automation/mcp/preferences'
+ import { mcpFailure, type MCPFailure } from '@/app/automation/mcp/failure'
+ import { parseAutomationHealth } from '@/app/automation/mcp/spawn'
+ 
+-import type { TelecodeConfig } from './config'
++import { fetchBridgeToken, type TelecodeConfig } from './config'
+ 
+ export function createTelecodeMCPDependencies(config: TelecodeConfig): MCPRuntimeDependencies {
+   let healthFailure: MCPFailure | null = null
+   return {
+     connect: (getStore, authToken) =>
+-      connectAutomation(getStore, authToken ?? config.bridgeToken, config.bridgeURL).disconnect,
++      connectAutomation(getStore, authToken ?? config.bridgeToken, config.bridgeURL, {
++        refreshToken: () => fetchBridgeToken(),
++        isTaken: async () => {
++          const res = await fetch(config.bridgeHealthURL, { cache: 'no-store' })
++          if (!res.ok) throw new Error(`HTTP ${res.status}`)
++          return ((await res.json()) as { connected?: boolean }).connected === true
++        }
++      }).disconnect,
+     canConnect: () => true,
+     async readHealth() {
+       try {
+diff --git a/src/app/integrations/telecode/commands.ts b/src/app/integrations/telecode/commands.ts
+index 0277cc8f4..48885e13e 100644
+--- a/src/app/integrations/telecode/commands.ts
++++ b/src/app/integrations/telecode/commands.ts
+@@ -79,23 +79,24 @@ import {
+ } from './slots'
+ import { fillSlotInEditor, slotMutation } from './slots-editor'
+ import { listAxes, setActiveModes, setTheme, themeOf } from './themes'
++import { beginUndoStep, pageIdOf } from './undo-step'
+ import { applyVariables, readVariables } from './variables'
+ 
+ type Handler = (target: AutomationTarget, args: unknown) => Promise<unknown>
+ 
+-/** Page snapshots taken when a mesh-point drag begins, for its single undo step. */
+-const meshDrags = new Map<string, ReturnType<AutomationTarget['store']['snapshotPage']>>()
++/** The undo step a mesh-point drag opened when it began. */
++const meshDrags = new Map<string, ReturnType<typeof beginUndoStep>>()
+ 
+ /** Run a synchronous graph edit as one undo step (page snapshots, as the in-app AI tools do). */
+-async function undoable<T>(store: AutomationTarget['store'], label: string, edit: () => T): Promise<T> {
+-  const before = store.snapshotPage()
++async function undoable<T>(
++  store: AutomationTarget['store'],
++  label: string,
++  nodeId: string,
++  edit: () => T
++): Promise<T> {
++  const finish = beginUndoStep(store, [pageIdOf(store, nodeId)])
+   const result = edit()
+-  const after = store.snapshotPage()
+-  store.pushUndoEntry({
+-    label,
+-    forward: () => store.restorePageFromSnapshot(after),
+-    inverse: () => store.restorePageFromSnapshot(before)
+-  })
++  finish(label)
+   store.requestRender()
+   return result
+ }
+@@ -200,6 +201,7 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+       y: num(a.y),
+       width: num(a.width),
+       height: num(a.height),
++      pageId: target.pageId,
+       parentId: text(a.parent_id),
+       inputs: a.inputs && typeof a.inputs === 'object' ? (a.inputs as Record<string, unknown>) : undefined,
+       seed: num(a.seed)
+@@ -252,7 +254,7 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+     if (!nodeId) throw new Error('Missing "node_id"')
+     return {
+       ok: true,
+-      result: await slotMutation(target.store, 'Create slot', () =>
++      result: await slotMutation(target.store, 'Create slot', [pageIdOf(target.store, nodeId)], () =>
+         createSlot(target.store.graph, nodeId, text(a.name), strings(a.preferred))
+       )
+     }
+@@ -283,7 +285,7 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+     if (!instanceId) throw new Error('Missing "instance_id"')
+     return {
+       ok: true,
+-      result: await slotMutation(target.store, 'Reset slot', () =>
++      result: await slotMutation(target.store, 'Reset slot', [pageIdOf(target.store, instanceId)], () =>
+         resetSlot(target.store.graph, instanceId, text(a.slot))
+       )
+     }
+@@ -302,7 +304,7 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+     if (!nodeId || !slot) throw new Error('Missing "node_id" or "slot"')
+     return {
+       ok: true,
+-      result: await slotMutation(target.store, 'Slot suggestions', () =>
++      result: await slotMutation(target.store, 'Slot suggestions', [pageIdOf(target.store, nodeId)], () =>
+         setPreferred(target.store.graph, nodeId, slot, strings(a.components) ?? [])
+       )
+     }
+@@ -310,7 +312,7 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+   async telecode_slot_remove(target, args) {
+     const nodeId = text(record(args).node_id)
+     if (!nodeId) throw new Error('Missing "node_id"')
+-    return { ok: true, result: await slotMutation(target.store, 'Remove slot', () => removeSlot(target.store.graph, nodeId)) }
++    return { ok: true, result: await slotMutation(target.store, 'Remove slot', [pageIdOf(target.store, nodeId)], () => removeSlot(target.store.graph, nodeId)) }
+   },
+   async telecode_fill_set(target, args) {
+     const a = record(args)
+@@ -318,7 +320,7 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+     if (!nodeId) throw new Error('Missing "node_id"')
+     const { node_id: _n, index, fallback, ...definition } = a
+     const store = target.store
+-    const result = await undoable(store, 'Set fill', () =>
++    const result = await undoable(store, 'Set fill', nodeId, () =>
+       setProceduralFill(store.graph, nodeId, definition, { index: num(index), fallback }, store.renderer?.ck)
+     )
+     return { ok: true, result }
+@@ -337,7 +339,7 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+     const index = num(a.index)
+     if (!nodeId || index === undefined) throw new Error('Missing "node_id" or "index"')
+     const store = target.store
+-    return { ok: true, result: await undoable(store, 'Remove fill', () => removeFill(store.graph, nodeId, index)) }
++    return { ok: true, result: await undoable(store, 'Remove fill', nodeId, () => removeFill(store.graph, nodeId, index)) }
+   },
+   async telecode_fill_uniforms(target, args) {
+     const a = record(args)
+@@ -345,7 +347,7 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+     const index = num(a.index)
+     if (!nodeId || index === undefined) throw new Error('Missing "node_id" or "index"')
+     const store = target.store
+-    const result = await undoable(store, 'Shader uniforms', () =>
++    const result = await undoable(store, 'Shader uniforms', nodeId, () =>
+       setShaderUniforms(store.graph, nodeId, index, record(a.uniforms), store.renderer?.ck)
+     )
+     return { ok: true, result }
+@@ -366,7 +368,7 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+     const key = `${nodeId}#${index}`
+     // A drag is begin → move… → end: live edits in between, one undo step for the whole drag.
+     if (phase === 'begin') {
+-      meshDrags.set(key, store.snapshotPage())
++      meshDrags.set(key, beginUndoStep(store, [pageIdOf(store, nodeId)]))
+       return { ok: true, result: points.length ? editMeshPoints(store.graph, nodeId, index, points) : { started: true } }
+     }
+     if (phase === 'move') {
+@@ -375,19 +377,14 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+       return { ok: true, result }
+     }
+     if (phase === 'end') {
+-      const before = meshDrags.get(key) ?? store.snapshotPage()
++      const finish = meshDrags.get(key) ?? beginUndoStep(store, [pageIdOf(store, nodeId)])
+       meshDrags.delete(key)
+       const result = points.length ? editMeshPoints(store.graph, nodeId, index, points) : { ended: true }
+-      const after = store.snapshotPage()
+-      store.pushUndoEntry({
+-        label: 'Move mesh point',
+-        forward: () => store.restorePageFromSnapshot(after),
+-        inverse: () => store.restorePageFromSnapshot(before)
+-      })
++      finish('Move mesh point')
+       store.requestRender()
+       return { ok: true, result }
+     }
+-    return { ok: true, result: await undoable(store, 'Edit mesh', () => editMeshPoints(store.graph, nodeId, index, points)) }
++    return { ok: true, result: await undoable(store, 'Edit mesh', nodeId, () => editMeshPoints(store.graph, nodeId, index, points)) }
+   },
+   async telecode_fill_presets() {
+     return { ok: true, result: { presets: listShaderPresets() } }
+diff --git a/src/app/integrations/telecode/config.ts b/src/app/integrations/telecode/config.ts
+index ccafc045c..4652fba17 100644
+--- a/src/app/integrations/telecode/config.ts
++++ b/src/app/integrations/telecode/config.ts
+@@ -46,12 +46,19 @@ function sameOriginWebSocketURL(raw: string | null, fallback: string): string {
+   }
+ }
+ 
+-function readMetaToken(): string | null {
+-  const meta = document.querySelector('meta[name="td-bridge-token"]')
++function readMetaToken(page: Document = document): string | null {
++  const meta = page.querySelector('meta[name="td-bridge-token"]')
+   const value = meta?.getAttribute('content')?.trim()
+   return value ? value : null
+ }
+ 
++/** The bridge token the server hands out now (it is new after a restart of telecode). */
++export async function fetchBridgeToken(): Promise<string | null> {
++  const res = await fetch(window.location.pathname, { cache: 'no-store' })
++  if (!res.ok) throw new Error(`HTTP ${res.status}`)
++  return readMetaToken(new DOMParser().parseFromString(await res.text(), 'text/html'))
++}
++
+ export function readTelecodeConfig(search?: string): TelecodeConfig | null {
+   if (search === undefined && cached !== undefined) return cached
+   if (!IS_BROWSER || IS_TAURI) return (cached = null)
+diff --git a/src/app/integrations/telecode/extras-host.ts b/src/app/integrations/telecode/extras-host.ts
+index abb0d9f62..1d7c1d52c 100644
+--- a/src/app/integrations/telecode/extras-host.ts
++++ b/src/app/integrations/telecode/extras-host.ts
+@@ -7,7 +7,7 @@
+  *    that slot (the instance keeps it as its own content, see slots.ts).
+  *  - Shader fills that read `@time` / `@mouse` are animated: a frame loop runs
+  *    only while such a fill is on the current page, inside the viewport, and the
+- *    tab is visible. It repaints (renderVersion) rather than re-rendering the
++ *    tab is visible; one that reads only the pointer is redrawn when it moves. It repaints (renderVersion) rather than re-rendering the
+  *    scene version, so it never marks the document dirty or triggers autosave.
+  *  - The SVG / PDF writers get a rasteriser for procedural fills.
+  */
+@@ -24,8 +24,9 @@ import {
+ 
+ import type { EditorStore } from '@/app/editor/session'
+ 
+-import { animatedNodes } from './fills'
+-import { adoptSlotContent, emptySlots } from './slots'
++import { animatedNodes, type AnimatedNode } from './fills'
++import { createSlotAdoption } from './slot-adoption'
++import { emptySlots } from './slots'
+ 
+ type Post = (type: string, payload: unknown) => void
+ 
+@@ -39,8 +40,11 @@ export function installExtras(post: Post, canvasRect: () => { left: number; top:
+   let store: EditorStore | null = null
+   let offs: Array<() => void> = []
+   let slotsQueued = false
+-  let animated: string[] = []
++  let animated: AnimatedNode[] = []
++  // The pointer (or what is under it) moved since the last frame drawn.
++  let pointerMoved = false
+   let animatedQueued = false
++  let pointerOver = false
+   let frame = 0
+   const t0 = performance.now()
+ 
+@@ -83,8 +87,10 @@ export function installExtras(post: Post, canvasRect: () => { left: number; top:
+     frame = 0
+     const s = store
+     if (!s || document.visibilityState !== 'visible') return
+-    const visible = animated.filter((id) => inViewport(s, id))
+-    if (visible.length) {
++    const visible = animated.filter(({ id }) => inViewport(s, id))
++    const due = visible.filter((node) => node.time || pointerMoved)
++    pointerMoved = false
++    if (due.length) {
+       // Frames drawn, readable by tests and diagnostics (window.__tdFxFrames).
+       const w = window as unknown as { __tdFxFrames?: number }
+       w.__tdFxFrames = (w.__tdFxFrames ?? 0) + 1
+@@ -92,7 +98,7 @@ export function installExtras(post: Post, canvasRect: () => { left: number; top:
+       // Every canvas surface (scene layer, overlays, split panes) has its own caches.
+       const renderers = (s as unknown as { canvasRenderers?: SkiaRenderer[] }).canvasRenderers ?? (s.renderer ? [s.renderer] : [])
+       for (const renderer of renderers) {
+-        for (const id of visible) {
++        for (const { id } of due) {
+           renderer.invalidateNodePicture(id)
+           renderer.tiledScene.refreshNode(id)
+         }
+@@ -102,9 +108,9 @@ export function installExtras(post: Post, canvasRect: () => { left: number; top:
+       if (repaint) repaint.call(s)
+       else s.requestRender()
+     }
+-    // Keep ticking while something animated exists on the page; a viewport or
++    // Keep ticking while a clock runs on screen; the pointer, a viewport or a
+     // visibility change restarts the loop from `schedule`.
+-    if (animated.length && visible.length) frame = requestAnimationFrame(tick)
++    if (visible.some((node) => node.time)) frame = requestAnimationFrame(tick)
+   }
+ 
+   function schedule(): void {
+@@ -112,22 +118,20 @@ export function installExtras(post: Post, canvasRect: () => { left: number; top:
+     frame = requestAnimationFrame(tick)
+   }
+ 
++  /** Pointer in page coordinates, or null off the canvas. */
++  function movePointer(point: { x: number; y: number } | null): void {
++    if (!point && !pointerOver) return
++    pointerOver = point !== null
++    pointerMoved = true
++    setProceduralMouse(point)
++    schedule()
++  }
++
+   function stop(): void {
+     if (frame) cancelAnimationFrame(frame)
+     frame = 0
+   }
+ 
+-  function maybeAdopt(nodeId: string): void {
+-    const s = store
+-    const node = s?.graph.getNode(nodeId)
+-    if (!s || !node?.parentId) return
+-    const result = adoptSlotContent(s.graph, node.parentId)
+-    if (result) {
+-      s.requestRender()
+-      queueSlots()
+-    }
+-  }
+-
+   const onVisibility = () => {
+     setProceduralTime(document.visibilityState === 'visible' ? null : (performance.now() - t0) / 1000)
+     if (document.visibilityState === 'visible') schedule()
+@@ -142,23 +146,22 @@ export function installExtras(post: Post, canvasRect: () => { left: number; top:
+     const lx = event.clientX - rect.left
+     const ly = event.clientY - rect.top
+     if (lx < 0 || ly < 0 || lx > rect.width || ly > rect.height) {
+-      setProceduralMouse(null)
++      movePointer(null)
+       return
+     }
+     const { panX, panY, zoom } = s.state
+-    setProceduralMouse({ x: (lx - panX) / zoom, y: (ly - panY) / zoom })
+-    schedule()
++    movePointer({ x: (lx - panX) / zoom, y: (ly - panY) / zoom })
+   }
+-  const onLeave = () => setProceduralMouse(null)
++  const onLeave = () => movePointer(null)
+   window.addEventListener('pointermove', onPointer, { passive: true })
+   document.addEventListener('pointerleave', onLeave)
+ 
+   // Diagnostics: what the animation loop sees (tests read it).
+   ;(window as unknown as { __tdFxState?: () => unknown }).__tdFxState = () => ({
+-    animated: [...animated],
++    animated: animated.map(({ id }) => id),
+     running: frame !== 0,
+     visibility: document.visibilityState,
+-    visible: store ? animated.filter((id) => inViewport(store as EditorStore, id)) : []
++    visible: store ? animated.map(({ id }) => id).filter((id) => inViewport(store as EditorStore, id)) : []
+   })
+ 
+   setProceduralRasterizer((graph, node, fill) => {
+@@ -175,7 +178,12 @@ export function installExtras(post: Post, canvasRect: () => { left: number; top:
+       if (store === next) return
+       for (const off of offs) off()
+       store = next
++      const adoption = createSlotAdoption(next, () => {
++        next.requestRender()
++        queueSlots()
++      })
+       offs = [
++        () => adoption.dispose(),
+         next.onEditorEvent('page:changed', () => {
+           queueSlots()
+           refreshAnimated()
+@@ -184,14 +192,18 @@ export function installExtras(post: Post, canvasRect: () => { left: number; top:
+           queueSlots()
+           refreshAnimated()
+         }),
+-        next.onEditorEvent('viewport:changed', schedule),
++        next.onEditorEvent('viewport:changed', () => {
++          // A fill scrolled into view may have missed pointer moves.
++          pointerMoved = true
++          schedule()
++        }),
+         next.onEditorEvent('node:created', (node: { id: string }) => {
+-          maybeAdopt(node.id)
++          adoption.queue(node.id)
+           queueSlots()
+           refreshAnimated()
+         }),
+         next.onEditorEvent('node:reparented', (id: string) => {
+-          maybeAdopt(id)
++          adoption.queue(id)
+           queueSlots()
+         }),
+         next.onEditorEvent('node:deleted', () => {
+diff --git a/src/app/integrations/telecode/fills.ts b/src/app/integrations/telecode/fills.ts
+index b44738544..9de6462c4 100644
+--- a/src/app/integrations/telecode/fills.ts
++++ b/src/app/integrations/telecode/fills.ts
+@@ -265,13 +265,23 @@ export function editMeshPoints(graph: SceneGraph, nodeId: string, index: number,
+   return { node_id: node.id, index, points: next.points }
+ }
+ 
+-/** Every visible animated fill on a page, for the render loop. */
+-export function animatedNodes(graph: SceneGraph, pageId: string): string[] {
+-  const out: string[] = []
++export interface AnimatedNode {
++  id: string
++  /** Reads the clock: redrawn every frame. Otherwise only the pointer: redrawn when it moves. */
++  time: boolean
++}
++
++/** Every node with a visible animated fill on a page, for the render loop. */
++export function animatedNodes(graph: SceneGraph, pageId: string): AnimatedNode[] {
++  const out: AnimatedNode[] = []
+   const walk = (id: string) => {
+     const node = graph.getNode(id)
+     if (!node || node.visible === false) return
+-    if (node.fills.some((f) => f.visible && isAnimatedFill(proceduralFillOf(node, f)))) out.push(node.id)
++    const defs = node.fills.flatMap((f) => {
++      const def = f.visible ? proceduralFillOf(node, f) : null
++      return def?.kind === 'shader' && isAnimatedFill(def) ? [def] : []
++    })
++    if (defs.length) out.push({ id: node.id, time: defs.some((def) => prepareShader(def).usesTime) })
+     for (const child of node.childIds) walk(child)
+   }
+   walk(pageId)
+diff --git a/src/app/integrations/telecode/fx-export.ts b/src/app/integrations/telecode/fx-export.ts
+index f492b7401..808e27d54 100644
+--- a/src/app/integrations/telecode/fx-export.ts
++++ b/src/app/integrations/telecode/fx-export.ts
+@@ -96,10 +96,16 @@ export function fxForNode(graph: SceneGraph, node: SceneNode): { backgrounds: st
+     const def = proceduralFillOf(node, fill)
+     if (!def) continue
+     const image = png(raster?.(graph, node, fill))
++    const layer = image ? backgrounds.length : undefined
+     if (image) backgrounds.push(`url("${image}")`)
+     if (fx) continue
+     try {
+-      fx = def.kind === 'shader' ? shaderConfig(graph, node, def) : meshConfig(node, def)
++      fx = {
++        ...(def.kind === 'shader' ? shaderConfig(graph, node, def) : meshConfig(node, def)),
++        // The picture of this fill, which the live canvas replaces rather than covers.
++        ...(layer !== undefined ? { layer } : {}),
++        ...(fill.opacity < 1 ? { opacity: fill.opacity } : {})
++      }
+     } catch (error) {
+       warnings.push(`${node.name}: fill ${i + 1} exported as a picture only (${error instanceof Error ? error.message : String(error)})`)
+     }
+@@ -127,26 +133,28 @@ for(var j2=0;j2<N;j2++){for(var i2=0;i2<N;i2++){var a=j2*(N+1)+i2,b=a+1,d=a+N+1,
+ var p=prog(gl,VS,FS);gl.useProgram(p);var bp=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,bp);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(pos),gl.STATIC_DRAW);var la=gl.getAttribLocation(p,'a');gl.enableVertexAttribArray(la);gl.vertexAttribPointer(la,2,gl.FLOAT,false,0,0);
+ var bc=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,bc);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(col),gl.STATIC_DRAW);var lc=gl.getAttribLocation(p,'c');gl.enableVertexAttribArray(lc);gl.vertexAttribPointer(lc,4,gl.FLOAT,false,0,0);
+ gl.uniform2f(gl.getUniformLocation(p,'s'),w,h);return function(){gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.drawArrays(gl.TRIANGLES,0,pos.length/2);};}
+-function shader(gl,cfg,w,h,el,state){var p=prog(gl,'attribute vec2 a;void main(){gl_Position=vec4(a,0.0,1.0);}',cfg.glsl);gl.useProgram(p);var b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,QUAD,gl.STATIC_DRAW);var la=gl.getAttribLocation(p,'a');gl.enableVertexAttribArray(la);gl.vertexAttribPointer(la,2,gl.FLOAT,false,0,0);
++function shader(gl,cfg,w,h,dpr,state){var p=prog(gl,'attribute vec2 a;void main(){gl_Position=vec4(a,0.0,1.0);}',cfg.glsl);gl.useProgram(p);var b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,QUAD,gl.STATIC_DRAW);var la=gl.getAttribLocation(p,'a');gl.enableVertexAttribArray(la);gl.vertexAttribPointer(la,2,gl.FLOAT,false,0,0);
+ var unit=0,loaded=[];Object.keys(cfg.textures||{}).forEach(function(name){var loc=gl.getUniformLocation(p,name);if(!loc)return;var tx=gl.createTexture(),u=unit++;gl.activeTexture(gl.TEXTURE0+u);gl.bindTexture(gl.TEXTURE_2D,tx);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([0,0,0,0]));gl.uniform1i(loc,u);
+ var img=new Image();loaded.push(new Promise(function(res){img.onload=function(){gl.useProgram(p);gl.activeTexture(gl.TEXTURE0+u);gl.bindTexture(gl.TEXTURE_2D,tx);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);res();};img.onerror=res;}));img.src=cfg.textures[name];});
+ var locs=cfg.uniforms.map(function(u){return {u:u,l:gl.getUniformLocation(p,u.name)};});
+ function set(l,f,v){if(!l)return;if(f===1)gl.uniform1f(l,v[0]||0);else if(f===2)gl.uniform2f(l,v[0]||0,v[1]||0);else if(f===3)gl.uniform3f(l,v[0]||0,v[1]||0,v[2]||0);else if(f===4)gl.uniform4f(l,v[0]||0,v[1]||0,v[2]||0,v[3]||0);else if(f===9)gl.uniformMatrix3fv(l,false,v);else if(f===16)gl.uniformMatrix4fv(l,false,v);}
+ var draw=function(){gl.useProgram(p);var t=(performance.now()-t0)/1000;locs.forEach(function(x){var u=x.u,v=u.value;if(u.role==='resolution')v=[w,h,1];else if(u.role==='time')v=[t];else if(u.role==='mouse'){var m=state.mouse||[-1,-1];v=cfg.glsl_coords?[m[0],h-m[1],0,0]:[m[0],m[1],0,0];}else if(u.role==='sdf_range')v=[cfg.sdf_range||1];set(x.l,u.floats,v);});
+-if(gl.getUniformLocation(p,'_td_size'))gl.uniform2f(gl.getUniformLocation(p,'_td_size'),w,h);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.drawArrays(gl.TRIANGLES,0,3);};
+-Promise.all(loaded).then(function(){state.dirty=true;});return draw;}
++if(gl.getUniformLocation(p,'_td_size'))gl.uniform2f(gl.getUniformLocation(p,'_td_size'),w,h);gl.uniform1f(gl.getUniformLocation(p,'_td_dpr'),dpr);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.drawArrays(gl.TRIANGLES,0,3);};
++Promise.all(loaded).then(function(){state.dirty=true;if(state.ready)state.ready();});return draw;}
+ function start(el){var cfg;try{cfg=JSON.parse(el.getAttribute('data-td-fx'));}catch(e){return;}
+ var w=el.offsetWidth||parseFloat(el.style.width)||1,h=el.offsetHeight||parseFloat(el.style.height)||1,dpr=Math.min(2,window.devicePixelRatio||1);
+ var cv=document.createElement('canvas');cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr);cv.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;border-radius:inherit;';cv.setAttribute('aria-hidden','true');
+ var gl=cv.getContext('webgl',{premultipliedAlpha:true,antialias:true});if(!gl)return;gl.viewport(0,0,cv.width,cv.height);
+ var state={mouse:null,dirty:true,visible:false},draw;
+-try{draw=cfg.kind==='mesh'?mesh(gl,cfg,w,h):shader(gl,cfg,w,h,el,state);}catch(e){console.warn('td-fx:',e&&e.message||e);return;}
++try{draw=cfg.kind==='mesh'?mesh(gl,cfg,w,h):shader(gl,cfg,w,h,dpr,state);}catch(e){console.warn('td-fx:',e&&e.message||e);return;}
++if(cfg.opacity!==undefined)cv.style.opacity=cfg.opacity;
+ el.insertBefore(cv,el.firstChild);el.setAttribute('data-td-fx-live','');
+ var animated=cfg.kind==='shader'&&cfg.uniforms.some(function(u){return u.role==='time';});var follows=cfg.kind==='shader'&&cfg.uniforms.some(function(u){return u.role==='mouse';});
+ if(follows){el.addEventListener('pointermove',function(e){var r=el.getBoundingClientRect();state.mouse=[(e.clientX-r.left)*w/r.width,(e.clientY-r.top)*h/r.height];state.dirty=true;});el.addEventListener('pointerleave',function(){state.mouse=null;state.dirty=true;});}
+ var raf=0;function loop(){raf=0;if(!state.visible||document.hidden)return;if(animated||state.dirty){state.dirty=false;draw();}if(animated||follows)raf=requestAnimationFrame(loop);}
+ function kick(){if(!raf&&state.visible&&!document.hidden)raf=requestAnimationFrame(loop);}
+-draw();state.dirty=false;
++draw();state.dirty=false;state.ready=kick;
++if(cfg.layer!==undefined){var bg=el.style.backgroundImage.match(/url\\("[^"]*"\\)|[a-z-]+gradient\\((?:[^()]|\\([^()]*\\))*\\)|none/g);if(bg&&bg[cfg.layer]){bg[cfg.layer]='none';el.style.backgroundImage=bg.join(', ');}}
+ if('IntersectionObserver' in window){new IntersectionObserver(function(es){state.visible=es[0].isIntersecting;state.dirty=true;kick();}).observe(el);}else{state.visible=true;}
+ document.addEventListener('visibilitychange',kick);if(follows)el.addEventListener('pointermove',kick);kick();}
+ function all(){Array.prototype.forEach.call(document.querySelectorAll('[data-td-fx]'),start);}
+diff --git a/src/app/integrations/telecode/host.ts b/src/app/integrations/telecode/host.ts
+index 2b4c384b1..280e36417 100644
+--- a/src/app/integrations/telecode/host.ts
++++ b/src/app/integrations/telecode/host.ts
+@@ -19,6 +19,10 @@
+  *                   td-editor:scripts     {scripts:[{node_id, name, file, inputs, seed, status, schema,
+  *                                         x, y, width, height}], components:[{id, name}]}  (current page)
+  *                   td-editor:script-result {request_id?, ok, result?, error?}
++ *                   td-editor:load-failed {project_id, doc_id, message}   (nothing is open; `reload` tries again)
++ *                   td-editor:save-failed {project_id, doc_id, message, local_copy}   (retried until `saved`)
++ *                   td-editor:unsaved-copy {project_id, doc_id, at}   (edits of an earlier visit the
++ *                                         server never got; host answers `restore-copy` or `drop-copy`)
+  *                   td-editor:slots       {items:[{node_id, slot, owner_id, owner, kind, x, y, width, height}]}
+  *                                         (empty slots on the current page, for hatching)
+  *   host → editor   td-editor:open        {pid, doc?}   (doc: a canvas document id; omitted = default)
+@@ -31,6 +35,7 @@
+  *                   td-editor:script-set     {node_id, inputs?, seed?: number|"new", file?, request_id?}
+  *                   td-editor:script-run     {node_id?, request_id?}   (all script nodes when omitted)
+  *                   td-editor:script-convert {node_id, request_id?}
++ *                   td-editor:restore-copy | td-editor:drop-copy {}
+  *
+  * Board ids: a frame's `id` in td-editor:frames / frame-created is its *board key*
+  * (the boards.json key, stamped on the frame as plugin data — see boards.ts),
+@@ -45,7 +50,7 @@ import type { SceneNode } from '@open-pencil/scene-graph'
+ import { makeFigmaFromStore } from '@/app/automation/bridge/figma-factory'
+ import { createAutomationCommandHandlers } from '@/app/automation/bridge/handlers'
+ import type { EditorStore } from '@/app/editor/session'
+-import { activeTab, getActiveStore, openTelecodeProject } from '@/app/tabs'
++import { activeTab, getActiveStore, openTelecodeProject, showTelecodeCopy } from '@/app/tabs'
+ 
+ import {
+   boardKeyOf,
+@@ -82,6 +87,12 @@ import {
+   onTelecodeCanvasSaved,
+   telecodeDocumentId
+ } from './storage'
++import {
++  adoptUnsavedCopy,
++  dropUnsavedCopy,
++  onTelecodeSaveFailed,
++  unsavedCopy
++} from './unsaved-copy'
+ 
+ type Boards = Record<string, { src?: string; width?: number; height?: number }>
+ 
+@@ -145,6 +156,15 @@ function canvasRect() {
+     : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }
+ }
+ 
++/** The canvas could not be opened: there is no document, and no bridge to edit one. */
++export function postLoadFailed(config: TelecodeConfig, error: unknown): void {
++  post('load-failed', {
++    project_id: config.projectId,
++    doc_id: config.docId,
++    message: error instanceof Error ? error.message : String(error)
++  })
++}
++
+ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => void> {
+   const cleanups: Array<() => void> = []
+   let boards: Boards = {}
+@@ -161,6 +181,7 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+   let viewportQueued = false
+   // The canvas document this page has open (the project's default when ?doc= is absent).
+   let openDocId: string | null = config.docId
++  const documentId = telecodeDocumentId(config.projectId, config.docId)
+ 
+   // One question per conflict, not one per autosave.
+   let conflictShown = false
+@@ -509,14 +530,31 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+         return
+       }
+       case 'reload':
++        // Unsaved edits are given up here, unless nothing was open to begin with.
++        if (store) await dropUnsavedCopy(documentId)
+         reloadDiscarding()
+         return
++      case 'restore-copy':
++        try {
++          const copy = await unsavedCopy(documentId)
++          if (!store || !copy) throw new Error('The unsaved edits are no longer there')
++          await showTelecodeCopy(store, copy.bytes)
++          adoptUnsavedCopy(documentId)
++          // Showing it is no edit, so autosave alone would wait for one.
++          await store.saveFigFile()
++        } catch (error) {
++          post('error', { message: error instanceof Error ? error.message : String(error) })
++        }
++        return
++      case 'drop-copy':
++        await dropUnsavedCopy(documentId)
++        return
+       case 'ask-again':
+         conflictShown = false
+         return
+       case 'overwrite':
+         // The user chose this page's canvas over the one on the server.
+-        forgetTelecodeRevision(telecodeDocumentId(config.projectId, config.docId))
++        forgetTelecodeRevision(documentId)
+         conflictShown = false
+         try {
+           if (store) await store.saveFigFile()
+@@ -585,6 +623,17 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+       post('conflict', { project_id: projectId, doc_id: openDocId })
+     })
+   )
++  cleanups.push(
++    onTelecodeSaveFailed((failure) => {
++      if (failure.documentId !== documentId) return
++      post('save-failed', {
++        project_id: config.projectId,
++        doc_id: openDocId,
++        message: failure.message,
++        local_copy: failure.localCopy
++      })
++    })
++  )
+   // A board was (un)marked — possibly by the proxy over the bridge, which also
+   // rewrote boards.json — so re-read the registry.
+   cleanups.push(
+@@ -639,13 +688,17 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+   }
+ 
+   await loadBoards()
+-  bindStore(await openTelecodeProject(telecodeDocumentId(config.projectId, config.docId), title))
++  bindStore(await openTelecodeProject(documentId, title))
+   // The active tab can change under us (e.g. the user opens a second file).
+   const tabTimer = window.setInterval(() => {
+     if (activeTab.value) bindStore(getActiveStore())
+   }, 1000)
+   cleanups.push(() => window.clearInterval(tabTimer))
+   postState()
++  const copy = await unsavedCopy(documentId)
++  if (copy) {
++    post('unsaved-copy', { project_id: config.projectId, doc_id: openDocId, at: copy.at })
++  }
+ 
+   return () => {
+     window.clearTimeout(mirrorTimer)
+diff --git a/src/app/integrations/telecode/html-layers.ts b/src/app/integrations/telecode/html-layers.ts
+index d4a83908f..2d94574fe 100644
+--- a/src/app/integrations/telecode/html-layers.ts
++++ b/src/app/integrations/telecode/html-layers.ts
+@@ -27,6 +27,7 @@ import { computeImageHash } from '@open-pencil/scene-graph/images'
+ import { makeFigmaFromStore } from '@/app/automation/bridge/figma-factory'
+ import { createAutomationCommandHandlers } from '@/app/automation/bridge/handlers'
+ import { FX_RUNTIME, fxForNode } from './fx-export'
++import { beginUndoStep, pageIdOf } from './undo-step'
+ import type { EditorStore } from '@/app/editor/session'
+ import { ensureGraphFonts } from '@/app/editor/fonts'
+ 
+@@ -279,15 +280,10 @@ function placement(store: EditorStore, pageId: string, opts: ImportOptions, widt
+   return Number.isFinite(right) ? { x: Math.round(right + GAP), y: Math.round(top) } : { x: 0, y: 0 }
+ }
+ 
+-async function withUndo<T>(store: EditorStore, label: string, run: () => Promise<T>): Promise<T> {
+-  const before = store.snapshotPage()
++async function withUndo<T>(store: EditorStore, label: string, parentId: string, run: () => Promise<T>): Promise<T> {
++  const record = beginUndoStep(store, [pageIdOf(store, parentId)])
+   const result = await run()
+-  const after = store.snapshotPage()
+-  store.pushUndoEntry({
+-    label,
+-    forward: () => store.restorePageFromSnapshot(after),
+-    inverse: () => store.restorePageFromSnapshot(before)
+-  })
++  record(label)
+   store.requestRender()
+   return result
+ }
+@@ -311,7 +307,7 @@ export async function importLayout(
+   let skipped = 0
+   const svgs: PendingSVG[] = []
+ 
+-  return withUndo(store, 'Convert HTML to layers', async () => {
++  return withUndo(store, 'Convert HTML to layers', parentId, async () => {
+     const root = await store.runMutationWithLayout(
+       () => {
+         const graph = store.graph
+@@ -459,7 +455,7 @@ export async function importHTML(
+   const parentId = opts.parentId && store.graph.getNode(opts.parentId) ? opts.parentId : pageId
+   const at = placement(store, pageId, opts, width)
+   let count = 0
+-  return withUndo(store, 'Import HTML as layers', async () => {
++  return withUndo(store, 'Import HTML as layers', parentId, async () => {
+     const root = await store.runMutationWithLayout(
+       () => {
+         const frame = store.graph.createNode('FRAME', parentId, {
+diff --git a/src/app/integrations/telecode/mirror.ts b/src/app/integrations/telecode/mirror.ts
+index edd724f48..13c554cc8 100644
+--- a/src/app/integrations/telecode/mirror.ts
++++ b/src/app/integrations/telecode/mirror.ts
+@@ -64,28 +64,57 @@ interface Refs {
+   variables: Map<string, string>
+   collections: Map<string, string>
+   modes: Map<string, string>
++  /** Ids and names of component properties whose value is a component. */
++  swapProperties: Set<string>
+ }
+ 
+-function normalize(value: unknown, refs: Refs, depth = 0): Json {
++const NO_REFS: Refs = {
++  nodes: new Map(),
++  variables: new Map(),
++  collections: new Map(),
++  modes: new Map(),
++  swapProperties: new Set()
++}
++
++/** Fields whose value is a node or variable id. Any other string is content, whatever it looks like. */
++const REF_FIELD = /^(?:componentId|sourceNodeId|nodeId|aliasId|overrideKey|\w+StyleId)$/
++
++function isRefField(key: string, owner: Record<string, unknown>, field: string, refs: Refs): boolean {
++  if (REF_FIELD.test(key) || field === 'boundVariables') return true
++  if (field === 'componentPropertyAssignments' || field === 'componentPropertyValues') {
++    return refs.swapProperties.has(key)
++  }
++  return owner.type === 'INSTANCE_SWAP' && (key === 'defaultValue' || key === 'preferredValues')
++}
++
++/** `field` is the key `value` is stored under; `isRef` says its strings are ids. */
++function normalize(value: unknown, refs: Refs, field: string, isRef = false, depth = 0): Json {
+   if (depth > 64) return null
+   if (value === null || value === undefined) return null
+   if (typeof value === 'number') return round(value)
+   if (typeof value === 'boolean') return value
+   if (typeof value === 'string') {
+-    return refs.nodes.get(value) ?? refs.variables.get(value) ?? value
++    return isRef ? (refs.nodes.get(value) ?? refs.variables.get(value) ?? value) : value
+   }
+   if (value instanceof Uint8Array) return { base64: bytesToBase64(value) }
+   if (value instanceof Map) {
+-    return normalize(Object.fromEntries(value), refs, depth + 1)
++    return normalize(Object.fromEntries(value), refs, field, isRef, depth + 1)
++  }
++  if (value instanceof Set) return normalize([...value], refs, field, isRef, depth + 1)
++  if (Array.isArray(value)) {
++    return value.map((item) => normalize(item, refs, field, isRef, depth + 1))
+   }
+-  if (value instanceof Set) return normalize([...value], refs, depth + 1)
+-  if (Array.isArray(value)) return value.map((item) => normalize(item, refs, depth + 1))
+   if (typeof value === 'object') {
+     const entries: Array<[string, Json]> = []
+-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
++    const owner = value as Record<string, unknown>
++    for (const [key, item] of Object.entries(owner)) {
+       if (item === undefined || typeof item === 'function') continue
+-      const mappedKey = refs.nodes.get(key) ?? refs.variables.get(key) ?? key
+-      entries.push([mappedKey, normalize(item, refs, depth + 1)])
++      // Instance overrides are keyed by the overridden node.
++      const mappedKey = field === 'descendants' ? (refs.nodes.get(key) ?? key) : key
++      entries.push([
++        mappedKey,
++        normalize(item, refs, key, isRefField(key, owner, field, refs), depth + 1)
++      ])
+     }
+     return sortedObject(entries)
+   }
+@@ -96,10 +125,9 @@ function defaultsFor(type: SceneNode['type']): Record<string, Json> {
+   let cached = defaultsCache.get(type)
+   if (!cached) {
+     const node = createDefaultNode(() => 'default', type) as unknown as Record<string, unknown>
+-    const empty: Refs = { nodes: new Map(), variables: new Map(), collections: new Map(), modes: new Map() }
+     cached = {}
+     for (const [key, value] of Object.entries(node)) {
+-      if (!SKIPPED_FIELDS.has(key)) cached[key] = normalize(value, empty)
++      if (!SKIPPED_FIELDS.has(key)) cached[key] = normalize(value, NO_REFS, key)
+     }
+     defaultsCache.set(type, cached)
+   }
+@@ -140,7 +168,13 @@ function buildRefs(graph: SceneGraph): Refs {
+   for (const variable of graph.variables.values()) {
+     variables.set(variable.id, `$${collections.get(variable.collectionId) ?? '?'}/${variable.name}`)
+   }
+-  return { nodes: nodePaths(graph), variables, collections, modes }
++  const swapProperties = new Set<string>()
++  for (const node of graph.getAllNodes()) {
++    for (const { id, name, type } of node.componentPropertyDefinitions) {
++      if (type === 'INSTANCE_SWAP') swapProperties.add(id).add(name)
++    }
++  }
++  return { nodes: nodePaths(graph), variables, collections, modes, swapProperties }
+ }
+ 
+ function nodeProps(node: SceneNode, refs: Refs): { [key: string]: Json } {
+@@ -159,7 +193,12 @@ function nodeProps(node: SceneNode, refs: Refs): { [key: string]: Json } {
+         ])
+       )
+     } else {
+-      normalized = canonicalField(key, normalize(value, refs), record)
++      normalized = canonicalField(
++        key,
++        // A library's ids are those of another file.
++        normalize(value, key === 'librarySource' ? NO_REFS : refs, key, REF_FIELD.test(key)),
++        record
++      )
+     }
+     if (isEmpty(normalized)) continue
+     if (key in defaults && same(normalized, canonicalField(key, defaults[key], record))) continue
+@@ -233,7 +272,7 @@ function variablesMirror(graph: SceneGraph, refs: Refs): { [key: string]: Json }
+           refs.modes.get(modeId) ?? modeId,
+           value && typeof value === 'object' && 'aliasId' in value
+             ? { alias: refs.variables.get(value.aliasId) ?? value.aliasId }
+-            : normalize(value, refs)
++            : normalize(value, refs, 'value')
+         ])
+       )
+       const entry: Array<[string, Json]> = [
+diff --git a/src/app/integrations/telecode/script-sandbox.ts b/src/app/integrations/telecode/script-sandbox.ts
+index a16119b25..3823c957b 100644
+--- a/src/app/integrations/telecode/script-sandbox.ts
++++ b/src/app/integrations/telecode/script-sandbox.ts
+@@ -117,7 +117,8 @@ function sandboxDocument(): string {
+     if (!message || message.type !== 'td-script-run') return
+     const worker = new Worker(workerURL)
+     worker.onmessage = ({ data }) => {
+-      parent.postMessage({ type: 'td-script-result', ...data }, '*')
++      // Type last: \`data\` comes from the program and must not pass for another message.
++      parent.postMessage({ ...data, type: 'td-script-result' }, '*')
+       worker.terminate()
+     }
+     worker.onerror = (e) => {
+@@ -166,6 +167,7 @@ export async function runScriptSandbox(
+     const id = crypto.randomUUID()
+     const timeoutMs = options.timeoutMs ?? SCRIPT_TIMEOUT_MS
+     let settled = false
++    let launched = false
+     let timer: ReturnType<typeof setTimeout>
+     const finish = (result: ScriptRunResult) => {
+       if (settled) return
+@@ -180,6 +182,9 @@ export async function runScriptSandbox(
+       if (event.source !== iframe.contentWindow || event.origin !== 'null') return
+       const message = event.data as { type?: string; id?: string; ok?: boolean; value?: unknown; error?: string }
+       if (message.type === 'td-script-ready') {
++        // Once: a second one would restart the clock.
++        if (launched) return
++        launched = true
+         clearTimeout(timer)
+         timer = setTimeout(
+           () => finish({ ok: false, error: `Script ran longer than ${timeoutMs / 1000} s and was stopped.`, ms: elapsed(), timedOut: true }),
+diff --git a/src/app/integrations/telecode/scripts.ts b/src/app/integrations/telecode/scripts.ts
+index 62f4042c0..5d97dfbff 100644
+--- a/src/app/integrations/telecode/scripts.ts
++++ b/src/app/integrations/telecode/scripts.ts
+@@ -39,12 +39,15 @@ import {
+   type ScriptInputValue
+ } from './script-header'
+ import { runScriptSandbox, SCRIPT_MAX_NODES, SCRIPT_TIMEOUT_MS } from './script-sandbox'
++import { beginUndoStep, pageIdOf } from './undo-step'
+ 
+ export const SCRIPT_NAMESPACE = 'telecode'
+ export const SCRIPT_FIELD = 'script'
+ const ENCODED = `${SCRIPT_NAMESPACE}/${SCRIPT_FIELD}`
+ const SCRIPT_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.?(?:\/|$))[^\\:*?"<>|#%]{1,400}\.(?:js|jsx|mjs|ts|tsx)$/
+ const POLL_MS = 2000
++/** Paths per GET …/editor/scripts request (the server refuses more). */
++const MAX_PATHS_PER_REQUEST = 50
+ 
+ export interface ScriptStatus {
+   ok: boolean
+@@ -76,7 +79,8 @@ interface LoadedScript {
+ const listeners = new Set<() => void>()
+ const sources = new Map<string, LoadedScript>()
+ const running = new Map<string, Promise<ScriptStatus | null>>()
+-const rerunQueued = new Set<string>()
++/** Nodes to run once more when their run ends (value: re-read the script file first). */
++const rerunQueued = new Map<string, boolean>()
+ 
+ export function onScriptsChanged(listener: () => void): () => void {
+   listeners.add(listener)
+@@ -116,7 +120,7 @@ export function scriptBindingOf(node: SceneNode): ScriptBinding | null {
+ }
+ 
+ async function writeBinding(store: EditorStore, nodeId: string, binding: ScriptBinding | null) {
+-  const pageId = store.state.currentPageId
++  const pageId = pageIdOf(store, nodeId)
+   await store.runMutationWithLayout(() => {
+     makeFigmaFromStore(store, pageId)
+       .getNodeById(nodeId)
+@@ -124,38 +128,52 @@ async function writeBinding(store: EditorStore, nodeId: string, binding: ScriptB
+   }, pageId)
+ }
+ 
+-function pageOf(store: EditorStore, node: SceneNode | undefined): string | null {
+-  let current = node
+-  while (current) {
+-    if (current.type === 'CANVAS') return current.id
+-    current = current.parentId ? store.graph.getNode(current.parentId) : undefined
+-  }
+-  return null
++/** The node's binding as stored now (a run takes time: it may have changed or gone). */
++function currentBinding(store: EditorStore, nodeId: string): ScriptBinding | null {
++  const node = store.graph.getNode(nodeId)
++  return node ? scriptBindingOf(node) : null
++}
++
++/** Whether two bindings run the same program with the same values. */
++function sameProgram(a: ScriptBinding, b: ScriptBinding): boolean {
++  return a.file === b.file && a.seed === b.seed && JSON.stringify(a.inputs) === JSON.stringify(b.inputs)
+ }
+ 
+ // ── Script files (served by the proxy) ─────────────────────────────────
+ 
+-function scriptsURL(paths: string[], withText: boolean): string {
++type FileInfo = { exists: boolean; sha256: string | null; text?: string | null }
++
++async function fetchFiles(paths: string[], withText: boolean): Promise<Record<string, FileInfo>> {
+   const config = readTelecodeConfig()
+   if (!config) throw new Error('Script nodes need the TeleDesign embedding')
+-  const q = new URLSearchParams()
+-  for (const p of paths) q.append('path', p)
+-  if (withText) q.set('text', '1')
+-  return `${config.apiOrigin}/api/design/projects/${config.projectId}/editor/scripts?${q}`
++  const url = `${config.apiOrigin}/api/design/projects/${config.projectId}/editor/scripts`
++  return fetchFilesFrom(url, paths, withText)
+ }
+ 
+-type FileInfo = { exists: boolean; sha256: string | null; text?: string | null }
+-
+-async function fetchFiles(paths: string[], withText: boolean): Promise<Record<string, FileInfo>> {
+-  const res = await fetch(scriptsURL(paths, withText), { cache: 'no-store' })
+-  if (!res.ok) throw new Error(`Script files unavailable: HTTP ${res.status}`)
+-  return ((await res.json()) as { files?: Record<string, FileInfo> }).files ?? {}
++export async function fetchFilesFrom(
++  url: string,
++  paths: string[],
++  withText: boolean
++): Promise<Record<string, FileInfo>> {
++  const out: Record<string, FileInfo> = {}
++  for (let i = 0; i < paths.length; i += MAX_PATHS_PER_REQUEST) {
++    const q = new URLSearchParams()
++    for (const p of paths.slice(i, i + MAX_PATHS_PER_REQUEST)) q.append('path', p)
++    if (withText) q.set('text', '1')
++    const res = await fetch(`${url}?${q}`, { cache: 'no-store' })
++    if (!res.ok) throw new Error(`Script files unavailable: HTTP ${res.status}`)
++    Object.assign(out, ((await res.json()) as { files?: Record<string, FileInfo> }).files)
++  }
++  return out
+ }
+ 
++/** What a run needs from outside the document; tests replace it (there is no sandbox without a browser). */
++export const scriptRuntime = { run: runScriptSandbox, fetchFiles }
++
+ async function loadScript(file: string, force = false): Promise<LoadedScript> {
+   const cached = sources.get(file)
+   if (cached && !force) return cached
+-  const info = (await fetchFiles([file], true))[file]
++  const info = (await scriptRuntime.fetchFiles([file], true))[file]
+   const text = info?.exists && typeof info.text === 'string' ? info.text : ''
+   const loaded: LoadedScript = {
+     exists: !!info?.exists,
+@@ -257,16 +275,52 @@ function runValues(
+ 
+ // ── Running ────────────────────────────────────────────────────────────
+ 
+-async function replaceChildren(store: EditorStore, nodeId: string, roots: unknown[]): Promise<number> {
++/**
++ * Swap a script node's layers for `roots`. The new layers are rendered into a hidden
++ * frame inside the node first, so an error on the way (an unknown component, a bad
++ * icon) leaves the old ones alone. `stillWanted` is asked right before the swap;
++ * null = the result was dropped.
++ */
++async function replaceChildren(
++  store: EditorStore,
++  nodeId: string,
++  roots: unknown[],
++  stillWanted: () => boolean
++): Promise<number | null> {
+   const trees = convertDesignJSXRoots(roots)
+   const graph = store.graph
+-  for (const childId of [...(graph.getNode(nodeId)?.childIds ?? [])]) graph.deleteNode(childId)
++  const node = graph.getNode(nodeId)
++  if (!node) return null
++  const staging = graph.createNode('FRAME', nodeId, {
++    name: 'Script output',
++    x: 0,
++    y: 0,
++    width: node.width,
++    height: node.height,
++    layoutMode: node.layoutMode,
++    layoutPositioning: 'ABSOLUTE',
++    fills: [],
++    visible: false,
++    internalOnly: true
++  })
+   const created: string[] = []
+-  for (const tree of trees) {
+-    const result = await renderTree(graph, tree, { parentId: nodeId })
+-    created.push(result.id)
++  try {
++    for (const tree of trees) await renderTree(graph, tree, { parentId: staging.id })
++    if (store.graph !== graph || !graph.getNode(staging.id) || !stillWanted()) return null
++    for (const childId of [...(graph.getNode(nodeId)?.childIds ?? [])]) {
++      if (childId !== staging.id) graph.deleteNode(childId)
++    }
++    for (const id of [...staging.childIds]) {
++      const { x, y } = graph.getNode(id) as SceneNode
++      graph.reparentNode(id, nodeId)
++      // Reparenting goes through page coordinates; keep the exact ones.
++      graph.updateNode(id, { x, y })
++      created.push(id)
++    }
++  } finally {
++    graph.deleteNode(staging.id)
+   }
+-  const pageId = pageOf(store, graph.getNode(nodeId)) ?? store.state.currentPageId
++  const pageId = pageIdOf(store, nodeId)
+   computeAllLayouts(graph, pageId)
+   if (created.length) await ensureGraphFonts(graph, created, store.renderer)
+   let count = 0
+@@ -283,15 +337,23 @@ async function runOnce(store: EditorStore, nodeId: string, forceReload: boolean)
+   const binding = node ? scriptBindingOf(node) : null
+   if (!node || !binding) return null
+   const problems: string[] = []
++  // The size this run is made for: a resize while it runs must still count as one.
++  const size = { width: node.width, height: node.height }
++  let resolvedInputs: ScriptBinding['inputs'] | null = null
++  // The node can be edited, converted or deleted while the program runs: its result is
++  // then not what the node asks for any more.
++  const stillWanted = () => {
++    const now = currentBinding(store, nodeId)
++    return now !== null && sameProgram(now, binding)
++  }
+   let status: ScriptStatus
+   try {
+     const script = await loadScript(binding.file, forceReload)
+     if (!script.exists) throw new Error(`Script file not found: ${binding.file}`)
+     const inputs = resolveScriptInputs(script.header, binding.inputs)
+     const values = runValues(store, node, script.header, inputs, problems)
+-    const result = await runScriptSandbox(script.text, values, {
+-      width: node.width,
+-      height: node.height,
++    const result = await scriptRuntime.run(script.text, values, {
++      ...size,
+       seed: binding.seed,
+       name: node.name
+     })
+@@ -303,12 +365,20 @@ async function runOnce(store: EditorStore, nodeId: string, forceReload: boolean)
+         ms: result.ms,
+         at: Date.now(),
+         hash: script.hash,
+-        width: node.width,
+-        height: node.height,
++        ...size,
+         warnings: [...script.header.warnings, ...problems]
+       } as ScriptStatus
+     } else {
+-      const nodes = await replaceChildren(store, nodeId, result.roots)
++      let resized = false
++      const nodes = await replaceChildren(store, nodeId, result.roots, () => {
++        const now = store.graph.getNode(nodeId)
++        resized = !!now && (now.width !== size.width || now.height !== size.height)
++        return stillWanted()
++      })
++      if (nodes === null) return currentBinding(store, nodeId)?.status ?? null
++      // A frame that hugs its content takes its size from this very output.
++      const now = store.graph.getNode(nodeId)
++      const made = resized || !now ? size : { width: now.width, height: now.height }
+       status = {
+         ok: true,
+         error: null,
+@@ -316,12 +386,11 @@ async function runOnce(store: EditorStore, nodeId: string, forceReload: boolean)
+         ms: result.ms,
+         at: Date.now(),
+         hash: script.hash,
+-        width: node.width,
+-        height: node.height,
++        ...made,
+         warnings: [...script.header.warnings, ...problems]
+       }
+     }
+-    binding.inputs = inputs
++    resolvedInputs = inputs
+   } catch (error) {
+     status = {
+       ok: false,
+@@ -330,15 +399,14 @@ async function runOnce(store: EditorStore, nodeId: string, forceReload: boolean)
+       ms: 0,
+       at: Date.now(),
+       hash: sources.get(binding.file)?.hash ?? null,
+-      width: node.width,
+-      height: node.height,
++      ...size,
+       warnings: problems
+     }
+   }
+-  // The node may have been deleted or converted while the sandbox ran.
+-  const current = store.graph.getNode(nodeId)
+-  if (current && scriptBindingOf(current)) {
+-    await writeBinding(store, nodeId, { ...binding, status })
++  const current = currentBinding(store, nodeId)
++  if (!current) return null
++  if (sameProgram(current, binding)) {
++    await writeBinding(store, nodeId, { ...current, inputs: resolvedInputs ?? current.inputs, status })
+   }
+   store.requestRender()
+   emit()
+@@ -351,23 +419,28 @@ export async function runScriptNode(
+   nodeId: string,
+   opts: { reload?: boolean } = {}
+ ): Promise<ScriptStatus | null> {
++  const reload = opts.reload ?? false
+   const inFlight = running.get(nodeId)
+   if (inFlight) {
+-    rerunQueued.add(nodeId)
+-    await inFlight
+-    return running.get(nodeId) ?? inFlight
++    rerunQueued.set(nodeId, reload || (rerunQueued.get(nodeId) ?? false))
++    return inFlight
+   }
+   const job = (async () => {
+-    let status = await runOnce(store, nodeId, opts.reload ?? false)
+-    while (rerunQueued.delete(nodeId)) status = await runOnce(store, nodeId, false)
+-    return status
++    try {
++      let status = await runOnce(store, nodeId, reload)
++      // Ends in the same tick as the last look at the queue, so no request is lost between them.
++      for (;;) {
++        const again = rerunQueued.get(nodeId)
++        if (again === undefined) return status
++        rerunQueued.delete(nodeId)
++        status = await runOnce(store, nodeId, again)
++      }
++    } finally {
++      running.delete(nodeId)
++    }
+   })()
+   running.set(nodeId, job)
+-  try {
+-    return await job
+-  } finally {
+-    running.delete(nodeId)
+-  }
++  return job
+ }
+ 
+ // ── Tool-facing operations ─────────────────────────────────────────────
+@@ -397,6 +470,8 @@ export interface CreateScriptOptions {
+   y?: number
+   width?: number
+   height?: number
++  /** Page to put it on (default: the parent's, else the current one). */
++  pageId?: string
+   parentId?: string
+   inputs?: Record<string, unknown>
+   seed?: number
+@@ -412,8 +487,11 @@ export async function createScriptNode(store: EditorStore, opts: CreateScriptOpt
+     script = await loadScript(opts.file, true)
+   }
+   if (!script.exists) throw new Error(`Script file not found: ${opts.file}`)
+-  const pageId = store.state.currentPageId
+-  const parentId = opts.parentId && store.graph.getNode(opts.parentId) ? opts.parentId : pageId
++  const parentId =
++    opts.parentId && store.graph.getNode(opts.parentId)
++      ? opts.parentId
++      : (opts.pageId ?? store.state.currentPageId)
++  const pageId = pageIdOf(store, parentId)
+   const width = Math.max(1, opts.width ?? 400)
+   const height = Math.max(1, opts.height ?? 300)
+   let x = opts.x
+@@ -430,7 +508,7 @@ export async function createScriptNode(store: EditorStore, opts: CreateScriptOpt
+     x ??= Number.isFinite(right) ? Math.round(right + 100) : 0
+     y ??= Number.isFinite(right) ? Math.round(top) : 0
+   }
+-  const before = store.snapshotPage()
++  const record = beginUndoStep(store, [pageId])
+   const node = await store.runMutationWithLayout(
+     () =>
+       store.graph.createNode('FRAME', parentId, {
+@@ -452,13 +530,8 @@ export async function createScriptNode(store: EditorStore, opts: CreateScriptOpt
+   }
+   await writeBinding(store, node.id, binding)
+   const status = await runScriptNode(store, node.id)
+-  const after = store.snapshotPage()
+-  store.pushUndoEntry({
+-    label: 'Add script node',
+-    forward: () => store.restorePageFromSnapshot(after),
+-    inverse: () => store.restorePageFromSnapshot(before)
+-  })
+-  store.select([node.id])
++  record('Add script node')
++  if (pageId === store.state.currentPageId) store.select([node.id])
+   return { id: node.id, name: node.name, file: opts.file, status, schema: script.header }
+ }
+ 
+@@ -486,14 +559,9 @@ export async function updateScriptNode(
+ export async function convertScriptNode(store: EditorStore, nodeId: string) {
+   const node = store.graph.getNode(nodeId)
+   if (!node || !scriptBindingOf(node)) throw new Error(`Not a script node: ${nodeId}`)
+-  const before = store.snapshotPage()
++  const record = beginUndoStep(store, [pageIdOf(store, nodeId)])
+   await writeBinding(store, nodeId, null)
+-  const after = store.snapshotPage()
+-  store.pushUndoEntry({
+-    label: 'Convert script to layers',
+-    forward: () => store.restorePageFromSnapshot(after),
+-    inverse: () => store.restorePageFromSnapshot(before)
+-  })
++  record('Convert script to layers')
+   store.requestRender()
+   emit()
+   return { id: nodeId, name: node.name, children: node.childIds.length }
+@@ -513,7 +581,7 @@ export function describeScript(store: EditorStore, nodeId: string, status?: Scri
+     seed: binding.seed,
+     status: status ?? binding.status ?? null,
+     schema: header ? { name: header.name, description: header.description, inputs: header.inputs } : null,
+-    page_id: pageOf(store, node),
++    page_id: pageIdOf(store, node.id),
+     x: abs.x,
+     y: abs.y,
+     width: node.width,
+@@ -568,7 +636,7 @@ export function watchScripts(getStore: () => EditorStore | null): () => void {
+         const scripts = listScripts(store)
+         const files = [...new Set(scripts.map((s) => s.file))]
+         if (files.length) {
+-          const infos = await fetchFiles(files, false)
++          const infos = await scriptRuntime.fetchFiles(files, false)
+           for (const file of files) {
+             const info = infos[file]
+             const known = sources.get(file)
+diff --git a/src/app/integrations/telecode/slides.ts b/src/app/integrations/telecode/slides.ts
+index d0140891c..61cd414d4 100644
+--- a/src/app/integrations/telecode/slides.ts
++++ b/src/app/integrations/telecode/slides.ts
+@@ -11,6 +11,7 @@ import type { SceneNode } from '@open-pencil/scene-graph'
+ import type { EditorStore } from '@/app/editor/session'
+ 
+ import { boardKeyOf } from './boards'
++import { beginUndoStep } from './undo-step'
+ 
+ const SLIDE_TYPES = new Set(['FRAME', 'COMPONENT', 'COMPONENT_SET', 'SECTION', 'INSTANCE'])
+ const GAP = 100
+@@ -60,7 +61,7 @@ export async function reorderSlides(
+   // The slots the slides occupy among all the page's children stay theirs.
+   const slots = page.childIds.flatMap((id, i) => (current.includes(id) ? [i] : []))
+ 
+-  const before = store.snapshotPage()
++  const record = beginUndoStep(store, [page.id])
+   await store.runMutationWithLayout(() => {
+     order.forEach((id, i) => {
+       graph.reorderChild(id, page.id, slots[i])
+@@ -75,12 +76,7 @@ export async function reorderSlides(
+       }
+     }
+   }, page.id)
+-  const after = store.snapshotPage()
+-  store.pushUndoEntry({
+-    label: 'Reorder slides',
+-    forward: () => store.restorePageFromSnapshot(after),
+-    inverse: () => store.restorePageFromSnapshot(before)
+-  })
++  record('Reorder slides')
+   store.requestRender()
+   return listSlides(store, page.id)
+ }
+diff --git a/src/app/integrations/telecode/slot-adoption.ts b/src/app/integrations/telecode/slot-adoption.ts
+new file mode 100644
+index 000000000..6b31cdfec
+--- /dev/null
++++ b/src/app/integrations/telecode/slot-adoption.ts
+@@ -0,0 +1,71 @@
++/**
++ * Slot adoption as part of the edit that caused it (telecode / TeleDesign).
++ *
++ * A layer drawn, pasted or dropped into an instance's unfilled slot fills the slot:
++ * its default content goes away. That must be undone together with the layer, so the
++ * adoption waits for the undo entry of the edit, which is recorded right after the
++ * graph changed, and joins it. An edit that records none (an agent tool) is followed
++ * up at the end of the current task, without a step of its own.
++ */
++import type { SceneGraph } from '@open-pencil/scene-graph'
++import type { UndoManager } from '@open-pencil/scene-graph/undo'
++
++import { adoptSlotContent, type SlotAdoption } from './slots'
++
++export interface AdoptionStore {
++  readonly graph: SceneGraph
++  readonly undo: UndoManager
++}
++
++export function createSlotAdoption(
++  store: AdoptionStore,
++  onAdopted: () => void
++): { queue: (nodeId: string) => void; dispose: () => void } {
++  const pending = new Set<string>()
++  let scheduled = false
++
++  function adoptPending(): SlotAdoption[] {
++    const ids = [...pending]
++    pending.clear()
++    const done: SlotAdoption[] = []
++    for (const id of ids) {
++      const parentId = store.graph.getNode(id)?.parentId
++      const adoption = parentId ? adoptSlotContent(store.graph, parentId) : null
++      if (adoption) done.push(adoption)
++    }
++    if (done.length) onAdopted()
++    return done
++  }
++
++  const stop = store.undo.extendEntries((entry) => {
++    const adoptions = pending.size ? adoptPending() : []
++    if (!adoptions.length) return entry
++    return {
++      ...entry,
++      forward: () => {
++        entry.forward()
++        for (const adoption of adoptions) adoption.redo()
++      },
++      inverse: () => {
++        for (const adoption of adoptions.toReversed()) adoption.undo()
++        entry.inverse()
++      }
++    }
++  })
++
++  return {
++    queue(nodeId) {
++      pending.add(nodeId)
++      if (scheduled) return
++      scheduled = true
++      queueMicrotask(() => {
++        scheduled = false
++        if (pending.size) adoptPending()
++      })
++    },
++    dispose() {
++      pending.clear()
++      stop()
++    }
++  }
++}
+diff --git a/src/app/integrations/telecode/slots-editor.ts b/src/app/integrations/telecode/slots-editor.ts
+index 066757be7..6c4c863f8 100644
+--- a/src/app/integrations/telecode/slots-editor.ts
++++ b/src/app/integrations/telecode/slots-editor.ts
+@@ -5,21 +5,18 @@ import { ensureGraphFonts } from '@/app/editor/fonts'
+ import type { EditorStore } from '@/app/editor/session'
+ 
+ import { fillSlot, type SlotContent } from './slots'
++import { beginUndoStep, pageIdOf } from './undo-step'
+ 
+ export async function slotMutation<T>(
+   store: EditorStore,
+   label: string,
++  /** Pages the operation touches; a page layers are taken from comes first. */
++  pages: string[],
+   operation: () => T | Promise<T>
+ ): Promise<T> {
+-  const pageId = store.state.currentPageId
+-  const before = store.snapshotPage()
+-  const result = await store.runMutationWithLayout(() => operation(), pageId)
+-  const after = store.snapshotPage()
+-  store.pushUndoEntry({
+-    label,
+-    forward: () => store.restorePageFromSnapshot(after),
+-    inverse: () => store.restorePageFromSnapshot(before)
+-  })
++  const record = beginUndoStep(store, pages)
++  const result = await store.runMutationWithLayout(() => operation(), pages.at(-1))
++  record(label)
+   store.requestRender()
+   return result
+ }
+@@ -30,7 +27,10 @@ export async function fillSlotInEditor(
+   slot: string,
+   content: SlotContent
+ ) {
+-  const result = await slotMutation(store, 'Fill slot', () =>
++  // The page the slot is on goes last, even when a layer comes from it.
++  const own = pageIdOf(store, instanceId)
++  const sources = (content.nodeIds ?? []).map((id) => pageIdOf(store, id)).filter((id) => id !== own)
++  const result = await slotMutation(store, 'Fill slot', [...sources, own], () =>
+     fillSlot(store.graph, instanceId, slot, content, renderJSX)
+   )
+   if (result.created.length) await ensureGraphFonts(store.graph, result.created, store.renderer)
+diff --git a/src/app/integrations/telecode/slots.ts b/src/app/integrations/telecode/slots.ts
+index 0344828a5..53aaba1fe 100644
+--- a/src/app/integrations/telecode/slots.ts
++++ b/src/app/integrations/telecode/slots.ts
+@@ -354,8 +354,31 @@ export async function fillSlot(
+   return { ...describeSlots(graph, instance.id), created }
+ }
+ 
++export interface SlotAdoption {
++  instance_id: string
++  slot: string
++  /** Default content back (the slot counts as unfilled again); the layer that filled it stays. */
++  undo: () => void
++  redo: () => void
++}
++
++type Subtree = { node: SceneNode; children: Subtree[] }
++
++function copySubtree(graph: SceneGraph, node: SceneNode): Subtree {
++  return {
++    node: structuredClone(node),
++    children: graph.getChildren(node.id).map((child) => copySubtree(graph, child))
++  }
++}
++
++function pasteSubtree(graph: SceneGraph, parentId: string, { node, children }: Subtree): void {
++  const { parentId: _parent, childIds: _children, ...props } = structuredClone(node)
++  graph.createNode(node.type, parentId, { ...props, childIds: [] })
++  for (const child of children) pasteSubtree(graph, node.id, child)
++}
++
+ /** The instance filled `slot` on the canvas (a layer was dropped or drawn into it). */
+-export function adoptSlotContent(graph: SceneGraph, cloneId: string): { instance_id: string; slot: string } | null {
++export function adoptSlotContent(graph: SceneGraph, cloneId: string): SlotAdoption | null {
+   const clone = graph.getNode(cloneId)
+   const slot = slotNameOf(graph, clone)
+   const instance = owningInstance(graph, clone)
+@@ -368,9 +391,28 @@ export function adoptSlotContent(graph: SceneGraph, cloneId: string): { instance
+     (n.type === 'INSTANCE' && [...defaults].some((d) => graph.getNode(d)?.name === n.name && graph.getNode(d)?.type === 'INSTANCE'))
+   const fresh = own.filter((n) => !isDefault(n))
+   if (!fresh.length) return null
+-  setFilled(graph, instance, slot, true)
+-  for (const n of own) if (isDefault(n)) graph.deleteNode(n.id)
+-  return { instance_id: instance.id, slot }
++  const removed = own.flatMap((n, index) =>
++    isDefault(n) ? [{ index, subtree: copySubtree(graph, n) }] : []
++  )
++  const redo = () => {
++    const target = graph.getNode(instance.id)
++    if (!target) return
++    setFilled(graph, target, slot, true)
++    for (const { subtree } of removed) graph.deleteNode(subtree.node.id)
++  }
++  const undo = () => {
++    const target = graph.getNode(instance.id)
++    if (!target || !graph.getNode(cloneId)) return
++    // Content first: a sync that sees the slot unfilled finds it complete.
++    for (const { index, subtree } of removed) {
++      if (graph.getNode(subtree.node.id)) continue
++      pasteSubtree(graph, cloneId, subtree)
++      graph.reorderChild(subtree.node.id, cloneId, index)
++    }
++    setFilled(graph, target, slot, false)
++  }
++  redo()
++  return { instance_id: instance.id, slot, undo, redo }
+ }
+ 
+ /** Default content back into one slot (or every filled slot) of an instance. */
+diff --git a/src/app/integrations/telecode/themes.ts b/src/app/integrations/telecode/themes.ts
+index 2b071d66e..00eff3172 100644
+--- a/src/app/integrations/telecode/themes.ts
++++ b/src/app/integrations/telecode/themes.ts
+@@ -17,6 +17,8 @@ import type { SceneNode, VariableCollection } from '@open-pencil/scene-graph'
+ 
+ import type { EditorStore } from '@/app/editor/session'
+ 
++import { beginUndoStep, pageIdOf } from './undo-step'
++
+ export interface ThemeAxis {
+   collection: string
+   collection_id: string
+@@ -99,14 +101,9 @@ export async function setTheme(store: EditorStore, nodeId: string, modes: Record
+     }
+     next[collection.id] = mode.modeId
+   }
+-  const before = store.snapshotPage()
++  const record = beginUndoStep(store, [pageIdOf(store, nodeId)])
+   store.graph.updateNode(nodeId, { variableModes: next })
+-  const after = store.snapshotPage()
+-  store.pushUndoEntry({
+-    label: 'Set theme',
+-    forward: () => store.restorePageFromSnapshot(after),
+-    inverse: () => store.restorePageFromSnapshot(before)
+-  })
++  record('Set theme')
+   store.requestRender()
+   return themeOf(store, nodeId)
+ }
+@@ -120,6 +117,8 @@ export function setActiveModes(store: EditorStore, modes: Record<string, unknown
+     if (!mode) throw new Error(`Collection "${collection.name}" has no mode "${String(value)}"`)
+     store.graph.setActiveMode(collection.id, mode.modeId)
+   }
++  // Every node without a mode of its own resolves its variables anew.
++  store.invalidateAllPictures()
+   store.requestRender()
+   return listAxes(store)
+ }
+diff --git a/src/app/integrations/telecode/undo-step.ts b/src/app/integrations/telecode/undo-step.ts
+new file mode 100644
+index 000000000..a7920070a
+--- /dev/null
++++ b/src/app/integrations/telecode/undo-step.ts
+@@ -0,0 +1,40 @@
++/**
++ * Page snapshots as undo steps (telecode / TeleDesign).
++ *
++ * A command can edit a page that is not the one on screen (`page_id`, or a node id
++ * from another page), so a step names the pages it covers instead of taking the
++ * current one.
++ */
++import type { EditorStore } from '@/app/editor/session'
++
++/** The page a node is on; the current page when the node is unknown. */
++export function pageIdOf(store: EditorStore, nodeId: string | undefined): string {
++  let node = nodeId ? store.graph.getNode(nodeId) : undefined
++  while (node && node.type !== 'CANVAS') {
++    node = node.parentId ? store.graph.getNode(node.parentId) : undefined
++  }
++  return node?.id ?? store.state.currentPageId
++}
++
++/**
++ * Start a step over `pages`; the returned function records it. A layer that moves
++ * between pages leaves one before it enters the other, both ways: list the pages it
++ * comes from first.
++ */
++export function beginUndoStep(store: EditorStore, pages: string[]): (label: string) => void {
++  const ids = [...new Set(pages)]
++  const take = () => ids.map((id) => store.snapshotPage(id))
++  const before = take()
++  return (label) => {
++    const after = take()
++    store.pushUndoEntry({
++      label,
++      forward: () => {
++        for (const page of after) store.restorePageFromSnapshot(page)
++      },
++      inverse: () => {
++        for (const page of before.toReversed()) store.restorePageFromSnapshot(page)
++      }
++    })
++  }
++}
+diff --git a/src/app/integrations/telecode/unsaved-copy.ts b/src/app/integrations/telecode/unsaved-copy.ts
+new file mode 100644
+index 000000000..deb61bbb4
+--- /dev/null
++++ b/src/app/integrations/telecode/unsaved-copy.ts
+@@ -0,0 +1,88 @@
++/**
++ * A local copy of a canvas the proxy did not take (telecode / TeleDesign).
++ *
++ * TeleDesign's canvases are written straight to the proxy, without the local mirror
++ * and crash recovery other documents have. When a save fails (telecode restarting, a
++ * full disk) the bytes go into the recovery store under the document's id until a
++ * save succeeds. A copy still there when the document opens again holds edits the
++ * server never got: the shell offers them (host.ts).
++ */
++import { recoveryEnabled } from '@/app/document/recovery/preferences'
++import { getRecoveryStore } from '@/app/document/recovery/store'
++
++export interface SaveFailure {
++  documentId: string
++  message: string
++  /** The unsaved canvas is kept in this browser. */
++  localCopy: boolean
++}
++
++type FailureListener = (failure: SaveFailure) => void
++const listeners = new Set<FailureListener>()
++/** Documents this page keeps a copy of; another tab's copy is not ours to remove. */
++const kept = new Set<string>()
++
++const copyId = (documentId: string) => `telecode:${documentId}`
++
++export function onTelecodeSaveFailed(listener: FailureListener): () => void {
++  listeners.add(listener)
++  return () => listeners.delete(listener)
++}
++
++/** Keep `bytes` and tell the shell. Never throws: the save error is what counts. */
++export async function saveFailed(
++  documentId: string,
++  documentName: string,
++  sceneVersion: number,
++  bytes: Uint8Array,
++  error: unknown
++): Promise<void> {
++  let localCopy = false
++  if (recoveryEnabled.value) {
++    try {
++      await getRecoveryStore().write({
++        id: copyId(documentId),
++        documentName,
++        sceneVersion,
++        figBytes: bytes
++      })
++      kept.add(documentId)
++      localCopy = true
++    } catch (failure) {
++      console.warn('[TeleDesign] No local copy of the unsaved canvas:', failure)
++    }
++  }
++  const message = error instanceof Error ? error.message : String(error)
++  for (const listener of listeners) listener({ documentId, message, localCopy })
++}
++
++/** The server has everything: the copy is obsolete. */
++export async function saveSucceeded(documentId: string): Promise<void> {
++  if (kept.has(documentId)) await dropUnsavedCopy(documentId)
++}
++
++export async function dropUnsavedCopy(documentId: string): Promise<void> {
++  kept.delete(documentId)
++  try {
++    await getRecoveryStore().remove(copyId(documentId))
++  } catch (error) {
++    console.warn('[TeleDesign] Local copy not removed:', error)
++  }
++}
++
++export async function unsavedCopy(
++  documentId: string
++): Promise<{ bytes: Uint8Array; at: string } | null> {
++  try {
++    const copy = await getRecoveryStore().read(copyId(documentId))
++    return copy ? { bytes: copy.figBytes, at: copy.updatedAt } : null
++  } catch (error) {
++    console.warn('[TeleDesign] Local copy not readable:', error)
++    return null
++  }
++}
++
++/** The copy is open in this page now: the next successful save makes it obsolete. */
++export function adoptUnsavedCopy(documentId: string): void {
++  kept.add(documentId)
++}
+diff --git a/src/app/integrations/telecode/variables.ts b/src/app/integrations/telecode/variables.ts
+index d106bfd6d..cad10a51c 100644
+--- a/src/app/integrations/telecode/variables.ts
++++ b/src/app/integrations/telecode/variables.ts
+@@ -86,6 +86,7 @@ function restore(store: EditorStore, state: VariableState): void {
+   for (const v of state.variables) g.variables.set(v.id, structuredClone(v))
+   g.activeMode.clear()
+   for (const [k, m] of state.activeMode) g.activeMode.set(k, m)
++  store.invalidateAllPictures()
+   store.requestRender()
+ }
+ 
+@@ -103,6 +104,7 @@ export function applyVariables(store: EditorStore, payload: unknown) {
+     const modeNames = (Array.isArray(raw.modes) ? raw.modes : []).map(str).filter(Boolean)
+     if (!modeNames.length) modeNames.push('Value')
+     let collection = [...g.variableCollections.values()].find((c) => c.name === cname)
++    const isNew = !collection
+     if (!collection) {
+       collection = g.createCollection(cname)
+       // A new collection starts with one "Mode 1": it becomes the first mode.
+@@ -121,7 +123,7 @@ export function applyVariables(store: EditorStore, payload: unknown) {
+     const defaultName = str(raw.default_mode)
+     if (defaultName && modeIds.has(defaultName)) {
+       g.setDefaultMode(collection.id, modeIds.get(defaultName)!)
+-      if (report.collections_created) g.setActiveMode(collection.id, modeIds.get(defaultName)!)
++      if (isNew) g.setActiveMode(collection.id, modeIds.get(defaultName)!)
+     }
+ 
+     const existing = new Map(g.getVariablesForCollection(collection.id).map((v) => [v.name, v]))
+@@ -171,6 +173,7 @@ export function applyVariables(store: EditorStore, payload: unknown) {
+       forward: () => restore(store, after),
+       inverse: () => restore(store, before)
+     })
++    store.invalidateAllPictures()
+   }
+   store.requestRender()
+   return report
+diff --git a/src/app/tabs/index.ts b/src/app/tabs/index.ts
+index 32df4fdeb..03082b52c 100644
+--- a/src/app/tabs/index.ts
++++ b/src/app/tabs/index.ts
+@@ -469,6 +469,15 @@ export async function openTelecodeProject(projectId: string, name: string): Prom
+   }
+ }
+ 
++/** Replace the open TeleDesign canvas with a local copy of it; it counts as unsaved. */
++export async function showTelecodeCopy(store: EditorStore, bytes: Uint8Array): Promise<void> {
++  const name = store.state.documentName
++  const file = new File([new Uint8Array(bytes).buffer], `${name}.fig`, {
++    type: 'application/octet-stream'
++  })
++  await showImportedGraph(store, await readFigForTab(file))
++}
++
+ export async function openFileInNewTab(
+   file: File,
+   handle?: FileSystemFileHandle,
+diff --git a/src/views/WorkspaceView.vue b/src/views/WorkspaceView.vue
+index 5cc6a4bc1..663950745 100644
+--- a/src/views/WorkspaceView.vue
++++ b/src/views/WorkspaceView.vue
+@@ -15,7 +15,7 @@ import { openWebLinkFromLocation, withoutWebLinkParams } from '@/app/document/io
+ import { focusNodesByName } from '@/app/editor/selection/focus'
+ import { notificationMessages } from '@/app/i18n/notifications'
+ import { readTelecodeConfig } from '@/app/integrations/telecode/config'
+-import { startTelecodeHost } from '@/app/integrations/telecode/host'
++import { postLoadFailed, startTelecodeHost } from '@/app/integrations/telecode/host'
+ import { appRuntimeConfig } from '@/app/runtime/config'
+ import { useKeyboard } from '@/app/shell/keyboard/use'
+ import { useEditorMenu } from '@/app/shell/menu/use'
+@@ -156,7 +156,10 @@ onMounted(async () => {
+     try {
+       stopTelecodeHost = await startTelecodeHost(telecode)
+     } catch (error) {
++      // No bridge: agents would edit the blank placeholder tab, and nothing would be saved.
+       console.error('[TeleDesign]', error)
++      postLoadFailed(telecode, error)
++      return
+     }
+     await startMCPRuntime(getActiveStore)
+     return
+diff --git a/tests/engine/app/document/autosave/create.test.ts b/tests/engine/app/document/autosave/create.test.ts
+index 211300124..b1583c6eb 100644
+--- a/tests/engine/app/document/autosave/create.test.ts
++++ b/tests/engine/app/document/autosave/create.test.ts
+@@ -14,7 +14,10 @@ function deferred() {
+   return { promise, resolve: () => resolve?.() }
+ }
+ 
+-function setup(saveCurrentDocument: (version: number) => Promise<void>) {
++function setup(
++  saveCurrentDocument: (version: number) => Promise<void>,
++  options: Partial<Parameters<typeof createAutosave>[0]> = {}
++) {
+   const state = reactive({
+     ...createDefaultEditorState('page-1'),
+     autosaveEnabled: true
+@@ -28,7 +31,8 @@ function setup(saveCurrentDocument: (version: number) => Promise<void>) {
+     saveCurrentDocument: async (version) => {
+       await saveCurrentDocument(version)
+       savedVersion = version
+-    }
++    },
++    ...options
+   })
+   return {
+     state,
+@@ -121,4 +125,22 @@ describe('document autosave', () => {
+     expect(started).toEqual([1, 2])
+     autosave.disposeAutosave()
+   })
++
++  test.each([
++    [true, 3],
++    [false, 1]
++  ])('the retry of a background save (allowed: %p)', async (allowed, attempts) => {
++    let calls = 0
++    const { state, autosave } = setup(
++      async () => {
++        calls++
++        if (calls < 3) throw new Error('server away')
++      },
++      { retryDelays: [5], canRetry: () => allowed, debounce: 1 }
++    )
++    state.sceneVersion = 1
++    await new Promise((resolve) => setTimeout(resolve, 150))
++    expect(calls).toBe(attempts)
++    autosave.disposeAutosave()
++  })
+ })
+diff --git a/tests/engine/app/telecode/bridge-connection.test.ts b/tests/engine/app/telecode/bridge-connection.test.ts
+new file mode 100644
+index 000000000..91ebea26d
+--- /dev/null
++++ b/tests/engine/app/telecode/bridge-connection.test.ts
+@@ -0,0 +1,75 @@
++import { afterEach, beforeEach, expect, jest, test } from 'bun:test'
++
++import type { EditorStore } from '@/app/editor/active-store'
++import { CLOSE_BAD_TOKEN, CLOSE_REPLACED, connectAutomation } from '@/app/automation/bridge/server'
++
++class FakeSocket {
++  static readonly OPEN = 1
++  static all: FakeSocket[] = []
++  readyState = 1
++  sent: string[] = []
++  onopen: (() => void) | null = null
++  onclose: ((event: { code: number; reason: string }) => void) | null = null
++  constructor(readonly url: string) {
++    FakeSocket.all.push(this)
++  }
++  send(data: string) {
++    this.sent.push(data)
++  }
++  close() {}
++  open() {
++    this.onopen?.()
++    return (JSON.parse(this.sent[0]) as { token: string }).token
++  }
++  end(code: number) {
++    this.onclose?.({ code, reason: '' })
++  }
++}
++
++const realWebSocket = globalThis.WebSocket
++const flush = async () => {
++  for (let i = 0; i < 10; i++) await Promise.resolve()
++}
++
++beforeEach(() => {
++  FakeSocket.all = []
++  globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket
++  jest.useFakeTimers()
++})
++afterEach(() => {
++  jest.useRealTimers()
++  globalThis.WebSocket = realWebSocket
++})
++
++const store = () => ({}) as EditorStore
++
++test('a refused token is read again before the next attempt', async () => {
++  const connection = connectAutomation(store, 'old', 'ws://x', { refreshToken: async () => 'new' })
++  expect(FakeSocket.all[0].open()).toBe('old')
++  FakeSocket.all[0].end(CLOSE_BAD_TOKEN)
++  await flush()
++  jest.advanceTimersByTime(2000)
++  expect(FakeSocket.all).toHaveLength(2)
++  expect(FakeSocket.all[1].open()).toBe('new')
++  connection.disconnect()
++})
++
++test('a replaced page stays away while the other one is attached, then comes back', async () => {
++  let taken = true
++  const connection = connectAutomation(store, 't', 'ws://x', { isTaken: async () => taken })
++  FakeSocket.all[0].open()
++  FakeSocket.all[0].end(CLOSE_REPLACED)
++  for (let i = 0; i < 3; i++) {
++    jest.advanceTimersByTime(5000)
++    await flush()
++  }
++  expect(FakeSocket.all).toHaveLength(1)
++  taken = false
++  jest.advanceTimersByTime(5000)
++  await flush()
++  expect(FakeSocket.all).toHaveLength(2)
++  connection.disconnect()
++  FakeSocket.all[1].end(1006)
++  jest.advanceTimersByTime(60000)
++  expect(FakeSocket.all).toHaveLength(2)
++})
+diff --git a/tests/engine/app/telecode/fills.test.ts b/tests/engine/app/telecode/fills.test.ts
+index a1e2fbc16..7f898c23a 100644
+--- a/tests/engine/app/telecode/fills.test.ts
++++ b/tests/engine/app/telecode/fills.test.ts
+@@ -106,7 +106,7 @@ describe('procedural fills (telecode)', () => {
+     expect(last.animated).toBe(true)
+     expect(last.controls.map((c) => c.name)).toEqual(['speed'])
+     expect(last.compiled_sksl).toContain('half4 main(float2 _td_p)')
+-    expect(animatedNodes(graph, graph.getPages()[0].id)).toEqual([node.id])
++    expect(animatedNodes(graph, graph.getPages()[0].id)).toEqual([{ id: node.id, time: true }])
+     expect(() => setProceduralFill(graph, node.id, { kind: 'shader', glsl: 'void mainImage(out vec4 c, in vec2 f) { discard; }' })).toThrow(/GLSL not translated: line 1/)
+   })
+ 
+diff --git a/tests/engine/app/telecode/mirror.test.ts b/tests/engine/app/telecode/mirror.test.ts
+index eab8c96cf..df8c2580e 100644
+--- a/tests/engine/app/telecode/mirror.test.ts
++++ b/tests/engine/app/telecode/mirror.test.ts
+@@ -82,4 +82,29 @@ describe('telecode document mirror', () => {
+     }
+     check(documentMirror(graph))
+   })
++
++  test('text that looks like a node or variable id stays text; references do not', () => {
++    const graph = new SceneGraph()
++    const page = graph.getPages()[0].id
++    const icon = graph.createNode('COMPONENT', page, { name: 'Icon' })
++    const card = graph.createNode('COMPONENT', page, {
++      name: 'Card',
++      componentPropertyDefinitions: [
++        { id: 'p1', name: 'Glyph', type: 'INSTANCE_SWAP', defaultValue: icon.id },
++        { id: 'p2', name: 'Label', type: 'TEXT', defaultValue: icon.id }
++      ]
++    })
++    graph.createNode('TEXT', card.id, { name: 'Ratio', text: icon.id })
++    const instance = graph.createInstance(card.id, page)!
++    graph.updateNode(instance.id, {
++      componentPropertyAssignments: { p1: icon.id, p2: icon.id },
++      pluginData: [{ pluginId: 'telecode', key: 'telecode/note', value: icon.id }]
++    })
++    const [, main, inst] = (documentMirror(graph) as Record<string, any>).pages[0].nodes
++    expect(main.children[0].props.text).toBe(icon.id)
++    expect(main.props.componentPropertyDefinitions.map((d: any) => d.defaultValue)).toEqual(['@Page 1/Icon', icon.id])
++    expect(inst.props.componentId).toBe('@Page 1/Card')
++    expect(inst.props.componentPropertyAssignments).toEqual({ p1: '@Page 1/Icon', p2: icon.id })
++    expect(inst.props.pluginData[0].value).toBe(icon.id)
++  })
+ })
+diff --git a/tests/engine/app/telecode/repaint.test.ts b/tests/engine/app/telecode/repaint.test.ts
+new file mode 100644
+index 000000000..efd43f26b
+--- /dev/null
++++ b/tests/engine/app/telecode/repaint.test.ts
+@@ -0,0 +1,148 @@
++/** Cached pictures against what the document says: themes, tokens and backdrops. */
++import { expect, test } from 'bun:test'
++import { dirname, join } from 'node:path'
++import { fileURLToPath } from 'node:url'
++
++import type { CanvasKit } from 'canvaskit-wasm'
++
++import { createEditor } from '@open-pencil/core/editor'
++import type { Effect, Fill } from '@open-pencil/scene-graph'
++
++import { SkiaRenderer } from '#core/canvas/renderer'
++
++import type { EditorStore } from '@/app/editor/session'
++import { setActiveModes, setTheme } from '@/app/integrations/telecode/themes'
++import { applyVariables } from '@/app/integrations/telecode/variables'
++
++import { expectDefined } from '#tests/helpers/assert'
++
++const SIZE = 60
++const shadow: Effect = {
++  type: 'DROP_SHADOW',
++  visible: true,
++  radius: 2,
++  spread: 0,
++  offset: { x: 0, y: 0 },
++  color: { r: 0, g: 0, b: 0, a: 1 },
++  blendMode: 'NORMAL'
++}
++const solid = (r: number, g: number, b: number): Fill => ({ type: 'SOLID', color: { r, g, b, a: 1 }, opacity: 1, visible: true })
++
++let ck: CanvasKit | null = null
++
++async function scene() {
++  if (!ck) {
++    const init = (await import('canvaskit-wasm/full')).default
++    const dir = dirname(fileURLToPath(import.meta.resolve('canvaskit-wasm/full')))
++    ck = await init({ locateFile: (file: string) => join(dir, file) })
++  }
++  const kit = ck
++  const editor = createEditor()
++  const renderer = new SkiaRenderer(kit, expectDefined(kit.MakeSurface(SIZE, SIZE), 'surface'))
++  editor.setCanvasKit(kit, renderer)
++  /** The colour a node paints at its middle, from the renderer's caches when it has them. */
++  const paints = (id: string) => {
++    const canvas = renderer.surface.getCanvas()
++    canvas.clear(kit.TRANSPARENT)
++    renderer.renderShape(canvas, editor.graph.getNode(id)!, editor.graph)
++    renderer.surface.flush()
++    const info = { width: 1, height: 1, colorType: kit.ColorType.RGBA_8888, alphaType: kit.AlphaType.Unpremul, colorSpace: kit.ColorSpace.SRGB }
++    const [r, g, b] = expectDefined(canvas.readPixels(20, 20, info), 'pixels')
++    return `${Math.round(r / 255)}${Math.round(g / 255)}${Math.round(b / 255)}`
++  }
++  return { editor, store: editor as unknown as EditorStore, renderer, paints }
++}
++
++const tokens = (light: string, dark: string) => ({
++  collections: [
++    { name: 'Theme', modes: ['Light', 'Dark'], variables: [{ name: 'bg', type: 'COLOR', values: { Light: light, Dark: dark } }] }
++  ]
++})
++
++test('a shadowed child follows its parent\'s theme, the active mode and token values, undo included', async () => {
++  const { editor, store, renderer, paints } = await scene()
++  const { graph } = editor
++  applyVariables(store, tokens('#ff0000', '#0000ff'))
++  const variable = [...graph.variables.values()][0]
++  const parent = graph.createNode('FRAME', editor.state.currentPageId, { width: 50, height: 50 })
++  const child = graph.createNode('RECTANGLE', parent.id, {
++    width: 40,
++    height: 40,
++    fills: [solid(0, 0, 0)],
++    effects: [shadow],
++    boundVariables: { 'fills/0/color': variable.id }
++  })
++  const [red, green, blue] = ['100', '010', '001']
++  expect(paints(child.id)).toBe(red)
++
++  await setTheme(store, parent.id, { Theme: 'Dark' })
++  expect(paints(child.id)).toBe(blue)
++  editor.undoAction()
++  expect(paints(child.id)).toBe(red)
++
++  setActiveModes(store, { Theme: 'Dark' })
++  expect(paints(child.id)).toBe(blue)
++  setActiveModes(store, { Theme: 'Light' })
++  expect(paints(child.id)).toBe(red)
++
++  applyVariables(store, tokens('#00ff00', '#0000ff'))
++  expect(paints(child.id)).toBe(green)
++  editor.undoAction()
++  expect(paints(child.id)).toBe(red)
++
++  // The variables panel's own edits.
++  const mode = graph.getActiveModeId(variable.collectionId)
++  editor.updateVariableValue(variable.id, mode, { r: 0, g: 1, b: 0, a: 1 })
++  expect(paints(child.id)).toBe(green)
++  editor.undoAction()
++  expect(paints(child.id)).toBe(red)
++  renderer.destroy()
++})
++
++test('a @backdrop fill follows the layers behind it', async () => {
++  const { editor, renderer, paints } = await scene()
++  const { graph } = editor
++  const page = editor.state.currentPageId
++  const behind = graph.createNode('RECTANGLE', page, { width: 50, height: 50, fills: [solid(1, 0, 0)] })
++  const def = { kind: 'shader', sksl: 'uniform shader bg; // @backdrop\nhalf4 main(float2 p) { return bg.eval(p); }' }
++  const glass = graph.createNode('RECTANGLE', page, { width: 40, height: 40, fills: [solid(1, 1, 1)], effects: [shadow] })
++  expect(paints(glass.id)).toBe('111')
++  graph.updateNode(glass.id, {
++    fills: [{ type: 'CUSTOM', color: { r: 0, g: 0, b: 0, a: 1 }, opacity: 1, visible: true, customEffectId: '9:1' }],
++    pluginData: [{ pluginId: 'telecode', key: 'telecode/fill:9:1', value: JSON.stringify(def) }]
++  })
++  expect(paints(glass.id)).toBe('100')
++  const tiles: string[] = []
++  const invalidateNode = renderer.tiledScene.invalidateNode.bind(renderer.tiledScene)
++  renderer.tiledScene.invalidateNode = (id, g) => {
++    tiles.push(id)
++    invalidateNode(id, g)
++  }
++  graph.updateNode(behind.id, { fills: [solid(0, 0, 1)] })
++  expect(tiles.toSorted()).toEqual([behind.id, glass.id].toSorted())
++  expect(paints(glass.id)).toBe('001')
++  graph.updateNodePreview(behind.id, { fills: [solid(0, 1, 0)] })
++  expect(paints(glass.id)).toBe('010')
++  const between = graph.createNode('RECTANGLE', page, { width: 50, height: 50, fills: [solid(1, 0, 0)] })
++  graph.reorderChild(between.id, page, 1)
++  expect(paints(glass.id)).toBe('100')
++  graph.deleteNode(between.id)
++  expect(paints(glass.id)).toBe('010')
++  renderer.destroy()
++})
++
++test('creating one collection leaves the active mode of the others alone', () => {
++  const store = createEditor() as unknown as EditorStore
++  applyVariables(store, { collections: [{ name: 'Mode', modes: ['Light', 'Dark'], default_mode: 'Light' }] })
++  setActiveModes(store, { Mode: 'Dark' })
++  applyVariables(store, {
++    collections: [
++      { name: 'Density', modes: ['Compact', 'Roomy'], default_mode: 'Roomy' },
++      { name: 'Mode', modes: ['Light', 'Dark'], default_mode: 'Light' }
++    ]
++  })
++  const active = [...store.graph.variableCollections.values()].map(
++    (c) => c.modes.find((m) => m.modeId === store.graph.getActiveModeId(c.id))?.name
++  )
++  expect(active).toEqual(['Dark', 'Roomy'])
++})
+diff --git a/tests/engine/app/telecode/scripts.test.ts b/tests/engine/app/telecode/scripts.test.ts
+new file mode 100644
+index 000000000..105ae67f2
+--- /dev/null
++++ b/tests/engine/app/telecode/scripts.test.ts
+@@ -0,0 +1,157 @@
++import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
++
++import { createEditor } from '@open-pencil/core/editor'
++
++import type { EditorStore } from '@/app/editor/session'
++import {
++  convertScriptNode,
++  createScriptNode,
++  rerunIfResized,
++  runScriptNode,
++  scriptBindingOf,
++  scriptRuntime,
++  updateScriptNode
++} from '@/app/integrations/telecode/scripts'
++
++const FILE = 'scripts/bars.js'
++const SOURCE = '// @input count: number(min=1, max=40, step=1) = 1\nreturn []'
++
++type Run = { input: Record<string, unknown>; ctx: { width: number }; finish: (roots: unknown[]) => void }
++
++const original = { ...scriptRuntime }
++const globals = globalThis as { window?: unknown }
++const hadWindow = globals.window
++let runs: Run[] = []
++let hold = false
++
++const bar = (name: string) => ({ type: 'rectangle', props: { name, w: 10, h: 10 }, children: [] })
++const bars = (n: number) => Array.from({ length: n }, (_, i) => bar(`Bar ${i}`))
++
++beforeAll(() => {
++  globals.window ??= { innerWidth: 800, innerHeight: 600 }
++  scriptRuntime.fetchFiles = async (paths) =>
++    Object.fromEntries(paths.map((p) => [p, { exists: true, sha256: 'x', text: SOURCE }]))
++  scriptRuntime.run = (_source, input, ctx) =>
++    new Promise((resolve) => {
++      const finish = (roots: unknown[]) => resolve({ ok: true, roots, ms: 1 })
++      runs.push({ input, ctx, finish })
++      if (!hold) finish(bars(Number(input.count)))
++    })
++})
++afterAll(() => {
++  Object.assign(scriptRuntime, original)
++  if (hadWindow === undefined) delete globals.window
++})
++beforeEach(() => {
++  runs = []
++  hold = false
++})
++
++const settle = async (until: () => boolean) => {
++  for (let i = 0; i < 200 && !until(); i++) await new Promise((r) => setTimeout(r, 1))
++  expect(until()).toBe(true)
++}
++
++async function scriptNode() {
++  const store = createEditor() as unknown as EditorStore
++  const { id } = await createScriptNode(store, { file: FILE, width: 100, height: 50, seed: 1 })
++  runs = []
++  const node = () => store.graph.getNode(id)!
++  const names = () => store.graph.getChildren(id).map((n) => n.name)
++  return { store, id, node, names, binding: () => scriptBindingOf(node()) }
++}
++
++describe('script node runs', () => {
++  test('inputs set while a run is in flight win over the ones it started with', async () => {
++    const { store, id, names, binding } = await scriptNode()
++    hold = true
++    const first = updateScriptNode(store, id, { inputs: { count: 5 } })
++    await settle(() => runs.length === 1)
++    const second = updateScriptNode(store, id, { inputs: { count: 9 } })
++    await settle(() => binding()?.inputs.count === 9)
++    hold = false
++    runs[0].finish(bars(5))
++    await Promise.all([first, second])
++    expect(runs.map((r) => r.input.count)).toEqual([5, 9])
++    expect(binding()?.inputs.count).toBe(9)
++    expect(binding()?.status?.nodes).toBe(9)
++    expect(names()).toHaveLength(9)
++  })
++
++  test('a node converted to layers during a run keeps the layers it was converted with', async () => {
++    const { store, id, names, binding } = await scriptNode()
++    hold = true
++    const run = runScriptNode(store, id)
++    await settle(() => runs.length === 1)
++    await convertScriptNode(store, id)
++    runs[0].finish(bars(7))
++    await run
++    expect(binding()).toBeNull()
++    expect(names()).toEqual(['Bar 0'])
++  })
++
++  test('a render error keeps the previous output and leaves nothing behind', async () => {
++    const { store, id, names, binding } = await scriptNode()
++    hold = true
++    const run = runScriptNode(store, id)
++    await settle(() => runs.length === 1)
++    runs[0].finish([bar('New'), { type: 'instance', props: { component: 'Missing' }, children: [] }])
++    const status = await run
++    expect(status?.ok).toBe(false)
++    expect(status?.error).toMatch(/component not found/)
++    expect(names()).toEqual(['Bar 0'])
++    expect(binding()?.status?.ok).toBe(false)
++  })
++
++  test('a resize during a run still counts as one', async () => {
++    const { store, id, node, binding } = await scriptNode()
++    hold = true
++    const run = runScriptNode(store, id)
++    await settle(() => runs.length === 1)
++    store.graph.updateNode(id, { width: 300 })
++    runs[0].finish(bars(1))
++    await run
++    expect(binding()?.status?.width).toBe(100)
++    hold = false
++    rerunIfResized(store, id)
++    await settle(() => binding()?.status?.width === 300)
++    expect(runs.at(-1)?.ctx.width).toBe(300)
++    rerunIfResized(store, id)
++    expect(runs).toHaveLength(2)
++    expect(node().width).toBe(300)
++  })
++
++  test('adding one on another page is undone there', async () => {
++    const store = createEditor() as unknown as EditorStore
++    const first = store.state.currentPageId
++    const other = store.graph.addPage('Other').id
++    await createScriptNode(store, { file: FILE, pageId: other })
++    expect(store.graph.getChildren(other)).toHaveLength(1)
++    expect(store.graph.getChildren(first)).toHaveLength(0)
++    store.undoAction()
++    expect(store.graph.getChildren(other)).toHaveLength(0)
++    store.redoAction()
++    expect(store.graph.getChildren(other)).toHaveLength(1)
++  })
++})
++
++test('script files are asked for in batches the server accepts', async () => {
++  const realFetch = globalThis.fetch
++  const { readTelecodeConfig } = await import('@/app/integrations/telecode/config')
++  if (readTelecodeConfig()) throw new Error('unexpected embedding')
++  const { fetchFilesFrom } = await import('@/app/integrations/telecode/scripts')
++  const sizes: number[] = []
++  globalThis.fetch = (async (url: string) => {
++    const paths = new URL(url, 'http://x').searchParams.getAll('path')
++    sizes.push(paths.length)
++    return Response.json({ files: Object.fromEntries(paths.map((p) => [p, { exists: true, sha256: p }])) })
++  }) as unknown as typeof fetch
++  try {
++    const paths = Array.from({ length: 120 }, (_, i) => `s/${i}.js`)
++    const files = await fetchFilesFrom('http://x/scripts', paths, false)
++    expect(sizes).toEqual([50, 50, 20])
++    expect(Object.keys(files)).toEqual(paths)
++  } finally {
++    globalThis.fetch = realFetch
++  }
++})
+diff --git a/tests/engine/app/telecode/slot-adoption.test.ts b/tests/engine/app/telecode/slot-adoption.test.ts
+new file mode 100644
+index 000000000..8b4a43698
+--- /dev/null
++++ b/tests/engine/app/telecode/slot-adoption.test.ts
+@@ -0,0 +1,82 @@
++import { describe, expect, test } from 'bun:test'
++
++import { createEditor } from '@open-pencil/core/editor'
++
++import { createSlotAdoption } from '@/app/integrations/telecode/slot-adoption'
++import { createSlot, describeSlots } from '@/app/integrations/telecode/slots'
++
++function setup() {
++  const editor = createEditor()
++  const { graph } = editor
++  const page = editor.state.currentPageId
++  const comp = graph.createNode('COMPONENT', page, { name: 'Card', width: 240, height: 200 })
++  const body = graph.createNode('FRAME', comp.id, { name: 'Body', width: 200, height: 120 })
++  graph.createNode('RECTANGLE', body.id, { name: 'One', width: 50, height: 50 })
++  const group = graph.createNode('FRAME', body.id, { name: 'Two', width: 50, height: 50 })
++  graph.createNode('TEXT', group.id, { name: 'Label', text: 'Hi' })
++  const instance = graph.createInstance(comp.id, page, { x: 400 })!
++  createSlot(graph, body.id)
++  const adoption = createSlotAdoption(editor, () => undefined)
++  editor.onEditorEvent('node:created', (node) => adoption.queue(node.id))
++  editor.onEditorEvent('node:reparented', (id) => adoption.queue(id))
++  const slot = () => describeSlots(graph, instance.id).slots[0] as { filled: boolean; node_id: string; content: Array<{ name: string }> }
++  const state = () => ({ filled: slot().filled, content: slot().content.map((c) => c.name) })
++  return { editor, graph, page, instance, slot, state }
++}
++
++const DEFAULTS = { filled: false, content: ['One', 'Two'] }
++const settle = () => new Promise((r) => setTimeout(r, 5))
++
++describe('filling a slot on the canvas', () => {
++  test('drawing into it is one undo step, default content included', async () => {
++    const { editor, graph, slot, state } = setup()
++    expect(state()).toEqual(DEFAULTS)
++    editor.undo.beginBatch('Create shape')
++    editor.createShape('RECTANGLE', 0, 0, 10, 10, slot().node_id, 'Mine')
++    editor.undo.commitBatch()
++    expect(state()).toEqual({ filled: true, content: ['Mine'] })
++    await settle()
++    editor.undoAction()
++    await settle()
++    expect(state()).toEqual(DEFAULTS)
++    const two = graph.getChildren(slot().node_id)[1]
++    expect(graph.getChildren(two.id).map((n) => n.text)).toEqual(['Hi'])
++    editor.redoAction()
++    await settle()
++    expect(state()).toEqual({ filled: true, content: ['Mine'] })
++    editor.undoAction()
++    await settle()
++    expect(state()).toEqual(DEFAULTS)
++    expect(editor.undo.canUndo).toBe(false)
++  })
++
++  test('dropping a layer into it is undone with the move', async () => {
++    const { editor, graph, page, slot, state } = setup()
++    const loose = graph.createNode('ELLIPSE', page, { name: 'Dot', x: 700, y: 10, width: 10, height: 10 })
++    await settle()
++    const originals = new Map([[loose.id, { x: loose.x, y: loose.y, parentId: page }]])
++    editor.reparentNodes([loose.id], slot().node_id)
++    editor.commitMoveWithReparent(originals)
++    expect(state()).toEqual({ filled: true, content: ['Dot'] })
++    editor.undoAction()
++    await settle()
++    expect(state()).toEqual(DEFAULTS)
++    expect(graph.getNode(loose.id)?.parentId).toBe(page)
++  })
++
++  test('an edit without an undo entry still fills the slot', async () => {
++    const { graph, editor, slot, state } = setup()
++    graph.createNode('TEXT', slot().node_id, { name: 'Typed' })
++    await settle()
++    expect(state()).toEqual({ filled: true, content: ['Typed'] })
++    expect(editor.undo.canUndo).toBe(false)
++  })
++
++  test('restoring a page snapshot does not take default content for the user\'s', async () => {
++    const { editor, state } = setup()
++    const before = editor.snapshotPage()
++    editor.restorePageFromSnapshot(before)
++    await settle()
++    expect(state()).toEqual(DEFAULTS)
++  })
++})
+diff --git a/tests/engine/app/telecode/slots.test.ts b/tests/engine/app/telecode/slots.test.ts
+index 1669eac8f..bc730288d 100644
+--- a/tests/engine/app/telecode/slots.test.ts
++++ b/tests/engine/app/telecode/slots.test.ts
+@@ -107,7 +107,7 @@ describe('component slots', () => {
+     createSlot(graph, body.id)
+     const clone = describeSlots(graph, a.id).slots[0].node_id!
+     graph.createNode('TEXT', clone, { name: 'Typed', width: 80, height: 20 })
+-    expect(adoptSlotContent(graph, clone)).toEqual({ instance_id: a.id, slot: 'Body' })
++    expect(adoptSlotContent(graph, clone)).toMatchObject({ instance_id: a.id, slot: 'Body' })
+     expect(text(graph, a.id)).toContain('TEXT Typed')
+     expect(text(graph, a.id)).not.toContain('Placeholder')
+     // Nothing new: nothing to adopt.
+diff --git a/tests/engine/app/telecode/undo-step.test.ts b/tests/engine/app/telecode/undo-step.test.ts
+new file mode 100644
+index 000000000..aa56d5ceb
+--- /dev/null
++++ b/tests/engine/app/telecode/undo-step.test.ts
+@@ -0,0 +1,45 @@
++import { expect, test } from 'bun:test'
++
++import { createEditor } from '@open-pencil/core/editor'
++
++import type { EditorStore } from '@/app/editor/session'
++import { beginUndoStep, pageIdOf } from '@/app/integrations/telecode/undo-step'
++
++test('a step over another page is undone and redone there, whichever page is open', () => {
++  const store = createEditor() as unknown as EditorStore
++  const { graph } = store
++  const open = store.state.currentPageId
++  const other = graph.addPage('Other').id
++  const kept = graph.createNode('RECTANGLE', open, { name: 'Kept' })
++  const node = graph.createNode('RECTANGLE', other, { name: 'Card', width: 10 })
++  store.select([kept.id])
++  expect(pageIdOf(store, node.id)).toBe(other)
++
++  const record = beginUndoStep(store, [pageIdOf(store, node.id)])
++  graph.updateNode(node.id, { width: 99 })
++  record('Widen')
++  store.undoAction()
++  expect(graph.getNode(node.id)?.width).toBe(10)
++  expect([...store.state.selectedIds]).toEqual([kept.id])
++  store.redoAction()
++  expect(graph.getNode(node.id)?.width).toBe(99)
++  expect(graph.getChildren(open).map((n) => n.name)).toEqual(['Kept'])
++})
++
++test('a layer that moves between two pages goes back and forth', () => {
++  const store = createEditor() as unknown as EditorStore
++  const { graph } = store
++  const to = store.state.currentPageId
++  const from = graph.addPage('From').id
++  const node = graph.createNode('RECTANGLE', from, { name: 'Moved' })
++  const record = beginUndoStep(store, [from, to])
++  graph.reparentNode(node.id, to)
++  record('Move')
++  const where = () => [from, to].map((page) => graph.getChildren(page).map((n) => n.name))
++  store.undoAction()
++  expect(where()).toEqual([['Moved'], []])
++  expect(graph.getNode(node.id)?.parentId).toBe(from)
++  store.redoAction()
++  expect(where()).toEqual([[], ['Moved']])
++  expect(graph.getNode(node.id)?.parentId).toBe(to)
++})
+diff --git a/tests/engine/app/telecode/unsaved-copy.test.ts b/tests/engine/app/telecode/unsaved-copy.test.ts
+new file mode 100644
+index 000000000..d43db2269
+--- /dev/null
++++ b/tests/engine/app/telecode/unsaved-copy.test.ts
+@@ -0,0 +1,53 @@
++import { afterEach, beforeEach, expect, test } from 'bun:test'
++
++import { createDocumentWriter } from '@/app/document/io/write'
++import { createMemoryRecoveryStore } from '@/app/document/recovery/memory'
++import { resetRecoveryStoreForTests } from '@/app/document/recovery/store'
++import { onTelecodeSaveFailed, unsavedCopy, type SaveFailure } from '@/app/integrations/telecode/unsaved-copy'
++
++const PID = '0123456789abcdef0123456789abcdef'
++const globals = globalThis as { window?: unknown; fetch: typeof fetch }
++const real = { window: globals.window, fetch: globals.fetch }
++let status = 200
++
++beforeEach(() => {
++  resetRecoveryStoreForTests(createMemoryRecoveryStore())
++  globals.window = { location: { origin: 'http://x' } }
++  globals.fetch = (async () => Response.json({ error: 'disk full' }, { status })) as unknown as typeof fetch
++})
++afterEach(() => {
++  resetRecoveryStoreForTests()
++  globals.fetch = real.fetch
++  if (real.window === undefined) delete globals.window
++  else globals.window = real.window
++})
++
++test('a canvas the server refuses is kept here until a save succeeds', async () => {
++  const failures: SaveFailure[] = []
++  const off = onTelecodeSaveFailed((f) => failures.push(f))
++  let saved = 0
++  const write = createDocumentWriter({
++    state: { documentName: 'Demo', sceneVersion: 4 } as never,
++    getFilePath: () => null,
++    getFileHandle: () => null,
++    getStorageBinding: () => ({ providerId: 'telecode', documentId: PID }),
++    setSavedVersion: (v) => (saved = v),
++    setLastWriteTime: () => undefined
++  })
++  status = 507
++  await expect(write(new Uint8Array([1, 2, 3]), 4)).rejects.toThrow(/disk full/)
++  expect(failures).toEqual([{ documentId: PID, message: 'Canvas save failed: disk full', localCopy: true }])
++  expect([...(await unsavedCopy(PID))!.bytes]).toEqual([1, 2, 3])
++  expect(saved).toBe(0)
++
++  // A conflict is asked about, not kept.
++  status = 409
++  await expect(write(new Uint8Array([9]), 5)).rejects.toThrow(/changed elsewhere/)
++  expect(failures).toHaveLength(1)
++
++  status = 200
++  await write(new Uint8Array([4]), 6)
++  expect(saved).toBe(6)
++  expect(await unsavedCopy(PID)).toBeNull()
++  off()
++})
+diff --git a/tests/engine/render/canvas/procedural-inputs.test.ts b/tests/engine/render/canvas/procedural-inputs.test.ts
+index a4ffba527..f9d907a1e 100644
+--- a/tests/engine/render/canvas/procedural-inputs.test.ts
++++ b/tests/engine/render/canvas/procedural-inputs.test.ts
+@@ -199,7 +199,7 @@ half4 main(float2 p) { half4 b = backdrop.eval(p); return half4(b.rgb * tint.rgb
+     const w = glslForWebGL('void mainImage(out vec4 c, in vec2 f) { c = vec4(f / iResolution.xy, sin(iTime), 1.0); }')
+     expect(w).toContain('uniform vec3 iResolution;')
+     expect(w).toContain('uniform float iTime;')
+-    expect(w).toContain('mainImage(c, gl_FragCoord.xy)')
++    expect(w).toContain('mainImage(c, _td_coord().xy)')
+   })
+ 
+   test('PNG rasteriser and SVG / PDF export draw the real fill; .fig keeps it as a SOLID fallback', async () => {
+@@ -219,3 +219,84 @@ half4 main(float2 p) { half4 b = backdrop.eval(p); return half4(b.rgb * tint.rgb
+     renderer.destroy()
+   })
+ })
++
++describe('macros', () => {
++  const wrap = (defines: string, value: string) =>
++    `${defines}\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(${value}); }`
++
++  test('a macro is not expanded inside itself; arguments are taken as they are', () => {
++    const self = translateGLSL(wrap('uniform float A;\n#define A A+A+A', 'A'))
++    expect(self.sksl).toContain('vec4((A+A+A))')
++    const mutual = translateGLSL(wrap('#define X Y\n#define Y X', 'X'))
++    expect(mutual.sksl).toContain('vec4(((X)))')
++    const args = translateGLSL(wrap('#define SUB(a, b) a-b', 'SUB(b, SUB(1.0, a))'))
++    expect(args.sksl).toContain('((b)-(((1.0)-(a))))')
++  })
++
++  test('runaway doubling is refused quickly', () => {
++    const lines = Array.from({ length: 40 }, (_, i) => `#define M${i} M${i + 1}+M${i + 1}`)
++    const started = performance.now()
++    expect(() => translateGLSL(wrap(lines.join('\n'), 'M0'))).toThrow(/expands to too much code/)
++    expect(performance.now() - started).toBeLessThan(1000)
++  })
++})
++
++describe('exports', () => {
++  test('WebGL shaders divide canvas pixels by the device pixel ratio', () => {
++    const own = glslForWebGL('uniform vec2 u_size;\nvoid main() { gl_FragColor = vec4(gl_FragCoord.xy / u_size, 0.0, 1.0); }')
++    expect(own).toContain('_td_coord().xy / u_size')
++    expect(own.match(/gl_FragCoord\.xy/g)).toHaveLength(1)
++    expect(own).toContain('gl_FragCoord.xy / _td_dpr')
++    expect(skslToGLSL('half4 main(float2 p) { return half4(1); }')).toContain('gl_FragCoord.x / _td_dpr')
++  })
++
++  test('the picture of a fill carries its opacity', async () => {
++    const { ck, renderer, graph, page } = await scene()
++    const fill = { ...linked('7:1'), opacity: 0.5 }
++    const def = { kind: 'shader', sksl: 'half4 main(float2 p) { return half4(1, 0, 0, 1); }' }
++    const node = graph.createNode('RECTANGLE', page.id, { width: 10, height: 10, fills: [fill], pluginData: [defData('7:1', def)] })
++    const png = expectDefined(rasterizeProceduralFill(renderer, graph, node, fill, 1), 'png')
++    const image = expectDefined(ck.MakeImageFromEncoded(png), 'image')
++    const pixels = expectDefined(
++      image.readPixels(0, 0, { width: 1, height: 1, colorType: ck.ColorType.RGBA_8888, alphaType: ck.AlphaType.Unpremul, colorSpace: ck.ColorSpace.SRGB }),
++      'pixels'
++    )
++    expect(near(Array.from(pixels), [255, 0, 0, 128])).toBe(true)
++    image.delete()
++    renderer.destroy()
++  })
++})
++
++test('sdf() follows per-corner radii and edits of a vector outline', async () => {
++  const { renderer, graph, page } = await scene()
++  const def = { kind: 'shader', sksl: 'half4 main(float2 p) { return sdf(p) < 0.0 ? half4(0, 1, 0, 1) : half4(1, 0, 0, 1); }' }
++  const paint = { fills: [linked('8:1')], pluginData: [defData('8:1', def)] }
++  const box = graph.createNode('RECTANGLE', page.id, { width: 100, height: 100, ...paint })
++  // Read the shader itself: the node's own outline clips what draw() shows.
++  const inside = (id: string, x: number, y: number) => {
++    const node = graph.getNode(id)!
++    const probe = expectDefined(rasterizeProceduralFill(renderer, graph, node, node.fills[0], 1), 'png')
++    const image = expectDefined(renderer.ck.MakeImageFromEncoded(probe), 'image')
++    const { ColorType, AlphaType, ColorSpace } = renderer.ck
++    const px = image.readPixels(x, y, { width: 1, height: 1, colorType: ColorType.RGBA_8888, alphaType: AlphaType.Unpremul, colorSpace: ColorSpace.SRGB })
++    image.delete()
++    return expectDefined(px, 'pixels')[1] > 127
++  }
++  expect(inside(box.id, 4, 4)).toBe(true)
++  graph.updateNode(box.id, { independentCorners: true, topLeftRadius: 40 })
++  expect(inside(box.id, 4, 4)).toBe(false)
++  expect(inside(box.id, 95, 4)).toBe(true)
++
++  const square = (size: number) => ({
++    vertices: [[0, 0], [size, 0], [size, size], [0, size]].map(([x, y]) => ({ x, y })),
++    segments: [0, 1, 2, 3].map((i) => ({ start: i, end: (i + 1) % 4, tangentStart: { x: 0, y: 0 }, tangentEnd: { x: 0, y: 0 } })),
++    regions: [{ windingRule: 'NONZERO' as const, loops: [[0, 1, 2, 3]] }]
++  })
++  const vector = graph.createNode('VECTOR', page.id, { width: 100, height: 100, vectorNetwork: square(90), ...paint })
++  expect(inside(vector.id, 70, 70)).toBe(true)
++  graph.updateNode(vector.id, { vectorNetwork: square(50) })
++  renderer.invalidateVectorPath(vector.id)
++  expect(inside(vector.id, 70, 70)).toBe(false)
++  expect(inside(vector.id, 20, 20)).toBe(true)
++  renderer.destroy()
++})
+-- 
+2.55.0.windows.2
+

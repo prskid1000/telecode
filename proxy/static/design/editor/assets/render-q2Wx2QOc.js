@@ -1,0 +1,1 @@
+import{n as e}from"./render-BJKqzwNJ.js";export{e as renderJSX};

@@ -39,6 +39,8 @@ import statistics as st
 import sys
 from collections import Counter, defaultdict
 
+from bench_record import energy_wh
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # --- server log patterns (STEP / ACC as in tools/step_times.py) -----------------------------------------------------------------------
@@ -131,9 +133,8 @@ def parse_log(path: str) -> dict | None:
             if "sched_prof:" in line:
                 m = SPROF.search(line)
                 if m:
-                    g = int(m.group(1))
-                    parts = {k.strip(): float(v) / g for k, v in SPROF_PART.findall(m.group(5).replace("(", "+ ").replace(")", ""))}
-                    parts["total"] = float(m.group(4)) / g
+                    parts = {k.strip(): float(v) for k, v in SPROF_PART.findall(m.group(5).replace("(", "+ ").replace(")", ""))}
+                    parts["total"] = float(m.group(4))   # the line's times are per graph already
                     r["sprof"].append(parts)
                 continue
             if "cuda op profile:" in line:
@@ -538,7 +539,7 @@ def sample_fields(run_dir: str, t_end: float, dur: float | None, gen_tokens) -> 
         return {}
     g, p = best
     rows = g["rows"]
-    out = {"gpu_w": rnd(st.mean(r["w"] for r in rows)), "gpu_wh": rnd(sum(r["w"] for r in rows) * 2 / 3600, 2),
+    out = {"gpu_w": rnd(st.mean(r["w"] for r in rows)), "gpu_wh": rnd(energy_wh(rows, "w"), 2),
            "gpu_util": rnd(st.mean(r["util"] for r in rows)), "samples_file": os.path.relpath(p, ROOT).replace("\\", "/")}
     temps = [r["temp"] for r in rows if r.get("temp") is not None]
     if temps:
@@ -627,7 +628,7 @@ def read_run_json(path: str, root: str) -> dict:
            "ab": meta.get("ab"), "model": short_model(cfg.get("model")), "slots": cfg.get("slots"), "depth": cfg.get("depth"),
            "sampling": cfg.get("sampling"), "sampling_src": "run.json" if cfg.get("sampling") else None,
            "argv": cfg.get("argv"), "env": cfg.get("env"), "build": build or None,
-           "ac": cond.get("ac"), "charge": cond.get("charge"), "cpu_load": cond.get("cpu_load_start"),
+           "ac": cond.get("ac"), "charge": cond.get("charge_pct"), "cpu_load": cond.get("cpu_load_start_pct"),
            "power_mode": cond.get("power_mode"), "gpu_power_cap_w": cond.get("gpu_power_cap_w"), "results_src": "run.json"}
     apply_summary(row, res)
     acc = res.get("acceptance")
@@ -648,7 +649,7 @@ def read_run_json(path: str, root: str) -> dict:
         ws = [s.get("power_w") for s in samples if isinstance(s.get("power_w"), (int, float))]
         if ws:
             row["gpu_w"] = rnd(st.mean(ws))
-            row["gpu_wh"] = rnd(sum(ws) * 2 / 3600, 2)
+            row["gpu_wh"] = rnd(energy_wh(samples, "power_w"), 2)
         us = [s.get("gpu_util") for s in samples if isinstance(s.get("gpu_util"), (int, float))]
         if us:
             row["gpu_util"] = rnd(st.mean(us))

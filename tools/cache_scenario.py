@@ -300,7 +300,9 @@ class Runner:
         /v1/chat/completions with the messages themselves, so the server gets message spans (its checkpoints at user-message
         starts, as for real proxy traffic); `prompt` (the same messages through /apply-template) is bookkeeping only. Plain
         text (--no-template, or no /apply-template): /completion with the rendered prompt."""
-        common = {"temperature": 0, "top_k": 1, "seed": self.a.seed, "cache_prompt": not self.a.no_cache, "stream": False}
+        samp = ({"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0} if self.a.sampling == "agent"
+                else {"temperature": 0, "top_k": 1})
+        common = {**samp, "seed": self.a.seed, "cache_prompt": not self.a.no_cache, "stream": False}
         if self.srv.template:
             r = self.srv.post("/v1/chat/completions", {"messages": messages, "max_tokens": self.a.n_predict, **common,
                                                        "logprobs": True, "top_logprobs": self.a.n_probs})
@@ -348,7 +350,7 @@ class Runner:
         self.sent.append(toks)
         return self._record(scenario, conv, turn, prompt, toks, reusable, r, wall)
 
-    def send_parallel(self, scenario: str, items: list[tuple[str, int, list[dict]]]) -> list[dict]:
+    def send_parallel(self, scenario: str, items: list[tuple[str, int, list[dict]]], prefetch: bool = False) -> list[dict]:
         prepared = []
         for conv, turn, messages in items:
             prompt = self.srv.render(messages)
@@ -359,6 +361,9 @@ class Runner:
         def go(p: tuple) -> tuple[dict, float]:
             barrier.wait()
             t0 = time.perf_counter()
+            if prefetch:  # as the proxy does for a request that waits for a slot
+                got_pf = self.srv.post("/lmcache/prefetch", {"tokens": p[3]})
+                print(f"  prefetch {p[0]}: {got_pf.get('prefetched')}", file=sys.stderr, flush=True)
             r = self._complete(p[5], p[2])
             return r, (time.perf_counter() - t0) * 1000
 
@@ -414,6 +419,11 @@ def run_scenarios(a: argparse.Namespace, plan: Plan, run: Runner, ram_sampler: R
             convs = [[sys_m, plan.rotate_first[k]] for k in range(a.rotate_convs)]
             last: list[dict | None] = [None] * a.rotate_convs
             for rnd in range(a.rotate_rounds):
+                if rnd > 0 and a.rotate_burst:
+                    for k in range(a.rotate_convs):
+                        convs[k] += [run.answer(last[k]), plan.rotate_turns[k][rnd - 1]]
+                    last = run.send_parallel(sc, [(f"r{k}", rnd, convs[k]) for k in range(a.rotate_convs)], prefetch=True)
+                    continue
                 for k in range(a.rotate_convs):
                     if rnd > 0:
                         convs[k] += [run.answer(last[k]), plan.rotate_turns[k][rnd - 1]]
@@ -699,6 +709,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--summary-tokens", type=int, default=2000, help="compact: size of the summary")
     ap.add_argument("--rotate-convs", type=int, default=8, help="rotate: conversations (more than the slots)")
     ap.add_argument("--rotate-tokens", type=int, default=20000, help="rotate: first prompt size of each conversation")
+    ap.add_argument("--sampling", choices=("greedy", "agent"), default="greedy",
+                    help="greedy (temperature 0: repeatable, for --compare) or agent (temperature 1.0, top_p 0.95, top_k 20, as Claude "
+                         "Code's requests: real draft acceptance and block verification)")
+    ap.add_argument("--rotate-burst", action="store_true",
+                    help="rotate: from the second round on, all conversations return at once (more requests than slots), each "
+                         "announced to /lmcache/prefetch first")
     ap.add_argument("--rotate-rounds", type=int, default=2, help="rotate: round-robin rounds")
     ap.add_argument("--parallel-n", type=int, default=5, help="parallel: requests sent at once")
     ap.add_argument("--parallel-tokens", type=int, default=1000, help="parallel: size of each user message")
@@ -784,8 +800,8 @@ def _run(args: argparse.Namespace) -> int:
     rec.set_build(cmd[0])
     child_env = lcfg.spawn_env(args.model)
     workload = {k: getattr(args, k) for k in ("scenarios", "system_tokens", "tool_tokens", "history_tokens", "turns", "turn_tokens",
-                                              "summary_tokens", "rotate_convs", "rotate_tokens", "rotate_rounds", "parallel_n",
-                                              "parallel_tokens", "n_probs", "seed", "answers", "no_template", "no_cache", "no_system")}
+                                              "summary_tokens", "rotate_convs", "rotate_tokens", "rotate_rounds", "rotate_burst", "parallel_n",
+                                              "parallel_tokens", "n_probs", "seed", "sampling", "answers", "no_template", "no_cache", "no_system")}
     rec.set_config(model=args.model, model_file=next((cmd[i + 1] for i, x in enumerate(cmd[:-1]) if x in ("--model", "-m")), ""),
                    argv=cmd, env=child_env if child_env is not None else dict(os.environ), slots=args.slots,
                    depth=args.system_tokens, prompts=None, n_predict=args.n_predict, sampling="greedy", sets=args.set,
@@ -824,7 +840,7 @@ def _run(args: argparse.Namespace) -> int:
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         bind_to_lifetime_job(proc.pid, proc)  # a hard exit of this script takes the server with it
         rec.start_samples(proc.pid)
-        peak.kill = lambda: kill_process_tree(proc.pid, force=True)
+        peak.kill = lambda: mcb.force_stop(proc)
         peak.start()
         t0 = time.time()
         while True:
