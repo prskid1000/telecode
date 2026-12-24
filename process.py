@@ -602,7 +602,7 @@ class LlamaSupervisor:
 
     async def stop(self) -> None:
         async with self._lock:
-            await self._stop_locked()
+            await self._stop_locked(save=True)
 
     async def run_exclusive(self, fn, *args):
         """Run blocking `fn(*args)` in an executor with no llama-server of ours running (e.g. the load benchmark).
@@ -622,7 +622,7 @@ class LlamaSupervisor:
                 self._exclusive_since.remove(since)
         try:
             async with self._lock:
-                await self._stop_locked()
+                await self._stop_locked(save=True)
                 return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
         finally:
             async with self._cond:
@@ -713,7 +713,7 @@ class LlamaSupervisor:
         failure: Optional[BaseException] = None
         try:
             async with self._lock:
-                await self._stop_locked()
+                await self._stop_locked(save=True)
                 await self._spawn_with_retry(target)
                 self._loaded_at = time.time()
                 self._ensure_idle_watcher()
@@ -1229,7 +1229,29 @@ class LlamaSupervisor:
             f"(last error: {last_err}); see {cfg.log_file()}"
         )
 
-    async def _stop_locked(self) -> None:
+    async def _save_conversations(self, model: str, timeout: float = 20.0) -> None:
+        """Before a planned stop: the server is killed, not shut down, and what its slots hold would be lost. The patched
+        build writes it to LMCache's disk tier on request; a build without the route answers 404. Never fails the stop."""
+        conf = {**(cfg.app_config.get_nested("llamacpp", {}) or {}), **cfg.model_cfg(model)}
+        if not model or not conf.get("lmcache") or not conf.get("lmcache_disk"):
+            return
+        key = cfg.api_key()
+        t0 = time.time()
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout, connect=1.0)) as session:
+                async with session.post(f"{cfg.upstream_url()}/lmcache/flush", json={},
+                                        headers={"Authorization": f"Bearer {key}"} if key else {}) as resp:
+                    if resp.status == 200:
+                        d = await resp.json()
+                        _LLAMA_LOG.info("llama.cpp: conversations saved before the stop in %.1fs (%s from slots, all on disk: %s)",
+                                        time.time() - t0, d.get("saved"), d.get("written"))
+        except Exception as exc:  # noqa: BLE001
+            _LLAMA_LOG.warning("llama.cpp: conversations not saved before the stop: %s", str(exc) or type(exc).__name__)
+
+    async def _stop_locked(self, save: bool = False) -> None:
+        """save: a planned stop of a healthy server, its conversations go to disk first."""
+        if save and self.alive():
+            await self._save_conversations(self._active_model)
         proc = self._proc
         self._proc = None
         self._active_model = ""

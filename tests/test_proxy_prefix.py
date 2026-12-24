@@ -1661,3 +1661,16 @@ def test_thinking_headroom_reads_max_completion_tokens():
 def test_gemini_counts_thoughts_apart_from_the_answer():
     u = xlate._usage_to_gemini({"prompt_tokens": 10, "completion_tokens": 50, "completion_tokens_details": {"reasoning_tokens": 30}})
     assert (u["candidatesTokenCount"], u["thoughtsTokenCount"], u["totalTokenCount"]) == (20, 30, 60)
+
+
+def test_the_git_status_section_of_the_first_user_message_goes():
+    from proxy.tool_registry import strip_turn_context
+    text = ("<system-reminder>\n# claudeMd\nrules\n# gitStatus\nThis is the git status at the start of the conversation.\n\nCurrent branch: main\n\n"
+            "Status:\n(clean)\n\nRecent commits:\nabc123 # fix a thing\n# currentDate\nToday\n</system-reminder>\ntask")
+    out = strip_turn_context(text)
+    assert "Recent commits" not in out and "abc123" not in out
+    assert "rules" in out and "# currentDate\nToday" in out and out.endswith("task")
+    last = strip_turn_context(text.replace("# currentDate\nToday\n", ""))
+    assert "abc123" not in last and "</system-reminder>\ntask" in last
+    mine = "# gitStatus\nhow do I read git status?"
+    assert strip_turn_context(mine) == mine

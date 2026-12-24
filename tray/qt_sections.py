@@ -4921,6 +4921,8 @@ def _logs(window) -> QWidget:
             ]
 
         def highlightBlock(self, text: str) -> None:
+            # every insert into a line styles the whole line again: a long JSON line took seconds. Its start is enough
+            text = text[:1000]
             for rx, f in self._rules:
                 it = rx.globalMatch(text)
                 while it.hasNext():
@@ -5135,7 +5137,8 @@ def _logs(window) -> QWidget:
             state["pos"], state["size"] = res["pos"], res["size"]
             size_label.setText(_human_bytes(res["size"]))
             text = res["text"]
-            if text and not viewer.toPlainText().endswith("\n"):
+            doc = viewer.document()   # its last character, without copying the whole text on every tail
+            if text and doc.characterCount() > 1 and doc.characterAt(doc.characterCount() - 2) != "\u2029":
                 text = "\n" + text
             drive(_append_slices(text, gen, replace=False), owner=viewer)
         run_in_bg(lambda: _read_tail(path, pos), _done, key=key, owner=viewer)

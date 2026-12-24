@@ -220,6 +220,8 @@ _BILLING_HEADER_RE = re.compile(r"^x-anthropic-billing-header:.*$\n?", re.M)
 _ENV_BLOCK_RE = re.compile(
     r"^# Environment$(?=\nYou have been invoked in the following environment)", re.M)
 _GIT_STATUS_RE = re.compile(r"^gitStatus:(?=[ \t]*This is the git status)", re.M)
+# Newer builds send the same snapshot as a context section of the first user message, next to `# claudeMd`.
+_GIT_STATUS_CTX_RE = re.compile(r"^# gitStatus$(?=\n+(?:gitStatus:[ \t]*)?This is the git status)", re.M)
 _TOP_HEADING_RE = re.compile(r"^# \S", re.M)
 
 # What the model needs from the environment block: where it is and which shell runs its commands. Without the working
@@ -415,6 +417,10 @@ def strip_turn_context(text: str, *, agents: bool = True, skills: bool = False,
     noise strip_client_system_noise removes there (anchored on Claude Code's exact wording)."""
     env: list[str] = []
     text = _cut_env_block(text, _ENV_BLOCK_RE, keep=lambda b: env.append(_compact_env(b)) or "")
+    m = _GIT_STATUS_CTX_RE.search(text)
+    if m:
+        end = _CTX_BOUNDARY_RE.search(text, m.end())
+        text = _splice(text, m.start(), end.start() if end else len(text), "")
     text = _cut_env_block(text, _GIT_STATUS_RE)
     if client_tool_search:
         text = _cut_to_boundary(text, _CLIENT_DEFERRED_RE)

@@ -769,6 +769,14 @@ whole conversion and arena); set it to 147456 in the server's environment to tra
   the adapters the server started with. A second save of a conversation that is only on disk keeps the old entry until the new one is ready.
 - `0004`, second review round: the pool trim asks whether any stream is capturing (`ggml_cuda_capture_active`), not only the current one
   (matters with `GGML_CUDA_GRAPH_OPT=1`, which telecode does not set).
+- `0005`, from the prefix log of 2026-12-16..24 (7,690 prompts, 437.8M tokens, 6.6 % read again; 3.3M of them shared with the slot but
+  before the nearest checkpoint):
+  - a prompt that reads 256 or more shared tokens again gets a checkpoint exactly where it branches off, the first time (before: once the
+    spot had scored twice). 173 of the 434 branches that lost over 1,000 tokens were at a spot seen before (0.7M tokens at most). Four chats
+    branching at 13,232: the second reads 913 shared tokens again, the third and fourth none (old build: the third 913 too).
+  - `POST /lmcache/flush` saves the idle slots' conversations and writes what waits for a quiet period to disk. Telecode calls it before every
+    planned stop (switch, unload, install, quit), because on Windows the server is killed. A 15k chat after kill and restart: 20 tokens
+    read instead of 15,388, the flush took 0.5 s. The size limits of the disk tier still apply (`lmcache_disk_min_tokens`).
 - `0006`: block verification also runs for requests with tools: a lazy grammar that still waits for its trigger restricts nothing, and
   the output is cut after the token that triggers it (`llama_sampler_grammar_awaiting`; exactness in `test-spec-block`). Samplers that
   change state when applied (XTC, mirostat, adaptive-p) use token rejection.

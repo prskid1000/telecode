@@ -55,6 +55,6 @@ def test_a_build_is_identified_by_its_dlls(dirs):
     files = sorted(built.iterdir())
     assert patcher._same_files(files, target)
     before = argv.build_stamp(str(target / "llama-server.exe"))
-    (target / "llama.dll").write_bytes(b"another build")
+    (target / "llama.dll").write_bytes(b"another build, of another size")
     assert not patcher._same_files(files, target)
     assert argv.build_stamp(str(target / "llama-server.exe")) != before

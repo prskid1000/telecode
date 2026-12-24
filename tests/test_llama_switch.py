@@ -451,3 +451,30 @@ async def test_watchdog_spares_a_server_that_recovered_during_the_snapshot(sup, 
         dog.cancel()
         await asyncio.gather(dog, return_exceptions=True)
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_only_a_planned_stop_saves_the_conversations_first(sup, monkeypatch):
+    order = sup.t.order
+
+    async def save(model, timeout=20.0):
+        order.append(("save", model))
+    monkeypatch.setattr(sup, "_save_conversations", save)
+    await sup.ensure_model("A")
+    pid = sup.t.procs[0].pid
+    await sup.ensure_model("B")
+    assert order.index(("save", "A")) < order.index(("kill", pid))
+    async with sup._lock:
+        await sup._stop_locked()            # the watchdog's stop of a server that does not answer
+    assert ("save", "B") not in order
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_does_not_answer_never_blocks_the_stop(sup, monkeypatch):
+    monkeypatch.setattr(process.cfg.app_config, "get_nested", lambda k, d=None: {"lmcache": True, "lmcache_disk": True} if k == "llamacpp" else d)
+    monkeypatch.setattr(process.cfg, "model_cfg", lambda m: {})
+    monkeypatch.setattr(process.cfg, "upstream_url", lambda: "http://127.0.0.1:9")
+    monkeypatch.setattr(process.cfg, "api_key", lambda: "")
+    await sup.ensure_model("A")
+    await asyncio.wait_for(sup.stop(), 10)
+    assert not sup.alive()

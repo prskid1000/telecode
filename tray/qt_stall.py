@@ -42,7 +42,7 @@ class StallWatchdog(QObject):
         self._qt_ident = threading.get_ident()
         self._beat = time.monotonic()
         self._sample: Optional[str] = None      # stack captured during the current stall
-        self._sample_at = 0.0
+        self._monitor_at = self._beat           # when the monitor thread last ran
         self._lock = threading.Lock()
         self._modal_depth = 0
         self._last_logged: dict[str, float] = {}
@@ -73,11 +73,18 @@ class StallWatchdog(QObject):
             gap = now - self._beat
             self._beat = now
             stack, self._sample = self._sample, None
+            monitor_late = now - self._monitor_at
         # the timer itself is late by up to one interval under normal load
         stall = gap - self.interval
         if stall < self.threshold:
             return
-        stack = stack or "(stack not captured: the stall ended before the monitor sampled it)"
+        if not stack:
+            if monitor_late >= self.threshold / 2:
+                # the monitor polls every 20 ms: it did not run either, so nothing on the Qt thread was slow
+                stack = ("(the whole process stood still, the monitor thread too (%.0f ms): another thread held the GIL, or the "
+                         "machine was overloaded)\n" % (monitor_late * 1000)) + self._others({self._qt_ident})
+            else:
+                stack = "(stack not captured: the stall ended before the monitor sampled it)"
         for cb in list(self.listeners):
             try:
                 cb(stall, stack)
@@ -98,6 +105,15 @@ class StallWatchdog(QObject):
             except Exception:
                 log.warning("UI stall: the Qt thread was blocked for %.0f ms. Where it was:\n%s", ms, stack)
 
+    @staticmethod
+    def _others(skip: set[int]) -> str:
+        names = {t.ident: t.name for t in threading.enumerate()}
+        others = []
+        for ident, fr in sys._current_frames().items():
+            if ident not in skip:
+                others.append(f"  [{names.get(ident, ident)}]\n" + "".join("    " + l for l in traceback.format_stack(fr)[-2:]))
+        return "Other threads at that moment:\n" + "\n".join(others) if others else ""
+
     # ── monitor thread ──────────────────────────────────────────────
     def _monitor(self) -> None:
         # Sample from half the threshold on and keep the latest sample, so even
@@ -105,28 +121,18 @@ class StallWatchdog(QObject):
         poll = max(0.01, min(0.02, self.threshold / 8))
         while not self._stop.wait(poll):
             with self._lock:
+                self._monitor_at = time.monotonic()
                 if self._modal_depth > 0:
                     continue
-                late = time.monotonic() - self._beat - self.interval
-                have = self._sample is not None
+                late = self._monitor_at - self._beat - self.interval
             if late < self.threshold / 2:
                 continue
-            frames = sys._current_frames()
-            frame = frames.get(self._qt_ident)
+            frame = sys._current_frames().get(self._qt_ident)
             if frame is None:
                 continue
             stack = "".join(traceback.format_stack(frame)[-self.depth:])
             if self.other_threads:
-                names = {t.ident: t.name for t in threading.enumerate()}
-                me = threading.get_ident()
-                others = []
-                for ident, fr in frames.items():
-                    if ident in (self._qt_ident, me):
-                        continue
-                    top = traceback.format_stack(fr)[-2:]
-                    others.append(f"  [{names.get(ident, ident)}]\n" + "".join("    " + l for l in top))
-                if others:
-                    stack += "Other threads at that moment:\n" + "\n".join(others)
+                stack += self._others({self._qt_ident, threading.get_ident()})
             with self._lock:
                 # only if the stall is still the same one
                 if time.monotonic() - self._beat - self.interval >= self.threshold / 2:
