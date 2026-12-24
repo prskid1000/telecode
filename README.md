@@ -294,13 +294,16 @@ Exposes the proxy and MCP server over HTTPS with a persistent domain. Required f
 
 3. Enable Funnel in the [Tailscale admin console](https://login.tailscale.com/admin/acls) — add `"nodeAttrs"` with `"funnel"` capability (see [Tailscale Funnel docs](https://tailscale.com/kb/1223/funnel)).
 
-4. Add CORS and host settings to `settings.json`:
+> **Warning:** the proxy has no login. While the funnel is on, anyone who finds the address (scanners do, within days) can use your models and the whole `/api` surface: agents, tasks, files. It is off by default; turn it on only while you need it.
+
+4. Add the funnel switch, CORS and host settings to `settings.json`:
 
    ```json
    {
      "proxy": {
        "enabled": true,
        "host": "0.0.0.0",
+       "tailscale_funnel": true,
        "cors_origins": ["https://pivot.claude.ai"]
      },
      "mcp_server": {
@@ -311,11 +314,11 @@ Exposes the proxy and MCP server over HTTPS with a persistent domain. Required f
    }
    ```
 
-5. Start Telecode — it auto-detects `tailscale` on PATH and starts Funnel subprocesses:
+5. Start Telecode, or flip "Reachable from the internet" on the tray's Proxy page. Telecode turns on:
    - `https://<machine>.<tailnet>.ts.net` → proxy (port 1235)
    - `https://<machine>.<tailnet>.ts.net:8443` → MCP server (port 1236)
 
-   Funnel processes die with the bot. If Tailscale is not installed, a warning is logged and the bot runs normally without HTTPS.
+   The funnel is turned off again when the setting goes off, when Telecode quits, and at a start with the setting off. If Tailscale is not installed, a warning is logged and the bot runs normally without HTTPS.
 
 **Using with Claude Office add-ins:**
 
@@ -563,6 +566,7 @@ Sits between Claude Code (or any Anthropic-API client) and LM Studio / Ollama / 
 | `enabled` | Start the proxy |
 | `host` | Listen address (default `127.0.0.1`; use `0.0.0.0` for Tailscale Funnel) |
 | `port` | Listen port (default `1235`) |
+| `tailscale_funnel` | Public HTTPS address through Tailscale Funnel (default `false`; the proxy has no login) |
 | `upstream_url` | Backend URL (default `http://localhost:1234` — LM Studio) |
 | `debug` | Dump every request (`data/logs/requests/req_*.json`) and the exact body sent upstream per round (`up_<rid>_r<n>.json`), cleared on startup |
 | `ping_interval` | Seconds between `event: ping` heartbeats sent to the client during long streams (default `10`). `: keepalive` SSE comments still go out every 2s. |
@@ -888,7 +892,7 @@ mcp_server/prompts/    ← drop-in auto-discover (empty by default)
 
 - **Proxy and MCP share tool implementations** (Brave scraper, TTS, STT) but expose them via different protocols. Local models route through the proxy; external MCP clients connect to the MCP server.
 - **Bot sessions can use the proxy as their backend** via `tools.claude-local.env.ANTHROPIC_BASE_URL=http://localhost:1235`.
-- **Tailscale Funnel** (optional, auto-started by `main.py`) exposes both proxy and MCP over HTTPS — lets browser-sandboxed clients (Office add-ins) reach the proxy.
+- **Tailscale Funnel** (optional, off unless `proxy.tailscale_funnel`) exposes both proxy and MCP over HTTPS — lets browser-sandboxed clients (Office add-ins) reach the proxy.
 
 ### File map
 

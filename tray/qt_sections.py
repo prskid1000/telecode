@@ -4093,6 +4093,10 @@ def _tailscale_funnel_card() -> tuple[QFrame, Any]:
 
     card, body = _card("Tailscale Funnel",
                        "Public HTTPS URL for this machine's proxy, served via Tailscale Funnel")
+    body.addWidget(_toggle_row("proxy.tailscale_funnel", "Reachable from the internet",
+                               "Off by default. The proxy has no login: while this is on, anyone who finds the address can use "
+                               "your models, agents, tasks and files. Needed for the Claude Office add-ins. Applies right away."))
+    _funnel_live()
 
     # Status row: colored dot + label + manual refresh
     status_w = QWidget()
@@ -4141,7 +4145,10 @@ def _tailscale_funnel_card() -> tuple[QFrame, Any]:
         copy_btn.setEnabled(bool(url))
 
         proxy_enabled = bool(get_path(read_settings(), "proxy.enabled", False))
-        if st.get("connected"):
+        if get_path(read_settings(), "proxy.tailscale_funnel", False) is not True:
+            dot.setStyleSheet(f"color: {FG_MUTE};")
+            status_lbl.setText("Off: not reachable from the internet")
+        elif st.get("connected"):
             dot.setStyleSheet(f"color: {OK};")
             status_lbl.setText("Connected — funnel live"
                                if proxy_enabled
@@ -8506,6 +8513,23 @@ def _design_local_hook() -> None:
 
 
 _MCP_LIVE_HOOKED = False
+
+
+_FUNNEL_LIVE_HOOKED = False
+
+
+def _funnel_live() -> None:
+    """Turn the funnel on / off as soon as `proxy.tailscale_funnel` flips. Idempotent hook."""
+    global _FUNNEL_LIVE_HOOKED
+    if _FUNNEL_LIVE_HOOKED:
+        return
+    _FUNNEL_LIVE_HOOKED = True
+
+    def _on(path: str) -> None:
+        if path == "proxy.tailscale_funnel":
+            import tailscale_funnel
+            submit(tailscale_funnel.apply)
+    settings_bus().settingChanged.connect(_on)
 
 
 def _mcp_live_start() -> None:

@@ -44,6 +44,7 @@ Approvals: data/telecode.db approvals (gate | tool | memory) → web inbox badge
 ## Key files
 
 - `settings.json` — only config source. `config.py` — read/write accessors (always functions for hot-reload), paths resolve relative to settings.json dir.
+- `tailscale_funnel.py` — the public address (`proxy.tailscale_funnel`, off by default: the proxy has no login); applied at startup, on the tray toggle, and turned off at quit.
 - `main.py` — startup, `asyncio.run(_async_main())`. `bot/supervisor.py` — `BotSupervisor` (full PTB lifecycle + optional auto-restart; `initialize()` deferred so telecode boots offline).
 - `store.py` — topics JSON (topic id per `(user_id, session_key)`).
 - `sessions/{terminal,screen,computer,manager}.py` — PTY+pyte+diff / image+video capture / vision LLM loop / session lifecycle.

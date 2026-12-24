@@ -2,8 +2,6 @@
 import asyncio
 import logging
 import os
-import shutil
-import subprocess
 import sys
 import threading
 
@@ -171,68 +169,6 @@ def _install_asyncio_exception_handler(log: logging.Logger) -> None:
     loop.set_exception_handler(_handler)
 
 
-def _start_tailscale_funnels(log: logging.Logger) -> list[subprocess.Popen]:
-    """Start Tailscale Funnel subprocesses for proxy and MCP server.
-
-    Returns list of Popen objects (empty if tailscale not found).
-    Processes die automatically when the parent exits.
-    """
-    if not shutil.which("tailscale"):
-        log.warning("Tailscale not found on PATH — HTTPS funnel not available. "
-                     "Install Tailscale for external HTTPS access.")
-        return []
-
-    # Get the machine's Tailscale FQDN for logging the HTTPS URL
-    ts_domain = ""
-    try:
-        cmd = ["tailscale", "status", "--json"]
-        if sys.platform == "win32":
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5,
-                                    creationflags=subprocess.CREATE_NO_WINDOW)
-        else:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-        if result.returncode == 0:
-            import json
-            status = json.loads(result.stdout)
-            ts_domain = status.get("Self", {}).get("DNSName", "").rstrip(".")
-    except Exception as exc:
-        log.warning("Could not resolve Tailscale FQDN (%s: %s); funnels will still start.",
-                    type(exc).__name__, exc)
-
-    funnels: list[subprocess.Popen] = []
-    # Each entry: (https_port, local_port, label)
-    # Funnel at root (no --set-path) so paths like /v1/messages arrive unchanged.
-    routes: list[tuple[int, int, str]] = []
-
-    if config.get_nested("proxy.enabled", False):
-        port = int(config.get_nested("proxy.port", 1235))
-        routes.append((443, port, "proxy"))
-
-    if config.get_nested("mcp_server.enabled", False):
-        port = int(config.get_nested("mcp_server.port", 1236))
-        routes.append((8443, port, "mcp"))
-
-    from process import bind_to_lifetime_job
-    for https_port, local_port, label in routes:
-        try:
-            cmd = ["tailscale", "funnel", "--bg", "--https", str(https_port), str(local_port)]
-            if sys.platform == "win32":
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                        creationflags=subprocess.CREATE_NO_WINDOW)
-            else:
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            # Bind to the kill-on-close job so the OS reaps this if we die.
-            bind_to_lifetime_job(proc.pid, proc=proc)
-            funnels.append(proc)
-            port_suffix = "" if https_port == 443 else f":{https_port}"
-            url = f"https://{ts_domain}{port_suffix}" if ts_domain else f"<tailscale>{port_suffix}"
-            log.info("Tailscale Funnel (%s): %s -> localhost:%d (pid %d)", label, url, local_port, proc.pid)
-        except Exception as exc:
-            log.warning("Failed to start Tailscale Funnel for %s: %s", label, exc)
-
-    return funnels
-
-
 async def _preload_one(supervisor, model: str, log) -> None:
     try:
         active = await supervisor.ensure_model(model)
@@ -346,12 +282,9 @@ async def _async_main(token: str) -> None:
     except Exception as exc:
         log.error("MCP server startup failed: %s", exc, exc_info=True)
 
-    try:
-        funnels = _start_tailscale_funnels(log)
-        if funnels:
-            app.bot_data["_tailscale_funnels"] = funnels
-    except Exception as exc:
-        log.error("Tailscale funnel startup failed: %s", exc, exc_info=True)
+    # Its CLI calls take seconds: off the loop, and nothing waits for them.
+    import tailscale_funnel
+    app.bot_data["_funnel_apply"] = asyncio.get_running_loop().run_in_executor(None, tailscale_funnel.apply)
 
     try:
         from docgraph.process import autostart_all as docgraph_autostart
@@ -397,16 +330,8 @@ async def _async_main(token: str) -> None:
     except Exception:
         pass
 
-    for proc in app.bot_data.get("_tailscale_funnels", []):
-        try:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2)
-        except Exception:
-            pass
+    if tailscale_funnel.enabled():
+        await asyncio.get_running_loop().run_in_executor(None, tailscale_funnel.stop)
 
     try:
         await bot_sup.shutdown_app()
