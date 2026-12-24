@@ -1674,3 +1674,15 @@ def test_the_git_status_section_of_the_first_user_message_goes():
     assert "abc123" not in last and "</system-reminder>\ntask" in last
     mine = "# gitStatus\nhow do I read git status?"
     assert strip_turn_context(mine) == mine
+
+
+def test_only_the_git_status_snapshot_itself_goes():
+    from proxy.tool_registry import strip_turn_context
+    snap = "This is the git status at the start of the conversation.\n\nCurrent branch: main\n\nRecent commits:\nabc1234 fix a thing\n"
+    for head in ("# gitStatus\n", "gitStatus: "):
+        out = strip_turn_context(f"Explain this:\n{head}{snap}\nWhy is the branch main?")
+        assert "abc1234" not in out and out.startswith("Explain this:") and out.endswith("Why is the branch main?")
+        out = strip_turn_context(f"{head}{snap}\nThe following skills are available\n- x\n\nToday's date is 2026-12-24.")
+        assert "abc1234" not in out and "- x" in out and "Today's date is" in out
+        cut = f"Explain this:\n{head}This is the git status at the start.\n\nWhy is the branch main?"
+        assert strip_turn_context(cut) == cut

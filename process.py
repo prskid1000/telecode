@@ -565,6 +565,8 @@ class LlamaSupervisor:
         self._switch_task: Optional[asyncio.Task] = None
         self._wanted: dict[str, float] = {}  # target model -> when its first waiter arrived (insertion order = FIFO)
         self._wanted_n: dict[str, int] = {}  # target model -> waiters registered for it
+        self._saving = False  # a planned stop is saving the conversations: the server is up, but no request may start on it
+        self._closed = False  # Telecode is quitting: nothing is loaded any more
         self._exclusive_since: list[float] = []  # when each waiting run_exclusive arrived
         self._load_seq = 0  # bumped after every switch attempt
         self._load_errors: dict[str, tuple[int, BaseException]] = {}  # target -> (seq, error) of its last failed switch
@@ -603,6 +605,16 @@ class LlamaSupervisor:
     async def stop(self) -> None:
         async with self._lock:
             await self._stop_locked(save=True)
+        await self._notify()
+
+    async def close(self) -> None:
+        """Stop for good (Telecode quits): requests that wait or arrive now fail instead of loading a model again."""
+        self._closed = True
+        await self._notify()
+        await self.stop()
+
+    def saving(self) -> bool:
+        return self._saving
 
     async def run_exclusive(self, fn, *args):
         """Run blocking `fn(*args)` in an executor with no llama-server of ours running (e.g. the load benchmark).
@@ -649,7 +661,9 @@ class LlamaSupervisor:
             seq0 = self._load_seq
             try:
                 while True:
-                    if not self._switching and not self._exclusive_due_locked():
+                    if self._closed:
+                        raise ModelLoadError("Telecode is shutting down")
+                    if not self._switching and not self._saving and not self._exclusive_due_locked():
                         live = self.alive()
                         if live and self._active_model == resolved:
                             # a waiter registered for this model is part of the batch its switch served: always admitted
@@ -1251,7 +1265,11 @@ class LlamaSupervisor:
     async def _stop_locked(self, save: bool = False) -> None:
         """save: a planned stop of a healthy server, its conversations go to disk first."""
         if save and self.alive():
-            await self._save_conversations(self._active_model)
+            self._saving = True
+            try:
+                await self._save_conversations(self._active_model)
+            finally:
+                self._saving = False  # no await from here to `_proc = None`: no request can start on the old server
         proc = self._proc
         self._proc = None
         self._active_model = ""
@@ -1392,9 +1410,11 @@ async def get_supervisor() -> LlamaSupervisor:
 
 
 async def shutdown_supervisor() -> None:
-    global _SUPERVISOR
+    """Telecode quits. The closed supervisor stays in place, so a late request cannot create a new one and load a model."""
     if _SUPERVISOR is not None:
-        try:
-            await _SUPERVISOR.stop()
-        finally:
-            _SUPERVISOR = None
+        await _SUPERVISOR.close()
+
+
+def supervisor_saving() -> bool:
+    """Is a planned stop writing the conversations to disk right now? (any thread)"""
+    return _SUPERVISOR is not None and _SUPERVISOR.saving()

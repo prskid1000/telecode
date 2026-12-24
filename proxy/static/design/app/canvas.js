@@ -269,7 +269,9 @@ function renderEditor(body, bar) {
   // Nobody answers until the next `ready`. Heard from its window, not from a message: one posted
   // that late has no source any more, and one posted earlier is wrong when the user calls the
   // navigation off in the browser's prompt.
-  const pageGone = () => {
+  // `persisted`: the whole tab went into the browser's back/forward cache; Back shows this very page again.
+  const pageGone = (e) => {
+    if (e.persisted) return;
     ready = false; status.textContent = "Loading the canvas…";
     leaving?.answer({ ok: true });
   };

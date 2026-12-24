@@ -625,6 +625,11 @@ s = shell("P"); all = [s.go(home, true), s.go(Q, true)]; await tick(); assert.de
 assert.deepEqual(s.log, ["save", "open Q"]);
 s = shell("P"); all = [s.go(home, true)]; await tick(); s.end(false); await Promise.all(all);
 assert.deepEqual(s.log, ["save", "stay here=false push=true"]);
+// Back, then a link while the canvas saves, and the user stays: Back had already changed the address.
+s = shell("P"); all = [s.go(home), s.go(home, true)]; await tick(); s.end(false); await Promise.all(all);
+assert.deepEqual(s.log, ["save", "stay here=false push=false"]);
+all = [s.go(home, true)]; await tick(); s.end(false); await Promise.all(all);
+assert.equal(s.log.at(-1), "stay here=false push=true");
 // Already there and nothing under way: nothing happens.
 s = shell("P"); await s.go(P); assert.deepEqual(s.log, []);
 // Waiting for the editor ends with its answer, with its page, or in time.
@@ -655,10 +660,28 @@ def test_overlapping_navigations_in_the_shell(td, tmp_path):
 def test_the_shell_stops_waiting_when_the_canvas_page_goes():
     app = REPO / "proxy" / "static" / "design" / "app"
     canvas = (app / "canvas.js").read_text(encoding="utf-8")
-    gone = canvas[canvas.index("const pageGone"):][:200]
+    gone = canvas[canvas.index("const pageGone"):][:250]
+    assert "if (e.persisted) return;" in gone              # the back/forward cache: the page comes back as it was
     assert "ready = false" in gone and "leaving?.answer({ ok: true })" in gone
     assert 'addEventListener("pagehide", pageGone)' in canvas and canvas.count("watchPage") == 3
     assert "createNavigator" in (app / "main.js").read_text(encoding="utf-8")
+
+
+def test_a_save_between_hash_and_copy_is_stored_under_its_own_hash(td, monkeypatch):
+    from services.design import versions
+    pid, d = _project(td)
+    (d / "a.html").write_text("one", encoding="utf-8")
+    real = versions._hash_file
+
+    def hash_file(p):
+        sha = real(p)
+        if p.name == "a.html":
+            p.write_text("two", encoding="utf-8")
+        return sha
+    monkeypatch.setattr(versions, "_hash_file", hash_file)
+    rec, _ = versions.snapshot(pid, "user")
+    assert versions.file_at(pid, rec["v"], "a.html") == b"two"
+    assert versions.hashlib.sha256(b"two").hexdigest() == rec["files"]["a.html"]
 
 
 def test_a_version_can_be_taken_on_request(td):
@@ -687,3 +710,57 @@ def test_save_open_says_why(td, monkeypatch):
         raise eb.EditorBridgeError("The canvas could not be saved")
     monkeypatch.setattr(eb, "request", request)
     assert asyncio.run(eb.save_open("x")) == "The canvas could not be saved"
+
+
+STAGE_TEST = r"""
+const [,, puppeteerDir, chrome, base, a, b] = process.argv;
+const puppeteer = require(puppeteerDir);
+(async () => {
+  const br = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--no-first-run"] });
+  try {
+    const page = await br.newPage();
+    await page.setRequestInterception(true);
+    // the view's module comes last: everything else about opening the project is over by then
+    page.on("request", (r) => setTimeout(() => r.continue().catch(() => {}), /\/(preview|code|canvas)\.js/.test(r.url()) ? 700 : 0));
+    const drawn = async (what) => {
+      try { await page.waitForFunction(() => document.querySelector(".stage-body")?.childElementCount > 0, { timeout: 8000 }); }
+      catch { throw new Error("empty stage: " + what); }
+    };
+    for (const view of ["preview", "code", "canvas"]) {
+      await page.goto(`${base}/design?project=${a}&view=${view}`, { waitUntil: "domcontentloaded" });
+      await drawn("first open, " + view);
+    }
+    await page.goto(`${base}/design?project=${a}&view=code`, { waitUntil: "domcontentloaded" });
+    await drawn("code");
+    const go = (id) => page.evaluate((id) => { history.pushState(null, "", `/design?project=${id}&view=code`); dispatchEvent(new PopStateEvent("popstate")); }, id);
+    await go(b);
+    await page.waitForFunction(() => !document.querySelector(".stage-body")?.childElementCount, { timeout: 3000 }).catch(() => {});
+    await drawn("another project");
+    console.log("stage ok");
+  } finally { await br.close(); }
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def test_an_opened_project_always_shows_its_view(td, tmp_path):
+    import shutil
+    from pathlib import Path
+    node = shutil.which("node")
+    pup = REPO / "tools" / "realwork" / "scorer" / "node_modules" / "puppeteer-core"
+    chrome = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+    if not node or not pup.exists() or not chrome.exists():
+        pytest.skip("needs node, puppeteer-core and Chrome")
+    ids = []
+    for title in ("A", "B"):
+        pid, d = _project(td, title)
+        (d / "a.html").write_text("<p>hello</p>", encoding="utf-8")
+        ids.append(pid)
+    script = tmp_path / "stage.cjs"
+    script.write_text(STAGE_TEST, encoding="utf-8")
+
+    async def go(client):
+        proc = await asyncio.create_subprocess_exec(node, str(script), str(pup), str(chrome), str(client.make_url("")).rstrip("/"), *ids,
+                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await asyncio.wait_for(proc.communicate(), 90)
+        assert proc.returncode == 0 and b"stage ok" in out, out.decode("utf-8", "replace")
+    _run_app(go)

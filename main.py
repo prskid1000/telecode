@@ -377,9 +377,11 @@ async def _async_main(token: str) -> None:
     log.info("Shutdown signal received.")
 
     # ── Shutdown (mirrors old _post_shutdown) ─────────────────────────
+    # llama-server first (next to DocGraph): its conversations are saved to disk before the kill, and the tray's quit
+    # timer ends the process soon after the rest hangs. A closed supervisor loads nothing for requests that still arrive.
     try:
         from docgraph.process import shutdown_all as docgraph_shutdown
-        await docgraph_shutdown()
+        await asyncio.gather(shutdown_supervisor(), docgraph_shutdown(), return_exceptions=True)
     except Exception:
         pass
 
@@ -392,11 +394,6 @@ async def _async_main(token: str) -> None:
 
     try:
         await bot_sup.stop()
-    except Exception:
-        pass
-
-    try:
-        await shutdown_supervisor()
     except Exception:
         pass
 

@@ -139,8 +139,7 @@ def take_snapshot(pid: str) -> Dict[str, Any]:
                 total += size
                 if total > MAX_SNAPSHOT_BYTES:
                     raise ValueError("project too large to snapshot for sharing")
-                sha = versions._hash_file(p)
-                versions._store_blob(root, p, sha)
+                sha = versions._store_blob(root, p, versions._hash_file(p))
             except OSError:
                 continue
             files[rel] = sha

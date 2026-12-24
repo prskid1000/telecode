@@ -94,6 +94,8 @@ class StallWatchdog(QObject):
         # frames vary from sample to sample and must not defeat the rate limit)
         own = stack.split("Other threads at that moment:")[0].strip()
         key = "\n".join(own.splitlines()[-2:]) if own else ""
+        if own.startswith("(the whole process stood still"):
+            key = "(whole process)"  # its text holds the measured time, different on every stall
         last = self._last_logged.get(key, 0.0)
         if now - last >= self.rate_limit_s:
             self._last_logged[key] = now

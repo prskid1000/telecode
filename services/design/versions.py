@@ -90,16 +90,21 @@ def tracked_tree(root: Path) -> Dict[str, Path]:
     return out
 
 
-def _store_blob(root: Path, p: Path, sha: str) -> None:
+def _store_blob(root: Path, p: Path, sha: str) -> str:
+    """Keep the content of `p` (hashed as `sha` just before). Returns the hash of what was stored: a save may have
+    landed between the two reads, and an object must hold what its name says."""
     obj = _vdir(root) / "objects" / sha
     if obj.exists():
-        return
+        return sha
     obj.parent.mkdir(parents=True, exist_ok=True)
     tmp = obj.with_name(obj.name + ".tmp")
+    h = hashlib.sha256()
     with p.open("rb") as src, tmp.open("wb") as dst:
         for chunk in iter(lambda: src.read(1024 * 1024), b""):
+            h.update(chunk)
             dst.write(chunk)
-    os.replace(tmp, obj)
+    os.replace(tmp, obj.with_name(h.hexdigest()))
+    return h.hexdigest()
 
 
 def list_versions(pid: str) -> Optional[List[Dict[str, Any]]]:
@@ -144,8 +149,7 @@ def snapshot(pid: str, origin: str, *, turn_id: Optional[str] = None,
         tree: Dict[str, str] = {}
         for rel, p in tracked_tree(root).items():
             try:
-                sha = _hash_file(p)
-                _store_blob(root, p, sha)
+                sha = _store_blob(root, p, _hash_file(p))
             except OSError as exc:
                 logger.warning("design versions: skip %s: %s", rel, exc)
                 continue

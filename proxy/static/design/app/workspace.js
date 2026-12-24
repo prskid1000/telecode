@@ -353,20 +353,22 @@ function drawViewSwitch() {
 let stageCleanup = null;
 let stageLeaving = null;   // promise while the canvas saves before it is removed
 let stageDraw = 0;
+let stageDown = false;     // the canvas was taken down and nothing is drawn in its place yet
 // The canvas editor saves before its page goes; the stage follows when it has. While it saves,
 // further calls only change what is shown next. Everything else is redrawn at once.
 export function drawStage() {
   if (!els.stageBody || stageLeaving) return;
   if (!stageCleanup?.leave) { renderStage(); return; }
   if (stageCleanup.current()) return;
-  leaveStage().then((left) => {
-    if (left) renderStage();
-    else if (stageCleanup) {   // stays on the canvas
-      prefs.set("canvasEngine", "editor");
-      S.view = "canvas"; writeUrl(); drawViewSwitch();
-      if (S.mtab) { S.mtab = "canvas"; applyMTab(); }
-    }
-  });
+  leaveStage().then((left) => { if (left) renderStage(); });
+}
+// The user stays on the canvas, whichever view was asked for meanwhile.
+function backToCanvas() {
+  if (!stageCleanup) return;
+  prefs.set("canvasEngine", "editor");
+  if (S.view !== "canvas") { S.view = "canvas"; writeUrl(); }
+  drawViewSwitch();
+  if (S.mtab) { S.mtab = "canvas"; applyMTab(); }
 }
 // Resolves to false when the user stays because the canvas could not be saved.
 export function leaveStage() {
@@ -375,19 +377,21 @@ export function leaveStage() {
   if (!leave) return Promise.resolve(true);
   stageLeaving = leave().catch((e) => { console.error(e); return true; }).then((left) => {
     stageLeaving = null;
-    if (left) endStage();
+    if (left) { endStage(); stageDown = true; } else backToCanvas();
     return left;
   });
   return stageLeaving;
 }
-// How a leave that is under way ends (true / false); null when there is none.
-export const stageSettled = () => stageLeaving || Promise.resolve(null);
+// How a leave that is under way ends (true / false), or true when one has just taken the canvas down; else null.
+export const stageSettled = () => stageLeaving || Promise.resolve(stageDown || null);
 function endStage() {
+  stageDraw++;   // a view still being loaded is not drawn any more
   if (stageCleanup) { try { stageCleanup(); } catch {} stageCleanup = null; }
 }
 function renderStage() {
   endStage();
-  const draw = ++stageDraw;
+  stageDown = false;
+  const draw = stageDraw;
   clear(els.stagebar); clear(els.stageBody);
   const mod = S.view === "code" ? import("./code.js") : S.view === "preview" ? import("./preview.js") : import("./canvas.js");
   mod.then((m) => { if (draw === stageDraw) stageCleanup = m.render(els.stageBody, els.stagebar) || null; }).catch((e) => { console.error(e); toastError(e); });
@@ -556,7 +560,7 @@ bus.on("files", () => drawRail());
 // ── Events (SSE, with a polling fallback) ────────────────────────────────
 const EVENT_TYPES = ["turn", "delta", "tool", "todo", "files", "form", "check", "title", "thumbnail", "comments", "assets", "error", "show", "agents", "chat", "docs"];
 function connect(pid) {
-  disconnect();   // clears `opened` too: openProject sets it afterwards
+  closeEvents();   // clears `opened` too: openProject sets it afterwards
   let opened = false;
   try { es = new EventSource(P_(pid) + "/events"); }
   catch { startPolling(); return; }
@@ -583,7 +587,10 @@ function startPolling() {
   mount(els.saveState || h("span"), h("span", { class: "dot" }), "Polling");
   pollTimer = setInterval(() => bus.emit("poll"), 2500);
 }
-export function disconnect() {
+// The project is left: a view still being loaded is not drawn any more.
+export function disconnect() { stageDraw++; closeEvents(); }
+// Only the event stream: connect() runs right after the first drawStage(), whose view may still be loading.
+function closeEvents() {
   opened = null;
   if (es) { es.close(); es = null; }
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }

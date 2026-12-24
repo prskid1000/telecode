@@ -2584,7 +2584,7 @@ def _llama_version_manager_card(window) -> QWidget:
             try:
                 from process import _SUPERVISOR  # type: ignore
                 if _SUPERVISOR and loop is not None and _SUPERVISOR.alive():
-                    _asyncio.run_coroutine_threadsafe(_SUPERVISOR.stop(), loop).result(timeout=20)
+                    _asyncio.run_coroutine_threadsafe(_SUPERVISOR.stop(), loop).result(timeout=60)  # up to 20 s of it saves the conversations
             except Exception as exc:
                 log.warning("supervisor stop before restore failed: %s", exc)
             return upd.restore_backup(ts)

@@ -407,6 +407,23 @@ def _cut_env_block(text: str, start_re: "re.Pattern[str]", keep=None) -> str:
     return out
 
 
+_GIT_COMMITS_RE = re.compile(r"^Recent commits:[ \t]*\n(?:[0-9a-f]{4,40} [^\n]*(?:\n|$))*", re.M)
+
+
+def _cut_git_status(text: str, start_re: "re.Pattern[str]") -> str:
+    """Remove Claude Code's git status snapshot: up to the end of its commit list, which closes it; without one, up to the
+    next section. With neither, the end is unknown and the text stays (it may be a quote with a question after it)."""
+    m = start_re.search(text)
+    if not m:
+        return text
+    ends = [x.start() for x in (_CTX_BOUNDARY_RE.search(text, m.end()), _TOP_HEADING_RE.search(text, m.end()),
+                                _TURN_BOUNDARY_RE.search(text, m.end())) if x]
+    commits = _GIT_COMMITS_RE.search(text, m.end(), min(ends) if ends else len(text))
+    if commits:
+        return _splice(text, m.start(), commits.end(), "")
+    return _splice(text, m.start(), min(ends), "") if ends else text
+
+
 def strip_turn_context(text: str, *, agents: bool = True, skills: bool = False,
                        mcp: bool = False, client_tool_search: bool = False) -> str:
     """Remove the toggled-on listings (agent-type roster on by default).
@@ -417,11 +434,8 @@ def strip_turn_context(text: str, *, agents: bool = True, skills: bool = False,
     noise strip_client_system_noise removes there (anchored on Claude Code's exact wording)."""
     env: list[str] = []
     text = _cut_env_block(text, _ENV_BLOCK_RE, keep=lambda b: env.append(_compact_env(b)) or "")
-    m = _GIT_STATUS_CTX_RE.search(text)
-    if m:
-        end = _CTX_BOUNDARY_RE.search(text, m.end())
-        text = _splice(text, m.start(), end.start() if end else len(text), "")
-    text = _cut_env_block(text, _GIT_STATUS_RE)
+    text = _cut_git_status(text, _GIT_STATUS_CTX_RE)
+    text = _cut_git_status(text, _GIT_STATUS_RE)
     if client_tool_search:
         text = _cut_to_boundary(text, _CLIENT_DEFERRED_RE)
         text = _CLIENT_NO_TOOLSEARCH_RE.sub("", text)

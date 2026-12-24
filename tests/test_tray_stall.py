@@ -55,5 +55,8 @@ def test_a_stall_of_the_whole_process_says_so():
         wd._sample = None
         wd._on_beat()
         assert "whole process stood still" in reported[0] and "Other threads" in reported[0]
+        wd._beat = wd._monitor_at = time.monotonic() - 0.7     # another length, still one line in the log per rate limit
+        wd._on_beat()
+        assert len(reported) == 2 and len(wd._last_logged) == 1
     finally:
         wd.stop()

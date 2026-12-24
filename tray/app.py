@@ -301,10 +301,19 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
         # …) force-exit. os._exit() releases our Windows Job Object handle,
         # so every child process bound via proc_group (llama-server, Tailscale
         # funnels, PTY-driven CLIs) is kernel-reaped automatically.
+        # While llama-server's conversations are being written to disk the 5 s start again (40 s at most).
         def _nuke() -> None:
+            import time
+            from process import supervisor_saving
+            hard = time.monotonic() + 40.0
+            limit = time.monotonic() + 5.0
+            while time.monotonic() < min(limit, hard):
+                time.sleep(0.2)
+                if supervisor_saving():
+                    limit = time.monotonic() + 5.0
             log.warning("tray: graceful shutdown timed out — forcing os._exit(0)")
             os._exit(0)
-        threading.Timer(5.0, _nuke).start()
+        threading.Thread(target=_nuke, name="quit-timer").start()
     quit_action.triggered.connect(_quit)
     menu.addAction(quit_action)
 

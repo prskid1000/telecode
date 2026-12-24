@@ -478,3 +478,37 @@ async def test_a_server_that_does_not_answer_never_blocks_the_stop(sup, monkeypa
     await sup.ensure_model("A")
     await asyncio.wait_for(sup.stop(), 10)
     assert not sup.alive()
+
+
+@pytest.mark.asyncio
+async def test_a_request_during_the_save_of_a_stop_gets_a_fresh_server(sup, monkeypatch):
+    saving, go = asyncio.Event(), asyncio.Event()
+
+    async def save(model, timeout=20.0):
+        saving.set()
+        await go.wait()
+    monkeypatch.setattr(sup, "_save_conversations", save)
+    await sup.ensure_model("A")
+    stop = asyncio.create_task(sup.stop())
+    await saving.wait()
+    assert sup.saving()
+
+    async def request():
+        async with sup.use_model("A"):
+            return sup.alive(), sup._proc
+    req = asyncio.create_task(request())
+    await asyncio.sleep(0.1)
+    assert not req.done() and sup._inflight == 0
+    go.set()
+    await stop
+    alive, proc = await asyncio.wait_for(req, 10)
+    assert alive and proc is not sup.t.procs[0] and not sup.saving()
+
+
+@pytest.mark.asyncio
+async def test_a_closed_supervisor_loads_nothing_again(sup):
+    await sup.ensure_model("A")
+    await sup.close()
+    with pytest.raises(ModelLoadError):
+        await asyncio.wait_for(sup.ensure_model("A"), 5)
+    assert not sup.alive() and len(sup.t.procs) == 1
