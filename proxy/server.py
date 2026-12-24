@@ -14,6 +14,7 @@ confined to the `ClientAdapter` subclasses at the top of this file.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import heapq
 import json
 import logging
@@ -712,12 +713,11 @@ def _apply_tool_transforms(
     has_schema_req = "grammar" in body or (
         isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")
     )
+    if has_schema_req and not any(_fn_name(t) != "StructuredOutput" for t in tools):
+        body.pop("tools", None)
+        body.pop("tool_choice", None)
+        return body, []
     if has_schema_req and body.get("tool_choice") != "none":  # "none": no call can carry the schema, the grammar stays
-        other_tools = [t for t in tools if _fn_name(t) != "StructuredOutput"]
-        if not other_tools:
-            body.pop("tools", None)
-            body.pop("tool_choice", None)
-            return body, []
         body.pop("response_format", None)
         body.pop("grammar", None)
         if not any(_fn_name(t) == "StructuredOutput" for t in tools):
@@ -1785,6 +1785,8 @@ async def _fire_lmcache_prefetch(internal_body: dict[str, Any]) -> None:
     payload: dict[str, Any] = {"messages": internal_body["messages"]}
     if internal_body.get("tools"):
         payload["tools"] = internal_body["tools"]
+    if internal_body.get("chat_template_kwargs"):  # they change the rendered prompt
+        payload["chat_template_kwargs"] = internal_body["chat_template_kwargs"]
     headers = {"Content-Type": "application/json"}
     api_key = llama_cfg.api_key()
     if api_key:
@@ -1972,12 +1974,15 @@ async def _prepare_internal_body(
     #     transforms, so settings and injections never change the key.
     conv_key = conv_state.conversation_key(body, internal.get("messages") or [])
     if (conv_state.session_id(body) is None
+            and not request.path.endswith(("/count_tokens", ":countTokens"))  # only counts, starts nothing
             and not any(m.get("role") in ("assistant", "tool") for m in internal.get("messages") or [])):
         # No session id and nothing answered yet: a new conversation that only shares its first message with an
-        # older one, so that one's date, notes and tool list are not its own.
-        state = conv_state.STORE.restart(conv_key, keep=("warm", "last_chars"))
+        # older one: an entry last used on an earlier day is started afresh.
+        state = conv_state.STORE.restart(conv_key, _today(), keep=("warm", "last_chars"))
     else:
         state = conv_state.STORE.get(conv_key)
+    if state is not None and not request.path.endswith(("/count_tokens", ":countTokens")):
+        state["day"] = _today()
     _eff_hdr = (request.headers.get("X-Telecode-Uniform-Effort") or "").strip().lower()
     _uniform_effort = proxy_config.uniform_template_effort()
     if _eff_hdr in ("0", "false", "no", "off"):
@@ -2611,6 +2616,22 @@ async def _write_stream_error(
             await _write_sse(resp, b"data: [DONE]\n\n")
 
 
+async def _end_with_error(
+    resp: web.StreamResponse,
+    request: web.Request,
+    write_lock: asyncio.Lock,
+    adapter: ClientAdapter,
+    message: str,
+) -> None:
+    """Close the client's open block and end its message with an error."""
+    tail = adapter.close_open_block()
+    if tail:
+        async with write_lock:
+            await _ensure_prepared(resp, request)
+            await _write_sse(resp, tail)
+    await _write_stream_error(resp, request, write_lock, adapter, 502, message)
+
+
 class InterceptedToolCall:
     """Signal object: upstream started with a tool_call that matched our
     intercept set. Caller handles the call and re-invokes upstream."""
@@ -2782,8 +2803,9 @@ async def _run_upstream_round(
                         await _write_stream_error(resp, request, write_lock, adapter, upstream_resp.status, errtext)
                         return None
 
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")  # a read can end inside a character
                     async for chunk in upstream_resp.content.iter_any():
-                        text = chunk.decode("utf-8", errors="replace")
+                        text = decoder.decode(chunk)
                         buf += text
 
                         while "\n\n" in buf:
@@ -2815,6 +2837,8 @@ async def _run_upstream_round(
                                 )
                                 if stats.get("retry_empty") or stats.get("retry_structured_tool"):
                                     return None
+                                if require_text and flushed_buffered:
+                                    decided = "passthrough"
                                 if decided == "passthrough":
                                     async with write_lock:
                                         await _write_sse(resp, adapter.end_stream())
@@ -3005,6 +3029,10 @@ async def _run_upstream_round(
                             # else decided is None: still pre-decision, keep reading
                     if captured is not None:
                         return captured
+                    if not stats.get("finish_reason"):
+                        # cut off: neither a finished answer nor a call to run, and the client still waits for an end
+                        await _end_with_error(resp, request, write_lock, adapter, "upstream closed the stream before the end of the answer")
+                        return None
                     # stream closed without [DONE]: still finish the client's message
                     flushed_buffered = await _finalize_buffered_events(
                         require_text=require_text,
@@ -3409,6 +3437,7 @@ async def _run_streaming_leased(
                     })
 
             if result_content is None:
+                await _end_with_error(resp, request, write_lock, adapter, f"the tool {tool_name} has no handler")
                 break
 
             if status_line:
@@ -3441,6 +3470,10 @@ async def _run_streaming_leased(
                     "content": result_content,
                 },
             ])
+        else:
+            # every round ended in a call of ours
+            log.warning("no answer after %d tool rounds (proxy.max_roundtrips)", max_roundtrips)
+            await _end_with_error(resp, request, write_lock, adapter, f"no answer after {max_roundtrips} tool rounds")
     finally:
         await _stop_heartbeat(heartbeat)
 
@@ -3567,7 +3600,8 @@ async def _run_non_streaming_leased(
         finish = choice.get("finish_reason")
 
         if finish != "tool_calls" and not tool_calls:
-            if finish != "length" and _structured_tool_needed(body, core_visible_names, structured_retried):
+            if (finish != "length" and _rt + 1 < max_roundtrips  # no round left to ask again: the text is the answer
+                    and _structured_tool_needed(body, core_visible_names, structured_retried)):
                 structured_retried = True
                 log.info("non-stream StructuredOutput offered without tool_call — forcing StructuredOutput on retry")
                 _apply_structured_output_retry(
@@ -3711,7 +3745,7 @@ async def _run_non_streaming_leased(
                         "suggestions": [m.get("name", "") for m in search_matches],
                     })
 
-            if not result_text:
+            if result_text is None:
                 continue
 
             if matched:
@@ -3734,6 +3768,13 @@ async def _run_non_streaming_leased(
 
         if synthetic_done or not handled:
             break
+    else:
+        # every round ended in a call of ours: the last one is not the client's to run
+        log.warning("no answer after %d tool rounds (proxy.max_roundtrips)", max_roundtrips)
+        return web.json_response(
+            {"type": "error", "error": {"type": "upstream_error", "status": 502, "body": f"no answer after {max_roundtrips} tool rounds"}},
+            status=502,
+        )
 
     # Prepend summaries to first text block (managed-tool visibility)
     if summaries:
@@ -3928,13 +3969,16 @@ async def handle_openai_responses(request: web.Request) -> web.StreamResponse:
         log.warning("responses: dropped non-function tool type(s) %s — llama.cpp "
                     "supports function tools only", sorted(set(dropped)))
 
-    try:
+    async def _leased() -> web.StreamResponse:
         supervisor = await get_supervisor()
         async with supervisor.use_model(active):
-            resp = await _until_client_leaves(request, _responses_upstream(request, rid, fwd, client_model))
-            if resp.status == 499:
-                request_log.finish(rid, 499, error="client disconnected")
-            return resp
+            return await _responses_upstream(request, rid, fwd, client_model)
+
+    try:
+        resp = await _until_client_leaves(request, _leased())
+        if resp.status == 499:
+            request_log.finish(rid, 499, error="client disconnected")
+        return resp
     except ModelLoadError as exc:
         log.error("model swap failed: %s", exc, exc_info=True)
         request_log.finish(rid, 503, error=str(exc))
@@ -4018,7 +4062,6 @@ async def _responses_upstream(request: web.Request, rid: Any, fwd: dict[str, Any
                         request_log.finish(rid, 200)
                         return web.json_response(data)
 
-                    import codecs
                     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     buf = ""
                     events = 0

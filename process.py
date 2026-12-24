@@ -565,6 +565,7 @@ class LlamaSupervisor:
         self._switch_task: Optional[asyncio.Task] = None
         self._wanted: dict[str, float] = {}  # target model -> when its first waiter arrived (insertion order = FIFO)
         self._wanted_n: dict[str, int] = {}  # target model -> waiters registered for it
+        self._exclusive_since: list[float] = []  # when each waiting run_exclusive arrived
         self._load_seq = 0  # bumped after every switch attempt
         self._load_errors: dict[str, tuple[int, BaseException]] = {}  # target -> (seq, error) of its last failed switch
         self._held_proc: Optional[subprocess.Popen] = None  # stopped server whose GPU release was not confirmed
@@ -606,13 +607,19 @@ class LlamaSupervisor:
     async def run_exclusive(self, fn, *args):
         """Run blocking `fn(*args)` in an executor with no llama-server of ours running (e.g. the load benchmark).
 
-        Waits until no request is in flight and no switch runs, unloads the model, and keeps it that way while
+        Waits until no request is in flight and no switch runs (after `llamacpp.switch_max_wait_sec` new requests wait
+        behind it, or steady traffic would hold it up forever), unloads the model, and keeps it that way while
         `fn` runs: requests that arrive meanwhile wait like they wait for a switch, then load their model as usual.
         Returns what `fn` returns."""
         async with self._cond:
-            while self._switching or self._inflight > 0:
-                await self._wait_locked()
-            self._switching = True
+            since = time.time()
+            self._exclusive_since.append(since)
+            try:
+                while self._switching or self._inflight > 0:
+                    await self._wait_locked()
+                self._switching = True
+            finally:
+                self._exclusive_since.remove(since)
         try:
             async with self._lock:
                 await self._stop_locked()
@@ -642,7 +649,7 @@ class LlamaSupervisor:
             seq0 = self._load_seq
             try:
                 while True:
-                    if not self._switching:
+                    if not self._switching and not self._exclusive_due_locked():
                         live = self.alive()
                         if live and self._active_model == resolved:
                             # a waiter registered for this model is part of the batch its switch served: always admitted
@@ -668,6 +675,10 @@ class LlamaSupervisor:
                         self._wanted.pop(resolved, None)
                     else:
                         self._wanted_n[resolved] = n
+
+    def _exclusive_due_locked(self) -> bool:
+        """Has a `run_exclusive` waited so long that nothing new may start before it?"""
+        return bool(self._exclusive_since) and time.time() - min(self._exclusive_since) >= cfg.switch_max_wait_sec()
 
     def _other_wanted_locked(self) -> list[str]:
         """Targets that waiters want, other than the live loaded model, oldest first."""
@@ -834,11 +845,12 @@ class LlamaSupervisor:
                 _terminate_child(proc)
                 for _ in range(20):
                     if proc.poll() is not None:
-                        return
+                        break
                     await asyncio.sleep(0.1)
-                await loop.run_in_executor(None, lambda: kill_process_tree(proc.pid, force=True))
+                else:
+                    await loop.run_in_executor(None, lambda: kill_process_tree(proc.pid, force=True))
                 if proc.poll() is not None:
-                    return
+                    continue  # not return: a new server may have started meanwhile, and it relies on this task
                 _LLAMA_LOG.error("llama.cpp: pid %d is still running after the VRAM guard's kill, trying again", proc.pid)
 
     def _ensure_ram_floor(self) -> None:

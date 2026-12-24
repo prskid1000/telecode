@@ -757,11 +757,18 @@ whole conversion and arena); set it to 147456 in the server's environment to tra
 - `0004`: the pool trim waits until no CUDA graph is being captured. Top-k with an empty last block no longer repeats an index.
 - `0005`: a failed decode drops the slot's state instead of saving it to LMCache; idle work runs while the server is idle (LMCache
   flush); rollback states are exact; one slot's prompt error no longer ends the others. LMCache files carry a fingerprint of model, draft
-  model, KV types and adapters (`LMC5`; older files still load), an entry that cannot be restored is dropped, hits carry over to
+  model, KV types and adapters (`LMC5`; older files still load), a damaged entry is dropped, hits carry over to
   the next turn, unfinished `.tmp` files older than an hour are deleted, and a prefetched entry nobody took is freed after 60 s.
 - `0005`: a waiting prompt is ranked by what it will really read (tokens another slot lends count as read) and gains 64 tokens per pass it
   waits, so prompts of about the same length run in the order they came. Before, two of ten requests on four slots sat ~30 s behind later
-  ones. Prompt sharing needs equal adapters and `cache_prompt`.
+  ones; after it (`rev1224-queue10b`, same shape, a heavily loaded machine) a later request finished at most ~5 s before an earlier one.
+  Prompt sharing needs equal adapters and `cache_prompt`.
+- `0005`, second review round: only proven damage deletes an LMCache file. A restore the context refuses (no free cells) first frees idle
+  slots and tries again; an entry on disk refused three times leaves the index, its file stays. No memory during a save or a restore is
+  logged instead of ending the server. A task that is refused at launch leaves the slot's conversation marked unsaved. LMCache is used only with
+  the adapters the server started with. A second save of a conversation that is only on disk keeps the old entry until the new one is ready.
+- `0004`, second review round: the pool trim asks whether any stream is capturing (`ggml_cuda_capture_active`), not only the current one
+  (matters with `GGML_CUDA_GRAPH_OPT=1`, which telecode does not set).
 - `0006`: block verification also runs for requests with tools: a lazy grammar that still waits for its trigger restricts nothing, and
   the output is cut after the token that triggers it (`llama_sampler_grammar_awaiting`; exactness in `test-spec-block`). Samplers that
   change state when applied (XTC, mirostat, adaptive-p) use token rejection.

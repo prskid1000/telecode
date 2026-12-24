@@ -13,7 +13,8 @@ Key: the client's session id when it sends one (Claude Code: metadata.user_id
 subagent or a side call in the same session (another first message) gets its
 own entry, and a compaction (a new first message) starts a fresh one. Clients
 without a session id are keyed on the first user message alone; for them a first turn (nothing answered yet)
-starts the entry afresh (restart), or the same prompt sent every day would keep the first day's date.
+starts the entry afresh when it was last used on an earlier day (restart), or the same prompt sent every day would
+keep the first day's date. On the same day it is kept: the request may be a retry, or the older conversation may go on.
 
 Persisted to data/proxy_conv_state.json (write-behind, at most every 2 s) so a
 proxy restart does not break every open conversation once more; LRU-capped and
@@ -152,15 +153,16 @@ class ConvStore:
             self._dirty = True
             return st
 
-    def restart(self, key: str | None, keep: tuple[str, ...] = ()) -> dict[str, Any] | None:
-        """A new state dict for `key`, with only the `keep` entries carried over. A request that still holds the
-        old dict goes on with it undisturbed."""
+    def restart(self, key: str | None, day: str, keep: tuple[str, ...] = ()) -> dict[str, Any] | None:
+        """The state dict of `key`, started afresh with only the `keep` entries unless it was
+        last used on `day` (its "day" field). A request that still holds the old dict goes on with it undisturbed."""
         if not key:
             return None
         with self._lock:
             self._load()
-            old = self._convs.pop(key, None) or {}
-            self._convs[key] = {k: old[k] for k in keep if k in old}
+            old = self._convs.get(key)
+            if old and old.get("day") != day:
+                self._convs[key] = {k: old[k] for k in keep if k in old}
         return self.get(key)
 
     def drop_fields(self, *fields: str) -> None:

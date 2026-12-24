@@ -804,7 +804,7 @@ def _run(args: argparse.Namespace) -> int:
                                               "parallel_tokens", "n_probs", "seed", "sampling", "answers", "no_template", "no_cache", "no_system")}
     rec.set_config(model=args.model, model_file=next((cmd[i + 1] for i, x in enumerate(cmd[:-1]) if x in ("--model", "-m")), ""),
                    argv=cmd, env=child_env if child_env is not None else dict(os.environ), slots=args.slots,
-                   depth=args.system_tokens, prompts=None, n_predict=args.n_predict, sampling="greedy", sets=args.set,
+                   depth=args.system_tokens, prompts=None, n_predict=args.n_predict, sampling=args.sampling, sets=args.set,
                    extra=args.extra, ab_pairs=0, tasks=workload)
     repeats = rec.check_repeats()
     if repeats:

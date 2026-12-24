@@ -358,6 +358,50 @@ async def test_run_exclusive_drains_unloads_and_holds_requests(sup):
 
 
 @pytest.mark.asyncio
+async def test_run_exclusive_gets_its_turn_under_steady_traffic(sup, monkeypatch):
+    monkeypatch.setattr(process.cfg, "switch_max_wait_sec", lambda: 0.3)
+    await sup.ensure_model("A")
+    stop = asyncio.Event()
+
+    async def agent(offset):
+        await asyncio.sleep(offset)
+        while not stop.is_set():
+            async with sup.use_model("A"):
+                await asyncio.sleep(0.1)
+
+    agents = [asyncio.create_task(agent(0.03 * i)) for i in range(4)]   # some request is always in flight
+    await asyncio.sleep(0.15)
+    assert await asyncio.wait_for(sup.run_exclusive(lambda: 7), 5) == 7
+    stop.set()
+    await asyncio.wait_for(asyncio.gather(*agents), 5)                  # they go on afterwards
+    assert not sup._exclusive_since and sup.inflight_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_vram_guard_watches_a_server_started_during_its_kill(sup, monkeypatch):
+    await sup.ensure_model("A")
+    old = sup._proc
+    monkeypatch.setattr(process.cfg, "vram_ceiling_mib", lambda: 1000)
+    killed = []
+
+    class New:
+        pid = 999999
+        def poll(self): return 1 if killed else None
+
+    def kill(proc):
+        if proc is old:
+            old.returncode = 1
+            sup._proc = New()                                           # the next request already started one
+        else:
+            killed.append(proc.pid)
+    monkeypatch.setattr(process, "_terminate_child", kill)
+    from llamacpp import vram
+    monkeypatch.setattr(vram, "used_vram_mib", lambda: 8000)
+    await asyncio.wait_for(sup._vram_guard_loop(), 10)
+    assert killed == [999999]
+
+
+@pytest.mark.asyncio
 async def test_vram_guard_keeps_killing_until_the_server_is_gone(sup, monkeypatch):
     await sup.ensure_model("A")
     pid = sup.t.procs[0].pid

@@ -23,6 +23,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as _dt
 import hashlib
+import http.client
 import json
 import os
 import os.path as osp
@@ -115,7 +116,7 @@ def build_refusal(a: argparse.Namespace, bench_root: Path, st: str) -> str | Non
     td = bench_dir(bench_root, st) / "tasks"
     if is_frozen(bench_root, st) and not (a.force and a.unfreeze):
         return f"build: set {st} is frozen: pass --force --unfreeze to rebuild it, or pick another --set"
-    if td.is_dir() and any(td.iterdir()) and not a.force and not (a.add and not a.degrade and not a.curate):
+    if td.is_dir() and any(td.iterdir()) and not a.force and not (a.add and a.verb == "build"):
         return f"build: set {st} already has tasks ({td}): pass --force to rebuild or --add to append"
     return None
 
@@ -304,7 +305,7 @@ def make_judge(model: str, cache_path: Path, url: str = ""):
                 )
                 raw = pr.stdout
             d = json_object(raw)
-        except (OSError, subprocess.SubprocessError, urllib.error.URLError, TimeoutError):
+        except (OSError, subprocess.SubprocessError, http.client.HTTPException, RuntimeError):  # RuntimeError: the judge's stream failed
             d = None
         if not isinstance(d, dict) or not isinstance(d.get("same"), bool):
             return None
@@ -928,9 +929,6 @@ METRICS = 2           # results.json rows: 2 = ttft_ms / tg_tok_s / prompt_token
 def _start_managed_server(a: argparse.Namespace, out_dir: Path):
     import bench_record
     import moe_cache_bench as mcb
-    from llamacpp import argv as A
-    from llamacpp import config as lcfg
-    from process import bind_to_lifetime_job
 
     if mcb._server_running():
         raise SystemExit("run --managed: llama-server.exe is already running; stop it or target --url http://127.0.0.1:1235")
@@ -938,7 +936,12 @@ def _start_managed_server(a: argparse.Namespace, out_dir: Path):
         raise SystemExit(f"run --managed: port {a.port} is already in use")
     ns = argparse.Namespace(model=a.model, set=[f"parallel={a.slots}"] + list(a.set_kv), port=a.port, exe="",
                             no_safe=a.no_safe, max_threads=8, ctx=a.ctx or None)
+    if "config" in sys.modules:
+        raise SystemExit("run --managed: config is already loaded with the live settings")
     os.environ["TELECODE_SETTINGS"] = mcb._make_settings(ns)
+    from llamacpp import argv as A  # only now: config reads the settings path when it is imported
+    from llamacpp import config as lcfg
+    from process import bind_to_lifetime_job
     cmd = A.build_argv(a.model)
     cmd[0] = shutil.which(cmd[0]) or cmd[0]
     if a.extra:

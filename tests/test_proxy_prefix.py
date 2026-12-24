@@ -1536,6 +1536,7 @@ def _prep(monkeypatch, body, day="2026-12-01 (Tuesday)"):
 
     class Req:
         headers: dict = {}
+        path = "/v1/chat/completions"
     return asyncio.run(srv._prepare_internal_body(copy.deepcopy(body), Req(), "openai"))
 
 

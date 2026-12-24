@@ -235,3 +235,90 @@ def test_responses_ping_is_not_the_first_token(rig, monkeypatch):
         for r in runners:
             await r.cleanup()
     asyncio.run(run())
+
+
+def test_a_stream_cut_inside_an_intercepted_call_ends_with_an_error(rig):
+    cut = [so('{"a":')]
+    out = go(rig, [cut], openai(tools=[BASH], response_format=RF))
+    assert "before the end of the answer" in out and "[DONE]" in out
+    body = anthropic(tools=[{"name": "Bash", "input_schema": {"type": "object"}}],
+                     output_config={"format": {"type": "json_schema", "schema": SCHEMA}})
+    out = go(rig, [cut], body, "/v1/messages")
+    assert "event: error" in out and out.count("content_block_start") == out.count("content_block_stop")
+
+
+def test_a_schema_without_tools_gets_none_added(rig):
+    go(rig, [CALL], openai(response_format=RF, tool_choice="none"))
+    assert "tools" not in rig.seen[0] and rig.seen[0]["response_format"]["json_schema"]["schema"] == SCHEMA
+
+
+def test_a_retry_keeps_the_frozen_state_and_the_next_day_does_not(rig, monkeypatch):
+    def tool(text):
+        return {"type": "function", "function": {**BASH["function"], "description": text}}
+
+    def sent(text):
+        go(rig, [PROSE], openai(tools=[tool(text)]))
+        return next(t["function"]["description"] for t in rig.seen[0]["tools"] if t["function"]["name"] == "Bash")
+    monkeypatch.setattr(srv, "_today", lambda: "2026-12-01 (Tuesday)")
+    assert sent("one") == "one"
+    assert sent("two") == "one"
+    monkeypatch.setattr(srv, "_today", lambda: "2026-12-02 (Wednesday)")
+    assert sent("two") == "two"
+
+
+@pytest.mark.parametrize("cut", [[ch({"reasoning_content": "hm"})], [ch({"content": "Half an answer to"})]])
+def test_a_stream_cut_anywhere_is_not_a_finished_answer(rig, cut):
+    out = go(rig, [cut], anthropic(), "/v1/messages")
+    assert "event: error" in out and "end_turn" not in out
+    assert out.count("content_block_start") == out.count("content_block_stop")
+
+
+@pytest.mark.parametrize("path,body", [("/v1/chat/completions", openai), ("/v1/messages", anthropic)])
+def test_running_out_of_rounds_ends_the_message(rig, monkeypatch, path, body):
+    monkeypatch.setattr(srv.proxy_config, "max_roundtrips", lambda: 2)
+    tools = [BASH] if body is openai else [{"name": "Bash", "input_schema": {"type": "object"}}]
+    nope = ch({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "Nope", "arguments": "{}"}}]})
+    out = go(rig, [[nope, ch({}, "tool_calls"), USAGE, DONE]], body(tools=tools), path)
+    assert len(rig.seen) == 2 and "no answer after 2 tool rounds" in out
+
+    async def plain(req):
+        return web.json_response({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "Nope", "arguments": "{}"}}]}}]})
+    out = go(rig, [plain], body(tools=tools, stream=False), path)
+    assert "no answer after 2 tool rounds" in out and "Nope" not in out
+
+
+def test_a_character_split_over_two_reads_survives(rig):
+    async def split(req):
+        r = web.StreamResponse()
+        await r.prepare(req)
+        raw = b"".join([b'data: {"choices":[{"index":0,"delta":{"content":"na\xc3', b'\xafve"},"finish_reason":null}]}\n\n'])
+        at = raw.index(b"\xaf")
+        await r.write(raw[:at])
+        await asyncio.sleep(0.2)
+        await r.write(raw[at:] + ch({}, "stop") + USAGE + DONE)
+        return r
+    out = go(rig, [split], openai())
+    assert "\ufffd" not in out and ("na\u00efve" in out or "na\\u00efve" in out)
+
+
+def test_text_on_the_last_round_is_the_answer(rig, monkeypatch):
+    monkeypatch.setattr(srv.proxy_config, "max_roundtrips", lambda: 1)
+
+    async def plain(req):
+        return web.json_response({"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "just text"}}]})
+    out = go(rig, [plain], openai(tools=[BASH], response_format=RF, stream=False))
+    assert "just text" in out and "no answer" not in out
+
+
+@pytest.mark.parametrize("path", ["/v1/messages/count_tokens", "/v1beta/models/m:countTokens"])
+def test_counting_tokens_does_not_mark_the_day(rig, monkeypatch, path):
+    body = openai()
+    key = conv_state.conversation_key(body, body["messages"])
+
+    class Req:
+        headers: dict = {}
+    Req.path = path
+    conv_state.STORE.get(key)["day"] = "old"
+    asyncio.run(srv._prepare_internal_body(body, Req(), "openai"))
+    assert conv_state.STORE.peek(key)["day"] == "old"
