@@ -366,9 +366,9 @@ def test_editor_tools_json_carries_the_canvas_feature_tools():
     assert "preferred" in by["telecode_slot_create"]["input_schema"]["properties"]
 
 
-def test_patch_series_carries_0013_to_0023():
+def test_patch_series_carries_0013_to_0024():
     names = sorted(p.name for p in (REPO / "patches" / "open-pencil").glob("*.patch"))
-    assert [n[:4] for n in names] == [f"{i:04d}" for i in range(1, 24)]
+    assert [n[:4] for n in names] == [f"{i:04d}" for i in range(1, 25)]
     tail = "\n".join(names[12:])
     for word in ("several-canvas-documents", "JSON-mirror", "script-nodes", "theme-axes", "slots", "mesh-gradient",
                  "shader-fill-inputs-GLSL", "per-instance-slot-content", "slots-edited-in-place", "save-before-leaving"):
@@ -498,3 +498,192 @@ def test_bridge_close_codes_tell_the_page_what_to_do(td):
         await second.close()
 
     _run_app(go)
+
+
+def test_restore_stops_when_the_open_canvas_cannot_be_saved(td, monkeypatch):
+    from services.design import editor_bridge as eb, events, versions
+    pid, d = _project(td)
+    td.list_docs(pid)
+    td.save_canvas(pid, FIG, "main")
+    (d / "a.html").write_text("one", encoding="utf-8")
+    v1, _ = versions.snapshot(pid, "user")
+    td.save_canvas(pid, FIG + b"2", "main")
+    (d / "a.html").write_text("two", encoding="utf-8")
+    why, published = ["no answer"], []
+
+    async def save_open(_pid):
+        return why[0]
+    monkeypatch.setattr(eb, "open_doc", lambda _pid: "main")
+    monkeypatch.setattr(eb, "save_open", save_open)
+    monkeypatch.setattr(events, "publish", lambda _pid, kind, data: published.append((kind, data)))
+
+    async def go(client):
+        url = f"/api/design/projects/{pid}/versions/{v1['v']}/restore"
+        r = await client.post(url, json={})
+        assert r.status == 409
+        body = await r.json()
+        assert body["code"] == "canvas_unsaved" and "no answer" in body["error"]
+        assert td.get_canvas(pid, "main") == FIG + b"2" and not published
+        # The canvas is not part of this one.
+        assert (await client.post(url, json={"paths": ["a.html"]})).status == 200
+        assert (d / "a.html").read_text(encoding="utf-8") == "one"
+        assert published.pop()[1]["changed"] == ["a.html"]
+        assert (await client.post(url, json={"paths": ["docs/main.fig"]})).status == 409
+        assert (await client.post(url, json={"force": True})).status == 200
+        assert td.get_canvas(pid, "main") == FIG
+        assert "docs/main.fig" in published.pop()[1]["changed"]
+        # Nothing to restore any more: nobody is told that files changed.
+        why[0] = None
+        r = await client.post(url, json={})
+        assert r.status == 200 and (await r.json())["version"]["changed"] == []
+        assert published.pop()[1]["changed"] == []
+    _run_app(go)
+
+
+def test_a_canvas_saved_just_before_a_restore_is_in_the_history(td, monkeypatch):
+    """A save landing between the "Before restoring" snapshot and the replaced files gets a version of its own."""
+    from services.design import versions
+    pid, d = _project(td)
+    td.list_docs(pid)
+    td.save_canvas(pid, FIG, "main")
+    v1, _ = versions.snapshot(pid, "user")
+    td.save_canvas(pid, FIG + b"2", "main")
+    real, calls = versions.snapshot, []
+
+    def snapshot(*a, **k):
+        out = real(*a, **k)
+        calls.append(k.get("prompt"))
+        if len(calls) == 1:
+            assert td.save_canvas(pid, FIG + b"3", "main", base=td.canvas_rev(FIG + b"2"))
+        return out
+    monkeypatch.setattr(versions, "snapshot", snapshot)
+    rec = versions.restore(pid, v1["v"])
+    before = f"Before restoring v{v1['v']}"
+    assert calls == [before, before, f"Restored v{v1['v']}"]
+    assert rec["origin"] == "restore" and "docs/main.fig" in rec["changed"]
+    assert td.get_canvas(pid, "main") == FIG
+    kept = [versions.file_at(pid, r["v"], "docs/main.fig") for r in versions.list_versions(pid)]
+    assert FIG + b"2" in kept and FIG + b"3" in kept
+    with pytest.raises(td.CanvasConflict):
+        td.save_canvas(pid, FIG + b"4", "main", base=td.canvas_rev(FIG + b"3"))
+
+
+def test_a_restore_does_not_hold_the_store_lock_while_it_takes_snapshots(td, monkeypatch):
+    """Async handlers take that lock on the event loop: held through a snapshot, it stalls the proxy."""
+    import threading
+    from services.design import versions
+    pid, d = _project(td)
+    td.list_docs(pid)
+    td.save_canvas(pid, FIG, "main")
+    (d / "a.html").write_text("one", encoding="utf-8")
+    v1, _ = versions.snapshot(pid, "user")
+    (d / "a.html").write_text("two", encoding="utf-8")
+    td.save_canvas(pid, FIG + b"2", "main")
+    real, free = versions.snapshot, []
+
+    def snapshot(*a, **k):
+        def probe():
+            got = td._lock.acquire(timeout=0.5)
+            free.append(got)
+            if got:
+                td._lock.release()
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join()
+        return real(*a, **k)
+    monkeypatch.setattr(versions, "snapshot", snapshot)
+    versions.restore(pid, v1["v"])
+    assert free == [True, True]                              # before and after, nothing in between
+    assert (d / "a.html").read_text(encoding="utf-8") == "one" and td.get_canvas(pid, "main") == FIG
+
+
+NAV_TEST = """
+import { createNavigator, waitForAnswer } from %s;
+import assert from "node:assert/strict";
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+function shell(opened) {
+  const log = [];
+  let pending = null;
+  const ws = {
+    openedProject: () => opened,
+    leaveStage: () => { if (!pending) { log.push("save"); pending = {}; pending.promise = new Promise((r) => { pending.end = (v) => { pending = null; r(v); }; }); } return pending.promise; },
+    stageSettled: () => pending ? pending.promise : Promise.resolve(null),
+    drawStage: () => log.push("draw"),
+  };
+  const go = createNavigator({ stage: async () => ws, stay: (here, push) => log.push(`stay here=${here} push=${push}`), open: async (nav) => { log.push("open " + (nav.id || nav.route)); } });
+  return { go, log, end: (v) => pending.end(v) };
+}
+const home = { route: "home" }, P = { route: "project", id: "P" }, Q = { route: "project", id: "Q" };
+// Back, then Forward while the canvas saves: the project stays, its stage is drawn again.
+let s = shell("P"); let all = [s.go(home), s.go(P)]; await tick(); s.end(true); await Promise.all(all);
+assert.deepEqual(s.log, ["save", "draw"]);
+// The same, but the canvas could not be saved and the user stays: nothing is redrawn.
+s = shell("P"); all = [s.go(home), s.go(P)]; await tick(); s.end(false); await Promise.all(all);
+assert.deepEqual(s.log, ["save", "stay here=true push=false"]);
+// Only the newest of several is opened, after one save.
+s = shell("P"); all = [s.go(home, true), s.go(Q, true)]; await tick(); assert.deepEqual(s.log, ["save"]); s.end(true); await Promise.all(all);
+assert.deepEqual(s.log, ["save", "open Q"]);
+s = shell("P"); all = [s.go(home, true)]; await tick(); s.end(false); await Promise.all(all);
+assert.deepEqual(s.log, ["save", "stay here=false push=true"]);
+// Already there and nothing under way: nothing happens.
+s = shell("P"); await s.go(P); assert.deepEqual(s.log, []);
+// Waiting for the editor ends with its answer, with its page, or in time.
+let gone = false;
+let w = waitForAnswer({ gone: () => gone, ms: 5000, every: 5 }); w.answer({ ok: false, message: "x" });
+assert.deepEqual(await w.promise, { ok: false, message: "x" });
+w = waitForAnswer({ gone: () => gone, ms: 5000, every: 5 }); gone = true; assert.deepEqual(await w.promise, { ok: true });
+w = waitForAnswer({ gone: () => false, ms: 20, every: 5 }); assert.equal((await w.promise).ok, false);
+console.log("nav ok");
+"""
+
+
+def test_overlapping_navigations_in_the_shell(td, tmp_path):
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    nav = REPO / "proxy" / "static" / "design" / "app" / "nav.js"
+    copy = tmp_path / "nav.mjs"                              # .mjs: no package.json says "module" here
+    copy.write_text(nav.read_text(encoding="utf-8"), encoding="utf-8")
+    script = tmp_path / "test.mjs"
+    script.write_text(NAV_TEST % json.dumps(copy.as_uri()), encoding="utf-8")
+    out = subprocess.run([node, str(script)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert out.returncode == 0 and "nav ok" in out.stdout, out.stderr
+
+
+def test_the_shell_stops_waiting_when_the_canvas_page_goes():
+    app = REPO / "proxy" / "static" / "design" / "app"
+    canvas = (app / "canvas.js").read_text(encoding="utf-8")
+    gone = canvas[canvas.index("const pageGone"):][:200]
+    assert "ready = false" in gone and "leaving?.answer({ ok: true })" in gone
+    assert 'addEventListener("pagehide", pageGone)' in canvas and canvas.count("watchPage") == 3
+    assert "createNavigator" in (app / "main.js").read_text(encoding="utf-8")
+
+
+def test_a_version_can_be_taken_on_request(td):
+    from services.design import versions
+    pid, d = _project(td)
+    td.list_docs(pid)
+    td.save_canvas(pid, FIG, "main")
+
+    async def go(client):
+        url = f"/api/design/projects/{pid}/versions"
+        v = (await (await client.post(url, json={"prompt": "Before restoring unsaved canvas edits"})).json())["version"]
+        assert versions.file_at(pid, v, "docs/main.fig") == FIG
+        assert versions.get_version(pid, v)["prompt"] == "Before restoring unsaved canvas edits"
+        assert (await (await client.post(url, json={})).json())["version"] is None
+        assert (await client.post(url, json={}, headers={"Origin": "http://evil.example"})).status == 403
+        assert (await client.post(f"/api/design/projects/{'0' * 32}/versions", json={})).status == 404
+    _run_app(go)
+
+
+def test_save_open_says_why(td, monkeypatch):
+    from services.design import editor_bridge as eb
+    assert asyncio.run(eb.save_open("x")) is None            # no page attached: nothing is unsaved
+    monkeypatch.setattr(eb, "open_doc", lambda _pid: "main")
+
+    async def request(*_a, **_k):
+        raise eb.EditorBridgeError("The canvas could not be saved")
+    monkeypatch.setattr(eb, "request", request)
+    assert asyncio.run(eb.save_open("x")) == "The canvas could not be saved"

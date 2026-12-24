@@ -512,6 +512,20 @@ async def list_versions(request: web.Request) -> web.Response:
     return web.json_response({"versions": slim, "current_version": (store.get_project(pid) or {}).get("current_version")})
 
 
+async def create_version(request: web.Request) -> web.Response:
+    """{prompt?}: record the files as they are. version = null when nothing changed since the last one."""
+    pid = _pid(request)
+    if not pid:
+        return _err("Project not found", 404)
+    data = await _json_body(request) or {}
+    prompt = data.get("prompt")
+    rec, changed = await asyncio.to_thread(versions.snapshot, pid, "user",
+                                           prompt=prompt if isinstance(prompt, str) else None)
+    if rec:
+        events.publish(pid, "files", {"changed": changed, "version": rec["v"]})
+    return web.json_response({"version": rec and rec["v"]})
+
+
 async def get_version(request: web.Request) -> web.Response:
     pid = _pid(request)
     v = _int(request.match_info["v"])
@@ -542,7 +556,14 @@ async def restore_version(request: web.Request) -> web.Response:
     if paths is not None and (not isinstance(paths, list) or not all(isinstance(p, str) and store.safe_relpath(p)
                                                                       for p in paths)):
         return _err("paths must be a list of project paths")
-    await editor_bridge.save_open(pid)   # its edits belong in the version taken before the restore
+    # The open canvas's edits belong in the version taken before the restore. When they cannot be
+    # saved the caller decides (`force`): the editor then asks which canvas to keep.
+    doc = editor_bridge.open_doc(pid)
+    if doc and (not paths or store.canvas_rel(doc) in paths):
+        why = await editor_bridge.save_open(pid)
+        if why and data.get("force") is not True:
+            return web.json_response({"error": f"The open canvas has edits that could not be saved: {why}",
+                                      "code": "canvas_unsaved"}, status=409)
     rec = await asyncio.to_thread(versions.restore, pid, v, paths)
     if rec:
         events.publish(pid, "files", {"changed": rec.get("changed") or [], "version": rec["v"], "restored": True})
@@ -1196,6 +1217,7 @@ def register_routes(app: web.Application):
     r.add_post(P + "/uploads", upload_files)
 
     r.add_get(P + "/versions", list_versions)
+    r.add_post(P + "/versions", create_version)
     r.add_get(P + "/versions/diff", diff_versions)
     r.add_get(P + "/versions/{v:\\d+}", get_version)
     r.add_get(P + "/versions/{v:\\d+}/files/{path:.+}", get_version_file)

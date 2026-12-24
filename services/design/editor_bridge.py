@@ -704,19 +704,19 @@ def _publish_docs(pid: str, **data: Any) -> None:
         logger.debug("editor_bridge: docs event not published", exc_info=True)
 
 
-async def save_open(pid: str) -> bool:
+async def save_open(pid: str) -> Optional[str]:
     """Have the open canvas write its unsaved edits, before the server copies or replaces the file.
 
-    Best effort: False (and a log line) when the page does not answer or cannot save.
+    None when nothing is left unsaved (no page attached included), else why it could not save.
     """
     if not open_doc(pid):
-        return False
+        return None
     try:
         await request(pid, "telecode_doc_save", {}, timeout=10.0, wait=0.5)
-        return True
+        return None
     except Exception as exc:
         logger.warning("design: the open canvas was not saved first: %s", exc)
-        return False
+        return str(exc) or type(exc).__name__
 
 
 async def open_document(pid: str, doc: Any, timeout: float = 30.0) -> Dict[str, Any]:

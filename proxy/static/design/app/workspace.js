@@ -146,7 +146,8 @@ export function closeTab(path) {
 }
 
 // ── Open ─────────────────────────────────────────────────────────────────
-export async function openProject(host, pid, opts = {}) {
+// Resolves to true once it is open; not when it failed or `replaced()` (a newer navigation) said stop.
+export async function openProject(host, pid, opts = {}, replaced = () => false) {
   root = host;
   disconnect();
   mount(root, h("div", { class: "ws" }, h("div", { class: "stage" }, h("div", { class: "stage-body" },
@@ -154,11 +155,13 @@ export async function openProject(host, pid, opts = {}) {
   let project;
   try { project = (await api("GET", P_(pid))).project; }
   catch (e) {
+    if (replaced()) return false;
     mount(root, h("div", { class: "ws", style: { display: "grid", placeItems: "center" } },
       emptyState("alert", e.status === 404 ? "Project not found" : "Couldn't open the project", e.status === 404 ? "It may have been deleted." : e.message,
         btn("Back to projects", { icon: "back", onClick: () => bus.emit("navigate", { route: "home" }) }))));
-    return;
+    return false;
   }
+  if (replaced()) return false;
   Object.assign(S, {
     route: "project", project, chats: [], chatId: opts.chat || null, files: [], comments: [], versions: [], assets: [], boards: {},
     tabs: [], activeFile: opts.file || null, view: opts.view || "canvas", panel: opts.panel || "chat", mode: "view", selection: null,
@@ -168,6 +171,7 @@ export async function openProject(host, pid, opts = {}) {
   document.title = `${project.title} — TeleDesign`;
   build();
   await Promise.all([loadFiles(), loadComments(), loadVersions(), loadAssets(), loadBoards(), detectEditor()]);
+  if (replaced()) return false;
   if (S.activeFile) S.tabs = [S.activeFile];
   else {
     const first = htmlFiles()[0];
@@ -178,9 +182,15 @@ export async function openProject(host, pid, opts = {}) {
   drawRail(); drawViewSwitch(); drawStage(); drawSideTabs(); drawSide(); drawMTabs(); applyLayout();
   // chat.js listens for project-opened (first prompt) — make sure it is loaded.
   await import("./chat.js");
+  if (replaced()) return false;
   connect(pid);
+  opened = pid;
   bus.emit("project-opened", { firstPrompt: opts.firstPrompt, styleId: opts.styleId });
+  return true;
 }
+let opened = null;
+/** The project on screen, once it is completely open. */
+export const openedProject = () => opened;
 
 function build() {
   const title = h("input", { class: "proj-title", value: S.project.title, "aria-label": "Project name", size: Math.max(8, S.project.title.length) });
@@ -341,12 +351,46 @@ function drawViewSwitch() {
 
 // ── Stage ────────────────────────────────────────────────────────────────
 let stageCleanup = null;
+let stageLeaving = null;   // promise while the canvas saves before it is removed
+let stageDraw = 0;
+// The canvas editor saves before its page goes; the stage follows when it has. While it saves,
+// further calls only change what is shown next. Everything else is redrawn at once.
 export function drawStage() {
-  if (!els.stageBody) return;
+  if (!els.stageBody || stageLeaving) return;
+  if (!stageCleanup?.leave) { renderStage(); return; }
+  if (stageCleanup.current()) return;
+  leaveStage().then((left) => {
+    if (left) renderStage();
+    else if (stageCleanup) {   // stays on the canvas
+      prefs.set("canvasEngine", "editor");
+      S.view = "canvas"; writeUrl(); drawViewSwitch();
+      if (S.mtab) { S.mtab = "canvas"; applyMTab(); }
+    }
+  });
+}
+// Resolves to false when the user stays because the canvas could not be saved.
+export function leaveStage() {
+  if (stageLeaving) return stageLeaving;
+  const leave = stageCleanup?.leave;
+  if (!leave) return Promise.resolve(true);
+  stageLeaving = leave().catch((e) => { console.error(e); return true; }).then((left) => {
+    stageLeaving = null;
+    if (left) endStage();
+    return left;
+  });
+  return stageLeaving;
+}
+// How a leave that is under way ends (true / false); null when there is none.
+export const stageSettled = () => stageLeaving || Promise.resolve(null);
+function endStage() {
   if (stageCleanup) { try { stageCleanup(); } catch {} stageCleanup = null; }
+}
+function renderStage() {
+  endStage();
+  const draw = ++stageDraw;
   clear(els.stagebar); clear(els.stageBody);
   const mod = S.view === "code" ? import("./code.js") : S.view === "preview" ? import("./preview.js") : import("./canvas.js");
-  mod.then((m) => { stageCleanup = m.render(els.stageBody, els.stagebar) || null; }).catch((e) => { console.error(e); toastError(e); });
+  mod.then((m) => { if (draw === stageDraw) stageCleanup = m.render(els.stageBody, els.stagebar) || null; }).catch((e) => { console.error(e); toastError(e); });
 }
 export function modeToolbar() {
   const seg = h("div", { class: "seg icons modes-seg", role: "toolbar", "aria-label": "Interaction mode" });
@@ -512,7 +556,7 @@ bus.on("files", () => drawRail());
 // ── Events (SSE, with a polling fallback) ────────────────────────────────
 const EVENT_TYPES = ["turn", "delta", "tool", "todo", "files", "form", "check", "title", "thumbnail", "comments", "assets", "error", "show", "agents", "chat", "docs"];
 function connect(pid) {
-  disconnect();
+  disconnect();   // clears `opened` too: openProject sets it afterwards
   let opened = false;
   try { es = new EventSource(P_(pid) + "/events"); }
   catch { startPolling(); return; }
@@ -540,6 +584,7 @@ function startPolling() {
   pollTimer = setInterval(() => bus.emit("poll"), 2500);
 }
 export function disconnect() {
+  opened = null;
   if (es) { es.close(); es = null; }
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 }

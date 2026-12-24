@@ -96,6 +96,7 @@ Built once off-box with Bun from a pinned release tag plus `patches/open-pencil/
 | 0021 slot editing in place, hatching, suggestions; uniform / mesh-point editing; animation loop; live WebGL fills in the HTML export | the editing surface |
 | 0022 save before switching documents, canvas revisions (409 instead of overwriting a restored canvas), slots of nested instances kept in the `.fig` | no lost edits |
 | 0023 failed saves retried with a copy kept in the browser, bridge reconnect rules, script runs that never overlap or wipe the last good output, repaint after theme / variable changes, undo on other pages and of slot adoption | the review's findings 4–13 |
+| 0024 the shell has the editor save before it removes it, local copies per page and document with their base revision, variable-only edits count as edits, page pinned to its document | no lost edits, second round |
 
 - aiohttp serves `/design/editor/*` with `application/wasm` for `.wasm` and an `index.html` fallback.
 - The editor's built-in AI chat is pointed at the proxy (`openai-compatible`, base `…:1235/v1`) or replaced

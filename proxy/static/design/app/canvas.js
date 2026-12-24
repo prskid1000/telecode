@@ -12,6 +12,7 @@ import { makePreviewFrame, unregisterFrame, post } from "./bridge.js";
 import { modeToolbar, openFile, setView } from "./workspace.js";
 import { mountDocs, mountScripts, preferredDoc } from "./canvas_nodes.js";
 import { mountExtras } from "./canvas_extras.js";
+import { waitForAnswer } from "./nav.js";
 
 export function render(body, bar) {
   const useEditor = S.editorAvailable && prefs.get("canvasEngine", "editor") === "editor";
@@ -34,7 +35,7 @@ export function render(body, bar) {
     btn("Preview boards", { kind: "primary", cls: "sm", icon: "eye", onClick: (e) => boardsSheet(e.currentTarget) }),
     btn("", { kind: "quiet", icon: "x", cls: "sm", title: "Hide this note", onClick: () => { prefs.set("canvasNoteHidden", true); note.remove(); } }));
   bar.after(note);
-  return () => { note.remove(); if (typeof r === "function") r(); };
+  return Object.assign(() => { note.remove(); r(); }, { leave: r.leave, current: r.current });
 }
 function boardsSheet(anchor) {
   const files = htmlFiles();
@@ -243,6 +244,7 @@ async function newBoard() {
 // carry the board key as `id` (stable across reloads) plus the current
 // `node_id`; viewport gives {x, y, zoom, canvas:{left, top, width, height}} and
 // screen = canvas.left/top + canvasCoord * zoom + (x, y), inside the iframe.
+const LEAVE_MS = 10000;
 function renderEditor(body, bar) {
   const pid = S.project.id;
   const tb = modeToolbar();
@@ -263,6 +265,16 @@ function renderEditor(body, bar) {
   const frame = h("iframe", { class: "editor-frame", src: editorUrl(preferredDoc(pid)), title: "Canvas editor", allow: "clipboard-read; clipboard-write" });
   const layer = h("div", { class: "overlay-layer" });
   mount(body, frame, layer);
+  // The page in the iframe goes: another document or a reload (it saved first, or was told not to).
+  // Nobody answers until the next `ready`. Heard from its window, not from a message: one posted
+  // that late has no source any more, and one posted earlier is wrong when the user calls the
+  // navigation off in the browser's prompt.
+  const pageGone = () => {
+    ready = false; status.textContent = "Loading the canvas…";
+    leaving?.answer({ ok: true });
+  };
+  const watchPage = () => { try { frame.contentWindow.addEventListener("pagehide", pageGone); } catch {} };   // once per page: adding it again does nothing
+  frame.addEventListener("load", watchPage);
   const send = (type, payload = {}) => { try { frame.contentWindow.postMessage({ type: "td-editor:" + type, payload }, location.origin); } catch {} };
   const gaps = mountCanvasGaps({ pid, body, bar, layer, send, vp: () => vp, selection: () => selNodes });
   // Several canvas documents per project (0013) and script nodes (0015).
@@ -272,6 +284,9 @@ function renderEditor(body, bar) {
     if (ready) send("open", { pid, doc }); else frame.src = editorUrl(doc);
   } });
   let unsaved = false;   // the last save failed; the editor keeps trying
+  let openDoc = null;    // the canvas document the page has open
+  let leaving = null;    // the pending answer (nav.js) while the editor saves before it is removed
+  let question = Promise.resolve();   // the open question about which canvas to keep
   const reloadSaved = () => { if (!ready) return; ready = false; status.textContent = "Loading the canvas…"; send("reload"); };
   const scriptsUi = mountScripts({ pid, body, bar, layer, send, vp: () => vp });
   // Theme axes (0016), slots and shader / mesh fills (0017–0021): canvas tools over /editor/call.
@@ -378,8 +393,10 @@ function renderEditor(body, bar) {
     if (extras.onMessage(d.type, p)) return;
     switch (d.type) {
       case "td-editor:ready":
+        watchPage();
         ready = true; status.textContent = p.page_name ? `Canvas · ${p.page_name}` : "Canvas";
-        docs.onReady(p.doc_id || null);
+        openDoc = p.doc_id || null;
+        docs.onReady(openDoc);
         if (S.deepNode) send("focus", { node_id: S.deepNode });
         else if (S.deepBoard && S.boards[S.deepBoard]) send("focus", { node_id: S.deepBoard });
         drawPlaceBtn();
@@ -415,7 +432,8 @@ function renderEditor(body, bar) {
         unsaved = true;
         break;
       case "td-editor:unsaved-copy":
-        switch (await confirmDialog("Unsaved canvas edits", `Edits from ${p.at ? new Date(p.at).toLocaleString() : "an earlier visit"} never reached the server, but this browser kept them. Restoring replaces the canvas open now.`, { confirm: "Restore them", cancel: "Discard them" })) {
+        switch (await confirmDialog("Unsaved canvas edits", `Edits from ${p.at ? new Date(p.at).toLocaleString() : "an earlier visit"} never reached the server, but this browser kept them. ` + (p.server_changed
+          ? "The canvas on the server has changed since then: restoring them replaces that newer work, which stays in the version history." : "Restoring replaces the canvas open now."), { confirm: "Restore them", cancel: "Discard them" })) {
           case true: send("restore-copy"); break;
           case false: send("drop-copy"); break;   // dismissed: asked again the next time the canvas opens
         }
@@ -427,11 +445,16 @@ function renderEditor(body, bar) {
         break;
       case "td-editor:conflict":
         if (!ready) break;   // already loading the saved one
-        switch (await confirmDialog("Canvas changed elsewhere", "The saved canvas is not the one open here (a version was restored, or another tab saved). Load the saved one and drop the edits made here, or keep yours and replace it.", { confirm: "Load the saved canvas", cancel: "Keep mine" })) {
+        if (leaving) { send("ask-again"); break; }   // kept in this browser, and asked about when the canvas opens again
+        question = confirmDialog("Canvas changed elsewhere", "The saved canvas is not the one open here (a version was restored, or another tab saved). Load the saved one and drop the edits made here, or keep yours and replace it.", { confirm: "Load the saved canvas", cancel: "Keep mine" });
+        switch (await question) {
           case true: reloadSaved(); break;
           case false: send("overwrite"); break;
           default: send("ask-again");   // dismissed: nothing is replaced, the next save asks again
         }
+        break;
+      case "td-editor:left": case "td-editor:leave-failed":
+        if (leaving && p.request_id === leaving.request_id) leaving.answer(d.type === "td-editor:left" ? { ok: true } : { ok: false, ...p });
         break;
       case "td-editor:board-marked":
       case "td-editor:frame-created": {
@@ -450,14 +473,33 @@ function renderEditor(body, bar) {
   });
   const offMode = bus.on("mode", place);
   const offReload = bus.on("reload-previews", (paths) => { for (const o of overlays.values()) if (!paths.length || paths.includes(o.src)) o.iframe.src = previewUrl(pid, o.src, "&r=" + Date.now()); });
-  const offRestored = bus.on("ev:files", (d) => { if (d.restored && (d.changed || []).some((p) => /\.fig$/.test(p))) reloadSaved(); });
+  // Only the open document matters; with edits of its own the editor asks instead of loading it again.
+  const offRestored = bus.on("ev:files", (d) => { if (d.restored && openDoc && (d.changed || []).includes(`docs/${openDoc}.fig`)) send("server-changed"); });
   const offBoards = bus.on("boards", () => { send("boards", { boards: S.boards }); drawPlaceBtn(); });
   const offFiles = bus.on("files-changed", drawPlaceBtn);
   const offFocus = bus.on("canvas-focus", (key) => send("focus", { node_id: key }));
   const ro = new ResizeObserver(() => send("get-state"));
   ro.observe(body);
   loadBoards();
-  return () => { off(); offMode(); offReload(); offRestored(); offBoards(); offFiles(); offFocus(); ro.disconnect(); gaps.cleanup(); docs.cleanup(); scriptsUi.cleanup(); extras.cleanup(); tb._cleanup && tb._cleanup(); for (const o of overlays.values()) unregisterFrame(o.iframe); };
+  // Save before the iframe goes: autosave waits for a pause, and removing it drops what is pending.
+  // True = it may go. False = the user stays, because the edits would be lost.
+  async function leave() {
+    await question;
+    if (!ready || !frame.isConnected) return true;
+    const before = status.textContent;
+    status.textContent = "Saving…";
+    leaving = waitForAnswer({ gone: () => !frame.isConnected, ms: LEAVE_MS });
+    send("leave", { request_id: leaving.request_id });
+    const r = await leaving.promise;
+    leaving = null;
+    if (r.ok) return true;
+    if (r.local_copy) { toast(`The canvas was not saved: ${r.message}. The edits are kept in this browser and offered when you open the canvas again.`, { kind: "error" }); return true; }
+    status.textContent = before;
+    return (await confirmDialog("Leave the canvas?", `Its last edits could not be saved: ${r.message}. They are lost if you leave.`, { confirm: "Leave anyway", cancel: "Stay", danger: true })) === true;
+  }
+  const cleanup = () => { off(); offMode(); offReload(); offRestored(); offBoards(); offFiles(); offFocus(); ro.disconnect(); gaps.cleanup(); docs.cleanup(); scriptsUi.cleanup(); extras.cleanup(); tb._cleanup && tb._cleanup(); for (const o of overlays.values()) unregisterFrame(o.iframe); };
+  // `current`: this very canvas is what the stage should show (nothing to redraw).
+  return Object.assign(cleanup, { leave, current: () => S.project?.id === pid && S.view === "canvas" && prefs.get("canvasEngine", "editor") === "editor" && frame.isConnected });
 }
 
 // ── Canvas parity: Convert, Preview, Tokens, Slides/Present, "working…" ─────

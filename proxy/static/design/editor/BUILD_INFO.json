@@ -3,7 +3,7 @@
   "tag": "v0.15.1",
   "commit": "6cf1748e31a0e43d3794d43abbd003ce9caa3c6f",
   "base": "/design/editor/",
-  "built_at": "2026-12-24T09:58:55Z",
+  "built_at": "2026-12-24T11:10:24Z",
   "bun": "1.4.2",
   "patches": [
     {
@@ -97,12 +97,16 @@
     {
       "name": "0023-telecode-canvas-review-fixes-failed-saves-scripts-re.patch",
       "sha256": "547b5e930bd597dd9ee35f59824e73c06ebcd0e5b68cbd88d4841d4c5913944f"
+    },
+    {
+      "name": "0024-telecode-leaving-the-canvas-copies-per-page-and-docum.patch",
+      "sha256": "30badf2d7a79666fa73313d9a8c23f31c68701d9a939aeaf289241658b8d6918"
     }
   ],
   "tools": 149,
   "open_pencil_version": "0.15.1",
   "third_party_packages": 195,
   "files": 588,
-  "bytes": 29189715,
-  "index_sha256": "681d81331db1416fee3c0cbb519baa3d2942e3f816998db61d529a70cf731413"
+  "bytes": 29192658,
+  "index_sha256": "00ba3def4729f87bc7112a5f73412f74804c386402501c55d4686e6964ac8de6"
 }

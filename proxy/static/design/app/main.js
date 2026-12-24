@@ -5,6 +5,7 @@ import { applyTheme, toggleTheme, currentTheme } from "./theme.js";
 import "./bridge.js";
 import "./interact.js";
 import { sheet } from "./shortcuts.js";
+import { createNavigator } from "./nav.js";
 
 applyTheme();
 const app = document.getElementById("app");
@@ -32,26 +33,33 @@ function homeTopbar() {
       themeBtn));
 }
 
-async function go(nav, push = false) {
+const go = createNavigator({
+  stage() {
+    document.querySelectorAll(".popover, .menu").forEach((e) => e.remove());
+    return import("./workspace.js");
+  },
+  // Still in the project: the address says so again (Back / Forward had already changed it).
+  stay(here, push) { S.route = "project"; if (!push) writeUrl(!here); },
+  open,
+});
+async function open(nav, push, replaced) {
   const { route } = nav;
-  document.querySelectorAll(".popover, .menu").forEach((e) => e.remove());
+  const ws = await import("./workspace.js");
+  if (replaced()) return;
   if (route === "project") {
-    const ws = await import("./workspace.js");
-    if (S.route !== "project" || !S.project || S.project.id !== nav.id) {
-      if (push) history.pushState(null, "", `${location.pathname}?project=${encodeURIComponent(nav.id)}`);
-      mount(app);
-      await ws.openProject(app, nav.id, nav);
-      addProjectTopbarExtras();
-    }
+    if (push) history.pushState(null, "", `${location.pathname}?project=${encodeURIComponent(nav.id)}`);
+    mount(app);
+    if (await ws.openProject(app, nav.id, nav, replaced)) addProjectTopbarExtras();
     return;
   }
-  (await import("./workspace.js")).disconnect();
+  ws.disconnect();
   S.project = null;
   S.systemId = route === "systems" ? nav.system || null : null;
   document.title = "TeleDesign";
   const body = h("div", { style: { flex: "1", display: "flex", minHeight: 0 } });
   mount(app, homeTopbar(), body);
   const { renderHome } = await import("./gallery.js");
+  if (replaced()) return;
   S.route = route === "home" ? "home" : route;
   if (push) { writeUrl(true); }
   await renderHome(body, route === "home" ? "projects" : route);
@@ -71,7 +79,6 @@ addEventListener("popstate", () => route().catch(toastError));
 async function route() {
   const u = readUrl();
   if (u.project) return go({ route: "project", id: u.project, file: u.file, chat: u.chat, view: u.view, panel: u.panel, board: u.board, node: u.node });
-  S.route = "home";
   return go({ route: ["templates", "systems", "archived"].includes(u.home) ? u.home : "home", system: u.system });
 }
 

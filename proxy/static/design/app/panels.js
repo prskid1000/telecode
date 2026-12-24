@@ -143,8 +143,14 @@ function renderVersions(host) {
   }
   async function restore(v, paths) {
     if (!await confirmDialog("Restore version", paths ? `Restore ${paths[0]} as it was in v${v.v}? Your current copy stays in the history.` : `Restore every file to v${v.v}? This creates a new version; nothing is lost.`, { confirm: "Restore" })) return;
+    const send = (force) => api("POST", `${P_(S.project.id)}/versions/${v.v}/restore`, { ...(paths ? { paths } : {}), ...(force ? { force: true } : {}) });
     try {
-      const r = await api("POST", `${P_(S.project.id)}/versions/${v.v}/restore`, paths ? { paths } : {});
+      const r = await send().catch(async (e) => {
+        if (e.body?.code !== "canvas_unsaved") throw e;
+        if (await confirmDialog("The open canvas is not saved", `${e.message}. If you restore anyway, the canvas asks which of the two to keep.`, { confirm: "Restore anyway" })) return send(true);
+        return null;
+      });
+      if (!r) return;
       toast(`Restored — now version ${r.version?.v ?? r.version ?? ""}`, { kind: "success" });
       await Promise.all([loadVersions(), loadFiles()]);
       bus.emit("reload-previews", paths || []);

@@ -193,6 +193,11 @@ def file_at(pid: str, v: int, rel: str) -> Optional[bytes]:
     return read_blob(pid, sha) if sha else None
 
 
+def _store_owned(rel: str) -> bool:
+    """Written by services.design.store under its lock: canvases, their mirrors and index, the board registry."""
+    return rel == "boards.json" or rel == store.LEGACY_CANVAS or rel.startswith(store.DOCS_DIR + "/")
+
+
 def restore(pid: str, v: int, paths: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
     """Bring files back to version `v` and record the result as a `restore` version.
 
@@ -204,37 +209,49 @@ def restore(pid: str, v: int, paths: Optional[List[str]] = None) -> Optional[Dic
     target = get_version(pid, v)
     if not root or not target:
         return None
+    want: Dict[str, str] = target["files"]
+
+    def put_back(rels: List[str]) -> None:
+        for rel in rels:
+            p = store.resolve_in(root, rel)
+            if not p:
+                continue
+            sha = want.get(rel)
+            if sha:
+                blob = read_blob(pid, sha)
+                if blob is None:
+                    logger.warning("design versions: missing blob %s for %s", sha, rel)
+                    continue
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_name(f".td-restore.tmp")
+                tmp.write_bytes(blob)
+                os.replace(tmp, p)
+            elif p.is_file() and rel in current and (paths or not rel.startswith("uploads/")):
+                # A whole-tree restore keeps later uploads: they are the user's inputs,
+                # not design state. Naming one in `paths` still removes it.
+                p.unlink()
+
     with lock_for(pid):
         # The working copy first, so nothing that was never a version is lost.
-        snapshot(pid, "user", prompt=f"Before restoring v{v}")
-        want: Dict[str, str] = target["files"]
-        current = tracked_tree(root)
-        if paths:
-            scope = [p for p in paths if store.safe_relpath(p)]
-        else:
-            scope = sorted(set(want) | set(current))
-        # Under the store's lock: a canvas save must not check its base before this and write after it.
+        before = f"Before restoring v{v}"
+        snapshot(pid, "user", prompt=before)
+        # The store's lock is shared by every project and taken on the event loop, so it is held only
+        # while the files the store writes are replaced: a canvas save must not check its base before
+        # this and write after it.
         with store._lock:
-            for rel in scope:
-                p = store.resolve_in(root, rel)
-                if not p:
-                    continue
-                sha = want.get(rel)
-                if sha:
-                    blob = read_blob(pid, sha)
-                    if blob is None:
-                        logger.warning("design versions: missing blob %s for %s", sha, rel)
-                        continue
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = p.with_name(f".td-restore.tmp")
-                    tmp.write_bytes(blob)
-                    os.replace(tmp, p)
-                elif p.is_file() and rel in current and (paths or not rel.startswith("uploads/")):
-                    # A whole-tree restore keeps later uploads: they are the user's inputs,
-                    # not design state. Naming one in `paths` still removes it.
-                    p.unlink()
+            current = tracked_tree(root)
+            kept = (latest(pid) or {}).get("files") or {}
+            if any(_working_sha(root, rel) != kept.get(rel) for rel in current if _store_owned(rel)):
+                snapshot(pid, "user", prompt=before)   # saved since that snapshot: keep it as well
+            scope = [p for p in paths if store.safe_relpath(p)] if paths else sorted(set(want) | set(current))
+            put_back([rel for rel in scope if _store_owned(rel)])
+        put_back([rel for rel in scope if not _store_owned(rel)])
         rec, _ = snapshot(pid, "restore", prompt=f"Restored v{v}" + (f" ({len(scope)} file(s))" if paths else ""))
-        return rec or latest(pid)
+        if rec:
+            return rec
+        # Everything was as in v already: the latest version stands, and its own changes are old news.
+        last = latest(pid)
+        return last and {**last, "changed": []}
 
 
 def _text(data: Optional[bytes]) -> Optional[List[str]]:

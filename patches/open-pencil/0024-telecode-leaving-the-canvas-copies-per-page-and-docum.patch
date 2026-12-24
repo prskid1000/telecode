@@ -1,0 +1,1395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Prithwiraj Samanta <prskid1000@gmail.com>
+Date: Thu, 24 Dec 2026 16:39:27 +0530
+Subject: [PATCH] telecode: leaving the canvas, copies per page and document,
+ variable-only edits
+
+The host can ask the page to save before it is removed (leave -> left /
+leave-failed) and tells it when its document was replaced on the server
+(server-changed -> reload, or the conflict question when there are edits).
+
+Unsaved copies belong to one page and one resolved document, name the
+revision they started from, are kept on a conflict too, and are not offered
+while the page that wrote them is open; one that only reached the in-memory
+fallback does not count. Restoring one first has the server
+take a version. "Keep mine" and "Restore" are retried like an autosave.
+
+Variables, collections and modes change without node events: compare them, so
+such an edit counts as unsaved and is not exported as the original archive.
+
+A page without ?doc= is pinned to the document it resolved to; saving,
+leaving and mirroring use the project's tab, whichever is in front.
+---
+ packages/core/src/kiwi/fig/population/client.ts    |  16 +-
+ packages/scene-graph/src/index.ts                  |   2 +
+ packages/scene-graph/src/variables.ts              |  12 ++
+ src/app/document/autosave/create.ts                |  18 ++-
+ src/app/document/io/changes.ts                     |  17 +-
+ src/app/document/io/create.ts                      |   1 +
+ src/app/document/io/source.ts                      |   2 +
+ src/app/document/io/write.ts                       |  11 +-
+ src/app/document/recovery/idb.ts                   |   3 +-
+ src/app/document/recovery/memory.ts                |   3 +-
+ src/app/document/recovery/store.ts                 |   2 +-
+ src/app/document/recovery/types.ts                 |   3 +
+ src/app/editor/session/modules.ts                  |   1 +
+ src/app/integrations/telecode/commands.ts          |   9 +-
+ src/app/integrations/telecode/config.ts            |  15 ++
+ src/app/integrations/telecode/host.ts              | 159 +++++++++++++------
+ src/app/integrations/telecode/leave.ts             |   4 +-
+ src/app/integrations/telecode/project-store.ts     |  21 +++
+ src/app/integrations/telecode/storage.ts           |  15 ++
+ src/app/integrations/telecode/unsaved-copy.ts      | 166 +++++++++++++++-----
+ src/app/tabs/index.ts                              |   9 +-
+ tests/engine/app/document/autosave/create.test.ts  |  17 ++
+ tests/engine/app/telecode/pin-document.test.ts     |  31 ++++
+ tests/engine/app/telecode/unsaved-copy.test.ts     | 171 ++++++++++++++++++---
+ tests/engine/app/telecode/variable-changes.test.ts |  79 ++++++++++
+ 25 files changed, 657 insertions(+), 130 deletions(-)
+ create mode 100644 src/app/integrations/telecode/project-store.ts
+ create mode 100644 tests/engine/app/telecode/pin-document.test.ts
+ create mode 100644 tests/engine/app/telecode/variable-changes.test.ts
+
+diff --git a/packages/core/src/kiwi/fig/population/client.ts b/packages/core/src/kiwi/fig/population/client.ts
+index d925be547..30a9101a9 100644
+--- a/packages/core/src/kiwi/fig/population/client.ts
++++ b/packages/core/src/kiwi/fig/population/client.ts
+@@ -1,4 +1,4 @@
+-import type { SceneGraph } from '@open-pencil/scene-graph'
++import { variablesFingerprint, type SceneGraph } from '@open-pencil/scene-graph'
+ 
+ import { getLazyFigImportContext } from '#core/kiwi/fig/lazy-import'
+ import type { FigSessionResponse } from '#core/kiwi/fig/session/protocol'
+@@ -21,6 +21,8 @@ const populationWorkers = new WeakMap<SceneGraph, FigPopulationWorker>()
+ interface OriginalArchiveRequest {
+   request: () => Promise<Uint8Array>
+   valid: boolean
++  /** Variable edits raise no node events; the archive is stale when this no longer matches. */
++  variables: string
+   unbind: () => void
+ }
+ const originalArchiveRequests = new WeakMap<SceneGraph, OriginalArchiveRequest>()
+@@ -75,7 +77,12 @@ export function registerOriginalArchiveRequest(
+   graph: SceneGraph,
+   request: () => Promise<Uint8Array>
+ ): void {
+-  const entry: OriginalArchiveRequest = { request, valid: true, unbind: () => undefined }
++  const entry: OriginalArchiveRequest = {
++    request,
++    valid: true,
++    variables: variablesFingerprint(graph),
++    unbind: () => undefined
++  }
+   const invalidate = () => {
+     if (!graph.isApplyingLayout) entry.valid = false
+   }
+@@ -98,7 +105,7 @@ const ORIGINAL_ARCHIVE_TIMEOUT_MS = 5000
+ 
+ export async function requestOriginalArchive(graph: SceneGraph): Promise<Uint8Array | null> {
+   const entry = originalArchiveRequests.get(graph)
+-  if (!entry?.valid) return null
++  if (!entry?.valid || entry.variables !== variablesFingerprint(graph)) return null
+   let timer: ReturnType<typeof setTimeout> | undefined
+   const archive = await Promise.race([
+     entry.request(),
+@@ -111,7 +118,8 @@ export async function requestOriginalArchive(graph: SceneGraph): Promise<Uint8Ar
+     return null
+   }
+   return originalArchiveRequests.get(graph)?.valid === true &&
+-    originalArchiveRequests.get(graph) === entry
++    originalArchiveRequests.get(graph) === entry &&
++    entry.variables === variablesFingerprint(graph)
+     ? archive
+     : null
+ }
+diff --git a/packages/scene-graph/src/index.ts b/packages/scene-graph/src/index.ts
+index d4e33ed48..af2bfb6ba 100644
+--- a/packages/scene-graph/src/index.ts
++++ b/packages/scene-graph/src/index.ts
+@@ -691,3 +691,5 @@ export class SceneGraph {
+     return result
+   }
+ }
++
++export { variablesFingerprint } from './variables'
+diff --git a/packages/scene-graph/src/variables.ts b/packages/scene-graph/src/variables.ts
+index f15bf3c2b..e9229e76c 100644
+--- a/packages/scene-graph/src/variables.ts
++++ b/packages/scene-graph/src/variables.ts
+@@ -6,6 +6,18 @@ import { setInstanceOverride } from './instance-overrides'
+ import type { Color } from './primitives'
+ import type { Variable, VariableCollection, VariableType, VariableValue } from './types'
+ 
++/**
++ * Everything variable-related as text. Variables, collections and modes are edited in place
++ * and raise no node events, so whoever must know that they changed compares two of these.
++ */
++export function variablesFingerprint(graph: SceneGraph): string {
++  return JSON.stringify([
++    [...graph.variableCollections.values()],
++    [...graph.variables.values()],
++    [...graph.activeMode]
++  ])
++}
++
+ export function addVariable(graph: SceneGraph, variable: Variable): void {
+   graph.variables.set(variable.id, variable)
+   const collection = graph.variableCollections.get(variable.collectionId)
+diff --git a/src/app/document/autosave/create.ts b/src/app/document/autosave/create.ts
+index 4013b347c..179cc40e1 100644
+--- a/src/app/document/autosave/create.ts
++++ b/src/app/document/autosave/create.ts
+@@ -34,9 +34,13 @@ export function createAutosave({
+   let retryTimer: ReturnType<typeof setTimeout> | undefined
+   let failures = 0
+   let reported: unknown = null
++  // Asked for by the user: saved even when no edit is pending, until it succeeds.
++  let forced = false
+ 
+   function canSave(version: number) {
+-    return version > getSavedVersion() && state.autosaveEnabled && hasWritableSource()
++    return (
++      (forced || (version > getSavedVersion() && state.autosaveEnabled)) && hasWritableSource()
++    )
+   }
+ 
+   async function runSaves() {
+@@ -46,6 +50,7 @@ export function createAutosave({
+       requestedVersion = null
+       if (!canSave(version)) continue
+       await saveCurrentDocument(version)
++      forced = false
+     }
+   }
+ 
+@@ -62,7 +67,11 @@ export function createAutosave({
+         reported = error
+         console.warn('Autosave failed:', error)
+         clearTimeout(retryTimer)
+-        if (disposed || !canRetry(error)) return
++        if (disposed) return
++        if (!canRetry(error)) {
++          forced = false
++          return
++        }
+         const delay = retryDelays[Math.min(failures, retryDelays.length - 1)]
+         failures++
+         retryTimer = setTimeout(() => saveInBackground(state.sceneVersion), delay)
+@@ -93,6 +102,11 @@ export function createAutosave({
+ 
+   return {
+     requestSave,
++    /** Save now, and keep trying when it fails. */
++    saveNow() {
++      forced = true
++      saveInBackground(state.sceneVersion)
++    },
+     disposeAutosave() {
+       disposed = true
+       requestedVersion = null
+diff --git a/src/app/document/io/changes.ts b/src/app/document/io/changes.ts
+index 1be80893b..1bbc39983 100644
+--- a/src/app/document/io/changes.ts
++++ b/src/app/document/io/changes.ts
+@@ -1,6 +1,7 @@
+ import { computed, ref } from 'vue'
+ 
+ import type { Editor } from '@open-pencil/core/editor'
++import { variablesFingerprint } from '@open-pencil/scene-graph'
+ 
+ /** Content-only revisions: viewport repainting and recovery never mark a document saved. */
+ export function createDocumentChanges(editor: Editor) {
+@@ -10,6 +11,16 @@ export function createDocumentChanges(editor: Editor) {
+   const changed = () => {
+     revision.value++
+   }
++  // Variables and modes change without an event: look at them when it matters.
++  let variables = variablesFingerprint(editor.graph)
++  const capture = () => {
++    const now = variablesFingerprint(editor.graph)
++    if (now !== variables) {
++      variables = now
++      changed()
++    }
++    return revision.value
++  }
+   const unsubscribers = [
+     editor.onEditorEvent('node:created', changed),
+     editor.onEditorEvent('node:updated', changed),
+@@ -20,9 +31,9 @@ export function createDocumentChanges(editor: Editor) {
+     editor.onEditorEvent('history:changed', changed)
+   ]
+   return {
+-    hasUnsavedChanges: () => dirty.value,
+-    capture: () => revision.value,
+-    markSaved: (version = revision.value) => {
++    hasUnsavedChanges: () => dirty.value || variablesFingerprint(editor.graph) !== variables,
++    capture,
++    markSaved: (version = capture()) => {
+       savedRevision.value = version
+     },
+     markChanged: changed,
+diff --git a/src/app/document/io/create.ts b/src/app/document/io/create.ts
+index cf75a43bb..3fc42e0fb 100644
+--- a/src/app/document/io/create.ts
++++ b/src/app/document/io/create.ts
+@@ -91,6 +91,7 @@ export function createDocumentIOActions(
+     importDOMText,
+     hasUnsavedChanges: sourceActions.hasUnsavedChanges,
+     saveFigFile: sourceActions.saveFigFile,
++    saveInBackground: sourceActions.saveInBackground,
+     saveFigFileAs: sourceActions.saveFigFileAs
+   }
+ }
+diff --git a/src/app/document/io/source.ts b/src/app/document/io/source.ts
+index fac42fcc4..46dc07269 100644
+--- a/src/app/document/io/source.ts
++++ b/src/app/document/io/source.ts
+@@ -172,6 +172,8 @@ export function createDocumentSourceActions({
+     disposeDocumentIO,
+     saveFigFile: () => saveAndTrack(saveFigFile),
+     saveFigFileAs: () => saveAndTrack(saveFigFileAs),
++    /** Save without waiting for it; a failure is retried like an autosave. */
++    saveInBackground: autosave.saveNow,
+     hasUnsavedChanges: changes.hasUnsavedChanges,
+     markDocumentSaved: changes.markSaved,
+     getStorageBinding,
+diff --git a/src/app/document/io/write.ts b/src/app/document/io/write.ts
+index 167cfa442..2f4e642ed 100644
+--- a/src/app/document/io/write.ts
++++ b/src/app/document/io/write.ts
+@@ -7,7 +7,7 @@ import {
+   TELECODE_STORAGE_PROVIDER_ID,
+   TelecodeCanvasConflict
+ } from '@/app/integrations/telecode/storage'
+-import { saveFailed, saveSucceeded } from '@/app/integrations/telecode/unsaved-copy'
++import { dropOwnCopies, keepUnsavedCopy, saveFailed } from '@/app/integrations/telecode/unsaved-copy'
+ import { persistStorageCanvasLocally } from '@/app/storage/sync/persist'
+ import { isTauri } from '@/app/tauri/env'
+ 
+@@ -56,13 +56,16 @@ export function createDocumentWriter({
+         try {
+           await putTelecodeCanvas(documentId, data)
+         } catch (error) {
+-          // A conflict is a question for the user (host.ts), not a save to repeat.
+-          if (!(error instanceof TelecodeCanvasConflict)) {
++          // A conflict is a question for the user (host.ts), not a save to repeat; the
++          // page may be gone before it is answered, so the bytes are kept all the same.
++          if (error instanceof TelecodeCanvasConflict) {
++            await keepUnsavedCopy(documentId, state.documentName, version, data)
++          } else {
+             await saveFailed(documentId, state.documentName, version, data, error)
+           }
+           throw error
+         }
+-        await saveSucceeded(documentId)
++        await dropOwnCopies(documentId)
+         return await finishWrite(version)
+       }
+       if (storage) {
+diff --git a/src/app/document/recovery/idb.ts b/src/app/document/recovery/idb.ts
+index cc5c27203..dd59a843f 100644
+--- a/src/app/document/recovery/idb.ts
++++ b/src/app/document/recovery/idb.ts
+@@ -62,7 +62,8 @@ export function createIdbRecoveryStore(): RecoveryStore {
+         updatedAt: new Date().toISOString(),
+         sceneVersion: input.sceneVersion,
+         byteLength: input.figBytes.byteLength,
+-        formatVersion: 1
++        formatVersion: 1,
++        ...(input.baseRevision ? { baseRevision: input.baseRevision } : {})
+       }
+       await Promise.all([
+         transaction.objectStore('meta').put(metadata),
+diff --git a/src/app/document/recovery/memory.ts b/src/app/document/recovery/memory.ts
+index 0fa50d2ee..b2b351765 100644
+--- a/src/app/document/recovery/memory.ts
++++ b/src/app/document/recovery/memory.ts
+@@ -25,7 +25,8 @@ export function createMemoryRecoveryStore(): RecoveryStore {
+         updatedAt: new Date().toISOString(),
+         sceneVersion: input.sceneVersion,
+         byteLength: input.figBytes.byteLength,
+-        formatVersion: 1
++        formatVersion: 1,
++        ...(input.baseRevision ? { baseRevision: input.baseRevision } : {})
+       }
+       snapshots.set(input.id, {
+         ...metadata,
+diff --git a/src/app/document/recovery/store.ts b/src/app/document/recovery/store.ts
+index 3ce7e318b..42a467044 100644
+--- a/src/app/document/recovery/store.ts
++++ b/src/app/document/recovery/store.ts
+@@ -16,7 +16,7 @@ function warnMemoryFallback(error?: unknown): void {
+   memoryFallback = true
+ }
+ 
+-function createResilientRecoveryStore(primary: RecoveryStore): RecoveryStore {
++export function createResilientRecoveryStore(primary: RecoveryStore): RecoveryStore {
+   let current = primary
+   let queue = Promise.resolve()
+ 
+diff --git a/src/app/document/recovery/types.ts b/src/app/document/recovery/types.ts
+index 722f0a523..aa37a969c 100644
+--- a/src/app/document/recovery/types.ts
++++ b/src/app/document/recovery/types.ts
+@@ -5,6 +5,8 @@ export interface RecoverySnapshotMeta {
+   sceneVersion: number
+   byteLength: number
+   formatVersion: 1
++  /** Revision of the server's file these bytes were based on (TeleDesign). */
++  baseRevision?: string
+ }
+ 
+ export interface RecoverySnapshot extends RecoverySnapshotMeta {
+@@ -16,6 +18,7 @@ export interface RecoverySnapshotInput {
+   documentName: string
+   sceneVersion: number
+   figBytes: Uint8Array
++  baseRevision?: string
+ }
+ 
+ export interface RecoveryStore {
+diff --git a/src/app/editor/session/modules.ts b/src/app/editor/session/modules.ts
+index 4e898c58d..462556c5e 100644
+--- a/src/app/editor/session/modules.ts
++++ b/src/app/editor/session/modules.ts
+@@ -77,6 +77,7 @@ export function createEditorStoreModules(
+     fitCurrentPageToViewport: documentIO.fitCurrentPageToViewport,
+     hasUnsavedChanges: documentIO.hasUnsavedChanges,
+     saveFigFile: documentIO.saveFigFile,
++    saveInBackground: documentIO.saveInBackground,
+     saveFigFileAs: documentIO.saveFigFileAs,
+     getDocumentFilePath: documentIO.getDocumentFilePath,
+     getSourceIdentity: documentIO.getSourceIdentity,
+diff --git a/src/app/integrations/telecode/commands.ts b/src/app/integrations/telecode/commands.ts
+index 48885e13e..3aa33f6e6 100644
+--- a/src/app/integrations/telecode/commands.ts
++++ b/src/app/integrations/telecode/commands.ts
+@@ -55,6 +55,7 @@ import {
+   setShaderUniforms
+ } from './fills'
+ import { saveBeforeLeaving } from './leave'
++import { projectStore } from './project-store'
+ import { exportHTML, importHTML, importLayout, type LayoutSnapshot } from './html-layers'
+ import { clearPlaceholders, listPlaceholders, setPlaceholder } from './placeholders'
+ import {
+@@ -389,15 +390,15 @@ export const telecodeAutomationCommands: Partial<Record<string, Handler>> = {
+   async telecode_fill_presets() {
+     return { ok: true, result: { presets: listShaderPresets() } }
+   },
+-  async telecode_doc_save(target) {
+-    return { ok: true, result: await saveBeforeLeaving(target.store) }
++  async telecode_doc_save() {
++    return { ok: true, result: await saveBeforeLeaving(projectStore()) }
+   },
+-  async telecode_doc_open(target, args) {
++  async telecode_doc_open(_target, args) {
+     const { doc } = record(args)
+     if (typeof doc !== 'string' || !DOC_ID.test(doc)) throw new Error('Missing or invalid "doc"')
+     const config = readTelecodeConfig()
+     if (!config) throw new Error('Not embedded in TeleDesign')
+-    await saveBeforeLeaving(target.store)
++    await saveBeforeLeaving(projectStore())
+     // Reply first, then navigate: the page (and its bridge socket) is per document.
+     window.setTimeout(() => {
+       const params = new URLSearchParams(window.location.search)
+diff --git a/src/app/integrations/telecode/config.ts b/src/app/integrations/telecode/config.ts
+index 4652fba17..5626346b9 100644
+--- a/src/app/integrations/telecode/config.ts
++++ b/src/app/integrations/telecode/config.ts
+@@ -59,6 +59,21 @@ export async function fetchBridgeToken(): Promise<string | null> {
+   return readMetaToken(new DOMParser().parseFromString(await res.text(), 'text/html'))
+ }
+ 
++/**
++ * Tie this page to the document it opens. Without ?doc= that is the project's default at
++ * this moment; when the default changes later, saves, reconnects and reloads stay here.
++ */
++export function pinTelecodeDocument(config: TelecodeConfig, docId: string): void {
++  config.docId = docId
++  const bridge = new window.URL(config.bridgeURL)
++  bridge.searchParams.set('doc', docId)
++  config.bridgeURL = bridge.toString()
++  const page = new window.URL(window.location.href)
++  if (page.searchParams.get('doc') === docId) return
++  page.searchParams.set('doc', docId)
++  window.history.replaceState(window.history.state, '', page)
++}
++
+ export function readTelecodeConfig(search?: string): TelecodeConfig | null {
+   if (search === undefined && cached !== undefined) return cached
+   if (!IS_BROWSER || IS_TAURI) return (cached = null)
+diff --git a/src/app/integrations/telecode/host.ts b/src/app/integrations/telecode/host.ts
+index 280e36417..e162a7e5d 100644
+--- a/src/app/integrations/telecode/host.ts
++++ b/src/app/integrations/telecode/host.ts
+@@ -21,8 +21,10 @@
+  *                   td-editor:script-result {request_id?, ok, result?, error?}
+  *                   td-editor:load-failed {project_id, doc_id, message}   (nothing is open; `reload` tries again)
+  *                   td-editor:save-failed {project_id, doc_id, message, local_copy}   (retried until `saved`)
+- *                   td-editor:unsaved-copy {project_id, doc_id, at}   (edits of an earlier visit the
+- *                                         server never got; host answers `restore-copy` or `drop-copy`)
++ *                   td-editor:unsaved-copy {project_id, doc_id, at, server_changed}   (edits of an earlier
++ *                                         visit the server never got; host answers `restore-copy` or
++ *                                         `drop-copy`. server_changed: it holds newer work than they started from)
++ *                   td-editor:left | leave-failed {request_id, message?, local_copy?}   (answer to `leave`)
+  *                   td-editor:slots       {items:[{node_id, slot, owner_id, owner, kind, x, y, width, height}]}
+  *                                         (empty slots on the current page, for hatching)
+  *   host → editor   td-editor:open        {pid, doc?}   (doc: a canvas document id; omitted = default)
+@@ -36,6 +38,9 @@
+  *                   td-editor:script-run     {node_id?, request_id?}   (all script nodes when omitted)
+  *                   td-editor:script-convert {node_id, request_id?}
+  *                   td-editor:restore-copy | td-editor:drop-copy {}
++ *                   td-editor:leave       {request_id}   (save: the host is about to remove this page)
++ *                   td-editor:server-changed {}   (the open document was replaced on the server: reload, or
++ *                                         `conflict` when there are unsaved edits here)
+  *
+  * Board ids: a frame's `id` in td-editor:frames / frame-created is its *board key*
+  * (the boards.json key, stamped on the frame as plugin data — see boards.ts),
+@@ -50,7 +55,13 @@ import type { SceneNode } from '@open-pencil/scene-graph'
+ import { makeFigmaFromStore } from '@/app/automation/bridge/figma-factory'
+ import { createAutomationCommandHandlers } from '@/app/automation/bridge/handlers'
+ import type { EditorStore } from '@/app/editor/session'
+-import { activeTab, getActiveStore, openTelecodeProject, showTelecodeCopy } from '@/app/tabs'
++import {
++  activeTab,
++  getActiveStore,
++  openTelecodeProject,
++  showTelecodeCopy,
++  telecodeProjectStore
++} from '@/app/tabs'
+ 
+ import {
+   boardKeyOf,
+@@ -79,19 +90,26 @@ import {
+ } from './scripts'
+ import { installExtras } from './extras-host'
+ import { listPlaceholders, onPlaceholdersChanged } from './placeholders'
+-import { DOC_ID } from './config'
++import { DOC_ID, pinTelecodeDocument } from './config'
+ import { reloadDiscarding, saveBeforeLeaving } from './leave'
++import { projectStore, setProjectStore } from './project-store'
+ import {
+   forgetTelecodeRevision,
+   onTelecodeCanvasConflict,
+   onTelecodeCanvasSaved,
+-  telecodeDocumentId
++  takeTelecodeVersion,
++  telecodeDocumentId,
++  telecodeRevision
+ } from './storage'
+ import {
+   adoptUnsavedCopy,
++  dropOwnCopies,
+   dropUnsavedCopy,
++  findUnsavedCopy,
++  hasUnsavedCopy,
+   onTelecodeSaveFailed,
+-  unsavedCopy
++  readUnsavedCopy,
++  type UnsavedCopy
+ } from './unsaved-copy'
+ 
+ type Boards = Record<string, { src?: string; width?: number; height?: number }>
+@@ -179,12 +197,11 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+   let scriptsQueued = false
+   const resizeTimers = new Map<string, number>()
+   let viewportQueued = false
+-  // The canvas document this page has open (the project's default when ?doc= is absent).
+-  let openDocId: string | null = config.docId
+-  const documentId = telecodeDocumentId(config.projectId, config.docId)
+-
+-  // One question per conflict, not one per autosave.
+-  let conflictShown = false
++  // The canvas document this page has open: settled below, before anything is loaded.
++  let openDocId = config.docId ?? ''
++  let documentId = ''
++  // The local copy the host was asked about.
++  let offered: UnsavedCopy | null = null
+ 
+   const handlers = createAutomationCommandHandlers(makeFigmaFromStore)
+   // Empty-slot overlays, slot adoption, animated shader fills, export rasteriser.
+@@ -212,10 +229,11 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+   }
+ 
+   async function uploadMirror(): Promise<void> {
+-    if (!store || !openDocId) return
++    const project = projectStore()
++    if (!project) return
+     let text: string
+     try {
+-      text = documentMirrorText(store.graph, { doc: openDocId })
++      text = documentMirrorText(project.graph, { doc: openDocId })
+     } catch (error) {
+       console.warn('[TeleDesign] JSON mirror not built:', error)
+       return
+@@ -451,6 +469,26 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+     return true
+   }
+ 
++  // One question per conflict, not one per autosave.
++  let conflictShown = false
++  function askAboutConflict(): void {
++    if (conflictShown) return
++    conflictShown = true
++    post('conflict', { project_id: config.projectId, doc_id: openDocId })
++  }
++
++  /** Edits an earlier page could not save; one copy at a time, the newest first. */
++  async function offerUnsavedCopy(): Promise<void> {
++    offered = await findUnsavedCopy(documentId)
++    if (!offered) return
++    post('unsaved-copy', {
++      project_id: config.projectId,
++      doc_id: openDocId,
++      at: offered.at,
++      server_changed: !offered.base || offered.base !== telecodeRevision(documentId)
++    })
++  }
++
+   function freeSpot(): { x: number; y: number } {
+     if (!store) return { x: 0, y: 0 }
+     let right = Number.NEGATIVE_INFINITY
+@@ -514,7 +552,7 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+         // One document per page load: the bridge socket and storage binding are
+         // both keyed by it, so switching is a navigation.
+         try {
+-          if (store) await saveBeforeLeaving(store)
++          await saveBeforeLeaving(projectStore())
+         } catch (error) {
+           post('open-failed', {
+             doc_id: openDocId,
+@@ -531,23 +569,51 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+       }
+       case 'reload':
+         // Unsaved edits are given up here, unless nothing was open to begin with.
+-        if (store) await dropUnsavedCopy(documentId)
++        if (projectStore()) await dropOwnCopies(documentId)
+         reloadDiscarding()
+         return
++      case 'server-changed': {
++        const project = projectStore()
++        if (!project) return
++        if (project.hasUnsavedChanges()) {
++          askAboutConflict()
++          return
++        }
++        reloadDiscarding()
++        return
++      }
++      case 'leave':
++        try {
++          await saveBeforeLeaving(projectStore())
++          post('left', { request_id: msg.request_id })
++        } catch (error) {
++          post('leave-failed', {
++            request_id: msg.request_id,
++            message: error instanceof Error ? error.message : String(error),
++            local_copy: hasUnsavedCopy(documentId)
++          })
++        }
++        return
+       case 'restore-copy':
+         try {
+-          const copy = await unsavedCopy(documentId)
+-          if (!store || !copy) throw new Error('The unsaved edits are no longer there')
+-          await showTelecodeCopy(store, copy.bytes)
+-          adoptUnsavedCopy(documentId)
++          const project = projectStore()
++          const copy = offered
++          const bytes = copy && (await readUnsavedCopy(copy.id))
++          if (!project || !bytes) throw new Error('The unsaved edits are no longer there')
++          // What the server holds now is replaced: it stays in the history.
++          await takeTelecodeVersion(documentId, 'Before restoring unsaved canvas edits')
++          await showTelecodeCopy(project, bytes)
++          await adoptUnsavedCopy(documentId, copy.id)
++          offered = null
+           // Showing it is no edit, so autosave alone would wait for one.
+-          await store.saveFigFile()
++          project.saveInBackground()
+         } catch (error) {
+           post('error', { message: error instanceof Error ? error.message : String(error) })
+         }
+         return
+       case 'drop-copy':
+-        await dropUnsavedCopy(documentId)
++        if (offered) await dropUnsavedCopy(offered.id)
++        await offerUnsavedCopy()
+         return
+       case 'ask-again':
+         conflictShown = false
+@@ -556,11 +622,7 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+         // The user chose this page's canvas over the one on the server.
+         forgetTelecodeRevision(documentId)
+         conflictShown = false
+-        try {
+-          if (store) await store.saveFigFile()
+-        } catch (error) {
+-          post('error', { message: error instanceof Error ? error.message : String(error) })
+-        }
++        projectStore()?.saveInBackground()
+         return
+       case 'focus': {
+         const id = typeof msg.node_id === 'string' ? msg.node_id : ''
+@@ -610,7 +672,7 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+   cleanups.push(() => window.removeEventListener('message', listener))
+   cleanups.push(
+     onTelecodeCanvasSaved((projectId, bytes, docId) => {
+-      if (projectId === config.projectId && docId === config.docId) {
++      if (projectId === config.projectId && docId === openDocId) {
+         post('saved', { project_id: projectId, doc_id: openDocId, bytes, at: new Date().toISOString() })
+         queueMirror()
+       }
+@@ -618,9 +680,8 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+   )
+   cleanups.push(
+     onTelecodeCanvasConflict((projectId, docId) => {
+-      if (projectId !== config.projectId || docId !== config.docId || conflictShown) return
+-      conflictShown = true
+-      post('conflict', { project_id: projectId, doc_id: openDocId })
++      if (projectId !== config.projectId || docId !== openDocId) return
++      askAboutConflict()
+     })
+   )
+   cleanups.push(
+@@ -670,35 +731,33 @@ export async function startTelecodeHost(config: TelecodeConfig): Promise<() => v
+   } catch (error) {
+     console.warn('[TeleDesign] project record unavailable:', error)
+   }
+-  try {
+-    const res = await fetch(`${config.apiOrigin}/api/design/projects/${config.projectId}/docs`, {
+-      cache: 'no-store'
+-    })
+-    if (res.ok) {
+-      const listing = (await res.json()) as {
+-        default?: string
+-        docs?: Array<{ id: string; name?: string }>
+-      }
+-      openDocId = config.docId ?? listing.default ?? null
+-      const doc = listing.docs?.find((d) => d.id === openDocId)
+-      if (doc && listing.docs && listing.docs.length > 1 && doc.name) title = `${title} — ${doc.name}`
+-    }
+-  } catch (error) {
+-    console.warn('[TeleDesign] document list unavailable:', error)
++  const res = await fetch(`${config.apiOrigin}/api/design/projects/${config.projectId}/docs`, {
++    cache: 'no-store'
++  })
++  if (!res.ok) throw new Error(`Canvas documents unavailable: HTTP ${res.status}`)
++  const listing = (await res.json()) as {
++    default: string
++    docs: Array<{ id: string; name?: string }>
+   }
++  // The one asked for can be gone (deleted, or a version from before it was restored).
++  const doc =
++    listing.docs.find((d) => d.id === config.docId) ??
++    listing.docs.find((d) => d.id === listing.default)
++  openDocId = doc?.id ?? listing.default
++  pinTelecodeDocument(config, openDocId)
++  documentId = telecodeDocumentId(config.projectId, openDocId)
++  if (listing.docs.length > 1 && doc?.name) title = `${title} — ${doc.name}`
+ 
+   await loadBoards()
+   bindStore(await openTelecodeProject(documentId, title))
++  cleanups.push(setProjectStore(() => telecodeProjectStore(documentId)))
+   // The active tab can change under us (e.g. the user opens a second file).
+   const tabTimer = window.setInterval(() => {
+     if (activeTab.value) bindStore(getActiveStore())
+   }, 1000)
+   cleanups.push(() => window.clearInterval(tabTimer))
+   postState()
+-  const copy = await unsavedCopy(documentId)
+-  if (copy) {
+-    post('unsaved-copy', { project_id: config.projectId, doc_id: openDocId, at: copy.at })
+-  }
++  await offerUnsavedCopy()
+ 
+   return () => {
+     window.clearTimeout(mirrorTimer)
+diff --git a/src/app/integrations/telecode/leave.ts b/src/app/integrations/telecode/leave.ts
+index b62bb4e3a..011484595 100644
+--- a/src/app/integrations/telecode/leave.ts
++++ b/src/app/integrations/telecode/leave.ts
+@@ -4,8 +4,8 @@ import { approveExit } from '@/app/document/close/exit'
+ type Saveable = { hasUnsavedChanges(): boolean; saveFigFile(): Promise<boolean> }
+ 
+ /** Save until nothing is pending (edits can land while a save runs); throws when it cannot. */
+-export async function saveBeforeLeaving(store: Saveable): Promise<{ saved: boolean }> {
+-  if (!store.hasUnsavedChanges()) return { saved: false }
++export async function saveBeforeLeaving(store: Saveable | null): Promise<{ saved: boolean }> {
++  if (!store?.hasUnsavedChanges()) return { saved: false }
+   for (let i = 0; i < 4; i++) {
+     if (!(await store.saveFigFile())) throw new Error('The canvas could not be saved')
+     if (!store.hasUnsavedChanges()) return { saved: true }
+diff --git a/src/app/integrations/telecode/project-store.ts b/src/app/integrations/telecode/project-store.ts
+new file mode 100644
+index 000000000..cd67b8dfb
+--- /dev/null
++++ b/src/app/integrations/telecode/project-store.ts
+@@ -0,0 +1,21 @@
++/**
++ * The editor holding this page's TeleDesign document (telecode / TeleDesign).
++ *
++ * The user can open other files in tabs next to it. Saving, leaving, restoring and
++ * mirroring concern the project's document, whichever tab is in front.
++ */
++import type { EditorStore } from '@/app/editor/session'
++
++let find: () => EditorStore | null = () => null
++
++export function setProjectStore(lookup: () => EditorStore | null): () => void {
++  find = lookup
++  return () => {
++    if (find === lookup) find = () => null
++  }
++}
++
++/** Null when its tab is closed (or nothing could be opened): there is nothing to save. */
++export function projectStore(): EditorStore | null {
++  return find()
++}
+diff --git a/src/app/integrations/telecode/storage.ts b/src/app/integrations/telecode/storage.ts
+index a84569c2b..bf0b60f9b 100644
+--- a/src/app/integrations/telecode/storage.ts
++++ b/src/app/integrations/telecode/storage.ts
+@@ -50,6 +50,11 @@ const revisions = new Map<string, string>()
+ const unanswered = new Map<string, Uint8Array>()
+ const writes = new Map<string, Promise<unknown>>()
+ 
++/** The server's revision the open document is based on; undefined = unknown. */
++export function telecodeRevision(id: string): string | undefined {
++  return revisions.get(id)
++}
++
+ /** Let the next save replace whatever the server holds. */
+ export function forgetTelecodeRevision(id: string): void {
+   revisions.delete(id)
+@@ -144,6 +149,16 @@ export async function fetchTelecodeCanvas(
+   return bytes
+ }
+ 
++/** Have the server record its files as a version, before something replaces them. */
++export async function takeTelecodeVersion(id: string, prompt: string): Promise<void> {
++  const res = await fetch(apiURL(projectPath(id, '/versions')), {
++    method: 'POST',
++    headers: { 'Content-Type': 'application/json' },
++    body: JSON.stringify({ prompt })
++  })
++  if (!res.ok) throw new Error(`The saved canvas could not be kept as a version: HTTP ${res.status}`)
++}
++
+ /** Saves of one document run one after the other: each is checked against the revision the last one left. */
+ export function putTelecodeCanvas(
+   id: string,
+diff --git a/src/app/integrations/telecode/unsaved-copy.ts b/src/app/integrations/telecode/unsaved-copy.ts
+index deb61bbb4..9fc06e04d 100644
+--- a/src/app/integrations/telecode/unsaved-copy.ts
++++ b/src/app/integrations/telecode/unsaved-copy.ts
+@@ -1,14 +1,22 @@
+ /**
+- * A local copy of a canvas the proxy did not take (telecode / TeleDesign).
++ * Local copies of canvases the proxy did not take (telecode / TeleDesign).
+  *
+  * TeleDesign's canvases are written straight to the proxy, without the local mirror
+  * and crash recovery other documents have. When a save fails (telecode restarting, a
+- * full disk) the bytes go into the recovery store under the document's id until a
+- * save succeeds. A copy still there when the document opens again holds edits the
+- * server never got: the shell offers them (host.ts).
++ * full disk) or meets another canvas on the server, the bytes go into the recovery
++ * store until a save succeeds. A copy still there when the document opens again holds
++ * edits the server never got: the shell offers them (host.ts).
++ *
++ * Each page keeps its own copy, under the document's id (always `<project>/<doc>`) and
++ * an id of the page, together with the server revision it was based on. A page holds a
++ * lock while it is open, so another tab does not offer or remove the copy it still needs.
+  */
++import { randomHex } from '@open-pencil/core/random'
++
+ import { recoveryEnabled } from '@/app/document/recovery/preferences'
+-import { getRecoveryStore } from '@/app/document/recovery/store'
++import { getRecoveryStore, isRecoveryStoreMemoryFallback } from '@/app/document/recovery/store'
++
++import { telecodeRevision } from './storage'
+ 
+ export interface SaveFailure {
+   documentId: string
+@@ -17,18 +25,101 @@ export interface SaveFailure {
+   localCopy: boolean
+ }
+ 
++export interface UnsavedCopy {
++  id: string
++  at: string
++  /** Server revision the copy was based on; undefined = unknown. */
++  base: string | undefined
++}
++
+ type FailureListener = (failure: SaveFailure) => void
+ const listeners = new Set<FailureListener>()
+-/** Documents this page keeps a copy of; another tab's copy is not ours to remove. */
++
++const PREFIX = 'telecode:'
++const PAGE = randomHex(8)
++/** Copies this page wrote or has open, by document: obsolete once a save succeeds. */
++const ours = new Map<string, Set<string>>()
++/** Documents whose current state is in this page's copy. */
+ const kept = new Set<string>()
+ 
+-const copyId = (documentId: string) => `telecode:${documentId}`
++const documentPrefix = (documentId: string) => `${PREFIX}${documentId}:`
++
++export const isUnsavedCopyId = (id: string) => id.startsWith(PREFIX)
+ 
+ export function onTelecodeSaveFailed(listener: FailureListener): () => void {
+   listeners.add(listener)
+   return () => listeners.delete(listener)
+ }
+ 
++// Web Locks need a secure context (telecode over plain http on a LAN has none): there,
++// a copy of another open tab can be offered here too.
++const locks = () => (typeof navigator === 'undefined' ? undefined : navigator.locks)
++const claimed = new Map<string, Promise<void>>()
++
++/** Mark `id` as in use until this page is gone. */
++function claim(id: string): Promise<void> {
++  let done = claimed.get(id)
++  if (!done) {
++    done = new Promise((resolve) => {
++      const manager = locks()
++      if (!manager) {
++        resolve()
++        return
++      }
++      manager
++        .request(id, { ifAvailable: true }, () => {
++          resolve()
++          return new Promise<void>(() => undefined)
++        })
++        .catch(() => resolve())
++    })
++    claimed.set(id, done)
++  }
++  return done
++}
++
++async function inUseElsewhere(): Promise<Set<string>> {
++  const held = (await locks()?.query())?.held ?? []
++  return new Set(held.flatMap(({ name }) => (name && !claimed.has(name) ? [name] : [])))
++}
++
++/** Keep `bytes` here until a save succeeds. Never throws; false = not kept. */
++export async function keepUnsavedCopy(
++  documentId: string,
++  documentName: string,
++  sceneVersion: number,
++  bytes: Uint8Array
++): Promise<boolean> {
++  kept.delete(documentId)
++  if (!recoveryEnabled.value) return false
++  const id = `${documentPrefix(documentId)}${PAGE}`
++  try {
++    await claim(id)
++    await getRecoveryStore().write({
++      id,
++      documentName,
++      sceneVersion,
++      figBytes: bytes,
++      baseRevision: telecodeRevision(documentId)
++    })
++    if (isRecoveryStoreMemoryFallback()) {
++      // IndexedDB failed (a full disk): these bytes go with the page. Copies already on
++      // disk stay, they are the only ones left.
++      ours.set(documentId, (ours.get(documentId) ?? new Set()).add(id))
++      return false
++    }
++    // It holds what was restored from an older copy, too.
++    const older = [...(ours.get(documentId) ?? [])].filter((other) => other !== id)
++    ours.set(documentId, new Set([id]))
++    kept.add(documentId)
++    for (const other of older) await remove(other)
++    return true
++  } catch (failure) {
++    console.warn('[TeleDesign] No local copy of the unsaved canvas:', failure)
++    return false
++  }
++}
++
+ /** Keep `bytes` and tell the shell. Never throws: the save error is what counts. */
+ export async function saveFailed(
+   documentId: string,
+@@ -37,52 +128,57 @@ export async function saveFailed(
+   bytes: Uint8Array,
+   error: unknown
+ ): Promise<void> {
+-  let localCopy = false
+-  if (recoveryEnabled.value) {
+-    try {
+-      await getRecoveryStore().write({
+-        id: copyId(documentId),
+-        documentName,
+-        sceneVersion,
+-        figBytes: bytes
+-      })
+-      kept.add(documentId)
+-      localCopy = true
+-    } catch (failure) {
+-      console.warn('[TeleDesign] No local copy of the unsaved canvas:', failure)
+-    }
+-  }
++  const localCopy = await keepUnsavedCopy(documentId, documentName, sceneVersion, bytes)
+   const message = error instanceof Error ? error.message : String(error)
+   for (const listener of listeners) listener({ documentId, message, localCopy })
+ }
+ 
+-/** The server has everything: the copy is obsolete. */
+-export async function saveSucceeded(documentId: string): Promise<void> {
+-  if (kept.has(documentId)) await dropUnsavedCopy(documentId)
++/** Whether what this page could not save is in its copy. */
++export function hasUnsavedCopy(documentId: string): boolean {
++  return kept.has(documentId)
+ }
+ 
+-export async function dropUnsavedCopy(documentId: string): Promise<void> {
++/** The server has everything, or this page's edits are given up: its copies are obsolete. */
++export async function dropOwnCopies(documentId: string): Promise<void> {
++  const ids = ours.get(documentId) ?? []
++  ours.delete(documentId)
+   kept.delete(documentId)
++  for (const id of ids) await remove(id)
++}
++
++export async function dropUnsavedCopy(id: string): Promise<void> {
++  if (isUnsavedCopyId(id)) await remove(id)
++}
++
++async function remove(id: string): Promise<void> {
+   try {
+-    await getRecoveryStore().remove(copyId(documentId))
++    await getRecoveryStore().remove(id)
+   } catch (error) {
+     console.warn('[TeleDesign] Local copy not removed:', error)
+   }
+ }
+ 
+-export async function unsavedCopy(
+-  documentId: string
+-): Promise<{ bytes: Uint8Array; at: string } | null> {
++/** The newest copy of a document that no open page is using. */
++export async function findUnsavedCopy(documentId: string): Promise<UnsavedCopy | null> {
+   try {
+-    const copy = await getRecoveryStore().read(copyId(documentId))
+-    return copy ? { bytes: copy.figBytes, at: copy.updatedAt } : null
++    const busy = await inUseElsewhere()
++    const own = ours.get(documentId)
++    const copy = (await getRecoveryStore().list()).find(
++      ({ id }) => id.startsWith(documentPrefix(documentId)) && !busy.has(id) && !own?.has(id)
++    )
++    return copy ? { id: copy.id, at: copy.updatedAt, base: copy.baseRevision } : null
+   } catch (error) {
+-    console.warn('[TeleDesign] Local copy not readable:', error)
++    console.warn('[TeleDesign] Local copies not readable:', error)
+     return null
+   }
+ }
+ 
++export async function readUnsavedCopy(id: string): Promise<Uint8Array | null> {
++  return (await getRecoveryStore().read(id))?.figBytes ?? null
++}
++
+ /** The copy is open in this page now: the next successful save makes it obsolete. */
+-export function adoptUnsavedCopy(documentId: string): void {
+-  kept.add(documentId)
++export async function adoptUnsavedCopy(documentId: string, id: string): Promise<void> {
++  ours.set(documentId, (ours.get(documentId) ?? new Set()).add(id))
++  await claim(id)
+ }
+diff --git a/src/app/tabs/index.ts b/src/app/tabs/index.ts
+index 03082b52c..0b3981b76 100644
+--- a/src/app/tabs/index.ts
++++ b/src/app/tabs/index.ts
+@@ -37,6 +37,7 @@ import {
+   fetchTelecodeCanvas,
+   TELECODE_STORAGE_PROVIDER_ID
+ } from '@/app/integrations/telecode/storage'
++import { isUnsavedCopyId } from '@/app/integrations/telecode/unsaved-copy'
+ import { seedStorageCanvasFromRemote } from '@/app/storage/sync/persist'
+ import { createFileOpenCoordinator } from '@/app/tabs/open/coordinator'
+ import { findTabByFileIdentity } from '@/app/tabs/open/identity'
+@@ -469,6 +470,11 @@ export async function openTelecodeProject(projectId: string, name: string): Prom
+   }
+ }
+ 
++/** The open tab bound to a TeleDesign document, whichever tab is in front. */
++export function telecodeProjectStore(documentId: string): EditorStore | null {
++  return findStorageTab(TELECODE_STORAGE_PROVIDER_ID, documentId)?.store ?? null
++}
++
+ /** Replace the open TeleDesign canvas with a local copy of it; it counts as unsaved. */
+ export async function showTelecodeCopy(store: EditorStore, bytes: Uint8Array): Promise<void> {
+   const name = store.state.documentName
+@@ -589,7 +595,8 @@ export async function openFileInNewTab(
+ }
+ 
+ export async function listRecoverySnapshots(): Promise<RecoverySnapshotMeta[]> {
+-  return getRecoveryStore().list()
++  // TeleDesign offers its own copies, for the document they belong to.
++  return (await getRecoveryStore().list()).filter(({ id }) => !isUnsavedCopyId(id))
+ }
+ 
+ export async function discardRecoverySnapshot(id: string): Promise<void> {
+diff --git a/tests/engine/app/document/autosave/create.test.ts b/tests/engine/app/document/autosave/create.test.ts
+index b1583c6eb..2b676c228 100644
+--- a/tests/engine/app/document/autosave/create.test.ts
++++ b/tests/engine/app/document/autosave/create.test.ts
+@@ -143,4 +143,21 @@ describe('document autosave', () => {
+     expect(calls).toBe(attempts)
+     autosave.disposeAutosave()
+   })
++
++  test('a save the user asked for is retried, even with nothing pending', async () => {
++    let calls = 0
++    const { autosave } = setup(
++      async () => {
++        if (++calls < 3) throw new Error('server away')
++      },
++      { retryDelays: [5] }
++    )
++    autosave.saveNow()
++    await new Promise((resolve) => setTimeout(resolve, 80))
++    expect(calls).toBe(3)
++    // Done: nothing is forced any more.
++    await autosave.requestSave(0)
++    expect(calls).toBe(3)
++    autosave.disposeAutosave()
++  })
+ })
+diff --git a/tests/engine/app/telecode/pin-document.test.ts b/tests/engine/app/telecode/pin-document.test.ts
+new file mode 100644
+index 000000000..e806a9b03
+--- /dev/null
++++ b/tests/engine/app/telecode/pin-document.test.ts
+@@ -0,0 +1,31 @@
++import { afterEach, expect, test } from 'bun:test'
++
++import { pinTelecodeDocument, type TelecodeConfig } from '@/app/integrations/telecode/config'
++
++const globals = globalThis as { window?: unknown }
++const before = globals.window
++afterEach(() => {
++  if (before === undefined) delete globals.window
++  else globals.window = before
++})
++
++test('a page opened without ?doc= stays on the document it resolved to', () => {
++  const pid = 'a'.repeat(32)
++  const urls: string[] = []
++  const state = { current: '/' }
++  globals.window = {
++    URL,
++    location: { href: `http://x/design/editor/?project=${pid}` },
++    history: { state, replaceState: (s: unknown, _t: string, url: URL) => (expect(s).toBe(state), urls.push(String(url))) }
++  }
++  const config = {
++    projectId: pid,
++    docId: null,
++    bridgeURL: `ws://x/api/design/editor-bridge?project=${pid}`
++  } as TelecodeConfig
++  pinTelecodeDocument(config, 'main')
++  expect(config.docId).toBe('main')
++  // Reconnects name it, and a reload opens it again, whatever the default is by then.
++  expect(config.bridgeURL).toBe(`ws://x/api/design/editor-bridge?project=${pid}&doc=main`)
++  expect(urls).toEqual([`http://x/design/editor/?project=${pid}&doc=main`])
++})
+diff --git a/tests/engine/app/telecode/unsaved-copy.test.ts b/tests/engine/app/telecode/unsaved-copy.test.ts
+index d43db2269..cc8b5ddd3 100644
+--- a/tests/engine/app/telecode/unsaved-copy.test.ts
++++ b/tests/engine/app/telecode/unsaved-copy.test.ts
+@@ -2,52 +2,179 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
+ 
+ import { createDocumentWriter } from '@/app/document/io/write'
+ import { createMemoryRecoveryStore } from '@/app/document/recovery/memory'
+-import { resetRecoveryStoreForTests } from '@/app/document/recovery/store'
+-import { onTelecodeSaveFailed, unsavedCopy, type SaveFailure } from '@/app/integrations/telecode/unsaved-copy'
++import {
++  createResilientRecoveryStore,
++  getRecoveryStore,
++  isRecoveryStoreMemoryFallback,
++  resetRecoveryStoreForTests
++} from '@/app/document/recovery/store'
++import { fetchTelecodeCanvas } from '@/app/integrations/telecode/storage'
++import {
++  adoptUnsavedCopy,
++  dropOwnCopies,
++  dropUnsavedCopy,
++  findUnsavedCopy,
++  hasUnsavedCopy,
++  keepUnsavedCopy,
++  onTelecodeSaveFailed,
++  readUnsavedCopy,
++  type SaveFailure
++} from '@/app/integrations/telecode/unsaved-copy'
+ 
+ const PID = '0123456789abcdef0123456789abcdef'
++const DOC = `${PID}/main`
+ const globals = globalThis as { window?: unknown; fetch: typeof fetch }
+ const real = { window: globals.window, fetch: globals.fetch }
++const locksBefore = Object.getOwnPropertyDescriptor(navigator, 'locks')
+ let status = 200
++let held: string[] = []
+ 
+-beforeEach(() => {
++const ids = async () => (await getRecoveryStore().list()).map(({ id }) => id)
++/** What another page (gone, unless `held`) left behind. */
++const leftBy = (page: string, document = DOC, base = 'rev-1') =>
++  getRecoveryStore().write({
++    id: `telecode:${document}:${page}`,
++    documentName: 'Demo',
++    sceneVersion: 1,
++    figBytes: new TextEncoder().encode(page),
++    baseRevision: base
++  })
++
++beforeEach(async () => {
++  held = []
+   resetRecoveryStoreForTests(createMemoryRecoveryStore())
++  Object.defineProperty(navigator, 'locks', {
++    configurable: true,
++    value: {
++      request: async (name: string, _options: unknown, run: () => unknown) => {
++        held.push(name)
++        return run()
++      },
++      query: async () => ({ held: held.map((name) => ({ name })) })
++    }
++  })
+   globals.window = { location: { origin: 'http://x' } }
+-  globals.fetch = (async () => Response.json({ error: 'disk full' }, { status })) as unknown as typeof fetch
++  globals.fetch = (async (_url: string, init?: RequestInit) => {
++    const headers = { 'X-Canvas-Rev': 'rev-1' }
++    if (String(_url).includes('/editor')) return Response.json({ editor: { has_canvas: true } })
++    if (init?.method !== 'PUT') return new Response('canvas', { headers })
++    return Response.json({ error: 'disk full' }, { status, headers })
++  }) as unknown as typeof fetch
++  await fetchTelecodeCanvas(DOC)
+ })
+-afterEach(() => {
++afterEach(async () => {
++  await dropOwnCopies(DOC)
+   resetRecoveryStoreForTests()
++  if (locksBefore) Object.defineProperty(navigator, 'locks', locksBefore)
++  else delete (navigator as { locks?: unknown }).locks
+   globals.fetch = real.fetch
+   if (real.window === undefined) delete globals.window
+   else globals.window = real.window
+ })
+ 
+-test('a canvas the server refuses is kept here until a save succeeds', async () => {
+-  const failures: SaveFailure[] = []
+-  const off = onTelecodeSaveFailed((f) => failures.push(f))
+-  let saved = 0
+-  const write = createDocumentWriter({
++function writer() {
++  return createDocumentWriter({
+     state: { documentName: 'Demo', sceneVersion: 4 } as never,
+     getFilePath: () => null,
+     getFileHandle: () => null,
+-    getStorageBinding: () => ({ providerId: 'telecode', documentId: PID }),
+-    setSavedVersion: (v) => (saved = v),
++    getStorageBinding: () => ({ providerId: 'telecode', documentId: DOC }),
++    setSavedVersion: () => undefined,
+     setLastWriteTime: () => undefined
+   })
++}
++
++test('a refused canvas is kept, with the revision it was based on, until a save succeeds', async () => {
++  const failures: SaveFailure[] = []
++  const off = onTelecodeSaveFailed((f) => failures.push(f))
++  const write = writer()
+   status = 507
+   await expect(write(new Uint8Array([1, 2, 3]), 4)).rejects.toThrow(/disk full/)
+-  expect(failures).toEqual([{ documentId: PID, message: 'Canvas save failed: disk full', localCopy: true }])
+-  expect([...(await unsavedCopy(PID))!.bytes]).toEqual([1, 2, 3])
+-  expect(saved).toBe(0)
+-
+-  // A conflict is asked about, not kept.
+-  status = 409
+-  await expect(write(new Uint8Array([9]), 5)).rejects.toThrow(/changed elsewhere/)
+-  expect(failures).toHaveLength(1)
++  expect(failures).toEqual([
++    { documentId: DOC, message: 'Canvas save failed: disk full', localCopy: true }
++  ])
++  expect(hasUnsavedCopy(DOC)).toBe(true)
++  const [meta] = await getRecoveryStore().list()
++  expect(meta.id.startsWith(`telecode:${DOC}:`)).toBe(true)
++  expect(meta.baseRevision).toBe('rev-1')
+ 
+   status = 200
+   await write(new Uint8Array([4]), 6)
+-  expect(saved).toBe(6)
+-  expect(await unsavedCopy(PID)).toBeNull()
++  expect(await ids()).toEqual([])
++  expect(hasUnsavedCopy(DOC)).toBe(false)
++  off()
++})
++
++test('a conflict keeps a copy too, without being reported as a failed save', async () => {
++  const failures: SaveFailure[] = []
++  const off = onTelecodeSaveFailed((f) => failures.push(f))
++  status = 409
++  await expect(writer()(new Uint8Array([9]), 5)).rejects.toThrow(/changed elsewhere/)
++  off()
++  expect(failures).toEqual([])
++  expect(hasUnsavedCopy(DOC)).toBe(true)
++  const [id] = await ids()
++  expect([...(await readUnsavedCopy(id))!]).toEqual([9])
++})
++
++test('only copies of this document that no open page uses are offered', async () => {
++  await leftBy('other-doc', `${PID}/main-2`)
++  await leftBy('open-tab')
++  held.push(`telecode:${DOC}:open-tab`)
++  expect(await findUnsavedCopy(DOC)).toBeNull()
++
++  await leftBy('gone')
++  await keepUnsavedCopy(DOC, 'Demo', 1, new Uint8Array([7]))
++  expect(await findUnsavedCopy(DOC)).toMatchObject({ id: `telecode:${DOC}:gone`, base: 'rev-1' })
++
++  // This page's save succeeding leaves the others' copies alone.
++  await dropOwnCopies(DOC)
++  expect((await ids()).toSorted()).toEqual(
++    [`telecode:${DOC}:gone`, `telecode:${DOC}:open-tab`, `telecode:${PID}/main-2:other-doc`].toSorted()
++  )
++  await dropUnsavedCopy(`telecode:${DOC}:gone`)
++  expect(await findUnsavedCopy(DOC)).toBeNull()
++})
++
++test('a restored copy stays until its content is saved or in a newer copy', async () => {
++  await leftBy('gone')
++  await adoptUnsavedCopy(DOC, `telecode:${DOC}:gone`)
++  expect(await findUnsavedCopy(DOC)).toBeNull()
++  expect(await ids()).toEqual([`telecode:${DOC}:gone`])
++  await keepUnsavedCopy(DOC, 'Demo', 2, new Uint8Array([8]))
++  const left = await ids()
++  expect(left).toHaveLength(1)
++  expect(left[0]).not.toBe(`telecode:${DOC}:gone`)
++  await dropOwnCopies(DOC)
++  expect(await ids()).toEqual([])
++})
++
++test('a copy that is only in memory is not a copy, and leaves those on disk alone', async () => {
++  // A disk that takes no more: reading works, writing does not.
++  const disk = createMemoryRecoveryStore()
++  await disk.write({
++    id: `telecode:${DOC}:gone`,
++    documentName: 'Demo',
++    sceneVersion: 1,
++    figBytes: new Uint8Array([1])
++  })
++  const removed: string[] = []
++  resetRecoveryStoreForTests(
++    createResilientRecoveryStore({
++      ...disk,
++      write: async () => {
++        throw new DOMException('full', 'QuotaExceededError')
++      },
++      remove: async (id) => void removed.push(id)
++    })
++  )
++  await adoptUnsavedCopy(DOC, `telecode:${DOC}:gone`)
++  const failures: SaveFailure[] = []
++  const off = onTelecodeSaveFailed((f) => failures.push(f))
++  status = 507
++  await expect(writer()(new Uint8Array([1, 2]), 4)).rejects.toThrow(/disk full/)
+   off()
++  expect(isRecoveryStoreMemoryFallback()).toBe(true)
++  expect(failures.map((f) => f.localCopy)).toEqual([false])
++  expect(hasUnsavedCopy(DOC)).toBe(false)
++  expect(removed).toEqual([])
+ })
+diff --git a/tests/engine/app/telecode/variable-changes.test.ts b/tests/engine/app/telecode/variable-changes.test.ts
+new file mode 100644
+index 000000000..0e8be818d
+--- /dev/null
++++ b/tests/engine/app/telecode/variable-changes.test.ts
+@@ -0,0 +1,79 @@
++import { afterEach, expect, test } from 'bun:test'
++
++import { createEditor } from '@open-pencil/core/editor'
++import { SceneGraph } from '@open-pencil/scene-graph'
++
++import {
++  registerOriginalArchiveRequest,
++  releaseFigPopulationWorker,
++  requestOriginalArchive
++} from '#core/kiwi/fig/population/client'
++
++import { createDocumentChanges } from '@/app/document/io/changes'
++import { saveBeforeLeaving } from '@/app/integrations/telecode/leave'
++import { projectStore, setProjectStore } from '@/app/integrations/telecode/project-store'
++
++const edits: Array<[string, (graph: SceneGraph, ids: { collection: string; variable: string }) => void]> = [
++  ['a new collection', (g) => void g.createCollection('Density')],
++  ['a new variable', (g, { collection }) => void g.createVariable('b', 'FLOAT', collection, 2)],
++  ['a deleted variable', (g, { variable }) => g.removeVariable(variable)],
++  ['a value edited in place', (g, { variable }) => {
++    const v = g.variables.get(variable)!
++    for (const mode of Object.keys(v.valuesByMode)) v.valuesByMode[mode] = 9
++  }],
++  ['the active mode', (g, { collection }) => {
++    g.addMode(collection, 'dark', 'Dark')
++    g.setActiveMode(collection, 'dark')
++  }]
++]
++
++function withVariable() {
++  const graph = new SceneGraph()
++  const collection = graph.createCollection('Mode').id
++  const variable = graph.createVariable('a', 'FLOAT', collection, 1).id
++  return { graph, ids: { collection, variable } }
++}
++
++test.each(edits)('%s counts as unsaved and is saved before leaving', async (_name, edit) => {
++  const { graph, ids } = withVariable()
++  const changes = createDocumentChanges(createEditor({ graph }))
++  expect(changes.hasUnsavedChanges()).toBe(false)
++  edit(graph, ids)
++  expect(changes.hasUnsavedChanges()).toBe(true)
++  let saves = 0
++  const store = {
++    hasUnsavedChanges: changes.hasUnsavedChanges,
++    saveFigFile: async () => {
++      const revision = changes.capture()
++      // An edit landing while the first save runs needs a second one.
++      if (++saves === 1) graph.createCollection('Late')
++      changes.markSaved(revision)
++      return true
++    }
++  }
++  expect(await saveBeforeLeaving(store)).toEqual({ saved: true })
++  expect(saves).toBe(2)
++  changes.dispose()
++})
++
++test.each(edits)('%s makes the original archive stale', async (_name, edit) => {
++  const { graph, ids } = withVariable()
++  const bytes = new Uint8Array([1])
++  registerOriginalArchiveRequest(graph, async () => bytes)
++  expect(await requestOriginalArchive(graph)).toBe(bytes)
++  edit(graph, ids)
++  expect(await requestOriginalArchive(graph)).toBeNull()
++  releaseFigPopulationWorker(graph)
++})
++
++let unset = () => {}
++afterEach(() => unset())
++
++test('with its tab closed there is nothing of the project to save', async () => {
++  expect(await saveBeforeLeaving(projectStore())).toEqual({ saved: false })
++  const store = { name: 'project' } as never
++  unset = setProjectStore(() => store)
++  expect(projectStore()).toBe(store)
++  unset()
++  expect(projectStore()).toBeNull()
++})
+-- 
+2.55.0.windows.2
+

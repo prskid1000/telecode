@@ -338,7 +338,7 @@ Specimen cards render through the preview origin: W5 adds nothing there; the fro
 ## 10. W6 canvas editor (open-pencil) — as built
 
 `python tools/build_open_pencil.py` (`--check` = patches still apply; `--tag` = try another release) →
-clones into `data/design/.open-pencil-src`, applies `patches/open-pencil/0001…0023`, bun install + build,
+clones into `data/design/.open-pencil-src`, applies `patches/open-pencil/0001…0024`, bun install + build,
 vendors `proxy/static/design/editor/` (+ `NOTICE`, `BUILD_INFO.json`) and dumps
 `services/design/editor_tools.json`. Never edit inside the source dir — every build hard-resets it.
 
@@ -384,6 +384,14 @@ vendors `proxy/static/design/editor/` (+ `NOTICE`, `BUILD_INFO.json`) and dumps
   local_copy}` (sent per failed save, conflicts excepted; retried in the background, and a copy is kept in the
   browser), `td-editor:unsaved-copy {project_id, doc_id, at}` (such a copy exists on load). Host → editor:
   `td-editor:restore-copy`, `td-editor:drop-copy`.
+- **Leaving and restoring (0024).** Host → editor `td-editor:leave {request_id}` before it removes the iframe; answer
+  `td-editor:left {request_id}` or `leave-failed {request_id, message, local_copy}`. Host → editor
+  `td-editor:server-changed` when a restore replaced the open document's file: the page loads it, or
+  posts `conflict` when it has unsaved edits. The shell listens for the page's `pagehide` (another
+  document, a reload): nothing answers until the next `ready`. `unsaved-copy` also carries `server_changed` (the server
+  moved on since the copy was made); restoring takes a version first. `POST …/versions {prompt?}` → `{version: n|null}`
+  (null = nothing changed). `POST …/versions/{v}/restore {paths?, force?}` → 409 `{error, code: "canvas_unsaved"}` when
+  the open canvas would be replaced and cannot save its edits, unless `force`; `changed` is empty when nothing differed.
 - **Script nodes (0015):** `telecode_script_create {file, source?, name?, x?, y?, width?, height?, inputs?,
   seed?, parent_id?}` · `telecode_script_set {node_id, inputs?, file?, seed?: n|"new"}` · `telecode_script_run
   {node_id?}` · `telecode_script_list` · `telecode_script_convert {node_id}`; the page polls

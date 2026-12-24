@@ -138,6 +138,13 @@ interface every module codes against: [docs/teledesign-contract.md](teledesign-c
   result is dropped when the binding changed or went away meanwhile. An undo step on another page uses
   `undo-step.ts` (snapshots name their page). Failed autosaves retry after 5 / 15 / 30 / 60 s and keep the bytes
   in the editor's recovery store (`unsaved-copy.ts`). Tests: `tests/engine/app/telecode/`.
+- **Patch 0024:** `drawStage` / `go` in the shell await `leaveStage()` (the canvas cleanup carries `leave` and `current`;
+  10 s limit, then the user is asked); `nav.js` keeps overlapping navigations in order (only the newest is carried out). Variables raise no node events: `variablesFingerprint(graph)` decides whether they
+  count as unsaved and whether the original archive may still be exported. `project-store.ts` = the project's tab: use
+  it, not the active tab, for saving. `config.docId` is never null after start (`pinTelecodeDocument`). Copies are keyed
+  `telecode:<pid>/<doc>:<page>`; a Web Lock marks those of open pages (no locks on plain http over a LAN: there a copy
+  of another open tab can be offered). A copy that only reached the in-memory fallback does not
+  count as kept. `versions.restore` takes `store._lock` only while it replaces the files the store writes.
 - **Render/export** share one headless Edge (`render.py`, CDP, idle-closed, Job-bound); `render.stop()` on
   proxy cleanup. Exports are background jobs under `data/design/exports/` (24 h).
 - **Verifier checks.** `render.verify` = console, blank, overflow, small text, hit targets, **WCAG contrast**
