@@ -541,51 +541,22 @@ def test_step4_document_tool_reference_unknown_once_and_prefix_preserved(caplog)
 
 
 
-# ── Step 5: Context editing (proxy.context_clear, default OFF) ────────────────
+# ── Beta header capability checks ────────────────────────────────────────────
 
 
-def _build_tool_history(n_turns: int = 8, payload_chars: int = 1200) -> list[dict[str, Any]]:
-    msgs: list[dict[str, Any]] = [{"role": "system", "content": "You are Claude Code."}]
-    for i in range(n_turns):
-        tname = "Grep" if i == 1 else "Read"
-        msgs.append({"role": "user", "content": f"step {i}"})
-        msgs.append({
-            "role": "assistant",
-            "reasoning_content": f"thinking step {i} " * 10,
-            "content": None,
-            "tool_calls": [{
-                "id": f"call_{i}",
-                "type": "function",
-                "function": {"name": tname, "arguments": json.dumps({"path": f"f{i}.py", "pad": "a" * 80})},
-            }],
-        })
-        msgs.append({"role": "tool", "tool_call_id": f"call_{i}", "content": f"RESULT_{i}: " + ("X" * payload_chars)})
-        msgs.append({"role": "assistant", "content": f"noted {i}"})
-    msgs.append({"role": "user", "content": "final question"})
-    return msgs
+def test_anthropic_beta_validation_and_unsupported_400():
+    from proxy import compaction_api
 
-
-def test_step5_defaults_off_and_beta_validation():
-    from proxy import config as proxy_config
-    from proxy import context_edit
-
-    assert proxy_config.context_clear() is False
-    assert proxy_config.context_clear_trigger_pct() == 70
-    assert proxy_config.context_clear_step_pct() == 28
-
-    # All real B1 betas observed from claude.exe are supported
     b1_betas = (
         "claude-code-20250219,interleaved-thinking-2025-05-14,"
         "context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,"
         "thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18"
     )
-    assert context_edit.find_unsupported_beta(context_edit.parse_anthropic_betas({"anthropic-beta": b1_betas})) is None
-    assert context_edit.find_unsupported_beta(
-        context_edit.parse_anthropic_betas({"anthropic-beta": "claude-code-20250219,unknown-beta-2099"})
+    assert compaction_api.find_unsupported_beta(compaction_api.parse_anthropic_betas({"anthropic-beta": b1_betas})) is None
+    assert compaction_api.find_unsupported_beta(
+        compaction_api.parse_anthropic_betas({"anthropic-beta": "claude-code-20250219,unknown-beta-2099"})
     ) == "unknown-beta-2099"
 
-
-def test_step5_unsupported_beta_returns_400_capability_rejected():
     async def _run() -> None:
         async def _body():
             return {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
@@ -614,160 +585,249 @@ def test_step5_unsupported_beta_returns_400_capability_rejected():
     asyncio.run(_run())
 
 
-def test_step5_clear_tool_uses_keep_exclude_running_and_clear_at_least():
-    from proxy import context_edit
 
-    async def _approx_count(msgs: list[dict[str, Any]], _tools: Any = None) -> int:
-        return sum(len(json.dumps(m)) // 4 for m in msgs)
+# ── Step 4 PDF text extraction via pypdf + Step 6 Compaction API ────────────
+
+
+def _make_test_pdf(text: str) -> bytes:
+    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET"
+    objs = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n{stream}\nendstream\nendobj\n",
+        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    buf = ["%PDF-1.4\n"]
+    offsets = []
+    pos = len(buf[0].encode("ascii"))
+    for o in objs:
+        offsets.append(pos)
+        buf.append(o)
+        pos += len(o.encode("ascii"))
+    xref = pos
+    buf.append(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n")
+    for off in offsets:
+        buf.append(f"{off:010d} 00000 n \n")
+    buf.append(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+    return "".join(buf).encode("ascii")
+
+
+def test_step4_pypdf_extracts_text_and_falls_back_on_blank_pdf():
+    import base64
+
+    good_b64 = base64.b64encode(_make_test_pdf("PDF_SECRET_TEXT_888")).decode("ascii")
+    blank_b64 = base64.b64encode(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n").decode("ascii")
+    req = {
+        "model": "claude-sonnet-4-6",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "document", "title": "good.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": good_b64}},
+                {"type": "document", "title": "scan.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": blank_b64}},
+            ],
+        }],
+    }
+    converted = xlate.anthropic_request_to_internal(req)
+    ucontent = converted["messages"][0]["content"]
+    joined = ucontent if isinstance(ucontent, str) else "\n".join(b.get("text", "") for b in ucontent if isinstance(b, dict))
+    assert "[PDF: good.pdf]" in joined and "PDF_SECRET_TEXT_888" in joined
+    assert "[PDF not shown: this model cannot read it]" in joined
+
+
+def test_step6_compaction_api_signatures_validation_and_default_off():
+    from proxy import compaction_api
+    from proxy import config as proxy_config
+
+    assert proxy_config.compaction_api() is False
+
+    # Sign + verify + content mismatch vs tampered signature
+    sig = compaction_api.sign_content("summary text v1")
+    assert compaction_api.verify_signature("summary text v1", sig) is None
+    assert compaction_api.verify_signature("tampered text", sig) == "compaction_content_mismatch"
+    assert compaction_api.verify_signature("summary text v1", sig[:-4] + "0000") == "compaction_signature_invalid"
+
+    # Inbound compaction block rules: misplaced, null ignored, valid drops prefix
+    _, err_user = compaction_api.process_inbound_compaction_blocks({
+        "messages": [{"role": "user", "content": [{"type": "compaction", "content": "x", "signature": sig}]}],
+    })
+    assert err_user == "compaction_block_misplaced"
+
+    _, err_mid = compaction_api.process_inbound_compaction_blocks({
+        "messages": [{"role": "assistant", "content": [
+            {"type": "text", "text": "hello"},
+            {"type": "compaction", "content": "x", "signature": sig},
+        ]}],
+    })
+    assert err_mid == "compaction_block_misplaced"
+
+    rewritten_null, err_null = compaction_api.process_inbound_compaction_blocks({
+        "messages": [
+            {"role": "assistant", "content": [{"type": "compaction", "content": None, "signature": "ignored"}]},
+            {"role": "user", "content": "hi"},
+        ],
+    })
+    assert err_null is None
+    assert len(rewritten_null["messages"]) == 1 and rewritten_null["messages"][0]["content"] == "hi"
+
+    rewritten, err_ok = compaction_api.process_inbound_compaction_blocks({
+        "messages": [
+            {"role": "user", "content": "old turn 1"},
+            {"role": "assistant", "content": "old reply 1"},
+            {"role": "assistant", "content": [{"type": "compaction", "content": "summary text v1", "signature": sig}]},
+            {"role": "user", "content": "continue task"},
+        ],
+    })
+    assert err_ok is None
+    texts = [str(m.get("content")) for m in rewritten["messages"]]
+    assert not any("old turn 1" in t for t in texts)
+    assert any("summary text v1" in t for t in texts)
+    assert any("continue task" in t for t in texts)
+
+    # Validation combinations
+    assert compaction_api.validate_on_demand({"compaction": {"type": "summarize"}, "messages": [{"role": "user", "content": "x"}]}, compaction_api_enabled=False)[1] == "capability_rejected: beta_header:compact-2026-09-04"
+    assert compaction_api.validate_on_demand({"compaction": {"type": "summarize"}, "context_management": {"edits": []}, "messages": [{"role": "user", "content": "x"}]}, compaction_api_enabled=True)[1] is not None
+    assert compaction_api.validate_on_demand({"compaction": {"type": "summarize"}, "stop_sequences": ["END"], "messages": [{"role": "user", "content": "x"}]}, compaction_api_enabled=True)[1] is not None
+    assert compaction_api.validate_on_demand({"compaction": {"type": "summarize"}, "output_config": {"format": {"type": "json_schema"}}, "messages": [{"role": "user", "content": "x"}]}, compaction_api_enabled=True)[1] is not None
+    assert compaction_api.validate_on_demand({"compaction": {"type": "summarize"}, "tool_choice": {"type": "any"}, "messages": [{"role": "user", "content": "x"}]}, compaction_api_enabled=True)[1] is not None
+    assert compaction_api.validate_on_demand({"compaction": {"type": "summarize", "instructions": "x" * 17000}, "messages": [{"role": "user", "content": "x"}]}, compaction_api_enabled=True)[1] is not None
+    assert compaction_api.validate_on_demand({"compaction": {"type": "summarize"}, "messages": []}, compaction_api_enabled=True)[1] == "compaction_nothing_to_summarize"
+
+    # Threshold min 50k and capped below 125k window
+    th_default = compaction_api.parse_threshold_edit(
+        {"context_management": {"edits": [{"type": "compact_20260112"}]}},
+        conv_window=125000, compaction_api_enabled=True,
+    )
+    assert th_default is not None and 50000 <= th_default["trigger"] < 125000
+    th_floor = compaction_api.parse_threshold_edit(
+        {"context_management": {"edits": [{"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 1000}}]}},
+        conv_window=125000, compaction_api_enabled=True,
+    )
+    assert th_floor is not None and th_floor["trigger"] == 50000
+
+
+def test_step6_on_demand_and_threshold_endpoints(monkeypatch):
+    from proxy import compaction_api
+
+    class _MockUpstreamResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.status = 200
+            self.headers: dict[str, str] = {}
+            self._payload = payload
+
+        async def json(self) -> dict[str, Any]:
+            return self._payload
+
+        async def text(self) -> str:
+            return json.dumps(self._payload)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    def _patch_upstream(monkeypatch, payloads: list[dict[str, Any]]):
+        idx = {"i": 0}
+
+        class _Sess:
+            def __init__(self, *a, **k) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a) -> None:
+                return None
+
+            def post(self, *a, **k):
+                i = min(idx["i"], len(payloads) - 1)
+                idx["i"] += 1
+                return _MockUpstreamResp(payloads[i])
+
+        monkeypatch.setattr(srv.aiohttp, "ClientSession", _Sess)
+        monkeypatch.setattr(srv.llama_cfg, "upstream_url", lambda: "http://127.0.0.1:1234")
+        monkeypatch.setattr(srv.llama_cfg, "default_model", lambda: "m")
+        monkeypatch.setattr(srv.llama_cfg, "resolve_model", lambda _m: "m")
+        monkeypatch.setattr(srv.llama_cfg, "inference_for", lambda _m: {"reasoning": {}, "generation": {}})
+        monkeypatch.setattr(srv.llama_cfg, "model_cfg", lambda _m: {})
+        monkeypatch.setattr(srv.llama_cfg, "conversation_window", lambda _m: 125000)
 
     async def _run() -> None:
-        # 1. With proxy_clear=False and clear_thinking keep=all: prompt is untouched, applied_edits=[]
-        msgs_base = _build_tool_history(6, payload_chars=800)
-        internal_noop = {"messages": json.loads(json.dumps(msgs_base))}
-        res_noop = await context_edit.apply_context_edits(
-            internal_noop,
-            client_cm={"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
-            betas=["context-management-2025-06-27"],
-            proxy_clear_enabled=False,
-            conv_window=10000,
-            trigger_pct=70,
-            step_pct=28,
-            state={},
-            count_tokens_fn=_approx_count,
-        )
-        assert res_noop == {"applied_edits": []}
-        assert internal_noop["messages"] == msgs_base
+        _mock_sup(monkeypatch)
+        # While compaction_api is OFF, compact-2026-09-04 is rejected cleanly
+        monkeypatch.setattr(srv.proxy_config, "compaction_api", lambda: False)
+        req_off = make_mocked_request("POST", "/v1/messages", headers={"anthropic-beta": "compact-2026-09-04"})
 
-        # 2. clear_tool_uses_20250919 respects keep=2, exclude_tools=['Grep'], clear_tool_inputs=True,
-        #    and skips running call_99 (unmatched tool_call at tail)
-        msgs_run = _build_tool_history(6, payload_chars=1000)
-        msgs_run.insert(-1, {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [{"id": "call_running", "type": "function", "function": {"name": "Bash", "arguments": '{"cmd":"sleep 9"}'}}],
+        async def _j_od():
+            return {
+                "model": "claude-sonnet-4-6",
+                "compaction": {"type": "summarize"},
+                "messages": [{"role": "user", "content": "alpha beta"}],
+                "stream": False,
+            }
+
+        req_off.json = _j_od  # type: ignore[method-assign]
+        r_off = await srv.handle_anthropic_messages(req_off)
+        assert r_off.status == 400
+        assert json.loads(r_off.body)["error"]["message"] == "capability_rejected: beta_header:compact-2026-09-04"
+
+        # Enable compaction_api: test non-stream + stream on-demand AND cut-off empty return
+        monkeypatch.setattr(srv.proxy_config, "compaction_api", lambda: True)
+        _patch_upstream(monkeypatch, [{
+            "choices": [{"message": {"content": "<think>t</think>Dense summary text."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 100}},
+        }])
+        req_on = make_mocked_request("POST", "/v1/messages", headers={
+            "anthropic-beta": "compact-2026-09-04,thinking-binding-controls-2026-08-01",
         })
-        internal_api = {"messages": json.loads(json.dumps(msgs_run))}
-        res_api = await context_edit.apply_context_edits(
-            internal_api,
-            client_cm={"edits": [
-                {"type": "clear_thinking_20251015", "keep": {"type": "thinking_turns", "value": 2}},
-                {
-                    "type": "clear_tool_uses_20250919",
-                    "trigger": {"type": "input_tokens", "value": 1000},
-                    "keep": {"type": "tool_uses", "value": 2},
-                    "exclude_tools": ["Grep"],
-                    "clear_tool_inputs": True,
-                },
-            ]},
-            betas=["context-management-2025-06-27"],
-            proxy_clear_enabled=False,
-            conv_window=10000,
-            trigger_pct=70,
-            step_pct=28,
-            state={},
-            count_tokens_fn=_approx_count,
-        )
-        assert res_api is not None
-        etypes = {e["type"]: e for e in res_api["applied_edits"]}
-        assert etypes["clear_thinking_20251015"]["cleared_thinking_turns"] > 0
-        assert etypes["clear_tool_uses_20250919"]["cleared_tool_uses"] >= 2
-        assert etypes["clear_tool_uses_20250919"]["cleared_input_tokens"] > 0
-        tool_by_id = {m["tool_call_id"]: m["content"] for m in internal_api["messages"] if m.get("role") == "tool"}
-        assert "Old tool result for Read cleared" in tool_by_id["call_0"]
-        assert "RESULT_1:" in tool_by_id["call_1"]  # Grep excluded!
-        assert "RESULT_4:" in tool_by_id["call_4"]  # last 2 kept!
-        assert "RESULT_5:" in tool_by_id["call_5"]
-        asst_by_call = {
-            tc["id"]: tc["function"]["arguments"]
-            for m in internal_api["messages"] if m.get("role") == "assistant"
-            for tc in (m.get("tool_calls") or [])
-        }
-        assert asst_by_call["call_0"] == '{"_cleared":true}'
-        assert asst_by_call["call_running"] == '{"cmd":"sleep 9"}'
 
-        # 3. Impossible clear_at_least -> clears nothing
-        internal_unmet = {"messages": json.loads(json.dumps(msgs_base))}
-        res_unmet = await context_edit.apply_context_edits(
-            internal_unmet,
-            client_cm={"edits": [{
-                "type": "clear_tool_uses_20250919",
-                "trigger": {"type": "input_tokens", "value": 500},
-                "clear_at_least": {"type": "input_tokens", "value": 999999},
-            }]},
-            betas=["context-management-2025-06-27"],
-            proxy_clear_enabled=False,
-            conv_window=10000,
-            trigger_pct=70,
-            step_pct=28,
-            state={},
-            count_tokens_fn=_approx_count,
-        )
-        assert res_unmet == {"applied_edits": []}
-        assert internal_unmet["messages"] == msgs_base
+        async def _j_od_bind():
+            return {
+                "model": "claude-sonnet-4-6",
+                "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "ignore"}},
+                "compaction": {"type": "summarize", "instructions": "Keep file paths."},
+                "messages": [{"role": "user", "content": "alpha beta"}],
+                "stream": False,
+            }
 
-    asyncio.run(_run())
+        req_on.json = _j_od_bind  # type: ignore[method-assign]
+        r_ns = await srv.handle_anthropic_messages(req_on)
+        assert r_ns.status == 200
+        ns_data = json.loads(r_ns.body)
+        assert ns_data["stop_reason"] == "compaction"
+        assert ns_data["usage"]["input_tokens"] == 0 and ns_data["usage"]["output_tokens"] == 0
+        assert ns_data["usage"]["iterations"][0]["input_tokens"] == 400
+        cb = ns_data["content"][0]
+        assert cb["type"] == "compaction" and cb["content"] == "Dense summary text."
+        assert compaction_api.verify_signature(cb["content"], cb["signature"]) is None
 
+        # Streaming on-demand emits whole block in content_block_start (no delta)
+        req_st = make_mocked_request("POST", "/v1/messages", headers={"anthropic-beta": "compact-2026-09-04"})
 
-def test_step5_proxy_context_clear_monotonic_and_response_wiring():
-    from proxy import context_edit
+        async def _j_od_stream():
+            return {
+                "model": "claude-sonnet-4-6",
+                "compaction": {"type": "summarize"},
+                "messages": [{"role": "user", "content": "alpha beta"}],
+                "stream": True,
+            }
 
-    async def _approx_count(msgs: list[dict[str, Any]], _tools: Any = None) -> int:
-        return sum(len(json.dumps(m)) // 4 for m in msgs)
+        req_st.json = _j_od_stream  # type: ignore[method-assign]
+        r_st = await srv.handle_anthropic_messages(req_st)
+        assert r_st.status == 200
 
-    async def _run() -> None:
-        state: dict[str, Any] = {}
-        # Window 3600 -> trigger at 70% = 2520 tokens, step 28% = 1008 tokens
-        msgs_small = _build_tool_history(4, payload_chars=600)
-        b1 = {"messages": json.loads(json.dumps(msgs_small))}
-        r1 = await context_edit.apply_context_edits(
-            b1, client_cm=None, betas=[], proxy_clear_enabled=True,
-            conv_window=3600, trigger_pct=70, step_pct=28, state=state, count_tokens_fn=_approx_count,
-        )
-        assert r1 == {"applied_edits": []}
-        assert "clear_point" not in state
-
-        # Grow history past 70% (2520 tokens)
-        msgs_big = _build_tool_history(8, payload_chars=1200)
-        b2 = {"messages": json.loads(json.dumps(msgs_big))}
-        r2 = await context_edit.apply_context_edits(
-            b2, client_cm=None, betas=[], proxy_clear_enabled=True,
-            conv_window=3600, trigger_pct=70, step_pct=28, state=state, count_tokens_fn=_approx_count,
-        )
-        assert r2 is not None and len(r2["applied_edits"]) == 1
-        cp1 = state["clear_point"]["end"]
-        assert cp1 > 0
-
-        # Next turn appends one more small message: below trigger post-clear, MUST re-apply
-        # the exact same clear_point [0..cp1) deterministically without advancing!
-        msgs_next = json.loads(json.dumps(msgs_big)) + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
-        b3 = {"messages": json.loads(json.dumps(msgs_next))}
-        r3 = await context_edit.apply_context_edits(
-            b3, client_cm=None, betas=[], proxy_clear_enabled=True,
-            conv_window=3600, trigger_pct=70, step_pct=28, state=state, count_tokens_fn=_approx_count,
-        )
-        assert r3 == {"applied_edits": []}
-        assert state["clear_point"]["end"] == cp1
-        assert json.dumps(b3["messages"][:cp1], sort_keys=True) == json.dumps(b2["messages"][:cp1], sort_keys=True)
-
-        # Response wiring: streaming message_delta & non-streaming JSON carry context_management.applied_edits
-        st = xlate.AnthropicStreamState(
-            client_model="claude-sonnet-4-6",
-            context_management=r2,
-        )
-        wire = st.step({
-            "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1200, "completion_tokens": 1},
-        }).decode("utf-8")
-        assert '"applied_edits"' in wire and '"clear_tool_uses_20250919"' in wire
-
-        ns = xlate.openai_response_to_anthropic(
-            {
-                "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 1200, "completion_tokens": 1},
-            },
-            client_model="claude-sonnet-4-6",
-            context_management=r2,
-        )
-        assert ns["context_management"] == r2
+        # Empty / length cutoff -> 200, empty content[], true stop_reason='max_tokens'
+        _patch_upstream(monkeypatch, [{
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 100},
+        }])
+        req_cut = make_mocked_request("POST", "/v1/messages", headers={"anthropic-beta": "compact-2026-09-04"})
+        req_cut.json = _j_od_bind  # type: ignore[method-assign]
+        r_cut = await srv.handle_anthropic_messages(req_cut)
+        assert r_cut.status == 200
+        cut_data = json.loads(r_cut.body)
+        assert cut_data["content"] == []
+        assert cut_data["stop_reason"] == "max_tokens"
 
     asyncio.run(_run())

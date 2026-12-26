@@ -143,12 +143,11 @@ _COPY: dict[str, tuple[str, str, str]] = {
         "keeps the head byte-identical, so the prefix cache survives. The "
         "default is per model (Models page → inference_defaults.context_overflow); "
         "a profile value wins over it."),
-    "context_clear": (
-        "Context Editing (70%)",
-        "Clear oldest tool results at 70% window (default off)",
-        "Clear oldest completed tool results monotonically forward (freeing "
-        "~28% of the conversation window in one step once usage crosses 70%), "
-        "so earlier turns stay cache-warm until a clearing step runs."),
+    "compaction_api": (
+        "Compaction API",
+        "Anthropic compact-2026-09-04 & compact_20260112 (default off)",
+        "Serve on-demand `compaction` requests, HMAC-signed compaction blocks, "
+        "and `compact_20260112` threshold compaction for API clients."),
 }
 
 # drop_client_context ids (proxy/config.py DROP_IDS), in display order
@@ -215,7 +214,7 @@ _ROWS: list[_Row | _Group] = [
     _Group("Client context", "what the proxy drops from what the client sent"),
     _Row("drop_client_context", "drop", ["agent_types"], options=_DROP_OPTIONS),
     _Group("Context window"),
-    _Row("context_clear", "bool", False),
+    _Row("compaction_api", "bool", False),
     _Row("context_overflow", "enum", None, scope="profile", options=_OVERFLOW_OPTIONS),
 ]
 

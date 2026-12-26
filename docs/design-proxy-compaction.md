@@ -315,6 +315,6 @@ Captured from live `claude.exe` (`2.1.358`) against Telecode on port `1235`:
 | Auto-compactions / Clear events | `2` / `0` | `1` / `3` (`-26,719`, `-26,719`, `-26,723`) | `-1` compact, `+3` suffix breaks at `ckpt=16704` |
 | Correctness (`summary.txt` keys) | **`13/13`**, `0` errors | **`13/13`**, `0` errors | Tied |
 
-**Decision:** Keep `proxy.context_clear` **OFF by default**. Even though clearing once per ~46k suffix cut auto-compactions (`2 -> 1`), each edit invalidated `~46k` tokens back to the `16,704`-token `system+tools` checkpoint on `qwen4-35b-a3b`, increasing uncached prefill tokens by `+63.8%` and total runtime by `+34.6%`.
+**Decision:** Removed `proxy.context_clear` tool-clearing logic after B3 (kept beta header capability validation, `#1` `pypdf` extraction, `#3` `prefix_report` `defer_loading` fix, and `#4` Step 6 Compaction API behind `proxy.compaction_api`). On `qwen4-35b-a3b`, even large-step clearing invalidated `~46k` tokens back to the `16,704`-token `system+tools` checkpoint on each edit, increasing uncached prefill tokens by `+63.8%` and total runtime by `+34.6%`.
 
 ```

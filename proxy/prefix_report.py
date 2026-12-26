@@ -28,10 +28,21 @@ _MAX = 256
 _last: OrderedDict[str, list[str]] = OrderedDict()
 
 
+def _rendered_tools(body: dict[str, Any]) -> list[Any]:
+    """Tools marked `defer_loading` stay out of the rendered chat prompt unless revealed."""
+    out: list[Any] = []
+    for t in body.get("tools") or []:
+        fn = t.get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else None
+        if fn and fn.get("defer_loading"):
+            continue
+        out.append(t)
+    return out
+
+
 def body_hashes(body: dict[str, Any]) -> list[str]:
     """The rendered order: template kwargs, tools (both render before the messages), then each message."""
     out = ["kw:" + sha(body.get("chat_template_kwargs") or {}, 10),
-           "tools:" + sha(body.get("tools") or [], 10)]
+           "tools:" + sha(_rendered_tools(body), 10)]
     out += [sha(m, 12) for m in body.get("messages") or []]
     return out
 

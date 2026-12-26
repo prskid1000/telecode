@@ -258,6 +258,13 @@ def test_prefix_report_names_the_break():
     b4 = copy.deepcopy(b3)
     b4["tools"] = [_tool("b")]
     assert prefix_report.begin("k", b4)["break"] == "tools"
+    b5 = copy.deepcopy(b4)
+    b5["tools"].append({"type": "function", "function": {"name": "DeferredTool", "defer_loading": True, "description": "v1"}})
+    assert prefix_report.begin("k", b5)["break"] == "append"
+    b6 = copy.deepcopy(b5)
+    b6["tools"][-1]["function"]["description"] = "v2"
+    b6["messages"].append({"role": "assistant", "content": "y"})
+    assert prefix_report.begin("k", b6)["break"] == "append"
     stats: dict = {}
     prefix_report.note_event(stats, {"timings": {"cache_n": 90, "prompt_n": 10}})
     assert stats == {"cache_n": 90, "prompt_n": 10}

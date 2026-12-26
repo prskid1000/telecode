@@ -36,7 +36,7 @@ import config
 from proxy import managed_tools  # noqa: F401  side-effect: registers tools
 from proxy import request_log
 from proxy import conv_state
-from proxy import context_edit
+from proxy import compaction_api
 from proxy import prefix_report
 from proxy import translate as xlate
 from proxy import tokenizer as toks
@@ -259,7 +259,13 @@ class ClientAdapter:
 class AnthropicAdapter(ClientAdapter):
     protocol = "anthropic"
 
-    def __init__(self, client_model: str, *, context_management: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        client_model: str,
+        *,
+        leading_compaction: dict[str, Any] | None = None,
+        leading_iterations: list[dict[str, Any]] | None = None,
+    ) -> None:
         super().__init__(client_model)
         # Content-block indices are message-scoped, not round-scoped: a round
         # that ends in an intercept can still have streamed a thinking block,
@@ -267,7 +273,8 @@ class AnthropicAdapter(ClientAdapter):
         # the two would collide on the same index.
         self._next_index = 0
         self.state: xlate.AnthropicStreamState | None = None
-        self.context_management = context_management
+        self.leading_compaction = leading_compaction
+        self.leading_iterations = leading_iterations
         # Shared across rounds so start_message/end_stream fire exactly once.
         self._message_id = f"msg_{uuid.uuid4().hex[:24]}"
 
@@ -317,7 +324,7 @@ class AnthropicAdapter(ClientAdapter):
             ),
             client_model=self.client_model,
             max_tokens=max_tokens,
-            context_management=self.context_management,
+            leading_iterations=self.leading_iterations,
         )
         state._next_index = self._next_index
         state._message_started = True  # initial_frame already sent it
@@ -375,6 +382,23 @@ class AnthropicAdapter(ClientAdapter):
     def end_stream(self) -> bytes:
         # message_delta / message_stop if the usage chunk or finish_reason never came cleanly
         return self.state.finish(force=True) if self.state is not None else b""
+
+    def emit_leading_compaction(self) -> bytes:
+        if self.leading_compaction is None:
+            return b""
+        idx = self._next_index
+        self._next_index += 1
+        start = {
+            "type": "content_block_start",
+            "index": idx,
+            "content_block": self.leading_compaction,
+        }
+        stop = {"type": "content_block_stop", "index": idx}
+        self.leading_compaction = None
+        return (
+            f"event: content_block_start\ndata: {json.dumps(start)}\n\n"
+            f"event: content_block_stop\ndata: {json.dumps(stop)}\n\n"
+        ).encode("utf-8")
 
 
 class OpenAIAdapter(ClientAdapter):
@@ -2013,7 +2037,13 @@ async def _prepare_internal_body(
 
     # 3. Client body → internal (OpenAI) body
     raw_cm = body.get("context_management") if inbound_protocol == "anthropic" else None
+    comp_api_enabled = bool(_pget("compaction_api", proxy_config.compaction_api()))
     if inbound_protocol == "anthropic":
+        body, cb_err = compaction_api.process_inbound_compaction_blocks(body)
+        if cb_err is not None:
+            if not comp_api_enabled:
+                raise web.HTTPBadRequest(reason="capability_rejected: beta_header:compact-2026-09-04")
+            raise web.HTTPBadRequest(reason=cb_err)
         internal = xlate.anthropic_request_to_internal(
             body, inference_defaults=inference, system_mode=system_mode)
     elif inbound_protocol == "gemini":
@@ -2206,22 +2236,6 @@ async def _prepare_internal_body(
     xlate.reserve_structured_thinking_headroom(internal)
     is_compaction = _prepare_compaction(internal, headers=req_headers)
     conv_window = llama_cfg.conversation_window(active_model) or llama_cfg.effective_ctx_size(active_model)
-    context_mgmt_out: dict[str, Any] | None = None
-    if inbound_protocol == "anthropic":
-        is_count_only = request.path.endswith(("/count_tokens", ":countTokens"))
-        edit_state = copy.deepcopy(state) if (is_count_only and isinstance(state, dict)) else state
-        context_mgmt_out = await context_edit.apply_context_edits(
-            internal,
-            client_cm=raw_cm,
-            betas=context_edit.parse_anthropic_betas(req_headers),
-            proxy_clear_enabled=bool(_pget("context_clear", proxy_config.context_clear())),
-            conv_window=conv_window,
-            trigger_pct=proxy_config.context_clear_trigger_pct(),
-            step_pct=proxy_config.context_clear_step_pct(),
-            state=edit_state,
-            count_tokens_fn=_count_prompt_tokens,
-            is_compaction=is_compaction,
-        )
     overflow_policy = str(_pget("context_overflow", inference.get("context_overflow", "error")) or "error")
     if inbound_protocol == "anthropic":
         if is_compaction:
@@ -2286,7 +2300,15 @@ async def _prepare_internal_body(
         "inbound_protocol": inbound_protocol,
         "window_limit": conv_window,
         "request_class": cc_hints["request_class"],
-        "context_management": context_mgmt_out,
+        "compaction_api_enabled": comp_api_enabled,
+        "compaction_api_threshold": (
+            compaction_api.parse_threshold_edit(
+                {"context_management": raw_cm},
+                conv_window=conv_window,
+                compaction_api_enabled=comp_api_enabled,
+            )
+            if inbound_protocol == "anthropic" else None
+        ),
     }
 
 
@@ -3446,6 +3468,10 @@ async def _run_streaming_leased(
             await _ensure_prepared(resp, request)
             async with write_lock:
                 await resp.write(initial)
+                if isinstance(adapter, AnthropicAdapter):
+                    lead_cb = adapter.emit_leading_compaction()
+                    if lead_cb:
+                        await resp.write(lead_cb)
                 writer = getattr(resp, "_payload_writer", None)
                 if writer is not None:
                     try:
@@ -4064,8 +4090,21 @@ async def _run_non_streaming_leased(
             reasoning_cfg=reasoning_cfg,
             client_model=client_model,
             max_tokens=max_tokens_int,
-            context_management=prep.get("context_management"),
         )
+        lead_cb = prep.get("leading_compaction")
+        lead_its = prep.get("leading_iterations")
+        if lead_cb is not None:
+            anth["content"] = [lead_cb, *(anth.get("content") or [])]
+        if lead_its:
+            u = dict(anth.get("usage") or {})
+            u["iterations"] = [*lead_its, {
+                "type": "message",
+                "input_tokens": int(u.get("input_tokens", 0) or 0),
+                "output_tokens": int(u.get("output_tokens", 0) or 0),
+                "cache_read_input_tokens": int(u.get("cache_read_input_tokens", 0) or 0),
+                "cache_creation_input_tokens": int(u.get("cache_creation_input_tokens", 0) or 0),
+            }]
+            anth["usage"] = u
         if _rid:
             request_log.set_response_preview(_rid, anth)
         return web.json_response(anth)
@@ -4109,6 +4148,130 @@ async def _run_non_streaming_leased(
 # Route handlers
 # ═══════════════════════════════════════════════════════════════════════
 
+def _compaction_api_enabled_for(request: web.Request) -> bool:
+    prof = _match_profile(request.headers)
+    if prof and "compaction_api" in prof:
+        return bool(prof["compaction_api"])
+    return proxy_config.compaction_api()
+
+
+async def _run_compaction_summary_call(
+    prep: dict[str, Any],
+    instructions: str | None = None,
+) -> tuple[dict[str, Any] | None, str, dict[str, int], web.Response | None]:
+    """Run one single-shot summary call on the active model (used by Step 6 on-demand and threshold)."""
+    summary_req = compaction_api.build_summary_internal_request(prep["body"], instructions=instructions)
+    active_model = prep["active_model"]
+    headers = {"Content-Type": "application/json"}
+    api_key = llama_cfg.api_key()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    url = f"{llama_cfg.upstream_url()}/v1/chat/completions"
+
+    try:
+        supervisor = await get_supervisor()
+        async with supervisor.use_model(active_model):
+            async with _acquire_upstream_slot(
+                summary_req,
+                warm=_still_warm(prep),
+                compaction=True,
+                conv_key=prep.get("conv_key"),
+                request_class="compaction",
+            ) as release_cold:
+                async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
+                    async with session.post(url, json=summary_req, headers=headers) as upstream_resp:
+                        release_cold()
+                        if upstream_resp.status != 200:
+                            errtext = await upstream_resp.text()
+                            st, etype, emsg, ra = _anthropic_error_parts(
+                                upstream_resp.status, errtext, upstream_resp.headers.get("Retry-After"),
+                            )
+                            return None, "error", {}, _anthropic_json_error(st, emsg, error_type=etype, retry_after=ra)
+                        result = await upstream_resp.json()
+    except ModelLoadError as exc:
+        return None, "error", {}, _anthropic_json_error(
+            529, f"Failed to load model '{active_model}': {exc}", error_type="overloaded_error", retry_after=5,
+        )
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        return None, "error", {}, _anthropic_json_error(502, f"upstream connection failed: {exc}", error_type="api_error")
+
+    block, stop_reason, it_usage = compaction_api.parse_summary_openai_result(
+        result, reasoning_cfg=prep.get("reasoning_cfg") or {},
+    )
+    return block, stop_reason, it_usage, None
+
+
+async def _serve_compaction_result(
+    request: web.Request,
+    *,
+    stream: bool,
+    client_model: str,
+    block: dict[str, Any] | None,
+    stop_reason: str,
+    it_usage: dict[str, int],
+) -> web.StreamResponse:
+    if not stream:
+        return web.json_response(compaction_api.format_on_demand_json(
+            client_model=client_model, block=block, stop_reason=stop_reason, it_usage=it_usage,
+        ))
+    resp = web.StreamResponse()
+    await _ensure_prepared(resp, request)
+    for frame in compaction_api.format_compaction_sse_frames(
+        client_model=client_model, block=block, stop_reason=stop_reason, it_usage=it_usage,
+    ):
+        await _write_sse(resp, frame)
+    return resp
+
+
+async def _maybe_run_threshold_compaction(
+    prep: dict[str, Any],
+    request: web.Request,
+) -> web.StreamResponse | None:
+    """Apply `compact_20260112` when prompt tokens reach the capped trigger."""
+    thresh = prep.get("compaction_api_threshold")
+    if not isinstance(thresh, dict):
+        return None
+    body = prep["body"]
+    est_chars = _body_chars_hint(body) + len(json.dumps(body.get("tools") or [], ensure_ascii=False, default=str))
+    if est_chars < thresh["trigger"]:
+        return None
+    try:
+        used = await _count_prompt_tokens(body.get("messages") or [], body.get("tools"))
+    except Exception:
+        return None
+    if used < thresh["trigger"]:
+        return None
+
+    cblock, cstop, it_usage, err_resp = await _run_compaction_summary_call(prep, instructions=thresh.get("instructions"))
+    if err_resp is not None:
+        return err_resp
+    if cblock is None or thresh.get("pause_after_compaction"):
+        return await _serve_compaction_result(
+            request,
+            stream=bool(body.get("stream", False)),
+            client_model=prep["client_model"],
+            block=cblock,
+            stop_reason=cstop if cblock is None else "compaction",
+            it_usage=it_usage,
+        )
+
+    msgs = list(body.get("messages") or [])
+    sys_head = [msgs[0]] if (msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system") else []
+    tail_user = [msgs[-1]] if (msgs and isinstance(msgs[-1], dict) and msgs[-1].get("role") == "user") else []
+    summary_msg = {"role": "user", "content": f"[Prior conversation summary]\n{cblock['content']}"}
+    if tail_user:
+        body["messages"] = sys_head + [
+            summary_msg,
+            {"role": "assistant", "content": "Understood, continuing with your request."},
+            *tail_user,
+        ]
+    else:
+        body["messages"] = sys_head + [summary_msg]
+    prep["leading_compaction"] = cblock
+    prep["leading_iterations"] = [it_usage]
+    return None
+
+
 async def handle_anthropic_messages(request: web.Request) -> web.StreamResponse:
     try:
         body = await request.json()
@@ -4116,9 +4279,16 @@ async def handle_anthropic_messages(request: web.Request) -> web.StreamResponse:
         return _anthropic_json_error(400, "Invalid JSON", error_type="invalid_request_error")
     if not isinstance(body, dict):
         return _anthropic_json_error(400, "Request body must be a JSON object", error_type="invalid_request_error")
-    bad_beta = context_edit.find_unsupported_beta(context_edit.parse_anthropic_betas(request.headers))
+    comp_api_on = _compaction_api_enabled_for(request)
+    extra_betas = compaction_api.COMPACTION_API_BETAS if comp_api_on else frozenset()
+    bad_beta = compaction_api.find_unsupported_beta(
+        compaction_api.parse_anthropic_betas(request.headers), extra_supported=extra_betas,
+    )
     if bad_beta:
         return _anthropic_json_error(400, f"capability_rejected: beta_header:{bad_beta}", error_type="invalid_request_error")
+    on_demand_comp, comp_err = compaction_api.validate_on_demand(body, compaction_api_enabled=comp_api_on)
+    if comp_err is not None:
+        return _anthropic_json_error(400, comp_err, error_type="invalid_request_error")
 
     rid = request_log.new_request("POST", "/v1/messages",
                                   client_model=body.get("model", ""),
@@ -4127,14 +4297,35 @@ async def handle_anthropic_messages(request: web.Request) -> web.StreamResponse:
     request["_rid"] = rid
     try:
         prep = await _prepare_internal_body(body, request, "anthropic")
-        if prep["body"].get("stream", False):
-            adapter = AnthropicAdapter(
-                client_model=prep["client_model"],
-                context_management=prep.get("context_management"),
-            )
-            resp = await _until_client_leaves(request, _run_streaming(prep, request, adapter))
+        if on_demand_comp is not None:
+            async def _on_demand():
+                cblock, cstop, it_usage, err_resp = await _run_compaction_summary_call(
+                    prep, instructions=on_demand_comp.get("instructions"),
+                )
+                if err_resp is not None:
+                    return err_resp
+                return await _serve_compaction_result(
+                    request,
+                    stream=bool(prep["body"].get("stream", False)),
+                    client_model=prep["client_model"],
+                    block=cblock,
+                    stop_reason=cstop,
+                    it_usage=it_usage,
+                )
+            resp = await _until_client_leaves(request, _on_demand())
         else:
-            resp = await _until_client_leaves(request, _run_non_streaming(prep, request, "anthropic"))
+            thresh_early = await _until_client_leaves(request, _maybe_run_threshold_compaction(prep, request))
+            if thresh_early is not None:
+                resp = thresh_early
+            elif prep["body"].get("stream", False):
+                adapter = AnthropicAdapter(
+                    client_model=prep["client_model"],
+                    leading_compaction=prep.get("leading_compaction"),
+                    leading_iterations=prep.get("leading_iterations"),
+                )
+                resp = await _until_client_leaves(request, _run_streaming(prep, request, adapter))
+            else:
+                resp = await _until_client_leaves(request, _run_non_streaming(prep, request, "anthropic"))
         request_log.finish(rid, resp.status)
         return resp
     except web.HTTPException as exc:
@@ -4570,7 +4761,10 @@ async def handle_count_tokens(request: web.Request) -> web.Response:
             return _anthropic_json_error(400, "Request body must be a JSON object", error_type="invalid_request_error")
         return web.json_response({"error": "Request body must be a JSON object"}, status=400)
     if inbound_protocol == "anthropic":
-        bad_beta = context_edit.find_unsupported_beta(context_edit.parse_anthropic_betas(request.headers))
+        extra_betas = compaction_api.COMPACTION_API_BETAS if _compaction_api_enabled_for(request) else frozenset()
+        bad_beta = compaction_api.find_unsupported_beta(
+            compaction_api.parse_anthropic_betas(request.headers), extra_supported=extra_betas,
+        )
         if bad_beta:
             return _anthropic_json_error(400, f"capability_rejected: beta_header:{bad_beta}", error_type="invalid_request_error")
 
