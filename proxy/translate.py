@@ -1561,6 +1561,7 @@ class AnthropicStreamState:
     reasoning: ReasoningState = field(default_factory=ReasoningState)
     client_model: str = ""
     max_tokens: int = 0
+    context_management: dict[str, Any] | None = None
 
     # Per-stream state
     _message_id: str = ""
@@ -1867,6 +1868,8 @@ class AnthropicStreamState:
         }
         # Spread timings, id_slot, generation_settings etc. into the payload
         delta_payload.update(self._extra_meta)
+        if self.context_management is not None:
+            delta_payload["context_management"] = self.context_management
         out += _sse_event("message_delta", delta_payload)
         out += _sse_event("message_stop", {"type": "message_stop"})
 
@@ -1953,6 +1956,7 @@ def openai_response_to_anthropic(
     reasoning_cfg: dict[str, Any] | None = None,
     client_model: str = "",
     max_tokens: int = 0,
+    context_management: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Convert a complete OpenAI chat.completion response into an Anthropic
     /v1/messages response.
@@ -2062,6 +2066,8 @@ def openai_response_to_anthropic(
     for k, v in body.items():
         if k not in ["id", "choices", "usage", "model", "object", "created"]:
             out[k] = v
+    if context_management is not None:
+        out["context_management"] = context_management
     return out
 
 

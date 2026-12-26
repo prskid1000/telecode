@@ -283,4 +283,38 @@ conversation analysis — useful tags in the request viewer, never control logic
    `tasklist` shows llama-server never restarted.
 4. **Watchdog** — Codex-local long session; confirm prompt stays under `ctx_size`
    and no block leaks into OpenAI output.
+
+---
+
+## Step 5 — Context Editing (`proxy.context_clear`, default `OFF`) & A/B Record (2026-12-26)
+
+### B1 Live Beta & Header Capture (`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` unset)
+Captured from live `claude.exe` (`2.1.358`) against Telecode on port `1235`:
+- `anthropic-beta`: `claude-code-20250219`, `interleaved-thinking-2025-05-14`,
+  `context-management-2025-06-27`, `mid-conversation-tool-changes-2026-07-01`,
+  `thinking-token-count-2026-05-13`, `effort-2025-11-24`,
+  `thinking-display-updates-2026-08-18` (plus `fallback-credit-2026-06-01` on compaction).
+- `context_management`: `{"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}`.
+- `thinking`: `{"type": "adaptive", "display": "updates"}`; `output_config`: `{"effort": "low"}`.
+- `tools`: `59` declared (`tools_with_defer_loading=0` with `ENABLE_TOOL_SEARCH=false`), `tools_with_strict=0`, `system_empty_entries=0`.
+
+### Why Naive / Mid-History Editing Hurts Qwen4 Locally
+- Pure attention chunk-stitching/RoPE methods (*CacheBlend*, *EPIC*, *Cache-Craft*, *KVLink*, *APE*, *CacheClip*) recompute only selected high-divergence KV tokens across static attention chunks.
+- `qwen4-35b-a3b` is a **hybrid Gated-DeltaNet + Attention** model (`llama_memory_hybrid`, `common_context_can_seq_rm == COMMON_CONTEXT_SEQ_RM_TYPE_FULL`): sequential DeltaNet recurrent states `S_t` cannot drop mid-sequence spans without rolling back to a pre-edit checkpoint (`ctx_checkpoints`) and re-evaluating everything after the edit point.
+- Matching JetBrains Research (*The Complexity Trap*), editing must therefore stay behind `proxy.context_clear` (default **OFF**) and only advance monotonically in large infrequent steps (`70%` trigger, `28%` step, skipping `<256`-char results and in-flight calls) when enabled.
+
+### B3 Cold-to-Cold 100k+ Benchmark (`qwen4-35b-a3b`, 125k window, 13 files = 283.2 KiB -> `summary.txt`)
+
+| Metric | `proxy.context_clear = OFF` (default) | `proxy.context_clear = ON` (70% / 28% step) | Delta (`ON` vs `OFF`) |
+|---|---:|---:|---|
+| Wall time | **`273.2 s`** | **`367.7 s`** | **`+94.5 s` (`+34.6%` slower)** |
+| Uncached prompt tokens (`n_reprocess_total` / `claude_in`) | **`185,840`** | **`304,500`** | **`+118,660` (`+63.8%` more)** |
+| Prompt tokens cached (`n_cached_total`) | **`750,178`** (`77.7%`) | **`712,190`** (`66.0%`) | `-37,988` |
+| Output tokens generated (`claude_out`) | `4,126` | `2,933` | `-1,193` |
+| API requests | `17` | `16` | `-1` |
+| Auto-compactions / Clear events | `2` / `0` | `1` / `3` (`-26,719`, `-26,719`, `-26,723`) | `-1` compact, `+3` suffix breaks at `ckpt=16704` |
+| Correctness (`summary.txt` keys) | **`13/13`**, `0` errors | **`13/13`**, `0` errors | Tied |
+
+**Decision:** Keep `proxy.context_clear` **OFF by default**. Even though clearing once per ~46k suffix cut auto-compactions (`2 -> 1`), each edit invalidated `~46k` tokens back to the `16,704`-token `system+tools` checkpoint on `qwen4-35b-a3b`, increasing uncached prefill tokens by `+63.8%` and total runtime by `+34.6%`.
+
 ```

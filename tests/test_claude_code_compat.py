@@ -538,3 +538,236 @@ def test_step4_document_tool_reference_unknown_once_and_prefix_preserved(caplog)
     finally:
         xlate._WARNED_BLOCK_TYPES.clear()
         xlate._WARNED_BLOCK_TYPES.update(prev_warned)
+
+
+
+# ── Step 5: Context editing (proxy.context_clear, default OFF) ────────────────
+
+
+def _build_tool_history(n_turns: int = 8, payload_chars: int = 1200) -> list[dict[str, Any]]:
+    msgs: list[dict[str, Any]] = [{"role": "system", "content": "You are Claude Code."}]
+    for i in range(n_turns):
+        tname = "Grep" if i == 1 else "Read"
+        msgs.append({"role": "user", "content": f"step {i}"})
+        msgs.append({
+            "role": "assistant",
+            "reasoning_content": f"thinking step {i} " * 10,
+            "content": None,
+            "tool_calls": [{
+                "id": f"call_{i}",
+                "type": "function",
+                "function": {"name": tname, "arguments": json.dumps({"path": f"f{i}.py", "pad": "a" * 80})},
+            }],
+        })
+        msgs.append({"role": "tool", "tool_call_id": f"call_{i}", "content": f"RESULT_{i}: " + ("X" * payload_chars)})
+        msgs.append({"role": "assistant", "content": f"noted {i}"})
+    msgs.append({"role": "user", "content": "final question"})
+    return msgs
+
+
+def test_step5_defaults_off_and_beta_validation():
+    from proxy import config as proxy_config
+    from proxy import context_edit
+
+    assert proxy_config.context_clear() is False
+    assert proxy_config.context_clear_trigger_pct() == 70
+    assert proxy_config.context_clear_step_pct() == 28
+
+    # All real B1 betas observed from claude.exe are supported
+    b1_betas = (
+        "claude-code-20250219,interleaved-thinking-2025-05-14,"
+        "context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,"
+        "thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18"
+    )
+    assert context_edit.find_unsupported_beta(context_edit.parse_anthropic_betas({"anthropic-beta": b1_betas})) is None
+    assert context_edit.find_unsupported_beta(
+        context_edit.parse_anthropic_betas({"anthropic-beta": "claude-code-20250219,unknown-beta-2099"})
+    ) == "unknown-beta-2099"
+
+
+def test_step5_unsupported_beta_returns_400_capability_rejected():
+    async def _run() -> None:
+        async def _body():
+            return {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+
+        req = make_mocked_request("POST", "/v1/messages", headers={"anthropic-beta": "foo-unsupported-2026"})
+        req.json = _body  # type: ignore[method-assign]
+        r = await srv.handle_anthropic_messages(req)
+        assert r.status == 400
+        assert json.loads(r.body) == {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "capability_rejected: beta_header:foo-unsupported-2026",
+            },
+        }
+
+        req_ct = make_mocked_request(
+            "POST", "/v1/messages/count_tokens",
+            headers={"anthropic-version": "2023-06-01", "anthropic-beta": "foo-unsupported-2026"},
+        )
+        req_ct.json = _body  # type: ignore[method-assign]
+        r_ct = await srv.handle_count_tokens(req_ct)
+        assert r_ct.status == 400
+        assert json.loads(r_ct.body)["error"]["message"] == "capability_rejected: beta_header:foo-unsupported-2026"
+
+    asyncio.run(_run())
+
+
+def test_step5_clear_tool_uses_keep_exclude_running_and_clear_at_least():
+    from proxy import context_edit
+
+    async def _approx_count(msgs: list[dict[str, Any]], _tools: Any = None) -> int:
+        return sum(len(json.dumps(m)) // 4 for m in msgs)
+
+    async def _run() -> None:
+        # 1. With proxy_clear=False and clear_thinking keep=all: prompt is untouched, applied_edits=[]
+        msgs_base = _build_tool_history(6, payload_chars=800)
+        internal_noop = {"messages": json.loads(json.dumps(msgs_base))}
+        res_noop = await context_edit.apply_context_edits(
+            internal_noop,
+            client_cm={"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+            betas=["context-management-2025-06-27"],
+            proxy_clear_enabled=False,
+            conv_window=10000,
+            trigger_pct=70,
+            step_pct=28,
+            state={},
+            count_tokens_fn=_approx_count,
+        )
+        assert res_noop == {"applied_edits": []}
+        assert internal_noop["messages"] == msgs_base
+
+        # 2. clear_tool_uses_20250919 respects keep=2, exclude_tools=['Grep'], clear_tool_inputs=True,
+        #    and skips running call_99 (unmatched tool_call at tail)
+        msgs_run = _build_tool_history(6, payload_chars=1000)
+        msgs_run.insert(-1, {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_running", "type": "function", "function": {"name": "Bash", "arguments": '{"cmd":"sleep 9"}'}}],
+        })
+        internal_api = {"messages": json.loads(json.dumps(msgs_run))}
+        res_api = await context_edit.apply_context_edits(
+            internal_api,
+            client_cm={"edits": [
+                {"type": "clear_thinking_20251015", "keep": {"type": "thinking_turns", "value": 2}},
+                {
+                    "type": "clear_tool_uses_20250919",
+                    "trigger": {"type": "input_tokens", "value": 1000},
+                    "keep": {"type": "tool_uses", "value": 2},
+                    "exclude_tools": ["Grep"],
+                    "clear_tool_inputs": True,
+                },
+            ]},
+            betas=["context-management-2025-06-27"],
+            proxy_clear_enabled=False,
+            conv_window=10000,
+            trigger_pct=70,
+            step_pct=28,
+            state={},
+            count_tokens_fn=_approx_count,
+        )
+        assert res_api is not None
+        etypes = {e["type"]: e for e in res_api["applied_edits"]}
+        assert etypes["clear_thinking_20251015"]["cleared_thinking_turns"] > 0
+        assert etypes["clear_tool_uses_20250919"]["cleared_tool_uses"] >= 2
+        assert etypes["clear_tool_uses_20250919"]["cleared_input_tokens"] > 0
+        tool_by_id = {m["tool_call_id"]: m["content"] for m in internal_api["messages"] if m.get("role") == "tool"}
+        assert "Old tool result for Read cleared" in tool_by_id["call_0"]
+        assert "RESULT_1:" in tool_by_id["call_1"]  # Grep excluded!
+        assert "RESULT_4:" in tool_by_id["call_4"]  # last 2 kept!
+        assert "RESULT_5:" in tool_by_id["call_5"]
+        asst_by_call = {
+            tc["id"]: tc["function"]["arguments"]
+            for m in internal_api["messages"] if m.get("role") == "assistant"
+            for tc in (m.get("tool_calls") or [])
+        }
+        assert asst_by_call["call_0"] == '{"_cleared":true}'
+        assert asst_by_call["call_running"] == '{"cmd":"sleep 9"}'
+
+        # 3. Impossible clear_at_least -> clears nothing
+        internal_unmet = {"messages": json.loads(json.dumps(msgs_base))}
+        res_unmet = await context_edit.apply_context_edits(
+            internal_unmet,
+            client_cm={"edits": [{
+                "type": "clear_tool_uses_20250919",
+                "trigger": {"type": "input_tokens", "value": 500},
+                "clear_at_least": {"type": "input_tokens", "value": 999999},
+            }]},
+            betas=["context-management-2025-06-27"],
+            proxy_clear_enabled=False,
+            conv_window=10000,
+            trigger_pct=70,
+            step_pct=28,
+            state={},
+            count_tokens_fn=_approx_count,
+        )
+        assert res_unmet == {"applied_edits": []}
+        assert internal_unmet["messages"] == msgs_base
+
+    asyncio.run(_run())
+
+
+def test_step5_proxy_context_clear_monotonic_and_response_wiring():
+    from proxy import context_edit
+
+    async def _approx_count(msgs: list[dict[str, Any]], _tools: Any = None) -> int:
+        return sum(len(json.dumps(m)) // 4 for m in msgs)
+
+    async def _run() -> None:
+        state: dict[str, Any] = {}
+        # Window 3600 -> trigger at 70% = 2520 tokens, step 28% = 1008 tokens
+        msgs_small = _build_tool_history(4, payload_chars=600)
+        b1 = {"messages": json.loads(json.dumps(msgs_small))}
+        r1 = await context_edit.apply_context_edits(
+            b1, client_cm=None, betas=[], proxy_clear_enabled=True,
+            conv_window=3600, trigger_pct=70, step_pct=28, state=state, count_tokens_fn=_approx_count,
+        )
+        assert r1 == {"applied_edits": []}
+        assert "clear_point" not in state
+
+        # Grow history past 70% (2520 tokens)
+        msgs_big = _build_tool_history(8, payload_chars=1200)
+        b2 = {"messages": json.loads(json.dumps(msgs_big))}
+        r2 = await context_edit.apply_context_edits(
+            b2, client_cm=None, betas=[], proxy_clear_enabled=True,
+            conv_window=3600, trigger_pct=70, step_pct=28, state=state, count_tokens_fn=_approx_count,
+        )
+        assert r2 is not None and len(r2["applied_edits"]) == 1
+        cp1 = state["clear_point"]["end"]
+        assert cp1 > 0
+
+        # Next turn appends one more small message: below trigger post-clear, MUST re-apply
+        # the exact same clear_point [0..cp1) deterministically without advancing!
+        msgs_next = json.loads(json.dumps(msgs_big)) + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+        b3 = {"messages": json.loads(json.dumps(msgs_next))}
+        r3 = await context_edit.apply_context_edits(
+            b3, client_cm=None, betas=[], proxy_clear_enabled=True,
+            conv_window=3600, trigger_pct=70, step_pct=28, state=state, count_tokens_fn=_approx_count,
+        )
+        assert r3 == {"applied_edits": []}
+        assert state["clear_point"]["end"] == cp1
+        assert json.dumps(b3["messages"][:cp1], sort_keys=True) == json.dumps(b2["messages"][:cp1], sort_keys=True)
+
+        # Response wiring: streaming message_delta & non-streaming JSON carry context_management.applied_edits
+        st = xlate.AnthropicStreamState(
+            client_model="claude-sonnet-4-6",
+            context_management=r2,
+        )
+        wire = st.step({
+            "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 1},
+        }).decode("utf-8")
+        assert '"applied_edits"' in wire and '"clear_tool_uses_20250919"' in wire
+
+        ns = xlate.openai_response_to_anthropic(
+            {
+                "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1200, "completion_tokens": 1},
+            },
+            client_model="claude-sonnet-4-6",
+            context_management=r2,
+        )
+        assert ns["context_management"] == r2
+
+    asyncio.run(_run())

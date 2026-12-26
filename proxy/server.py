@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import copy
 import heapq
 import json
 import logging
@@ -35,6 +36,7 @@ import config
 from proxy import managed_tools  # noqa: F401  side-effect: registers tools
 from proxy import request_log
 from proxy import conv_state
+from proxy import context_edit
 from proxy import prefix_report
 from proxy import translate as xlate
 from proxy import tokenizer as toks
@@ -257,7 +259,7 @@ class ClientAdapter:
 class AnthropicAdapter(ClientAdapter):
     protocol = "anthropic"
 
-    def __init__(self, client_model: str) -> None:
+    def __init__(self, client_model: str, *, context_management: dict[str, Any] | None = None) -> None:
         super().__init__(client_model)
         # Content-block indices are message-scoped, not round-scoped: a round
         # that ends in an intercept can still have streamed a thinking block,
@@ -265,6 +267,7 @@ class AnthropicAdapter(ClientAdapter):
         # the two would collide on the same index.
         self._next_index = 0
         self.state: xlate.AnthropicStreamState | None = None
+        self.context_management = context_management
         # Shared across rounds so start_message/end_stream fire exactly once.
         self._message_id = f"msg_{uuid.uuid4().hex[:24]}"
 
@@ -314,6 +317,7 @@ class AnthropicAdapter(ClientAdapter):
             ),
             client_model=self.client_model,
             max_tokens=max_tokens,
+            context_management=self.context_management,
         )
         state._next_index = self._next_index
         state._message_started = True  # initial_frame already sent it
@@ -2008,6 +2012,7 @@ async def _prepare_internal_body(
     await _inline_media_urls(body, inbound_protocol)
 
     # 3. Client body → internal (OpenAI) body
+    raw_cm = body.get("context_management") if inbound_protocol == "anthropic" else None
     if inbound_protocol == "anthropic":
         internal = xlate.anthropic_request_to_internal(
             body, inference_defaults=inference, system_mode=system_mode)
@@ -2201,6 +2206,22 @@ async def _prepare_internal_body(
     xlate.reserve_structured_thinking_headroom(internal)
     is_compaction = _prepare_compaction(internal, headers=req_headers)
     conv_window = llama_cfg.conversation_window(active_model) or llama_cfg.effective_ctx_size(active_model)
+    context_mgmt_out: dict[str, Any] | None = None
+    if inbound_protocol == "anthropic":
+        is_count_only = request.path.endswith(("/count_tokens", ":countTokens"))
+        edit_state = copy.deepcopy(state) if (is_count_only and isinstance(state, dict)) else state
+        context_mgmt_out = await context_edit.apply_context_edits(
+            internal,
+            client_cm=raw_cm,
+            betas=context_edit.parse_anthropic_betas(req_headers),
+            proxy_clear_enabled=bool(_pget("context_clear", proxy_config.context_clear())),
+            conv_window=conv_window,
+            trigger_pct=proxy_config.context_clear_trigger_pct(),
+            step_pct=proxy_config.context_clear_step_pct(),
+            state=edit_state,
+            count_tokens_fn=_count_prompt_tokens,
+            is_compaction=is_compaction,
+        )
     overflow_policy = str(_pget("context_overflow", inference.get("context_overflow", "error")) or "error")
     if inbound_protocol == "anthropic":
         if is_compaction:
@@ -2265,6 +2286,7 @@ async def _prepare_internal_body(
         "inbound_protocol": inbound_protocol,
         "window_limit": conv_window,
         "request_class": cc_hints["request_class"],
+        "context_management": context_mgmt_out,
     }
 
 
@@ -4038,7 +4060,11 @@ async def _run_non_streaming_leased(
     _rid = request.get("_rid")
     if inbound_protocol == "anthropic":
         anth = xlate.openai_response_to_anthropic(
-            result, reasoning_cfg=reasoning_cfg, client_model=client_model, max_tokens=max_tokens_int,
+            result,
+            reasoning_cfg=reasoning_cfg,
+            client_model=client_model,
+            max_tokens=max_tokens_int,
+            context_management=prep.get("context_management"),
         )
         if _rid:
             request_log.set_response_preview(_rid, anth)
@@ -4090,6 +4116,9 @@ async def handle_anthropic_messages(request: web.Request) -> web.StreamResponse:
         return _anthropic_json_error(400, "Invalid JSON", error_type="invalid_request_error")
     if not isinstance(body, dict):
         return _anthropic_json_error(400, "Request body must be a JSON object", error_type="invalid_request_error")
+    bad_beta = context_edit.find_unsupported_beta(context_edit.parse_anthropic_betas(request.headers))
+    if bad_beta:
+        return _anthropic_json_error(400, f"capability_rejected: beta_header:{bad_beta}", error_type="invalid_request_error")
 
     rid = request_log.new_request("POST", "/v1/messages",
                                   client_model=body.get("model", ""),
@@ -4099,7 +4128,10 @@ async def handle_anthropic_messages(request: web.Request) -> web.StreamResponse:
     try:
         prep = await _prepare_internal_body(body, request, "anthropic")
         if prep["body"].get("stream", False):
-            adapter = AnthropicAdapter(client_model=prep["client_model"])
+            adapter = AnthropicAdapter(
+                client_model=prep["client_model"],
+                context_management=prep.get("context_management"),
+            )
             resp = await _until_client_leaves(request, _run_streaming(prep, request, adapter))
         else:
             resp = await _until_client_leaves(request, _run_non_streaming(prep, request, "anthropic"))
@@ -4537,6 +4569,10 @@ async def handle_count_tokens(request: web.Request) -> web.Response:
         if inbound_protocol == "anthropic":
             return _anthropic_json_error(400, "Request body must be a JSON object", error_type="invalid_request_error")
         return web.json_response({"error": "Request body must be a JSON object"}, status=400)
+    if inbound_protocol == "anthropic":
+        bad_beta = context_edit.find_unsupported_beta(context_edit.parse_anthropic_betas(request.headers))
+        if bad_beta:
+            return _anthropic_json_error(400, f"capability_rejected: beta_header:{bad_beta}", error_type="invalid_request_error")
 
     try:
         prep = await _prepare_internal_body(body, request, inbound_protocol)

@@ -126,6 +126,27 @@ def tool_search() -> bool:
     return bool(app_config.get_nested("proxy.tool_search", False))
 
 
+def context_clear() -> bool:
+    """Drop old tool results forward in one big step when context reaches trigger % (default OFF)."""
+    return bool(app_config.get_nested("proxy.context_clear", False))
+
+
+def context_clear_trigger_pct() -> int:
+    try:
+        v = int(app_config.get_nested("proxy.context_clear_trigger_pct", 70) or 70)
+    except (TypeError, ValueError):
+        v = 70
+    return max(10, min(95, v))
+
+
+def context_clear_step_pct() -> int:
+    try:
+        v = int(app_config.get_nested("proxy.context_clear_step_pct", 28) or 28)
+    except (TypeError, ValueError):
+        v = 28
+    return max(5, min(60, v))
+
+
 # What the proxy may drop from what the client sent: one list, globally and per profile (a profile list,
 # even an empty one, replaces the global list). Each id is all-or-nothing.
 #
