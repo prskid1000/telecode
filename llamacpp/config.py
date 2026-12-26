@@ -508,8 +508,13 @@ PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     ("kv_prune_window",       "LLAMA_KV_PRUNE_WINDOW",         "int0"),
     ("kv_think_keep",         "LLAMA_KV_THINK_KEEP",           "str"),
     ("kv_host_lowbit",        "LLAMA_KV_HOST_LOWBIT",          "str"),
+    ("shadowkv_dir",          "LLAMA_SHADOWKV_DIR",            "str"),
     ("rs_ckpt_quant",         "LLAMA_RS_CKPT_QUANT",           "str"),
     ("moe_cold_trim",         "LLAMA_MOE_COLD_TRIM",           "on"),
+    ("ws_trim",               "LLAMA_WS_TRIM",                 "off"),
+    ("lmcache_dedup",         "LLAMA_LMCACHE_DEDUP",           "off"),
+    ("ckpt_compress",         "LLAMA_CKPT_COMPRESS",           "off"),
+    ("op_offload_min_batch",  "GGML_OP_OFFLOAD_MIN_BATCH",     "int"),
     # kernel switches, on in the build
     ("fattn_vec_pack",        "GGML_CUDA_FATTN_VEC_PACK",      "off"),
     ("fa_chunk_rows",         "GGML_CUDA_FA_CHUNK_ROWS",       "int"),
