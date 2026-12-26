@@ -234,8 +234,18 @@
     "lmcache_trunk_save": true,
     "lmcache_async_save": true,
     "lmcache_compress": true,
+    "lmcache_ram_compress": true,
+    "lmcache_ckpt_offload": false,
     "lmcache_ram_q8": false,
     "lmcache_impress": false,
+    "kv_prune": "off",
+    "kv_prune_budget": 32768,
+    "kv_prune_sink": 128,
+    "kv_prune_window": 4096,
+    "kv_think_keep": "0.75",
+    "kv_host_lowbit": "none",
+    "rs_ckpt_quant": "bf16",
+    "moe_cold_trim": false,
 
     "_comment_spec_type":
       "spec_type accepts a comma-separated list (v9243+). Values: none, draft-simple, draft-eagle3, draft-mtp, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache. Set spec_default=true instead to let the server auto-pick based on model heads.",

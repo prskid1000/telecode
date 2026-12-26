@@ -56,7 +56,10 @@
     "ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_4.cu",
     "ggml/src/ggml-cuda/fattn-qload-q8_0-d128-ncols2_8.cu",
     "src/llama-spec-tap.cpp",
-    "tests/test-ckpt-splitzip.cpp"
+    "tests/test-ckpt-splitzip.cpp",
+    "src/llama-kv-prune.h",
+    "src/llama-kv-prune.cpp",
+    "tests/test-ram-tiers.cpp"
   ],
   "patches": [
     {

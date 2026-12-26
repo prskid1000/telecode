@@ -685,9 +685,15 @@ CACHE_ROWS: list[_Row] = [
     _Row("lmcache_compress", "LMCache Disk Compression", "bool",
          "--lmcache-compress / --no-lmcache-compress (patch 0005): lossless fast byte compression on cold disk .bin "
          "payloads (default: on)."),
-    _Row("lmcache_ram_q8", "LMCache L2 RAM INT8 Pack (Lossy)", "bool",
-         "--lmcache-ram-q8 (patch 0005, opt-in lossy L2): INT8-quantize cooled non-trunk host RAM states when near RAM "
-         "limit to ~2x effective capacity (off by default for bit-exact outputs)."),
+    _Row("lmcache_ram_compress", "LMCache RAM Compression (Lossless)", "bool",
+         "--lmcache-ram-compress / --no-lmcache-ram-compress (patch 0005): LoomKV/DFloat11/ZipNN plane-split + LZ "
+         "lossless compression per 64 KiB host RAM state block (default: on)."),
+    _Row("lmcache_ckpt_offload", "HiState Checkpoint Offload", "bool",
+         "--lmcache-ckpt-offload / --no-lmcache-ckpt-offload (patch 0005): offload historical non-latest checkpoints "
+         "to disk once persisted, keeping only the latest checkpoint in RAM (default: off)."),
+    _Row("lmcache_ram_q8", "LMCache L2 RAM SplitZip Pack", "bool",
+         "--lmcache-ram-q8 (patch 0005): SplitZip CKZ1 Huffman compaction of cooled non-trunk host RAM states when near RAM "
+         "limit (safe lossless compaction, off by default)."),
     _Row("lmcache_impress", "LMCache IMPRESS Partial Disk (Lossy)", "bool",
          "--lmcache-impress (patch 0005, opt-in lossy disk): importance-informed partial cold disk KV loading under heavy "
          "I/O budgets (off by default for bit-exact outputs)."),
@@ -726,7 +732,7 @@ CACHE_DEFAULTS = {"cache_ram": 8192, "cache_idle_slots": True, "ctx_checkpoints"
                   "lmcache_disk_min_tokens": 0, "lmcache_disk_min_delta": 0,
                   "lmcache_disk_spill": False, "lmcache_disk_preload_pct": 0, "lmcache_idle_flush_sec": 15, "lmcache_lazy": False,
                   "lmcache_disk_strip_checkpoints": False, "lmcache_trunk_save": True, "lmcache_async_save": True,
-                  "lmcache_compress": True, "lmcache_ram_q8": False, "lmcache_impress": False, "slot_tool_ttl_sec": 20,
+                  "lmcache_compress": True, "lmcache_ram_compress": True, "lmcache_ckpt_offload": False, "lmcache_ram_q8": False, "lmcache_impress": False, "slot_tool_ttl_sec": 20,
                   "lmcache_no_previous": False, "ctx_checkpoint_tool_call": False,
                   "ctx_checkpoint_place": False, "prompt_share_min": 0}
 

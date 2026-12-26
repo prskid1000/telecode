@@ -3,7 +3,7 @@ Add-on: llama-server: --lmcache keeps finished conversations in RAM / on disk an
 Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index fba91052e..9486c9a53 100644
+index fba91052e11f7c59fde107aba9c070e80537fa13..bd702b43407b7c02b5255a50e10241d22625a985 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -1703,6 +1703,43 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -50,7 +50,7 @@ index fba91052e..9486c9a53 100644
      add_opt(common_arg(
          {"-cram", "--cache-ram"}, "N",
          string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
-@@ -1742,6 +1779,224 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1742,6 +1779,246 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cache_disk_min_tokens = value;
          }
      ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
@@ -260,11 +260,33 @@ index fba91052e..9486c9a53 100644
 +    ).set_examples({LLAMA_EXAMPLE_SERVER}));
 +    add_opt(common_arg(
 +        {"--lmcache-ram-q8"},
-+        "LMCache: (opt-in lossy L2) INT8-quantize cold host RAM state blocks to boost RAM prefix capacity (default: off)",
++        "LMCache: (opt-in L2) aggressive SplitZip Huffman compaction for cold host RAM state blobs (default: off)",
 +        [](common_params & params) {
 +            params.lmcache.ram_q8 = true;
 +        }
 +    ).set_env("LLAMA_ARG_LMCACHE_RAM_Q8").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-ram-compress"},
++        "LMCache: enable lossless LoomKV/DFloat11-plane+LZ compression per 64 KiB host RAM state block (default: on)",
++        [](common_params & params) {
++            params.lmcache.ram_compress = true;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_RAM_COMPRESS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--no-lmcache-ram-compress"},
++        "LMCache: disable lossless compression on in-RAM host state blocks",
++        [](common_params & params) {
++            params.lmcache.ram_compress = false;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--lmcache-ckpt-offload"},
++        {"--no-lmcache-ckpt-offload"},
++        "LMCache: (HiState) offload non-latest historical checkpoints from RAM once persisted on disk (default: off)",
++        [](common_params & params, bool value) {
++            params.lmcache.ckpt_offload = value;
++        }
++    ).set_env("LLAMA_ARG_LMCACHE_CKPT_OFFLOAD").set_examples({LLAMA_EXAMPLE_SERVER}));
 +    add_opt(common_arg(
 +        {"--lmcache-impress"},
 +        "LMCache: (opt-in lossy disk) use importance-informed partial KV loading when restoring cold entries from disk (default: off)",
@@ -275,7 +297,7 @@ index fba91052e..9486c9a53 100644
      add_opt(common_arg(
          {"-kvu", "--kv-unified"},
          {"-no-kvu", "--no-kv-unified"},
-@@ -2591,6 +2846,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2591,6 +2868,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cont_batching = value;
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
@@ -300,7 +322,7 @@ index fba91052e..9486c9a53 100644
      add_opt(common_arg(
          {"-mm", "--mmproj"}, "FILE",
          "path to a multimodal projector file. see tools/mtmd/README.md\n"
-@@ -3931,6 +4204,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3931,6 +4226,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.slot_prompt_similarity = std::stof(value);
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}));
@@ -1015,10 +1037,10 @@ index 5cd1fcbb909126651d7bc81702917ca3c1f69794..8f23063f384cfd050b64a3d351d4e2c7
      return n == data_tgt.size();
  }
 diff --git a/common/common.h b/common/common.h
-index ae99a0809..f7318f05a 100644
+index ae99a08097aab7e27e1c5c6a4bd5e956bfba78e3..cf07187c6b9130e5ad5019602635c6ca4dcc9ac6 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -396,6 +396,32 @@ struct common_params_speculative_ngram_cache {
+@@ -396,6 +396,34 @@ struct common_params_speculative_ngram_cache {
      std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
  };
  
@@ -1044,14 +1066,16 @@ index ae99a0809..f7318f05a 100644
 +    bool        trunk_save       = true;  // --lmcache-trunk-save: separately snapshot compact shared-prefix trunks alongside/before long tails
 +    bool        async_save       = true;  // --lmcache-async-save: offload chunk hashing, dedup, compression and eviction off the main server thread
 +    bool        disk_compress    = true;  // --lmcache-compress: lossless fast byte compression on disk .bin payloads
-+    bool        ram_q8           = false; // --lmcache-ram-q8: opt-in INT8 quantization for cold host L2 RAM state chunks
++    bool        ram_q8           = false; // --lmcache-ram-q8: opt-in high-ratio SplitZip packing for cold host L2 RAM state chunks
 +    bool        impress_partial  = false; // --lmcache-impress: opt-in importance-informed partial disk state loading under I/O limits
++    bool        ram_compress     = true;  // --lmcache-ram-compress: lossless LoomKV/DFloat11-plane+LZ compression per 64 KiB RAM block
++    bool        ckpt_offload     = false; // --lmcache-ckpt-offload: HiState disk offload of non-latest historical checkpoints once on disk
 +};
 +
  struct common_params_speculative {
      std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
  
-@@ -600,6 +626,8 @@ struct common_params {
+@@ -600,6 +628,8 @@ struct common_params {
      bool multiline_input   = false; // reverse the usage of `\`
      bool simple_io         = false; // improves compatibility with subprocesses and limited consoles
      bool cont_batching     = true;  // insert new sequences for decoding on-the-fly
@@ -1060,7 +1084,7 @@ index ae99a0809..f7318f05a 100644
      bool no_perf           = false; // disable performance metrics
      bool show_timings      = true;  // show timing information on CLI
      bool ctx_shift         = false; // context shift on infinite text generation
-@@ -667,7 +695,12 @@ struct common_params {
+@@ -667,7 +697,12 @@ struct common_params {
      int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
      int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
      int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
@@ -1073,7 +1097,7 @@ index ae99a0809..f7318f05a 100644
      bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
      std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
      int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
-@@ -745,6 +778,7 @@ struct common_params {
+@@ -745,6 +780,7 @@ struct common_params {
      bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
  
      float slot_prompt_similarity = 0.1f;
@@ -1081,7 +1105,7 @@ index ae99a0809..f7318f05a 100644
  
      // batched-bench params
      bool is_pp_shared   = false;
-@@ -1417,3 +1451,9 @@ struct common_prompt_checkpoint {
+@@ -1417,3 +1453,9 @@ struct common_prompt_checkpoint {
      void clear_tgt();
      void clear_dft();
  };
@@ -1468,10 +1492,83 @@ index 0f78dd9e77f41258e0b00e0974e4a9893590c54c..419fbfef88968c9ab2318cc84ef343fc
      // bytes written so far
      virtual size_t n_bytes() = 0;
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index fb7f01a68da832dcad2b895cf92b56c375b44574..402b58be7d76916ffb0d6ef3417c9b36d6a28152 100644
+index fb7f01a68da832dcad2b895cf92b56c375b44574..8187bb62b3aa592ed04a42ad28446864e7b335d0 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
-@@ -844,7 +844,7 @@ size_t llama_memory_recurrent::size_p_bytes() const {
+@@ -8,11 +8,72 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cmath>
+ #include <cstring>
+ #include <limits>
+ #include <map>
+ #include <stdexcept>
+ 
++namespace {
++
++enum rs_ckpt_quant_mode {
++    RS_QUANT_BF16      = 0,
++    RS_QUANT_Q8_0      = 1,
++    RS_QUANT_HYBRID_Q8 = 2,
++    RS_QUANT_HYBRID_Q4 = 3,
++};
++
++rs_ckpt_quant_mode rs_ckpt_quant_setting() {
++    static const rs_ckpt_quant_mode mode = []() {
++        const char * q = std::getenv("LLAMA_RS_CKPT_QUANT");
++        if (q != nullptr && *q != '\0') {
++            if (std::strcmp(q, "hybrid_q8") == 0 || std::strcmp(q, "hybrid") == 0) {
++                return RS_QUANT_HYBRID_Q8;
++            }
++            if (std::strcmp(q, "hybrid_q4") == 0 || std::strcmp(q, "q4_0") == 0) {
++                return RS_QUANT_HYBRID_Q4;
++            }
++            if (std::strcmp(q, "q8_0") == 0 || std::strcmp(q, "q8") == 0) {
++                return RS_QUANT_Q8_0;
++            }
++            if (std::strcmp(q, "bf16") == 0 || std::strcmp(q, "0") == 0) {
++                return RS_QUANT_BF16;
++            }
++        }
++        const char * legacy = std::getenv("LLAMA_RS_CKPT_Q8");
++        if (legacy != nullptr && std::atoi(legacy) != 0) {
++            return RS_QUANT_Q8_0;
++        }
++        return RS_QUANT_BF16;
++    }();
++    return mode;
++}
++
++// 32-point orthonormal Walsh-Hadamard transform (HybridQuant / KVLinC):
++// spreads activation outliers evenly across 32-element quantization blocks, and is its own exact inverse.
++void rs_fwht32_inplace(float * data, size_t n_el) {
++    constexpr size_t BLK = 32;
++    constexpr float INV_SQRT32 = 0.17677669529663688f; // 1 / sqrt(32)
++    for (size_t off = 0; off + BLK <= n_el; off += BLK) {
++        float * x = data + off;
++        for (size_t len = 1; len < BLK; len <<= 1) {
++            for (size_t i = 0; i < BLK; i += len * 2) {
++                for (size_t j = 0; j < len; ++j) {
++                    const float u = x[i + j];
++                    const float v = x[i + j + len];
++                    x[i + j]       = u + v;
++                    x[i + j + len] = u - v;
++                }
++            }
++        }
++        for (size_t j = 0; j < BLK; ++j) {
++            x[j] *= INV_SQRT32;
++        }
++    }
++}
++
++} // namespace
++
+ //
+ // llama_memory_recurrent
+ //
+@@ -844,7 +905,7 @@ size_t llama_memory_recurrent::size_p_bytes() const {
  }
  
  void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
@@ -1480,7 +1577,7 @@ index fb7f01a68da832dcad2b895cf92b56c375b44574..402b58be7d76916ffb0d6ef3417c9b36
  
      if (io.layout_only()) {
          io.write(&rs_replay, sizeof(rs_replay));
-@@ -927,7 +927,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+@@ -927,7 +988,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
      io.write(&cell_count, sizeof(cell_count));
  
      state_write_meta(io, cell_ranges, seq_id);
@@ -1489,7 +1586,7 @@ index fb7f01a68da832dcad2b895cf92b56c375b44574..402b58be7d76916ffb0d6ef3417c9b36
  }
  
  void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-@@ -984,7 +984,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
+@@ -984,7 +1045,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
      }
  }
  
@@ -1498,7 +1595,7 @@ index fb7f01a68da832dcad2b895cf92b56c375b44574..402b58be7d76916ffb0d6ef3417c9b36
      const uint32_t s_trans = 0;
      const uint32_t n_layer = hparams.n_layer();
  
-@@ -1026,24 +1026,60 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
+@@ -1026,24 +1087,66 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
      }
  
      if (!s_trans) {
@@ -1510,19 +1607,22 @@ index fb7f01a68da832dcad2b895cf92b56c375b44574..402b58be7d76916ffb0d6ef3417c9b36
  
 -            // Write S tensor type
 -            const int32_t s_type_i = (int32_t)s_l[il]->type;
-+            // Partial checkpoints compress F32 recurrent S tensors to BF16 by default (exact exponent range),
-+            // or Q8_0 (26.5 MiB vs 49.9 MiB) when LLAMA_RS_CKPT_Q8=1.
-+            static const bool allow_q8 = []() {
-+                const char * e = getenv("LLAMA_RS_CKPT_Q8");
-+                return e != nullptr && atoi(e) != 0;
-+            }();
-+            const auto * q8_traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
-+            const bool store_q8_0 = bf16_s && s_l[il]->type == GGML_TYPE_F32 &&
-+                allow_q8 && (hparams.n_embd_s() % ggml_blck_size(GGML_TYPE_Q8_0) == 0) &&
-+                q8_traits != nullptr && q8_traits->from_float_ref != nullptr;
-+            const bool store_bf16 = !store_q8_0 && bf16_s && s_l[il]->type == GGML_TYPE_F32;
-+            const ggml_type store_type = store_q8_0 ? GGML_TYPE_Q8_0 : (store_bf16 ? GGML_TYPE_BF16 : s_l[il]->type);
-+            const int32_t s_type_i = (int32_t) store_type;
++            // Partial checkpoints compress F32 recurrent S tensors via:
++            //   bf16 (default, 49.9 MiB), q8_0 (26.5 MiB), hybrid_q8 (FWHT+Q8_0), or hybrid_q4 (FWHT+Q4_0, 14.5 MiB).
++            // Transform flag sits cleanly in bit 16 of s_type_i for full backward compatibility.
++            const rs_ckpt_quant_mode qmode = rs_ckpt_quant_setting();
++            const bool want_q4 = bf16_s && s_l[il]->type == GGML_TYPE_F32 && qmode == RS_QUANT_HYBRID_Q4;
++            const bool want_q8 = bf16_s && s_l[il]->type == GGML_TYPE_F32 && (qmode == RS_QUANT_Q8_0 || qmode == RS_QUANT_HYBRID_Q8);
++            const ggml_type cand_qtype = want_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
++            const auto * q_traits = ggml_get_type_traits(cand_qtype);
++            const bool store_quant = (want_q4 || want_q8) &&
++                (hparams.n_embd_s() % ggml_blck_size(cand_qtype) == 0) &&
++                q_traits != nullptr && q_traits->from_float_ref != nullptr;
++            const bool use_fwht   = store_quant && (qmode == RS_QUANT_HYBRID_Q8 || qmode == RS_QUANT_HYBRID_Q4) &&
++                (hparams.n_embd_s() % 32 == 0);
++            const bool store_bf16 = !store_quant && bf16_s && s_l[il]->type == GGML_TYPE_F32;
++            const ggml_type store_type = store_quant ? cand_qtype : (store_bf16 ? GGML_TYPE_BF16 : s_l[il]->type);
++            const int32_t s_type_i = (int32_t) store_type | (use_fwht ? 0x10000 : 0);
              io.write(&s_type_i, sizeof(s_type_i));
  
 -            // Write row size of S tensor
@@ -1533,21 +1633,24 @@ index fb7f01a68da832dcad2b895cf92b56c375b44574..402b58be7d76916ffb0d6ef3417c9b36
 -            // Write each logical cell row range. With pending recurrent rollback,
 -            // the logical current state may live in a rollback snapshot plane.
 +            const uint64_t s_src_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
-+            std::vector<uint8_t> q8_buf;
++            std::vector<uint8_t> q_buf;
              for (const auto & range : cell_ranges) {
                  const size_t range_size = range.second - range.first;
                  const size_t buf_size = range_size * s_size_row;
 -                io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
-+                if (store_q8_0) {
++                if (store_quant) {
 +                    if (io.size_only()) {
 +                        io.write(nullptr, buf_size);
 +                    } else {
 +                        const size_t n_el = range_size * hparams.n_embd_s();
 +                        f32_buf.resize(n_el);
-+                        q8_buf.resize(buf_size);
++                        q_buf.resize(buf_size);
 +                        ggml_backend_tensor_get(s_l[il], f32_buf.data(), range.first * s_src_row, range_size * s_src_row);
-+                        q8_traits->from_float_ref(f32_buf.data(), q8_buf.data(), (int64_t) n_el);
-+                        io.write(q8_buf.data(), buf_size);
++                        if (use_fwht) {
++                            rs_fwht32_inplace(f32_buf.data(), n_el);
++                        }
++                        q_traits->from_float_ref(f32_buf.data(), q_buf.data(), (int64_t) n_el);
++                        io.write(q_buf.data(), buf_size);
 +                    }
 +                } else if (store_bf16) {
 +                    if (io.size_only()) {
@@ -1566,7 +1669,7 @@ index fb7f01a68da832dcad2b895cf92b56c375b44574..402b58be7d76916ffb0d6ef3417c9b36
              }
          }
      } else {
-@@ -1274,6 +1310,8 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+@@ -1274,16 +1377,25 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
      }
  
      if (!s_trans) {
@@ -1575,28 +1678,35 @@ index fb7f01a68da832dcad2b895cf92b56c375b44574..402b58be7d76916ffb0d6ef3417c9b36
          for (uint32_t il = 0; il < n_layer; ++il) {
              // skip null layers
              if (s_l[il] == nullptr) continue;
-@@ -1282,8 +1320,12 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+ 
+-            // Read type of value
++            // Read type of value (bit 16 marks HybridQuant 32-point orthonormal FWHT pre-rotation)
              int32_t s_type_i_ref;
              io.read(&s_type_i_ref, sizeof(s_type_i_ref));
-             const int32_t s_type_i = (int32_t)s_l[il]->type;
-+            const auto * q8_traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
-+            const bool load_q8_0 = (s_type_i_ref == (int32_t) GGML_TYPE_Q8_0 && s_l[il]->type == GGML_TYPE_F32 &&
-+                (hparams.n_embd_s() % ggml_blck_size(GGML_TYPE_Q8_0) == 0) && q8_traits != nullptr && q8_traits->to_float != nullptr);
-+            const bool load_bf16 = (s_type_i_ref == (int32_t) GGML_TYPE_BF16 && s_l[il]->type == GGML_TYPE_F32);
- 
+-            const int32_t s_type_i = (int32_t)s_l[il]->type;
+-
 -            if (s_type_i != s_type_i_ref) {
-+            if (!load_q8_0 && !load_bf16 && s_type_i != s_type_i_ref) {
++            const bool    use_fwht_ref = (s_type_i_ref & 0x10000) != 0;
++            const int32_t base_type_i  = s_type_i_ref & 0xFFFF;
++            const int32_t s_type_i     = (int32_t) s_l[il]->type;
++            const ggml_type ref_type   = (ggml_type) base_type_i;
++            const auto * q_traits      = (ref_type == GGML_TYPE_Q8_0 || ref_type == GGML_TYPE_Q4_0) ? ggml_get_type_traits(ref_type) : nullptr;
++            const bool load_quant = (q_traits != nullptr && s_l[il]->type == GGML_TYPE_F32 &&
++                (hparams.n_embd_s() % ggml_blck_size(ref_type) == 0) && q_traits->to_float != nullptr);
++            const bool load_bf16  = (base_type_i == (int32_t) GGML_TYPE_BF16 && s_l[il]->type == GGML_TYPE_F32);
++
++            if (!load_quant && !load_bf16 && s_type_i != base_type_i) {
                  LLAMA_LOG_ERROR("%s: mismatched s type (%d != %d, layer %d)\n", __func__, s_type_i, s_type_i_ref, il);
                  return false;
              }
-@@ -1291,15 +1333,35 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+@@ -1291,15 +1403,38 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
              // Read row size of value
              uint64_t s_size_row_ref;
              io.read(&s_size_row_ref, sizeof(s_size_row_ref));
 -            const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
 -            if (s_size_row != s_size_row_ref) {
 -                LLAMA_LOG_ERROR("%s: mismatched s row size (%zu != %zu, layer %d)\n", __func__, s_size_row, (size_t) s_size_row_ref, il);
-+            const ggml_type load_type = load_q8_0 ? GGML_TYPE_Q8_0 : (load_bf16 ? GGML_TYPE_BF16 : s_l[il]->type);
++            const ggml_type load_type = load_quant ? ref_type : (load_bf16 ? GGML_TYPE_BF16 : s_l[il]->type);
 +            const size_t s_size_row_expected = ggml_row_size(load_type, hparams.n_embd_s());
 +            if (s_size_row_expected != s_size_row_ref) {
 +                LLAMA_LOG_ERROR("%s: mismatched s row size (%zu != %zu, layer %d)\n", __func__, s_size_row_expected, (size_t) s_size_row_ref, il);
@@ -1606,12 +1716,15 @@ index fb7f01a68da832dcad2b895cf92b56c375b44574..402b58be7d76916ffb0d6ef3417c9b36
              if (cell_count) {
 -                // Read and set the values for the whole cell range
 -                io.read_tensor(s_l[il], head * s_size_row, cell_count * s_size_row);
-+                if (load_q8_0) {
++                if (load_quant) {
 +                    const size_t n_el = (size_t) cell_count * hparams.n_embd_s();
-+                    std::vector<uint8_t> q8_buf((size_t) cell_count * s_size_row_ref);
++                    std::vector<uint8_t> q_buf((size_t) cell_count * s_size_row_ref);
 +                    f32_buf.resize(n_el);
-+                    io.read(q8_buf.data(), q8_buf.size());
-+                    q8_traits->to_float(q8_buf.data(), f32_buf.data(), (int64_t) n_el);
++                    io.read(q_buf.data(), q_buf.size());
++                    q_traits->to_float(q_buf.data(), f32_buf.data(), (int64_t) n_el);
++                    if (use_fwht_ref) {
++                        rs_fwht32_inplace(f32_buf.data(), n_el);
++                    }
 +                    const size_t s_dst_row = ggml_row_size(GGML_TYPE_F32, hparams.n_embd_s());
 +                    ggml_backend_tensor_set(s_l[il], f32_buf.data(), head * s_dst_row, n_el * sizeof(float));
 +                } else if (load_bf16) {
@@ -1675,15 +1788,23 @@ index d8cd441a55838e9b5b53ecf23a0f2be901787504..f252cf562d21ec59003bb97b9860f626
  
  struct llama_sampler_penalties : public llama_sampler_backend {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 263e20b62d2c977d83f17c0024a28f1140bf5d60..74443d8e8907cee402f8f3914f850178e3f30779 100644
+index 263e20b62d2c977d83f17c0024a28f1140bf5d60..434e8ff5ecdabf0324baaf671350f2bacc96fe59 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -455,3 +455,5 @@ if (TARGET gguf-model-data)
+@@ -455,3 +455,13 @@ if (TARGET gguf-model-data)
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
      target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
  endif()
 +
 +llama_build_and_test(test-ckpt-splitzip.cpp LABEL behavior)
++
++llama_build(test-ram-tiers.cpp
++    ${CMAKE_SOURCE_DIR}/tools/server/server-lmcache.cpp
++    LINK llama llama-common)
++target_include_directories(test-ram-tiers PRIVATE
++    ${CMAKE_SOURCE_DIR}/src
++    ${CMAKE_SOURCE_DIR}/tools/server)
++llama_test(test-ram-tiers LABEL behavior)
 diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
 index ced03a00b55aaabf9a7862db1f38d0622fc88b26..ee6fdab12e6fbebece698c9d7c4d000a964e10f7 100644
 --- a/tests/test-chat.cpp
@@ -2004,6 +2125,183 @@ index 0000000000000000000000000000000000000000..6c3cc110271737ff2c56914b9e3a6dcb
 +    printf("ALL SplitZip CKZ1 CHECKS PASSED\n");
 +    return 0;
 +}
+diff --git a/tests/test-ram-tiers.cpp b/tests/test-ram-tiers.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3aa0e64bf6b2e96ea2af9c40913dd85c5b8616d
+--- /dev/null
++++ b/tests/test-ram-tiers.cpp
+@@ -0,0 +1,171 @@
++#include "llama-kv-prune.h"
++#include "server-lmcache.h"
++
++#undef NDEBUG
++#include <cassert>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <vector>
++
++static float vec_mse(const std::vector<float> & a, const std::vector<float> & b) {
++    assert(a.size() == b.size());
++    double s = 0.0;
++    for (size_t i = 0; i < a.size(); ++i) {
++        const double d = (double) a[i] - (double) b[i];
++        s += d * d;
++    }
++    return (float) (s / std::max<size_t>(1, a.size()));
++}
++
++static void quant_q2_raw_ref(std::vector<float> & data) {
++    llama_kv_quant_q2_fwht_roundtrip(data.data(), data.size(), false);
++}
++
++int main() {
++    // ------------------------------------------------------------------
++    // Tier 1: LoomKV / DFloat11 / ZipNN lossless 64 KiB block codecs
++    // ------------------------------------------------------------------
++    {
++        // F32 recurrent-state style sparse floats -> expects codec 3 (split4_lz) high compression
++        const size_t n = 65536;
++        std::vector<uint8_t> raw(n, 0);
++        std::mt19937 rng(7);
++        std::normal_distribution<float> norm(0.0f, 0.05f);
++        for (size_t i = 0; i < n / 4; ++i) {
++            float v = (i % 5 == 0) ? 0.0f : norm(rng);
++            std::memcpy(raw.data() + i * 4, &v, 4);
++        }
++        std::vector<uint8_t> comp;
++        uint8_t codec = 0;
++        const bool ok = server_lmcache::compress_block_for_test(raw.data(), raw.size(), comp, codec);
++        assert(ok);
++        assert(codec >= 1 && codec <= 5);
++        assert(comp.size() < (n * 94) / 100);
++
++        std::vector<uint8_t> dec(n, 0);
++        assert(server_lmcache::decompress_block_for_test(comp.data(), comp.size(), codec, dec.data(), dec.size()));
++        assert(std::memcmp(raw.data(), dec.data(), n) == 0);
++        printf("[PASS] Tier1 F32 block compress: raw=%zu -> comp=%zu (codec=%u, %.1f%% saved)\n",
++               n, comp.size(), (unsigned) codec, 100.0 * (double) (n - comp.size()) / (double) n);
++    }
++
++    {
++        // BF16/I16 structured tensor -> expects bit-exact lossless roundtrip via split2_lz / lz
++        const size_t n = 65536;
++        std::vector<uint8_t> raw(n, 0);
++        for (size_t i = 0; i < n / 2; ++i) {
++            uint16_t hi = (uint16_t) (0x3D00u | ((i % 7) & 0x7Fu));
++            raw[2 * i]     = (uint8_t) (hi & 0xFFu);
++            raw[2 * i + 1] = (uint8_t) (hi >> 8);
++        }
++        std::vector<uint8_t> comp;
++        uint8_t codec = 0;
++        assert(server_lmcache::compress_block_for_test(raw.data(), raw.size(), comp, codec));
++        std::vector<uint8_t> dec(n, 0);
++        assert(server_lmcache::decompress_block_for_test(comp.data(), comp.size(), codec, dec.data(), dec.size()));
++        assert(std::memcmp(raw.data(), dec.data(), n) == 0);
++        printf("[PASS] Tier1 BF16 block compress: raw=%zu -> comp=%zu (codec=%u)\n",
++               n, comp.size(), (unsigned) codec);
++    }
++
++    {
++        // Random incompressible bytes -> falls back cleanly without bloating RAM
++        const size_t n = 65536;
++        std::vector<uint8_t> rnd(n);
++        std::mt19937 rng(99);
++        for (auto & b : rnd) b = (uint8_t) (rng() & 0xFFu);
++        std::vector<uint8_t> comp;
++        uint8_t codec = 99;
++        const bool ok = server_lmcache::compress_block_for_test(rnd.data(), rnd.size(), comp, codec);
++        assert(!ok);
++        assert(codec == 0);
++        printf("[PASS] Tier1 incompressible fallback clean\n");
++    }
++
++    // ------------------------------------------------------------------
++    // Tier 2: HybridQuant / KVLinC FWHT32, KIVI 2-bit, GEAR 3-bit, ThinK
++    // ------------------------------------------------------------------
++    {
++        // FWHT32 orthonormal involution property: FWHT(FWHT(x)) == x
++        std::vector<float> orig(256), x(256);
++        std::mt19937 rng(123);
++        std::normal_distribution<float> norm(0.0f, 1.0f);
++        for (size_t i = 0; i < 256; ++i) {
++            orig[i] = x[i] = norm(rng);
++        }
++        orig[17] = x[17] = 42.5f; // spike outlier
++        llama_kv_fwht32_inplace(x.data(), x.size());
++        llama_kv_fwht32_inplace(x.data(), x.size());
++        const float mse_inv = vec_mse(orig, x);
++        assert(mse_inv < 1e-10f);
++
++        // KIVI / KVLinC 2-bit with FWHT vs without FWHT on outlier-heavy vectors
++        std::vector<float> no_fwht = orig;
++        std::vector<float> with_fwht = orig;
++        quant_q2_raw_ref(no_fwht);
++        llama_kv_quant_q2_fwht_roundtrip(with_fwht.data(), with_fwht.size(), true);
++        const float mse_raw  = vec_mse(orig, no_fwht);
++        const float mse_fwht = vec_mse(orig, with_fwht);
++        assert(mse_fwht < mse_raw);
++
++        // GEAR 3-bit preserves exact top outlier channel
++        std::vector<float> gear = orig;
++        llama_kv_quant_q3_gear_roundtrip(gear.data(), gear.size(), 0.03125f);
++        assert(std::fabs(gear[17] - 42.5f) < 1e-5f);
++
++        printf("[PASS] Tier2 FWHT inv_mse=%.2e, Q2 raw_mse=%.4f vs fwht_mse=%.4f, GEAR outlier preserved\n",
++               mse_inv, mse_raw, mse_fwht);
++    }
++
++    {
++        // ThinK channel pruning zeros weakest channels across all tokens identically
++        const size_t n_tok = 8, n_dim = 16;
++        std::vector<float> keys(n_tok * n_dim, 0.0f);
++        for (size_t t = 0; t < n_tok; ++t) {
++            for (size_t d = 0; d < n_dim; ++d) {
++                keys[t * n_dim + d] = (d < 4) ? 0.01f : 2.0f;
++            }
++        }
++        llama_kv_think_mask_channels(keys.data(), n_tok, n_dim, 0.75f);
++        for (size_t t = 0; t < n_tok; ++t) {
++            for (size_t d = 0; d < 4; ++d) {
++                assert(keys[t * n_dim + d] == 0.0f);
++            }
++            for (size_t d = 4; d < n_dim; ++d) {
++                assert(keys[t * n_dim + d] == 2.0f);
++            }
++        }
++        printf("[PASS] Tier2 ThinK key-channel mask exact\n");
++    }
++
++    // ------------------------------------------------------------------
++    // Tier 3: KVMerger Gaussian merge & scoring policies (R-KV, KVzip, Duo, CAKE, H2O, ShadowKV)
++    // ------------------------------------------------------------------
++    {
++        std::vector<float> a(32, 1.0f), b(32, 3.0f), dst(32, 0.0f);
++        llama_kv_gaussian_merge_vec(a.data(), b.data(), dst.data(), 32, 2.0f);
++        assert(dst[0] > 1.2f && dst[0] < 2.2f);
++
++        const uint32_t n_cand = 8;
++        std::vector<float> kn = { 1.0f, 1.0f, 4.0f, 1.0f, 2.0f, 1.0f, 3.0f, 5.0f };
++        std::vector<float> vn = { 1.0f, 1.0f, 3.0f, 0.5f, 1.5f, 1.0f, 2.0f, 4.0f };
++        std::vector<float> cos = { 0.1f, 0.99f, 0.1f, 0.95f, 0.2f, 0.9f, 0.2f, 0.0f };
++        std::vector<float> scores;
++        for (auto pol : {
++                LLAMA_KV_PRUNE_RKV, LLAMA_KV_PRUNE_KVZIP, LLAMA_KV_PRUNE_DUO,
++                LLAMA_KV_PRUNE_CAKE, LLAMA_KV_PRUNE_H2O, LLAMA_KV_PRUNE_KVMERGER,
++                LLAMA_KV_PRUNE_SHADOWKV }) {
++            llama_kv_score_blocks(pol, kn.data(), vn.data(), cos.data(), n_cand, 2, 10, scores);
++            assert(scores.size() == n_cand);
++        }
++        // R-KV must score redundant high-cosine block[1] strictly below novel high-norm block[2]
++        llama_kv_score_blocks(LLAMA_KV_PRUNE_RKV, kn.data(), vn.data(), cos.data(), n_cand, 2, 10, scores);
++        assert(scores[1] < scores[2]);
++        printf("[PASS] Tier3 KVMerger Gaussian merge & 7 scoring policies\n");
++    }
++
++    printf("ALL TIER 1-3 RAM OPTIMIZATION CHECKS PASSED\n");
++    return 0;
++}
 diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
 index 055dab8800dcb622ec433985c3909f9fd7a30848..5d91b4b568b51697924c85c8d775f5635e6fd161 100644
 --- a/tools/server/CMakeLists.txt
@@ -2078,7 +2376,7 @@ index 146beba21c71f386d5f7b38922632f6fa17c1db4..58174a14fb57a72f30d82d06b234dc11
      llama_tokens get_text_tokens() const;
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index e04a99a95..89c66a4e8 100644
+index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef53496a9cac94 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,9 @@
@@ -4465,10 +4763,10 @@ index 25b8e23df3502a915808b69c1c38ffdb2d16b998..5d89f36807fa9a878c05d287dbc3cbfb
      server_http_context::handler_t post_rerank;
 diff --git a/tools/server/server-lmcache.cpp b/tools/server/server-lmcache.cpp
 new file mode 100644
-index 000000000..2d9c9133c
+index 0000000000000000000000000000000000000000..33cc5dfecc19961c3b454cc3236de021c72d3c72
 --- /dev/null
 +++ b/tools/server/server-lmcache.cpp
-@@ -0,0 +1,2382 @@
+@@ -0,0 +1,2562 @@
 +#include "server-lmcache.h"
 +
 +#include "log.h"
@@ -4757,6 +5055,140 @@ index 000000000..2d9c9133c
 +    return out.size() < (n * 94) / 100;
 +}
 +
++bool lz_decompress_bytes(const uint8_t * src, size_t n_comp, uint8_t * dst, size_t n_raw);
++
++// Plane-split + LZ codecs for in-RAM lossless compression (DFloat11/LoomKV/ZipNN style):
++// stride=2 gathers [lo|hi] bytes (BF16/FP16 exponents); stride=4 gathers [b0|b1|b2|b3] (F32/I32 exponents + zero mantissas).
++static bool split_lz_compress_bytes(const uint8_t * src, size_t n, size_t stride, std::vector<uint8_t> & out) {
++    if (n < 128 || stride < 2 || (n % stride) != 0) {
++        return false;
++    }
++    const size_t lanes = n / stride;
++    std::vector<uint8_t> transposed(n);
++    for (size_t i = 0; i < lanes; ++i) {
++        const size_t base = i * stride;
++        for (size_t s = 0; s < stride; ++s) {
++            transposed[s * lanes + i] = src[base + s];
++        }
++    }
++    return lz_compress_bytes(transposed.data(), n, out);
++}
++
++static bool split_lz_decompress_bytes(const uint8_t * src, size_t n_comp, size_t stride, uint8_t * dst, size_t n_raw) {
++    if (stride < 2 || (n_raw % stride) != 0) {
++        return false;
++    }
++    std::vector<uint8_t> transposed(n_raw);
++    if (!lz_decompress_bytes(src, n_comp, transposed.data(), n_raw)) {
++        return false;
++    }
++    const size_t lanes = n_raw / stride;
++    for (size_t i = 0; i < lanes; ++i) {
++        const size_t base = i * stride;
++        for (size_t s = 0; s < stride; ++s) {
++            dst[base + s] = transposed[s * lanes + i];
++        }
++    }
++    return true;
++}
++
++static bool encode_ram_block(const uint8_t * src, size_t n, bool allow_compress, std::vector<uint8_t> & out, uint8_t & codec_out) {
++    codec_out = 0;
++    out.clear();
++    if (!allow_compress || n < 128) {
++        return false;
++    }
++    const size_t cutoff = (n * 94) / 100;
++    std::vector<uint8_t> best;
++    uint8_t best_codec = 0;
++    std::vector<uint8_t> cand;
++    if (lz_compress_bytes(src, n, cand) && cand.size() < cutoff) {
++        best = std::move(cand);
++        best_codec = 1;
++    }
++    if ((n % 2) == 0 && split_lz_compress_bytes(src, n, 2, cand) &&
++            cand.size() < (best_codec ? best.size() : cutoff)) {
++        best = std::move(cand);
++        best_codec = 2;
++    }
++    if (n >= 256 && (n % 4) == 0 && split_lz_compress_bytes(src, n, 4, cand) &&
++            cand.size() < (best_codec ? best.size() : cutoff)) {
++        best = std::move(cand);
++        best_codec = 3;
++    }
++    if (n >= 65536 && common_ckpt_compress(src, n, cand) &&
++            cand.size() < (best_codec ? best.size() : cutoff)) {
++        best = std::move(cand);
++        best_codec = 4;
++    }
++    if (n >= 65536 && (n % 4) == 0) {
++        // Pair [b0,b3] and [b1,b2] so F32 exponent byte b3 + upper b2 both land in SplitZip's hi-plane Huffman tree.
++        const size_t n4 = n / 4;
++        std::vector<uint8_t> paired(n);
++        for (size_t i = 0; i < n4; ++i) {
++            paired[2 * i]          = src[4 * i];
++            paired[2 * i + 1]      = src[4 * i + 3];
++            paired[n / 2 + 2 * i]  = src[4 * i + 1];
++            paired[n / 2 + 2 * i + 1] = src[4 * i + 2];
++        }
++        if (common_ckpt_compress(paired.data(), n, cand) &&
++                cand.size() < (best_codec ? best.size() : cutoff)) {
++            best = std::move(cand);
++            best_codec = 5;
++        }
++    }
++    if (best_codec == 0) {
++        return false;
++    }
++    out = std::move(best);
++    codec_out = best_codec;
++    return true;
++}
++
++static bool decode_ram_block(const uint8_t * src, size_t n_comp, uint8_t codec, uint8_t * dst, size_t n_raw) {
++    switch (codec) {
++        case 0:
++            if (n_comp != n_raw) {
++                return false;
++            }
++            std::memcpy(dst, src, n_raw);
++            return true;
++        case 1:
++            return lz_decompress_bytes(src, n_comp, dst, n_raw);
++        case 2:
++            return split_lz_decompress_bytes(src, n_comp, 2, dst, n_raw);
++        case 3:
++            return split_lz_decompress_bytes(src, n_comp, 4, dst, n_raw);
++        case 4: {
++            std::vector<uint8_t> tmp;
++            if (!common_ckpt_decompress(src, n_comp, tmp) || tmp.size() != n_raw) {
++                return false;
++            }
++            std::memcpy(dst, tmp.data(), n_raw);
++            return true;
++        }
++        case 5: {
++            if ((n_raw % 4) != 0) {
++                return false;
++            }
++            std::vector<uint8_t> paired;
++            if (!common_ckpt_decompress(src, n_comp, paired) || paired.size() != n_raw) {
++                return false;
++            }
++            const size_t n4 = n_raw / 4;
++            for (size_t i = 0; i < n4; ++i) {
++                dst[4 * i]     = paired[2 * i];
++                dst[4 * i + 1] = paired[n_raw / 2 + 2 * i];
++                dst[4 * i + 2] = paired[n_raw / 2 + 2 * i + 1];
++                dst[4 * i + 3] = paired[2 * i + 1];
++            }
++            return true;
++        }
++        default:
++            return false;
++    }
++}
++
 +bool lz_decompress_bytes(const uint8_t * src, size_t n_comp, uint8_t * dst, size_t n_raw) {
 +    size_t si = 0;
 +    size_t di = 0;
@@ -4971,7 +5403,7 @@ index 000000000..2d9c9133c
 +    sz = n;
 +}
 +
-+void server_lmcache::chunked_bytes::assign(const uint8_t * src, size_t n, block_pool & pool) {
++void server_lmcache::chunked_bytes::assign(const uint8_t * src, size_t n, block_pool & pool, bool compress) {
 +    blocks.clear();
 +    total_sz = n;
 +    if (n == 0) {
@@ -4982,8 +5414,13 @@ index 000000000..2d9c9133c
 +        return v == nullptr || std::strcmp(v, "0") != 0;
 +    }();
 +    if (!dedup_on || n < BLOCK_SIZE) {
-+        auto blk = std::make_shared<state_block>(n, 0);
-+        std::memcpy(blk->data, src, n);
++        std::vector<uint8_t> comp_buf;
++        uint8_t codec = BLOCK_RAW;
++        const bool packed = encode_ram_block(src, n, compress, comp_buf, codec);
++        const uint8_t * store_ptr = packed ? comp_buf.data() : src;
++        const size_t    store_sz  = packed ? comp_buf.size() : n;
++        auto blk = std::make_shared<state_block>(store_sz, n, codec, 0);
++        std::memcpy(blk->data, store_ptr, store_sz);
 +        blocks.push_back(std::move(blk));
 +        return;
 +    }
@@ -4994,6 +5431,19 @@ index 000000000..2d9c9133c
 +        const size_t off = bi * BLOCK_SIZE;
 +        const size_t bsz = std::min(BLOCK_SIZE, n - off);
 +        hashes[bi] = hash_block_fast(src + off, bsz);
++    }
++
++    struct prepared_block {
++        uint8_t codec = BLOCK_RAW;
++        std::vector<uint8_t> comp;
++    };
++    std::vector<prepared_block> prep(n_blocks);
++    if (compress) {
++        for (size_t bi = 0; bi < n_blocks; ++bi) {
++            const size_t off = bi * BLOCK_SIZE;
++            const size_t bsz = std::min(BLOCK_SIZE, n - off);
++            encode_ram_block(src + off, bsz, true, prep[bi].comp, prep[bi].codec);
++        }
 +    }
 +
 +    blocks.resize(n_blocks);
@@ -5009,13 +5459,16 @@ index 000000000..2d9c9133c
 +    for (size_t bi = 0; bi < n_blocks; ++bi) {
 +        const size_t off = bi * BLOCK_SIZE;
 +        const size_t bsz = std::min(BLOCK_SIZE, n - off);
-+        const uint8_t * ptr = src + off;
++        const uint8_t  codec     = prep[bi].codec;
++        const uint8_t * store_ptr = codec != BLOCK_RAW ? prep[bi].comp.data() : (src + off);
++        const size_t   store_sz  = codec != BLOCK_RAW ? prep[bi].comp.size() : bsz;
 +        const uint64_t h = hashes[bi];
 +        auto & bucket = pool.table[h];
 +        std::shared_ptr<const state_block> hit;
 +        for (auto it = bucket.begin(); it != bucket.end(); ) {
 +            if (auto sp = it->lock()) {
-+                if (sp->sz == bsz && std::memcmp(sp->data, ptr, bsz) == 0) {
++                if (sp->raw_sz == bsz && sp->codec == codec && sp->sz == store_sz &&
++                        std::memcmp(sp->data, store_ptr, store_sz) == 0) {
 +                    hit = std::move(sp);
 +                    break;
 +                }
@@ -5025,8 +5478,8 @@ index 000000000..2d9c9133c
 +            }
 +        }
 +        if (!hit) {
-+            auto fresh = std::make_shared<state_block>(bsz, h);
-+            std::memcpy(fresh->data, ptr, bsz);
++            auto fresh = std::make_shared<state_block>(store_sz, bsz, codec, h);
++            std::memcpy(fresh->data, store_ptr, store_sz);
 +            bucket.push_back(fresh);
 +            hit = std::move(fresh);
 +        }
@@ -5037,15 +5490,25 @@ index 000000000..2d9c9133c
 +void server_lmcache::chunked_bytes::copy_to(uint8_t * dst) const {
 +    size_t off = 0;
 +    for (const auto & b : blocks) {
-+        if (b && b->sz > 0) {
-+            std::memcpy(dst + off, b->data, b->sz);
-+            off += b->sz;
++        if (b && b->raw_sz > 0) {
++            if (!decode_ram_block(b->data, b->sz, b->codec, dst + off, b->raw_sz)) {
++                throw std::runtime_error("LMCache: failed to decode compressed in-RAM state block");
++            }
++            off += b->raw_sz;
 +        }
 +    }
 +}
 +
++bool server_lmcache::compress_block_for_test(const uint8_t * src, size_t n, std::vector<uint8_t> & out, uint8_t & codec_out) {
++    return encode_ram_block(src, n, true, out, codec_out);
++}
++
++bool server_lmcache::decompress_block_for_test(const uint8_t * src, size_t n_comp, uint8_t codec, uint8_t * dst, size_t n_raw) {
++    return decode_ram_block(src, n_comp, codec, dst, n_raw);
++}
++
 +size_t server_lmcache::payload::bytes() const {
-+    size_t res = state.size() + state_dft.size() + spec.size();
++    size_t res = state.ram_bytes() + state_dft.ram_bytes() + spec.size();
 +    for (const auto & c : checkpoints) {
 +        res += c->size();
 +    }
@@ -5069,9 +5532,10 @@ index 000000000..2d9c9133c
 +    if (params.async_save) {
 +        save_worker = std::thread(&server_lmcache::save_loop, this);
 +    }
-+    LOG_INF("%s: LMCache on: chunk %d tokens, RAM %d MiB, %d checkpoints per entry, trunk_save=%s, async_save=%s, compress=%s, disk %s (%zu entries found, written after %d s without requests)\n",
++    LOG_INF("%s: LMCache on: chunk %d tokens, RAM %d MiB, %d checkpoints per entry, trunk_save=%s, async_save=%s, compress=%s, ram_compress=%s, ckpt_offload=%s, disk %s (%zu entries found, written after %d s without requests)\n",
 +            __func__, params.chunk_size, params.ram_mb, params.max_checkpoints,
 +            params.trunk_save ? "on" : "off", params.async_save ? "on" : "off", params.disk_compress ? "on" : "off",
++            params.ram_compress ? "on" : "off", params.ckpt_offload ? "on" : "off",
 +            params.disk_enabled ? params.disk_dir.c_str() : "off", entries.size(), params.disk_idle_sec);
 +}
 +
@@ -5378,10 +5842,10 @@ index 000000000..2d9c9133c
 +        evict_ram(job.raw_bytes_sz);
 +    }
 +    auto data = std::make_shared<payload>();
-+    data->state.assign(job.state_raw.data(), job.state_raw.size(), blocks);
++    data->state.assign(job.state_raw.data(), job.state_raw.size(), blocks, params.ram_compress);
 +    job.state_raw.clear();
 +    if (!job.state_dft_raw.empty()) {
-+        data->state_dft.assign(job.state_dft_raw.data(), job.state_dft_raw.size(), blocks);
++        data->state_dft.assign(job.state_dft_raw.data(), job.state_dft_raw.size(), blocks, params.ram_compress);
 +        job.state_dft_raw.clear();
 +    }
 +    data->spec        = std::move(job.spec);
@@ -5695,8 +6159,15 @@ index 000000000..2d9c9133c
 +    std::shared_ptr<payload> disk_holder;
 +    const payload * data = best.data.get();
 +    bool was_on_disk = false;
-+    if (data == nullptr) {
-+        was_on_disk = true;
++    // HiState: if historical checkpoints were offloaded to disk and this partial resume needs an offloaded point,
++    // reload checkpoints from the on-disk .bin file seamlessly.
++    const bool need_offloaded_ckpt = data != nullptr && best.on_disk && params.ckpt_offload &&
++        best_resume > 0 && best_resume < best.tokens.size() && recurrent &&
++        std::none_of(data->checkpoints.begin(), data->checkpoints.end(), [&](const auto & cp) {
++            return cp != nullptr && cp->pos_max >= 0 && (size_t) cp->pos_max + 1 == best_resume;
++        });
++    if (data == nullptr || need_offloaded_ckpt) {
++        was_on_disk = (data == nullptr);
 +        {
 +            std::lock_guard<std::mutex> rlock(read_mutex);
 +            for (auto it = prefetched.begin(); it != prefetched.end(); ++it) {
@@ -5734,33 +6205,15 @@ index 000000000..2d9c9133c
 +        raw_bytes tmp_state;
 +        tmp_state.resize(data->state.size());
 +        data->state.copy_to(tmp_state.data());
-+        // Opt-in HiQCache L2 INT8 unpack if entry was packed in cold L2 RAM
-+        if (best.ram_q8_packed && tmp_state.size() >= sizeof(uint64_t) * 2) {
-+            uint64_t raw_sz = 0;
-+            std::memcpy(&raw_sz, tmp_state.data(), sizeof(raw_sz));
-+            if (raw_sz > 0 && raw_sz < (1ULL << 34)) {
-+                raw_bytes unpacked;
-+                unpacked.resize((size_t) raw_sz);
-+                const size_t hdr = sizeof(uint64_t);
-+                const size_t n_blk = ((size_t) raw_sz + 31) / 32;
-+                const size_t need_sz = hdr + n_blk * (sizeof(uint16_t) + 32);
-+                if (tmp_state.size() >= need_sz) {
-+                    const uint8_t * p = tmp_state.data() + hdr;
-+                    int16_t * dst16 = reinterpret_cast<int16_t *>(unpacked.data());
-+                    const size_t n16 = (size_t) raw_sz / 2;
-+                    for (size_t b = 0; b < n_blk; ++b) {
-+                        uint16_t scale_bits = 0;
-+                        std::memcpy(&scale_bits, p, sizeof(scale_bits));
-+                        p += sizeof(scale_bits);
-+                        const float scale = (float) scale_bits / 32768.0f;
-+                        for (size_t j = 0; j < 32 && b * 32 + j < n16; ++j) {
-+                            const int8_t q = (int8_t) p[j];
-+                            dst16[b * 32 + j] = (int16_t) ((float) q * scale * 256.0f);
-+                        }
-+                        p += 32;
-+                    }
-+                    tmp_state = std::move(unpacked);
-+                }
++        // Opt-in HiQCache L2 safe lossless SplitZip CKZ1 unpack if entry was repacked in cold L2 RAM
++        if (best.ram_q8_packed && common_ckpt_is_compressed(tmp_state.data(), tmp_state.size())) {
++            std::vector<uint8_t> unpacked;
++            if (!common_ckpt_decompress(tmp_state.data(), tmp_state.size(), unpacked)) {
++                return false;
++            }
++            tmp_state.resize(unpacked.size());
++            if (!unpacked.empty()) {
++                std::memcpy(tmp_state.data(), unpacked.data(), unpacked.size());
 +            }
 +        }
 +        ok = llama_state_seq_set_data_ext(ctx, tmp_state.data(), tmp_state.size(), seq, LLAMA_STATE_SEQ_FLAGS_NONE) == tmp_state.size();
@@ -5909,7 +6362,7 @@ index 000000000..2d9c9133c
 +                it->data.reset();
 +                it->pending = false;
 +                it->slot_keeps = false;
-+                if (params.disk_strip_checkpoints && it->ckpt_pos.size() > 1) {
++                if (params.disk_strip_checkpoints && !params.ckpt_offload && it->ckpt_pos.size() > 1) {
 +                    strip_ckpt_positions(it->ckpt_pos, it->fork_pos);
 +                }
 +            }
@@ -6024,8 +6477,24 @@ index 000000000..2d9c9133c
 +        }
 +    }
 +
-+    // Opt-in HiQCache INT8 packing for cold non-trunk L2 entries before evicting them completely from RAM
-+    // Only pack entries that won't spill to disk so disk files always remain 100% lossless bit-exact.
++    // 1b. HiState: offload non-latest historical checkpoints from RAM on disk-backed entries before full eviction
++    if (params.ckpt_offload && ram_bytes > max_bytes) {
++        for (auto it = entries.end(); ram_bytes > max_bytes && it != entries.begin(); ) {
++            --it;
++            if (!it->data || !it->on_disk || it->data->checkpoints.size() <= 1) {
++                continue;
++            }
++            auto keep_last = it->data->checkpoints.back();
++            it->data->checkpoints.clear();
++            it->data->checkpoints.push_back(std::move(keep_last));
++            it->bytes = it->data->bytes();
++            it->score = gdsf_score(inflation_l, it->hits + (it->ghost_promoted ? 1u : 0u), it->tokens.size(), it->bytes, it->is_trunk);
++            ram_bytes = recompute_ram_bytes();
++        }
++    }
++
++    // Safe HiQCache L2 packing using SplitZip CKZ1 Huffman over raw cold state blobs (lossless, zero header/KV corruption).
++    // Only pack entries that won't spill to disk so disk files stay streamable.
 +    if (params.ram_q8 && ram_bytes > max_bytes) {
 +        for (auto it = entries.end(); ram_bytes > max_bytes && it != entries.begin(); ) {
 +            --it;
@@ -6036,30 +6505,11 @@ index 000000000..2d9c9133c
 +            raw_bytes raw;
 +            raw.resize(it->data->state.size());
 +            it->data->state.copy_to(raw.data());
-+            const size_t n16 = raw.size() / 2;
-+            const size_t n_blk = (n16 + 31) / 32;
-+            raw_bytes packed;
-+            packed.resize(sizeof(uint64_t) + n_blk * (sizeof(uint16_t) + 32));
-+            const uint64_t raw_sz = raw.size();
-+            std::memcpy(packed.data(), &raw_sz, sizeof(raw_sz));
-+            uint8_t * dst = packed.data() + sizeof(uint64_t);
-+            const int16_t * src16 = reinterpret_cast<const int16_t *>(raw.data());
-+            for (size_t b = 0; b < n_blk; ++b) {
-+                int32_t amax = 1;
-+                for (size_t j = 0; j < 32 && b * 32 + j < n16; ++j) {
-+                    amax = std::max(amax, std::abs((int32_t) src16[b * 32 + j]));
-+                }
-+                const uint16_t scale_u16 = (uint16_t) std::clamp((amax + 127) / 128, 1, 65535);
-+                std::memcpy(dst, &scale_u16, sizeof(scale_u16));
-+                dst += sizeof(scale_u16);
-+                const float inv = 127.0f / std::max(1.0f, (float) amax);
-+                for (size_t j = 0; j < 32; ++j) {
-+                    const int16_t v = (b * 32 + j < n16) ? src16[b * 32 + j] : 0;
-+                    dst[j] = (uint8_t) (int8_t) std::clamp((int) std::lround((float) v * inv), -127, 127);
-+                }
-+                dst += 32;
++            std::vector<uint8_t> packed;
++            if (!common_ckpt_compress(raw.data(), raw.size(), packed) || packed.size() >= it->data->state.ram_bytes()) {
++                continue;
 +            }
-+            it->data->state.assign(packed.data(), packed.size(), blocks);
++            it->data->state.assign(packed.data(), packed.size(), blocks, false);
 +            it->ram_q8_packed = true;
 +            it->bytes = it->data->bytes();
 +            it->score = gdsf_score(inflation_l, it->hits + (it->ghost_promoted ? 1u : 0u), it->tokens.size(), it->bytes, it->is_trunk);
@@ -6286,7 +6736,7 @@ index 000000000..2d9c9133c
 +    const bool state_framed = params.disk_compress && e.data->state.size() > 0;
 +    const bool dft_framed   = params.disk_compress && e.data->state_dft.size() > 0;
 +    std::vector<std::shared_ptr<const common_prompt_checkpoint>> disk_ckpts;
-+    if (params.disk_strip_checkpoints) {
++    if (params.disk_strip_checkpoints && !params.ckpt_offload) {
 +        disk_ckpts = pick_stripped_ckpts(e.data->checkpoints, e.fork_pos);
 +    } else {
 +        for (const auto & cp : e.data->checkpoints) {
@@ -6328,17 +6778,28 @@ index 000000000..2d9c9133c
 +                out.write(ms.id.data(), (std::streamsize) ms.id.size());
 +            }
 +        }
-+        // Stream state blocks in fixed <= 4 MiB frames so multi-GB saves avoid +2 GiB scratch peaks.
++        // Stream state blocks cleanly in fixed <= 4 MiB frames (decoding any compressed RAM blocks on the fly).
 +        auto write_chunked = [&](const chunked_bytes & cb, bool use_comp) -> uint64_t {
 +            if (!use_comp) {
++                std::vector<uint8_t> blk_raw;
 +                for (const auto & blk : cb.blocks) {
-+                    if (blk && blk->sz > 0) {
++                    if (!blk || blk->raw_sz == 0) {
++                        continue;
++                    }
++                    if (blk->codec == BLOCK_RAW) {
 +                        out.write((const char *) blk->data, (std::streamsize) blk->sz);
++                    } else {
++                        blk_raw.resize(blk->raw_sz);
++                        if (!decode_ram_block(blk->data, blk->sz, blk->codec, blk_raw.data(), blk->raw_sz)) {
++                            return 0;
++                        }
++                        out.write((const char *) blk_raw.data(), (std::streamsize) blk->raw_sz);
 +                    }
 +                }
 +                return (uint64_t) cb.size();
 +            }
 +            std::vector<uint8_t> raw_slice(LMCACHE_COMP_FRAME_BYTES);
++            std::vector<uint8_t> blk_raw;
 +            std::vector<uint8_t> comp_slice;
 +            uint64_t written = 0;
 +            size_t bi = 0;
@@ -6347,16 +6808,26 @@ index 000000000..2d9c9133c
 +                size_t fill = 0;
 +                while (bi < cb.blocks.size() && fill < LMCACHE_COMP_FRAME_BYTES) {
 +                    const auto & blk = cb.blocks[bi];
-+                    if (!blk || boff >= blk->sz) {
++                    if (!blk || boff >= blk->raw_sz) {
 +                        ++bi;
 +                        boff = 0;
 +                        continue;
 +                    }
-+                    const size_t take = std::min(LMCACHE_COMP_FRAME_BYTES - fill, blk->sz - boff);
-+                    std::memcpy(raw_slice.data() + fill, blk->data + boff, take);
++                    const uint8_t * blk_ptr = blk->data;
++                    if (blk->codec != BLOCK_RAW) {
++                        if (boff == 0) {
++                            blk_raw.resize(blk->raw_sz);
++                            if (!decode_ram_block(blk->data, blk->sz, blk->codec, blk_raw.data(), blk->raw_sz)) {
++                                return 0;
++                            }
++                        }
++                        blk_ptr = blk_raw.data();
++                    }
++                    const size_t take = std::min(LMCACHE_COMP_FRAME_BYTES - fill, blk->raw_sz - boff);
++                    std::memcpy(raw_slice.data() + fill, blk_ptr + boff, take);
 +                    fill += take;
 +                    boff += take;
-+                    if (boff >= blk->sz) {
++                    if (boff >= blk->raw_sz) {
 +                        ++bi;
 +                        boff = 0;
 +                    }
@@ -6494,7 +6965,7 @@ index 000000000..2d9c9133c
 +            if (got != raw_sz) {
 +                return false;
 +            }
-+            dst.assign(assembled.data(), raw_sz, blocks);
++            dst.assign(assembled.data(), raw_sz, blocks, params.ram_compress);
 +            return true;
 +        }
 +        if (h.flags & comp_flag) {
@@ -6510,7 +6981,7 @@ index 000000000..2d9c9133c
 +            }
 +            comp.clear();
 +            comp.shrink_to_fit();
-+            dst.assign(tmp.data(), raw_sz, blocks);
++            dst.assign(tmp.data(), raw_sz, blocks, params.ram_compress);
 +            return true;
 +        }
 +        raw_bytes tmp;
@@ -6519,7 +6990,7 @@ index 000000000..2d9c9133c
 +        if (!in) {
 +            return false;
 +        }
-+        dst.assign(tmp.data(), raw_sz, blocks);
++        dst.assign(tmp.data(), raw_sz, blocks, params.ram_compress);
 +        return true;
 +    };
 +    if (!read_chunked_field(h.state_size, h.state_comp_size, LMCACHE_FLAG_STATE_COMP, LMCACHE_FLAG_STATE_FRAMED, out.state)) {
@@ -6642,11 +7113,18 @@ index 000000000..2d9c9133c
 +                        if (it->data) {
 +                            it->data.reset();
 +                        }
-+                        if (params.disk_strip_checkpoints && it->ckpt_pos.size() > 1) {
++                        if (params.disk_strip_checkpoints && !params.ckpt_offload && it->ckpt_pos.size() > 1) {
 +                            strip_ckpt_positions(it->ckpt_pos, it->fork_pos);
 +                        }
 +                        it->spilling = false;
 +                        it->slot_keeps = false;
++                        ram_bytes = recompute_ram_bytes();
++                    } else if (params.ckpt_offload && it->data && it->data->checkpoints.size() > 1) {
++                        // HiState: once safely written to disk, keep only latest checkpoint in RAM while preserving ckpt_pos
++                        auto keep_last = it->data->checkpoints.back();
++                        it->data->checkpoints.clear();
++                        it->data->checkpoints.push_back(std::move(keep_last));
++                        it->bytes = it->data->bytes();
 +                        ram_bytes = recompute_ram_bytes();
 +                    }
 +                    break;
@@ -6853,10 +7331,10 @@ index 000000000..2d9c9133c
 +}
 diff --git a/tools/server/server-lmcache.h b/tools/server/server-lmcache.h
 new file mode 100644
-index 000000000..523853d07
+index 0000000000000000000000000000000000000000..8d6e6594fbb9154ef8eb490b3df3d44eefd64cdc
 --- /dev/null
 +++ b/tools/server/server-lmcache.h
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,344 @@
 +#pragma once
 +
 +#include "common.h"
@@ -6923,9 +7401,15 @@ index 000000000..523853d07
 +              const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints, const std::vector<uint8_t> & spec_state,
 +              bool slot_keeps = false, const std::vector<media_span> & media = {}, int32_t fork_pos = -1, bool is_trunk = false);
 +
-+    bool lazy()       const { return params.lazy_save; } // --lmcache-lazy
-+    bool trunk_save() const { return params.trunk_save; }
-+    bool disk()       const { return params.disk_enabled && !params.disk_dir.empty(); }
++    bool lazy()         const { return params.lazy_save; } // --lmcache-lazy
++    bool trunk_save()   const { return params.trunk_save; }
++    bool disk()         const { return params.disk_enabled && !params.disk_dir.empty(); }
++    bool ram_compress() const { return params.ram_compress; }
++    bool ckpt_offload() const { return params.ckpt_offload; }
++
++    // Testable helpers for in-RAM block codecs (LoomKV/DFloat11/ZipNN plane split + LZ)
++    static bool compress_block_for_test(const uint8_t * src, size_t n, std::vector<uint8_t> & out, uint8_t & codec_out);
++    static bool decompress_block_for_test(const uint8_t * src, size_t n_comp, uint8_t codec, uint8_t * dst, size_t n_raw);
 +    void set_prefill_tps(double tps);
 +    bool has_prefix_entry(const llama_tokens & prefix_tokens, const std::vector<media_span> & media, size_t tolerance = 256);
 +
@@ -6992,15 +7476,27 @@ index 000000000..523853d07
 +        bool empty() const { return sz == 0; }
 +    };
 +
-+    // Mooncake-style content-addressed 64 KiB block storage (memcmp-verified, weak_ptr pool).
-+    // Forks, subagents, and repeated zero regions share physical RAM blocks cleanly.
-+    struct state_block {
-+        uint64_t  hash = 0;
-+        size_t    sz   = 0;
-+        uint8_t * data = nullptr;
++    // Mooncake-style content-addressed 64 KiB block storage (memcmp-verified, weak_ptr pool)
++    // paired with LoomKV/DFloat11/ZipNN lossless per-block RAM compression (codec 0=raw, 1=lz, 2=split2_lz, 3=split4_lz).
++    enum block_codec : uint8_t {
++        BLOCK_RAW        = 0,
++        BLOCK_LZ         = 1,
++        BLOCK_SPLIT2_LZ  = 2,
++        BLOCK_SPLIT4_LZ  = 3,
++        BLOCK_CKZ1       = 4, // SplitZip 2-plane Huffman (DFloat11 / LoomKV for BF16/FP16)
++        BLOCK_SPLIT4_CKZ = 5, // SplitZip F32 [b0,b3]+[b1,b2] Huffman (ZipNN / NeuZip for F32 states)
++    };
 +
-+        state_block(size_t n, uint64_t h) : hash(h), sz(n), data(n ? static_cast<uint8_t *>(std::malloc(n)) : nullptr) {
-+            if (n && !data) {
++    struct state_block {
++        uint64_t  hash   = 0;
++        size_t    sz     = 0;      // compressed payload size stored in RAM
++        size_t    raw_sz = 0;      // exact uncompressed logical byte length
++        uint8_t   codec  = BLOCK_RAW;
++        uint8_t * data   = nullptr;
++
++        state_block(size_t n_stored, size_t n_raw, uint8_t c, uint64_t h)
++            : hash(h), sz(n_stored), raw_sz(n_raw), codec(c), data(n_stored ? static_cast<uint8_t *>(std::malloc(n_stored)) : nullptr) {
++            if (n_stored && !data) {
 +                throw std::bad_alloc();
 +            }
 +        }
@@ -7020,12 +7516,21 @@ index 000000000..523853d07
 +        size_t total_sz = 0;
 +
 +        size_t size() const { return total_sz; }
++        size_t ram_bytes() const {
++            size_t r = 0;
++            for (const auto & b : blocks) {
++                if (b) {
++                    r += b->sz;
++                }
++            }
++            return r;
++        }
 +        bool empty() const { return total_sz == 0; }
 +        void clear() {
 +            blocks.clear();
 +            total_sz = 0;
 +        }
-+        void assign(const uint8_t * src, size_t n, block_pool & pool);
++        void assign(const uint8_t * src, size_t n, block_pool & pool, bool compress = false);
 +        void copy_to(uint8_t * dst) const;
 +    };
 +
@@ -8057,7 +8562,7 @@ index 0000000000000000000000000000000000000000..3fbd141b6e0fad6d62d66ca16a956167
 +    }
 +};
 diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
-index 108134bcd..dc0c634a3 100644
+index 108134bcd04a35ecd61d2e9aaf5af50dc6f3413e..dc0c634a3462730c938d0a2dd9d436719a611f31 100644
 --- a/tools/server/server-queue.cpp
 +++ b/tools/server/server-queue.cpp
 @@ -5,6 +5,7 @@
@@ -8196,6 +8701,35 @@ index 108134bcd..dc0c634a3 100644
      // a task declined while yielding is not in queue_tasks yet, but it can still be cancelled
      queue_tasks_unhandled.erase(
          std::remove_if(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), rm_func),
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 3d4c77c04e9cc9af798bf3b76850d0ad38ab9af8..e0252dbc44a4591fb01f55a0ea6512140c6c07ae 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -24,6 +24,7 @@ private:
+     // queues
+     std::deque<server_task> queue_tasks;
+     std::deque<server_task> queue_tasks_deferred;
++    std::deque<int64_t>     queue_tasks_deferred_ms;
+     // tasks declined while yielding, put back in queue_tasks once the yield is done
+     // note: kept as a member so that cleanup_pending_task() can also reach them
+     std::deque<server_task> queue_tasks_unhandled;
+@@ -63,8 +64,14 @@ public:
+     int get_new_id();
+ 
+     // Call when the state of one slot is changed, it will move one task from deferred to main queue
+-    // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
+-    void pop_deferred_task(int id_slot);
++    // prioritize tasks that use the specified slot, or maximize scorer(task, wait_ms) for LPM / coalesced routing
++    void pop_deferred_task(int id_slot, const std::function<int64_t(const server_task &, int64_t)> & scorer = nullptr);
++
++    // Inspect pending deferred tasks read-only (e.g. proactive background disk prefetch lookahead)
++    void inspect_deferred_tasks(const std::function<void(const std::deque<server_task> &)> & fn);
++
++    // Pop up to max_pop deferred tasks matching predicate into main queue (e.g. waking queued prompt-share followers)
++    size_t pop_matching_deferred(const std::function<bool(const server_task &)> & pred, size_t max_pop = 8);
+ 
+     // if sleeping, request exiting sleep state and wait until it is done
+     // returns immediately if not sleeping
 diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
 index e111e983de6f86e8d1053b0d8b7d132828b559f4..049e7e4821184d08fb20c8076a19457c8943d403 100644
 --- a/tools/server/server-schema.cpp
@@ -8219,7 +8753,7 @@ index e111e983de6f86e8d1053b0d8b7d132828b559f4..049e7e4821184d08fb20c8076a19457c
      params.sse_ping_interval = params_base.sse_ping_interval;
  
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index e0054266d..044478cc9 100644
+index e0054266d276e9fe75135b33285119177a0602ff..044478cc9a1de6425f6cbe22309ccabdd61192e8 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
 @@ -2,6 +2,7 @@
@@ -8490,7 +9024,7 @@ index e0054266d..044478cc9 100644
      }
  
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index ce379e06c..60e9b75a5 100644
+index ce379e06c516d18b27ed6a97012136d89fe6f5bc..60e9b75a5e05c994ca95390200ebffaaaf52d42e 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
 @@ -223,8 +223,12 @@ struct server_slot_info {
@@ -8568,32 +9102,3 @@ index 73762ddcb0cfa48f276feb254a0433007529f438..948e70364b87fc159ce4b3637198c2b5
  
      // custom routes for router
      routes.get_props                   = models_routes->get_router_props;
-diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
-index 3d4c77c04..e0252dbc4 100644
---- a/tools/server/server-queue.h
-+++ b/tools/server/server-queue.h
-@@ -24,6 +24,7 @@ private:
-     // queues
-     std::deque<server_task> queue_tasks;
-     std::deque<server_task> queue_tasks_deferred;
-+    std::deque<int64_t>     queue_tasks_deferred_ms;
-     // tasks declined while yielding, put back in queue_tasks once the yield is done
-     // note: kept as a member so that cleanup_pending_task() can also reach them
-     std::deque<server_task> queue_tasks_unhandled;
-@@ -63,8 +64,14 @@ public:
-     int get_new_id();
- 
-     // Call when the state of one slot is changed, it will move one task from deferred to main queue
--    // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
--    void pop_deferred_task(int id_slot);
-+    // prioritize tasks that use the specified slot, or maximize scorer(task, wait_ms) for LPM / coalesced routing
-+    void pop_deferred_task(int id_slot, const std::function<int64_t(const server_task &, int64_t)> & scorer = nullptr);
-+
-+    // Inspect pending deferred tasks read-only (e.g. proactive background disk prefetch lookahead)
-+    void inspect_deferred_tasks(const std::function<void(const std::deque<server_task> &)> & fn);
-+
-+    // Pop up to max_pop deferred tasks matching predicate into main queue (e.g. waking queued prompt-share followers)
-+    size_t pop_matching_deferred(const std::function<bool(const server_task &)> & pred, size_t max_pop = 8);
- 
-     // if sleeping, request exiting sleep state and wait until it is done
-     // returns immediately if not sleeping

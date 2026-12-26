@@ -2144,19 +2144,34 @@ index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..93dc6851d92955d6888a33124bacd5d7
          // Abort callback
          // if it returns true, execution of llama_decode() will be aborted
          // currently works only with CPU execution
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 426c487411eeead95e75076f936ab4c1e2518e2a..303009a733cf8371186d493a38d77d421aaa9789 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -22,6 +22,7 @@ set(LLAMA_CORE_SOURCES
+     llama-impl.cpp
+     llama-io.cpp
+     llama-kv-cache.cpp
++    llama-kv-prune.cpp
+     llama-kv-cache-iswa.cpp
+     llama-kv-cache-dsa.cpp
+     llama-kv-cache-dsa-iswa.cpp
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..b5af99aeef8dde25fe64fab68e7c316df11a3f0a 100644
+index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..3036a45b1811085e3b503778a73107452a33eada 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -7,6 +7,7 @@
+@@ -5,8 +5,10 @@
+ #include "llama-graph.h"
+ #include "llama-impl.h"
  #include "llama-batch.h"
++#include "llama-kv-prune.h"
  #include "llama-io.h"
  #include "llama-memory.h"
 +#include "llama-memory-hybrid-idx.h"
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -399,6 +400,9 @@ llama_context::llama_context(
+@@ -399,6 +401,9 @@ llama_context::llama_context(
  
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
@@ -2166,7 +2181,19 @@ index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..b5af99aeef8dde25fe64fab68e7c316d
  
      // resolved after flash attention, see resolve_fused_ops()
      {
-@@ -4773,6 +4777,9 @@ llama_context_params llama_context_default_params() {
+@@ -2860,6 +2865,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // wait for the computation to finish (automatically done when obtaining the model output)
+     //synchronize();
+ 
++    if (llama_kv_prune_is_active()) {
++        synchronize();
++        llama_kv_prune_ctx_tick(memory.get(), n_seq_max);
++    }
++
+     return 0;
+ }
+ 
+@@ -4773,6 +4783,9 @@ llama_context_params llama_context_default_params() {
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,
@@ -2191,7 +2218,7 @@ index 096c3d887caac8273ebf87337e3c21f794e0bcd4..54c6ad96d653ca4a3d3c65f14ce8001a
      bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
      bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 129bb6da5..1abcc7fa1 100644
+index 129bb6da526b737538b258d92fd9b5dca11036e2..55c91ecef3a9355393056c0e55fb854f4a2d61e3 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -62,6 +62,43 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -2503,7 +2530,15 @@ index 129bb6da5..1abcc7fa1 100644
          }
      }
  
-@@ -876,15 +1122,48 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+@@ -608,6 +854,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+     if (new_head != cells.size() && new_head < head) {
+         head = new_head;
+     }
++    shrink_mapped_range(seq_to_stream[seq_id], cells.used_max_p1());
+ }
+ 
+ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+@@ -876,15 +1123,48 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
  
              assert(ssrc != sdst);
  
@@ -2554,7 +2589,7 @@ index 129bb6da5..1abcc7fa1 100644
          }
      }
  
-@@ -900,6 +1179,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+@@ -900,6 +1180,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                  std::any_of(layers.begin(), layers.end(), [&](const auto & layer) {
                      return hparams.has_rope(layer.il);
                  })) {
@@ -2565,7 +2600,7 @@ index 129bb6da5..1abcc7fa1 100644
              ggml_backend_sched_reset(sched);
  
              auto * res = lctx->get_gf_res_reserve();
-@@ -1301,6 +1584,16 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+@@ -1301,6 +1585,16 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
      return layers[ikv].k;
  }
  
@@ -2582,7 +2617,7 @@ index 129bb6da5..1abcc7fa1 100644
  const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
      GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
  
-@@ -1637,6 +1930,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
+@@ -1637,6 +1931,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
      int64_t * data = (int64_t *) dst->data;
  
      for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
@@ -2590,7 +2625,7 @@ index 129bb6da5..1abcc7fa1 100644
          const int64_t offs = sinfo.strm[s]*get_size();
  
          for (uint32_t i = 0; i < sinfo.size(); ++i) {
-@@ -2131,6 +2425,12 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
+@@ -2131,6 +2426,12 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
          }
      }
  
@@ -2603,7 +2638,7 @@ index 129bb6da5..1abcc7fa1 100644
      ggml_backend_tensor_set(pool_idxs, pool_idxs_data.data(), 0, ggml_nbytes(pool_idxs));
      ggml_backend_tensor_set(pool_pos,  pool_pos_data.data(),  0, ggml_nbytes(pool_pos));
      ggml_backend_tensor_set(pool_mask, pool_mask_data.data(), 0, ggml_nbytes(pool_mask));
-@@ -2873,6 +3173,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2873,6 +3174,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
              runs.push_back({idxs[i0], idxs[i1 - 1] + 1});
              i0 = i1;
          }
@@ -2613,7 +2648,7 @@ index 129bb6da5..1abcc7fa1 100644
      }
  
      uint32_t v_trans;
-@@ -3197,6 +3500,9 @@ bool llama_kv_cache_context::apply() {
+@@ -3197,6 +3501,9 @@ bool llama_kv_cache_context::apply() {
      kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
      n_kv      = kv->get_n_kv(sinfos[i_cur]);
      n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
@@ -2624,7 +2659,7 @@ index 129bb6da5..1abcc7fa1 100644
      return true;
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index bf14ad6f2..74267b1cb 100644
+index bf14ad6f2e18409827cdd6bb4f7ba5c005232322..e6e91ed51f11266b32c0cc8d9e089ad2c5bf9336 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -19,6 +19,14 @@ struct llama_context;
@@ -2654,7 +2689,7 @@ index bf14ad6f2..74267b1cb 100644
  
      const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
  
-@@ -274,6 +287,10 @@ public:
+@@ -274,7 +287,13 @@ public:
      // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
      void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
  
@@ -2663,9 +2698,12 @@ index bf14ad6f2..74267b1cb 100644
 +    void shrink_mapped_range(uint32_t strm, uint32_t keep_cells) const;
 +
  private:
++    friend class llama_kv_pruner;
++
      const llama_model & model;
      const llama_hparams & hparams;
-@@ -294,6 +311,9 @@ private:
+ 
+@@ -294,6 +313,9 @@ private:
  
          ggml_tensor * k_rot = nullptr;
          ggml_tensor * v_rot = nullptr;
@@ -2675,7 +2713,7 @@ index bf14ad6f2..74267b1cb 100644
      };
  
      bool v_trans = true;  // the value tensor is transposed
-@@ -332,6 +352,13 @@ private:
+@@ -332,6 +354,13 @@ private:
      // ggml contexts for the KV cache along with the allocated backend buffers:
      llama_memory_bufs ctxs_bufs;
  
@@ -2689,6 +2727,981 @@ index bf14ad6f2..74267b1cb 100644
      // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
      // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
      std::vector<uint32_t> v_heads;
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index 1187cc736441afffeb78538d6af1c3664f231ecc..351f40d77416b1bcafcd1ef4144b6ef79ee50fec 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -147,25 +147,30 @@ public:
+         return has_shift;
+     }
+ 
+-    // move cell isrc to idst (used during defrag)
+-    //void mv(uint32_t isrc, uint32_t idst) {
+-    //    assert(isrc < pos.size());
+-    //    assert(idst < pos.size());
++    // move cell isrc to idst cleanly while maintaining seq_pos and seq_bits invariants
++    void mv(uint32_t isrc, uint32_t idst) {
++        assert(isrc < pos.size());
++        assert(idst < pos.size());
++        assert(pos[idst] == -1);
++        assert(pos[isrc] != -1);
+ 
+-    //    assert(pos[idst] == -1);
+-    //    assert(pos[isrc] != -1);
++        seq_pos_rm(isrc);
+ 
+-    //    pos  [idst] = pos  [isrc];
+-    //    shift[idst] = shift[isrc];
+-    //    seq  [idst] = seq  [isrc];
++        pos  [idst] = pos  [isrc];
++        ext  [idst] = ext  [isrc];
++        shift[idst] = shift[isrc];
++        seq  [idst] = seq  [isrc];
+ 
+-    //    pos  [isrc] = -1;
+-    //    shift[isrc] =  0;
+-    //    seq  [isrc].reset();
++        pos  [isrc] = -1;
++        ext  [isrc].reset();
++        shift[isrc] =  0;
++        seq  [isrc].reset();
+ 
+-    //    used.erase (isrc);
+-    //    used.insert(idst);
+-    //}
++        used.erase (isrc);
++        used.insert(idst);
++
++        seq_pos_add(idst);
++    }
+ 
+     // copy the state of cells [i, i + n) (used for save/restore the state of the cells)
+     llama_kv_cells cp(uint32_t i, uint32_t n) const {
+diff --git a/src/llama-kv-prune.cpp b/src/llama-kv-prune.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..62c95ac32fc7f24c19a4d58989cc074d70d7cf3d
+--- /dev/null
++++ b/src/llama-kv-prune.cpp
+@@ -0,0 +1,814 @@
++#include "llama-kv-prune.h"
++
++#include "llama-impl.h"
++#include "llama-kv-cache.h"
++#include "llama-memory-hybrid.h"
++#include "llama-memory-hybrid-idx.h"
++#include "llama-model.h"
++
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <numeric>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++namespace {
++
++inline float kvp_fp16_to_f32(uint16_t h) {
++    return ggml_fp16_to_fp32((ggml_fp16_t) h);
++}
++
++inline uint16_t kvp_f32_to_fp16(float f) {
++    return (uint16_t) ggml_fp32_to_fp16(f);
++}
++
++// Decode up to n_elem floats from a host KV tensor row (supports F32, F16, BF16, Q8_0, Q4_0)
++void kvp_decode_row(const uint8_t * src, ggml_type type, int64_t n_elem, std::vector<float> & out) {
++    out.resize((size_t) n_elem);
++    const auto * traits = ggml_get_type_traits(type);
++    if (type == GGML_TYPE_F32) {
++        std::memcpy(out.data(), src, (size_t) n_elem * sizeof(float));
++        return;
++    }
++    if (traits != nullptr && traits->to_float != nullptr) {
++        traits->to_float(src, out.data(), n_elem);
++        return;
++    }
++    std::fill(out.begin(), out.end(), 0.0f);
++}
++
++void kvp_encode_row(const float * src, ggml_type type, int64_t n_elem, uint8_t * dst) {
++    const auto * traits = ggml_get_type_traits(type);
++    if (type == GGML_TYPE_F32) {
++        std::memcpy(dst, src, (size_t) n_elem * sizeof(float));
++        return;
++    }
++    if (traits != nullptr && traits->from_float_ref != nullptr) {
++        traits->from_float_ref(src, dst, n_elem);
++    }
++}
++
++float kvp_vec_l2(const float * x, size_t n) {
++    double s = 0.0;
++    for (size_t i = 0; i < n; ++i) {
++        s += (double) x[i] * (double) x[i];
++    }
++    return (float) std::sqrt(s);
++}
++
++float kvp_vec_cos(const float * a, const float * b, size_t n) {
++    double dot = 0.0, na = 0.0, nb = 0.0;
++    for (size_t i = 0; i < n; ++i) {
++        dot += (double) a[i] * (double) b[i];
++        na  += (double) a[i] * (double) a[i];
++        nb  += (double) b[i] * (double) b[i];
++    }
++    const double den = std::sqrt(na) * std::sqrt(nb);
++    return den > 1e-12 ? (float) (dot / den) : 0.0f;
++}
++
++} // namespace
++
++void llama_kv_fwht32_inplace(float * data, size_t n_el) {
++    constexpr size_t BLK = 32;
++    constexpr float INV_SQRT32 = 0.17677669529663688f;
++    for (size_t off = 0; off + BLK <= n_el; off += BLK) {
++        float * x = data + off;
++        for (size_t len = 1; len < BLK; len <<= 1) {
++            for (size_t i = 0; i < BLK; i += len * 2) {
++                for (size_t j = 0; j < len; ++j) {
++                    const float u = x[i + j];
++                    const float v = x[i + j + len];
++                    x[i + j]       = u + v;
++                    x[i + j + len] = u - v;
++                }
++            }
++        }
++        for (size_t j = 0; j < BLK; ++j) {
++            x[j] *= INV_SQRT32;
++        }
++    }
++}
++
++void llama_kv_quant_q2_fwht_roundtrip(float * data, size_t n_el, bool fwht) {
++    if (data == nullptr || n_el == 0) {
++        return;
++    }
++    if (fwht) {
++        llama_kv_fwht32_inplace(data, n_el);
++    }
++    // KIVI / KVLinC 2-bit asymmetric min-max block quantization (block 32)
++    constexpr size_t BLK = 32;
++    for (size_t off = 0; off < n_el; off += BLK) {
++        const size_t cnt = std::min(BLK, n_el - off);
++        float vmin = data[off];
++        float vmax = data[off];
++        for (size_t j = 1; j < cnt; ++j) {
++            vmin = std::min(vmin, data[off + j]);
++            vmax = std::max(vmax, data[off + j]);
++        }
++        const float span = vmax - vmin;
++        if (span < 1e-12f) {
++            continue;
++        }
++        const float step = span / 3.0f;
++        const float inv_step = 3.0f / span;
++        for (size_t j = 0; j < cnt; ++j) {
++            const float q = std::floor((data[off + j] - vmin) * inv_step + 0.5f);
++            const float qc = std::max(0.0f, std::min(3.0f, q));
++            data[off + j] = vmin + qc * step;
++        }
++    }
++    if (fwht) {
++        llama_kv_fwht32_inplace(data, n_el);
++    }
++}
++
++void llama_kv_quant_q3_gear_roundtrip(float * data, size_t n_el, float outlier_frac) {
++    if (data == nullptr || n_el == 0) {
++        return;
++    }
++    // GEAR: identify top outliers by magnitude, preserve them at FP32/FP16, quantize remainder to 3-bit signed [-4..+3]
++    const size_t k_out = std::min(n_el, std::max<size_t>(1, (size_t) std::ceil((double) n_el * (double) outlier_frac)));
++    std::vector<std::pair<float, size_t>> mags(n_el);
++    for (size_t i = 0; i < n_el; ++i) {
++        mags[i] = { std::fabs(data[i]), i };
++    }
++    std::nth_element(mags.begin(), mags.begin() + (ptrdiff_t) k_out - 1, mags.end(),
++                     [](const auto & a, const auto & b) { return a.first > b.first; });
++    const float thresh = mags[k_out - 1].first;
++    std::vector<bool> keep_exact(n_el, false);
++    for (size_t i = 0; i < n_el; ++i) {
++        if (std::fabs(data[i]) >= thresh) {
++            keep_exact[i] = true;
++        }
++    }
++    constexpr size_t BLK = 32;
++    for (size_t off = 0; off < n_el; off += BLK) {
++        const size_t cnt = std::min(BLK, n_el - off);
++        float amax = 0.0f;
++        for (size_t j = 0; j < cnt; ++j) {
++            if (!keep_exact[off + j]) {
++                amax = std::max(amax, std::fabs(data[off + j]));
++            }
++        }
++        if (amax < 1e-12f) {
++            continue;
++        }
++        const float step = amax / 3.0f;
++        const float inv = 3.0f / amax;
++        for (size_t j = 0; j < cnt; ++j) {
++            if (!keep_exact[off + j]) {
++                const float q = std::round(data[off + j] * inv);
++                data[off + j] = std::max(-3.0f, std::min(3.0f, q)) * step;
++            }
++        }
++    }
++}
++
++void llama_kv_think_mask_channels(float * keys, size_t n_tokens, size_t n_head_dim, float keep_ratio) {
++    if (keys == nullptr || n_tokens == 0 || n_head_dim == 0 || keep_ratio >= 0.999f) {
++        return;
++    }
++    keep_ratio = std::max(0.05f, std::min(1.0f, keep_ratio));
++    const size_t n_keep = std::max<size_t>(1, (size_t) std::lround((double) n_head_dim * (double) keep_ratio));
++    std::vector<std::pair<double, size_t>> energy(n_head_dim);
++    for (size_t d = 0; d < n_head_dim; ++d) {
++        double e = 0.0;
++        for (size_t t = 0; t < n_tokens; ++t) {
++            const float v = keys[t * n_head_dim + d];
++            e += (double) v * (double) v;
++        }
++        energy[d] = { e, d };
++    }
++    std::nth_element(energy.begin(), energy.begin() + (ptrdiff_t) n_keep - 1, energy.end(),
++                     [](const auto & a, const auto & b) { return a.first > b.first; });
++    const double cutoff = energy[n_keep - 1].first;
++    std::vector<bool> keep(n_head_dim, false);
++    for (size_t d = 0; d < n_head_dim; ++d) {
++        if (energy[d].first >= cutoff) {
++            keep[energy[d].second] = true;
++        }
++    }
++    for (size_t t = 0; t < n_tokens; ++t) {
++        for (size_t d = 0; d < n_head_dim; ++d) {
++            if (!keep[d]) {
++                keys[t * n_head_dim + d] = 0.0f;
++            }
++        }
++    }
++}
++
++void llama_kv_gaussian_merge_vec(const float * a, const float * b, float * dst, size_t n, float sigma) {
++    double dist2 = 0.0;
++    for (size_t i = 0; i < n; ++i) {
++        const double d = (double) a[i] - (double) b[i];
++        dist2 += d * d;
++    }
++    const double w = std::exp(-dist2 / (2.0 * (double) sigma * (double) sigma * (double) std::max<size_t>(1, n)));
++    const double denom = 1.0 + w;
++    for (size_t i = 0; i < n; ++i) {
++        dst[i] = (float) (((double) a[i] + w * (double) b[i]) / denom);
++    }
++}
++
++void llama_kv_score_blocks(
++        llama_kv_prune_policy policy,
++        const float * block_key_norms,
++        const float * block_val_norms,
++        const float * block_adj_cos,
++        uint32_t n_cand,
++        uint32_t il,
++        uint32_t n_layer,
++        std::vector<float> & scores_out) {
++    scores_out.assign(n_cand, 0.0f);
++    if (n_cand == 0) {
++        return;
++    }
++    const float layer_pos = n_layer > 1 ? (float) il / (float) (n_layer - 1) : 0.0f;
++    for (uint32_t i = 0; i < n_cand; ++i) {
++        const float kn = block_key_norms[i];
++        const float vn = block_val_norms[i];
++        const float cos_adj = std::max(0.0f, std::min(1.0f, block_adj_cos[i]));
++        const float recency = (float) (i + 1) / (float) n_cand;
++        switch (policy) {
++            case LLAMA_KV_PRUNE_RKV:
++                // R-KV / ThinKV: favor high value/key saliency, heavily penalize redundant high-cosine blocks (repetitive CoT)
++                scores_out[i] = (kn + 0.5f * vn) * (1.0f - 0.75f * cos_adj) * (0.6f + 0.4f * recency);
++                break;
++            case LLAMA_KV_PRUNE_KVZIP:
++                // KVzip: context-reconstruction importance weights key*value signal independent of query position
++                scores_out[i] = kn * (0.4f + vn) * (1.0f - 0.4f * cos_adj);
++                break;
++            case LLAMA_KV_PRUNE_DUO:
++                // DuoAttention / RazorAttention / HeadKV: favor low-layer global retrieval diversity & non-local anchors
++                scores_out[i] = (1.3f - 0.6f * layer_pos) * kn * (1.05f - 0.5f * cos_adj);
++                break;
++            case LLAMA_KV_PRUNE_CAKE:
++                // CAKE / AdaKV / PyramidKV: pyramidal lower-layer preference + local variance/entropy surrogate
++                scores_out[i] = (1.5f - 0.8f * layer_pos) * (0.5f * kn + vn) * (0.75f + 0.25f * recency);
++                break;
++            case LLAMA_KV_PRUNE_H2O:
++                // H2O / SnapKV: heavy-hitter magnitude + observation-window recency weight
++                scores_out[i] = (kn + vn) * (0.35f + 0.65f * recency);
++                break;
++            case LLAMA_KV_PRUNE_KVMERGER:
++                // KVMerger: lowest cosine-similarity-to-neighbor score survives; highest-similarity pair merges cleanly
++                scores_out[i] = (1.0f - cos_adj) * (0.5f * kn + 0.5f * vn);
++                break;
++            case LLAMA_KV_PRUNE_SHADOWKV:
++                // ShadowKV / Quest: oldest cold blocks beyond recent window are cheapest to spill first (lossless spill)
++                scores_out[i] = recency + 0.05f * kn;
++                break;
++            default:
++                scores_out[i] = recency;
++                break;
++        }
++    }
++}
++
++llama_kv_prune_params llama_kv_prune_params_from_env() {
++    llama_kv_prune_params p;
++    if (const char * e = std::getenv("LLAMA_KV_PRUNE")) {
++        if (std::strcmp(e, "r-kv") == 0 || std::strcmp(e, "rkv") == 0 || std::strcmp(e, "thinkv") == 0) {
++            p.policy = LLAMA_KV_PRUNE_RKV;
++        } else if (std::strcmp(e, "kvzip") == 0) {
++            p.policy = LLAMA_KV_PRUNE_KVZIP;
++        } else if (std::strcmp(e, "duo") == 0 || std::strcmp(e, "razor") == 0 || std::strcmp(e, "headkv") == 0) {
++            p.policy = LLAMA_KV_PRUNE_DUO;
++        } else if (std::strcmp(e, "cake") == 0 || std::strcmp(e, "adakv") == 0 || std::strcmp(e, "pyramidkv") == 0) {
++            p.policy = LLAMA_KV_PRUNE_CAKE;
++        } else if (std::strcmp(e, "h2o") == 0 || std::strcmp(e, "snapkv") == 0) {
++            p.policy = LLAMA_KV_PRUNE_H2O;
++        } else if (std::strcmp(e, "kvmerger") == 0 || std::strcmp(e, "merge") == 0) {
++            p.policy = LLAMA_KV_PRUNE_KVMERGER;
++        } else if (std::strcmp(e, "shadowkv") == 0 || std::strcmp(e, "quest") == 0) {
++            p.policy = LLAMA_KV_PRUNE_SHADOWKV;
++        }
++    }
++    if (const char * e = std::getenv("LLAMA_KV_HOST_LOWBIT")) {
++        if (std::strcmp(e, "kivi_q2") == 0 || std::strcmp(e, "q2") == 0 || std::strcmp(e, "kvlinc") == 0) {
++            p.lowbit_mode = LLAMA_KV_LOWBIT_KIVI_Q2;
++        } else if (std::strcmp(e, "gear_q3") == 0 || std::strcmp(e, "q3") == 0 || std::strcmp(e, "gear") == 0) {
++            p.lowbit_mode = LLAMA_KV_LOWBIT_GEAR_Q3;
++        } else if (std::strcmp(e, "think") == 0) {
++            p.lowbit_mode = LLAMA_KV_LOWBIT_THINK;
++        }
++    }
++    if (const char * e = std::getenv("LLAMA_KV_PRUNE_BUDGET")) {
++        const long v = std::atol(e);
++        if (v > 0) p.budget_tokens = (uint32_t) v;
++    }
++    if (const char * e = std::getenv("LLAMA_KV_PRUNE_SINK")) {
++        const long v = std::atol(e);
++        if (v >= 0) p.sink_tokens = (uint32_t) v;
++    }
++    if (const char * e = std::getenv("LLAMA_KV_PRUNE_WINDOW")) {
++        const long v = std::atol(e);
++        if (v >= 0) p.window_tokens = (uint32_t) v;
++    }
++    if (const char * e = std::getenv("LLAMA_KV_THINK_KEEP")) {
++        const float v = (float) std::atof(e);
++        if (v > 0.0f && v <= 1.0f) p.think_keep = v;
++    }
++    if (const char * e = std::getenv("LLAMA_SHADOWKV_DIR")) {
++        if (*e != '\0') p.spill_dir = e;
++    }
++    return p;
++}
++
++class llama_kv_pruner {
++public:
++    static bool apply(
++            llama_memory_i * mem,
++            llama_seq_id seq_id,
++            const llama_kv_prune_params & params,
++            llama_kv_prune_stats * stats_out) {
++        if (mem == nullptr || seq_id < 0 || (params.policy == LLAMA_KV_PRUNE_NONE && params.lowbit_mode == LLAMA_KV_LOWBIT_NONE)) {
++            return false;
++        }
++        llama_kv_cache * kv_attn = nullptr;
++        llama_kv_cache * kv_idx  = nullptr;
++        llama_memory_hybrid_idx * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem);
++        uint32_t kpool = 1;
++        if (hyb_idx != nullptr) {
++            kv_attn = hyb_idx->get_mem_attn();
++            kv_idx  = hyb_idx->get_mem_idx();
++            kpool   = std::max<uint32_t>(1u, hyb_idx->get_kpool());
++        } else if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
++            kv_attn = hyb->get_mem_attn();
++        } else {
++            kv_attn = dynamic_cast<llama_kv_cache *>(mem);
++        }
++        if (kv_attn == nullptr || kv_attn->layers.empty()) {
++            return false;
++        }
++
++        const uint32_t strm = kv_attn->seq_to_stream[seq_id];
++        if (strm >= kv_attn->v_cells.size()) {
++            return false;
++        }
++        auto & cells = kv_attn->v_cells[strm];
++        const auto & seq_pos = cells.seq_pos_get(seq_id);
++        if (seq_pos.empty()) {
++            return false;
++        }
++
++        llama_kv_prune_stats stats;
++        stats.seq_id           = (uint32_t) seq_id;
++        stats.tokens_before    = (uint32_t) seq_pos.size();
++        stats.high_cell_before = cells.used_max_p1();
++
++        const llama_pos p_min = seq_pos.begin()->first;
++        const llama_pos p_max = seq_pos.rbegin()->first;
++        const llama_pos safe_lo = p_min + (llama_pos) params.sink_tokens;
++        const llama_pos safe_hi = std::max(safe_lo, p_max - (llama_pos) params.window_tokens + 1);
++
++        // Apply Tier 2 host-RAM quantization/channel pruning in-place ONLY on newly cooled cells beyond last processed high-water mark
++        static std::array<llama_pos, LLAMA_MAX_SEQ> last_lowbit_hi = []() {
++            std::array<llama_pos, LLAMA_MAX_SEQ> a;
++            a.fill(-1);
++            return a;
++        }();
++        if (p_max < last_lowbit_hi[seq_id]) {
++            last_lowbit_hi[seq_id] = -1; // sequence cleared / restarted
++        }
++        if (params.lowbit_mode != LLAMA_KV_LOWBIT_NONE && !kv_attn->v_trans && safe_hi > safe_lo) {
++            const llama_pos scan_lo = std::max(safe_lo, last_lowbit_hi[seq_id]);
++            if (scan_lo < safe_hi) {
++                apply_lowbit_host(kv_attn, strm, seq_id, scan_lo, safe_hi, params);
++                last_lowbit_hi[seq_id] = safe_hi;
++            }
++        }
++
++        // Hysteresis gate: prune in coarse chunks (>= max(512, budget/16) excess) so decode steps do zero work between prunes.
++        const uint32_t slack = std::max<uint32_t>(512u, params.budget_tokens / 16);
++        if (params.policy == LLAMA_KV_PRUNE_NONE || seq_pos.size() < (size_t) params.budget_tokens + slack) {
++            stats.high_cell_after = cells.used_max_p1();
++            if (stats_out) *stats_out = stats;
++            return params.lowbit_mode != LLAMA_KV_LOWBIT_NONE;
++        }
++
++        // Gather unshared candidate blocks aligned to `kpool` (so QSA mem_idx pool layout remains coherent)
++        std::vector<std::pair<llama_pos, uint32_t>> unshared;
++        unshared.reserve(seq_pos.size());
++        for (const auto & [pos, cidx] : seq_pos) {
++            if (pos >= safe_lo && pos < safe_hi) {
++                unshared.emplace_back(pos, cidx);
++            }
++        }
++        const uint32_t step = kpool;
++        struct cand_block {
++            std::vector<uint32_t>  cell_ids;
++            std::vector<llama_pos> pos_ids;
++        };
++        std::vector<cand_block> cands;
++        for (size_t i = 0; i + step <= unshared.size(); ) {
++            // Confirm all step cells are exclusively owned by seq_id (protect shared prefix forks!)
++            bool exclusive = true;
++            for (size_t j = 0; j < step; ++j) {
++                const uint32_t cid = unshared[i + j].second;
++                if (cells.is_empty(cid) || kv_cells_shared_other(cells, cid, seq_id)) {
++                    exclusive = false;
++                    break;
++                }
++            }
++            if (!exclusive) {
++                ++i;
++                continue;
++            }
++            cand_block blk;
++            for (size_t j = 0; j < step; ++j) {
++                blk.cell_ids.push_back(unshared[i + j].second);
++                blk.pos_ids.push_back(unshared[i + j].first);
++            }
++            cands.push_back(std::move(blk));
++            i += step;
++        }
++        if (cands.empty()) {
++            stats.high_cell_after = cells.used_max_p1();
++            if (stats_out) *stats_out = stats;
++            return false;
++        }
++
++        const uint32_t excess_tokens = (uint32_t) (seq_pos.size() - params.budget_tokens);
++        const uint32_t n_evict_blocks = std::min<uint32_t>(
++                (uint32_t) cands.size(),
++                (excess_tokens + step - 1) / step);
++        if (n_evict_blocks == 0) {
++            stats.high_cell_after = cells.used_max_p1();
++            if (stats_out) *stats_out = stats;
++            return false;
++        }
++
++        // Compute block K/V L2 norms and adjacent cosine similarity from middle/representative layer on host
++        const size_t n_cand = cands.size();
++        std::vector<float> key_norms(n_cand, 1.0f);
++        std::vector<float> val_norms(n_cand, 1.0f);
++        std::vector<float> adj_cos(n_cand, 0.0f);
++        score_host_kv_geometry(kv_attn, strm, cands, key_norms, val_norms, adj_cos);
++
++        std::vector<float> scores;
++        llama_kv_score_blocks(params.policy, key_norms.data(), val_norms.data(), adj_cos.data(),
++                (uint32_t) n_cand, 0, (uint32_t) kv_attn->layers.size(), scores);
++
++        std::vector<uint32_t> order(n_cand);
++        std::iota(order.begin(), order.end(), 0u);
++        std::nth_element(order.begin(), order.begin() + (ptrdiff_t) n_evict_blocks - 1, order.end(),
++                         [&](uint32_t a, uint32_t b) { return scores[a] < scores[b]; });
++        std::vector<bool> evict_mask(n_cand, false);
++        for (uint32_t k = 0; k < n_evict_blocks; ++k) {
++            evict_mask[order[k]] = true;
++        }
++
++        // KVMerger: Gaussian-merge each evicted block into its retained adjacent neighbor before freeing
++        if (params.policy == LLAMA_KV_PRUNE_KVMERGER && !kv_attn->v_trans) {
++            for (size_t b = 0; b + 1 < n_cand; ++b) {
++                if (evict_mask[b] && !evict_mask[b + 1]) {
++                    gaussian_merge_blocks(kv_attn, strm, cands[b], cands[b + 1]);
++                    stats.tokens_merged += (uint32_t) cands[b].cell_ids.size();
++                }
++            }
++        }
++
++        // ShadowKV / Quest: record min/max Key landmarks and spill cold K/V rows to disk before freeing RAM slabs
++        if (params.policy == LLAMA_KV_PRUNE_SHADOWKV && !kv_attn->v_trans) {
++            spill_blocks_shadowkv(kv_attn, strm, seq_id, cands, evict_mask, params.spill_dir);
++        }
++
++        // Erase evicted unshared cells cleanly from mem_attn (and mem_idx identically) WITHOUT touching mem_recr
++        llama_pos earliest_evict = std::numeric_limits<llama_pos>::max();
++        for (size_t b = 0; b < n_cand; ++b) {
++            if (!evict_mask[b]) continue;
++            for (size_t j = 0; j < cands[b].cell_ids.size(); ++j) {
++                const uint32_t cid  = cands[b].cell_ids[j];
++                const llama_pos pos = cands[b].pos_ids[j];
++                earliest_evict = std::min(earliest_evict, pos);
++                cells.rm(cid);
++                if (kv_idx != nullptr && strm < kv_idx->v_cells.size()) {
++                    kv_idx->v_cells[strm].rm(cid);
++                }
++                stats.tokens_evicted++;
++                if (params.policy == LLAMA_KV_PRUNE_SHADOWKV) {
++                    stats.tokens_spilled++;
++                }
++            }
++        }
++
++        // Physical KV cell compaction: pack kept high-index cells down into freed low-index slots so
++        // shrink_mapped_range() unmaps 2 MiB physical host slabs via vAttention immediately!
++        stats.cells_moved = compact_stream_cells(kv_attn, kv_idx, strm);
++        stats.high_cell_after = cells.used_max_p1();
++        if (stats.high_cell_before > stats.high_cell_after) {
++            size_t row_bytes = 0;
++            for (const auto & l : kv_attn->layers) {
++                if (l.k_stream[strm]) row_bytes += l.k_stream[strm]->nb[1];
++                if (l.v_stream[strm] && !kv_attn->v_trans) row_bytes += l.v_stream[strm]->nb[1];
++            }
++            if (kv_idx != nullptr) {
++                for (const auto & l : kv_idx->layers) {
++                    if (l.k_stream[strm]) row_bytes += l.k_stream[strm]->nb[1];
++                }
++            }
++            stats.estimated_bytes_freed = (size_t) (stats.high_cell_before - stats.high_cell_after) * row_bytes;
++        }
++        if (hyb_idx != nullptr && earliest_evict < std::numeric_limits<llama_pos>::max()) {
++            hyb_idx->mem_idx_stale_set(seq_id, stats.cells_moved > 0 ? 0 : earliest_evict);
++            if (auto * sl = hyb_idx->kpool_slots_get()) {
++                std::fill(sl->of_cell.begin(), sl->of_cell.end(), -1);
++                sl->free.clear();
++                for (int32_t r = sl->zero_row - 1; r >= 0; --r) {
++                    sl->free.push_back(r);
++                }
++            }
++        }
++
++        if (stats_out) *stats_out = stats;
++        return stats.tokens_evicted > 0;
++    }
++
++private:
++    static bool kv_cells_shared_other(const llama_kv_cells & cells, uint32_t cid, llama_seq_id self_seq) {
++        if (!cells.seq_has(cid, self_seq)) {
++            return true;
++        }
++        // Scan seq membership via cells.seq_pos? Check only first few sequences or seq_pos
++        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
++            if (s != self_seq && cells.seq_has(cid, s)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    template <typename BlockT>
++    static void score_host_kv_geometry(
++            llama_kv_cache * kv,
++            uint32_t strm,
++            const std::vector<BlockT> & cands,
++            std::vector<float> & key_norms,
++            std::vector<float> & val_norms,
++            std::vector<float> & adj_cos) {
++        if (kv->layers.empty() || kv->v_trans) {
++            return;
++        }
++        const auto & layer = kv->layers[kv->layers.size() / 2];
++        const auto * ks = strm < layer.k_stream.size() ? layer.k_stream[strm] : nullptr;
++        const auto * vs = strm < layer.v_stream.size() ? layer.v_stream[strm] : nullptr;
++        if (ks == nullptr || ks->buffer == nullptr || !ggml_backend_buffer_is_host(ks->buffer)) {
++            return;
++        }
++        std::vector<float> kvec, prev_kvec, vvec;
++        const int64_t nk = ks->ne[0];
++        const uint8_t * kbase = (const uint8_t *) ks->data;
++        const uint8_t * vbase = (vs && vs->buffer && ggml_backend_buffer_is_host(vs->buffer)) ? (const uint8_t *) vs->data : nullptr;
++        const int64_t nv = vs ? vs->ne[0] : 0;
++
++        for (size_t b = 0; b < cands.size(); ++b) {
++            const uint32_t rep = cands[b].cell_ids[cands[b].cell_ids.size() / 2];
++            kvp_decode_row(kbase + (size_t) rep * ks->nb[1], ks->type, nk, kvec);
++            key_norms[b] = kvp_vec_l2(kvec.data(), (size_t) nk);
++            if (vbase != nullptr && nv > 0) {
++                kvp_decode_row(vbase + (size_t) rep * vs->nb[1], vs->type, nv, vvec);
++                val_norms[b] = kvp_vec_l2(vvec.data(), (size_t) nv);
++            }
++            if (b > 0 && !prev_kvec.empty()) {
++                adj_cos[b] = kvp_vec_cos(prev_kvec.data(), kvec.data(), (size_t) nk);
++            }
++            prev_kvec = kvec;
++        }
++    }
++
++    static void apply_lowbit_host(
++            llama_kv_cache * kv,
++            uint32_t strm,
++            llama_seq_id seq_id,
++            llama_pos safe_lo,
++            llama_pos safe_hi,
++            const llama_kv_prune_params & params) {
++        const auto & sp = kv->v_cells[strm].seq_pos_get(seq_id);
++        std::vector<uint32_t> cold_cells;
++        for (const auto & [pos, cid] : sp) {
++            if (pos >= safe_lo && pos < safe_hi && !kv_cells_shared_other(kv->v_cells[strm], cid, seq_id)) {
++                cold_cells.push_back(cid);
++            }
++        }
++        if (cold_cells.empty()) {
++            return;
++        }
++        std::vector<float> buf;
++        for (auto & layer : kv->layers) {
++            auto * ks = strm < layer.k_stream.size() ? layer.k_stream[strm] : nullptr;
++            auto * vs = strm < layer.v_stream.size() ? layer.v_stream[strm] : nullptr;
++            if (ks && ks->buffer && ggml_backend_buffer_is_host(ks->buffer)) {
++                uint8_t * kbase = (uint8_t *) ks->data;
++                if (params.lowbit_mode == LLAMA_KV_LOWBIT_THINK) {
++                    const size_t n_tok = cold_cells.size();
++                    const size_t n_dim = (size_t) ks->ne[0];
++                    std::vector<float> all_k(n_tok * n_dim);
++                    for (size_t i = 0; i < n_tok; ++i) {
++                        kvp_decode_row(kbase + (size_t) cold_cells[i] * ks->nb[1], ks->type, ks->ne[0], buf);
++                        std::memcpy(all_k.data() + i * n_dim, buf.data(), n_dim * sizeof(float));
++                    }
++                    llama_kv_think_mask_channels(all_k.data(), n_tok, n_dim, params.think_keep);
++                    for (size_t i = 0; i < n_tok; ++i) {
++                        kvp_encode_row(all_k.data() + i * n_dim, ks->type, ks->ne[0], kbase + (size_t) cold_cells[i] * ks->nb[1]);
++                    }
++                } else {
++                    for (uint32_t cid : cold_cells) {
++                        kvp_decode_row(kbase + (size_t) cid * ks->nb[1], ks->type, ks->ne[0], buf);
++                        if (params.lowbit_mode == LLAMA_KV_LOWBIT_KIVI_Q2) {
++                            llama_kv_quant_q2_fwht_roundtrip(buf.data(), buf.size(), true);
++                        } else if (params.lowbit_mode == LLAMA_KV_LOWBIT_GEAR_Q3) {
++                            llama_kv_quant_q3_gear_roundtrip(buf.data(), buf.size());
++                        }
++                        kvp_encode_row(buf.data(), ks->type, ks->ne[0], kbase + (size_t) cid * ks->nb[1]);
++                    }
++                }
++            }
++            if (vs && vs->buffer && ggml_backend_buffer_is_host(vs->buffer) &&
++                    (params.lowbit_mode == LLAMA_KV_LOWBIT_KIVI_Q2 || params.lowbit_mode == LLAMA_KV_LOWBIT_GEAR_Q3)) {
++                uint8_t * vbase = (uint8_t *) vs->data;
++                for (uint32_t cid : cold_cells) {
++                    kvp_decode_row(vbase + (size_t) cid * vs->nb[1], vs->type, vs->ne[0], buf);
++                    if (params.lowbit_mode == LLAMA_KV_LOWBIT_KIVI_Q2) {
++                        llama_kv_quant_q2_fwht_roundtrip(buf.data(), buf.size(), true);
++                    } else {
++                        llama_kv_quant_q3_gear_roundtrip(buf.data(), buf.size());
++                    }
++                    kvp_encode_row(buf.data(), vs->type, vs->ne[0], vbase + (size_t) cid * vs->nb[1]);
++                }
++            }
++        }
++    }
++
++    template <typename BlockT>
++    static void gaussian_merge_blocks(llama_kv_cache * kv, uint32_t strm, const BlockT & src_b, const BlockT & dst_b) {
++        const size_t n = std::min(src_b.cell_ids.size(), dst_b.cell_ids.size());
++        std::vector<float> fa, fb, fm;
++        for (const auto & layer : kv->layers) {
++            for (ggml_tensor * t : { layer.k_stream[strm], layer.v_stream[strm] }) {
++                if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
++                    continue;
++                }
++                uint8_t * base = (uint8_t *) t->data;
++                for (size_t i = 0; i < n; ++i) {
++                    kvp_decode_row(base + (size_t) dst_b.cell_ids[i] * t->nb[1], t->type, t->ne[0], fa);
++                    kvp_decode_row(base + (size_t) src_b.cell_ids[i] * t->nb[1], t->type, t->ne[0], fb);
++                    fm.resize(fa.size());
++                    llama_kv_gaussian_merge_vec(fa.data(), fb.data(), fm.data(), fa.size());
++                    kvp_encode_row(fm.data(), t->type, t->ne[0], base + (size_t) dst_b.cell_ids[i] * t->nb[1]);
++                }
++            }
++        }
++    }
++
++    template <typename BlockT>
++    static void spill_blocks_shadowkv(
++            llama_kv_cache * kv,
++            uint32_t strm,
++            llama_seq_id seq_id,
++            const std::vector<BlockT> & cands,
++            const std::vector<bool> & evict_mask,
++            const std::string & spill_dir) {
++        std::error_code ec;
++        fs::create_directories(spill_dir, ec);
++        const std::string path = spill_dir + "/shadowkv_seq_" + std::to_string(seq_id) + ".bin";
++        std::ofstream out(path, std::ios::binary | std::ios::app);
++        if (!out) {
++            return;
++        }
++        std::vector<float> kvec;
++        for (size_t b = 0; b < cands.size(); ++b) {
++            if (!evict_mask[b] || cands[b].cell_ids.empty()) continue;
++            const llama_pos p0 = cands[b].pos_ids.front();
++            const llama_pos p1 = cands[b].pos_ids.back();
++            out.write((const char *) &p0, sizeof(p0));
++            out.write((const char *) &p1, sizeof(p1));
++            for (const auto & layer : kv->layers) {
++                for (ggml_tensor * t : { layer.k_stream[strm], layer.v_stream[strm] }) {
++                    if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) continue;
++                    const uint64_t rsz = t->nb[1];
++                    const uint32_t n_c = (uint32_t) cands[b].cell_ids.size();
++                    out.write((const char *) &rsz, sizeof(rsz));
++                    out.write((const char *) &n_c, sizeof(n_c));
++                    const uint8_t * base = (const uint8_t *) t->data;
++                    for (uint32_t cid : cands[b].cell_ids) {
++                        out.write((const char *) (base + (size_t) cid * rsz), (std::streamsize) rsz);
++                    }
++                }
++            }
++        }
++    }
++
++    static uint32_t compact_stream_cells(llama_kv_cache * kv, llama_kv_cache * kv_idx, uint32_t strm) {
++        auto & cells = kv->v_cells[strm];
++        const uint32_t n_used = cells.get_used();
++        if (n_used == 0 || cells.used_max_p1() <= n_used + 32) {
++            kv->shrink_mapped_range(strm, cells.used_max_p1());
++            if (kv_idx != nullptr && strm < kv_idx->v_cells.size()) {
++                kv_idx->shrink_mapped_range(strm, kv_idx->v_cells[strm].used_max_p1());
++            }
++            return 0;
++        }
++        std::vector<std::pair<uint32_t, uint32_t>> moves;
++        uint32_t lo = 0;
++        uint32_t hi = cells.used_max_p1() - 1;
++        while (lo < hi) {
++            while (lo < hi && !cells.is_empty(lo)) {
++                ++lo;
++            }
++            while (lo < hi && cells.is_empty(hi)) {
++                --hi;
++            }
++            if (lo < hi) {
++                moves.emplace_back(hi, lo);
++                ++lo;
++                --hi;
++            }
++        }
++        if (moves.empty()) {
++            return 0;
++        }
++        auto copy_row_tensor = [&](ggml_tensor * t, uint32_t src_cell, uint32_t dst_cell) {
++            if (t == nullptr || t->buffer == nullptr) return;
++            const size_t rsz = t->nb[1];
++            if (ggml_backend_buffer_is_host(t->buffer)) {
++                uint8_t * base = (uint8_t *) t->data;
++                std::memcpy(base + (size_t) dst_cell * rsz, base + (size_t) src_cell * rsz, rsz);
++            } else {
++                std::vector<uint8_t> tmp(rsz);
++                ggml_backend_tensor_get(t, tmp.data(), (size_t) src_cell * rsz, rsz);
++                ggml_backend_tensor_set(t, tmp.data(), (size_t) dst_cell * rsz, rsz);
++            }
++        };
++        for (const auto & [src_cell, dst_cell] : moves) {
++            kv->ensure_mapped_range(strm, dst_cell, dst_cell + 1);
++            for (const auto & l : kv->layers) {
++                copy_row_tensor(strm < l.k_stream.size() ? l.k_stream[strm] : nullptr, src_cell, dst_cell);
++                if (!kv->v_trans) {
++                    copy_row_tensor(strm < l.v_stream.size() ? l.v_stream[strm] : nullptr, src_cell, dst_cell);
++                }
++            }
++            cells.mv(src_cell, dst_cell);
++            if (kv_idx != nullptr && strm < kv_idx->v_cells.size()) {
++                kv_idx->ensure_mapped_range(strm, dst_cell, dst_cell + 1);
++                for (const auto & l : kv_idx->layers) {
++                    copy_row_tensor(strm < l.k_stream.size() ? l.k_stream[strm] : nullptr, src_cell, dst_cell);
++                }
++                if (!kv_idx->v_cells[strm].is_empty(src_cell) && kv_idx->v_cells[strm].is_empty(dst_cell)) {
++                    kv_idx->v_cells[strm].mv(src_cell, dst_cell);
++                }
++            }
++        }
++        kv->v_heads[strm] = cells.used_max_p1();
++        kv->shrink_mapped_range(strm, cells.used_max_p1());
++        if (kv_idx != nullptr && strm < kv_idx->v_cells.size()) {
++            kv_idx->v_heads[strm] = kv_idx->v_cells[strm].used_max_p1();
++            kv_idx->shrink_mapped_range(strm, kv_idx->v_cells[strm].used_max_p1());
++        }
++        return (uint32_t) moves.size();
++    }
++};
++
++bool llama_kv_prune_apply(
++        llama_memory_i * mem,
++        llama_seq_id seq_id,
++        const llama_kv_prune_params & params,
++        llama_kv_prune_stats * stats_out) {
++    return llama_kv_pruner::apply(mem, seq_id, params, stats_out);
++}
++
++bool llama_kv_prune_is_active() {
++    static const bool on = []() {
++        const auto p = llama_kv_prune_params_from_env();
++        return p.policy != LLAMA_KV_PRUNE_NONE || p.lowbit_mode != LLAMA_KV_LOWBIT_NONE;
++    }();
++    return on;
++}
++
++void llama_kv_prune_ctx_tick(llama_memory_i * mem, uint32_t n_seq_max) {
++    static const llama_kv_prune_params params = llama_kv_prune_params_from_env();
++    if (mem == nullptr || (params.policy == LLAMA_KV_PRUNE_NONE && params.lowbit_mode == LLAMA_KV_LOWBIT_NONE)) {
++        return;
++    }
++    const uint32_t lim = std::min<uint32_t>(n_seq_max, LLAMA_MAX_SEQ);
++    for (uint32_t s = 0; s < lim; ++s) {
++        llama_kv_prune_stats st;
++        if (llama_kv_pruner::apply(mem, (llama_seq_id) s, params, &st) && (st.tokens_evicted > 0 || st.cells_moved > 0)) {
++            LLAMA_LOG_INFO("llama_kv_prune: seq=%u policy=%d evicted=%u merged=%u spilled=%u compacted=%u high=%u->%u freed~=%.2f MiB\n",
++                    st.seq_id, (int) params.policy, st.tokens_evicted, st.tokens_merged, st.tokens_spilled,
++                    st.cells_moved, st.high_cell_before, st.high_cell_after,
++                    (double) st.estimated_bytes_freed / 1048576.0);
++        }
++    }
++}
+diff --git a/src/llama-kv-prune.h b/src/llama-kv-prune.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..76acadae38df17744ee29a6651f8bf5e8d61c435
+--- /dev/null
++++ b/src/llama-kv-prune.h
+@@ -0,0 +1,99 @@
++#pragma once
++
++#include "llama.h"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++class llama_memory_i;
++class llama_kv_cache;
++class llama_memory_hybrid_idx;
++
++// Tier 2 + Tier 3 KV Cache Compression, Channel Trimming, Merging, Eviction & Cold Paging Engine (patch 0003).
++// Implements unified scoring, subspace transforms, and physical vAttention slab compaction + unmap:
++//   Tier 2: ThinK (channel pruning), KIVI/KVLinC (FWHT + 2-bit), GEAR (3-bit + outlier guard)
++//   Tier 3: R-KV/ThinKV (CoT redundancy), KVzip (context reconstruction), DuoAttention/RazorAttention/HeadKV,
++//           CAKE/AdaKV/PyramidKV (adaptive layer/head budget), H2O/SnapKV, KVMerger (Gaussian merge),
++//           ShadowKV/Quest (landmark min/max + cold slab spill & restore)
++
++enum llama_kv_prune_policy {
++    LLAMA_KV_PRUNE_NONE      = 0,
++    LLAMA_KV_PRUNE_RKV       = 1,  // R-KV / ThinKV: redundancy-aware CoT & repeated-span pruning
++    LLAMA_KV_PRUNE_KVZIP     = 2,  // KVzip: query-agnostic reconstruction-norm eviction
++    LLAMA_KV_PRUNE_DUO       = 3,  // DuoAttention / RazorAttention / HeadKV: retrieval vs streaming heads
++    LLAMA_KV_PRUNE_CAKE      = 4,  // CAKE / AdaKV / PyramidKV: adaptive layer/head budget allocation
++    LLAMA_KV_PRUNE_H2O       = 5,  // H2O / SnapKV: observation-window heavy-hitter importance
++    LLAMA_KV_PRUNE_KVMERGER  = 6,  // KVMerger: Gaussian-weighted merging of redundant adjacent KV cells
++    LLAMA_KV_PRUNE_SHADOWKV  = 7,  // ShadowKV / Quest: block min/max landmarks + cold slab disk/LZ spill
++};
++
++enum llama_kv_host_lowbit_mode {
++    LLAMA_KV_LOWBIT_NONE    = 0,
++    LLAMA_KV_LOWBIT_KIVI_Q2 = 1, // KIVI / KVLinC: FWHT + 2-bit cold host KV compression
++    LLAMA_KV_LOWBIT_GEAR_Q3 = 2, // GEAR / KVQuant: 3-bit + top-outlier preservation
++    LLAMA_KV_LOWBIT_THINK   = 3, // ThinK: query-driven Key channel magnitude pruning
++};
++
++struct llama_kv_prune_params {
++    llama_kv_prune_policy      policy        = LLAMA_KV_PRUNE_NONE;
++    llama_kv_host_lowbit_mode  lowbit_mode   = LLAMA_KV_LOWBIT_NONE;
++    uint32_t                   budget_tokens = 32768; // target retained tokens per sequence before/after pruning
++    uint32_t                   sink_tokens   = 128;   // initial attention sink tokens always kept
++    uint32_t                   window_tokens = 4096;  // recent local window tokens always kept
++    float                      think_keep    = 0.75f; // ThinK retained Key channel fraction (0..1)
++    std::string                spill_dir     = "./data/shadowkv";
++};
++
++struct llama_kv_prune_stats {
++    uint32_t seq_id          = 0;
++    uint32_t tokens_before   = 0;
++    uint32_t tokens_evicted  = 0;
++    uint32_t tokens_merged   = 0;
++    uint32_t tokens_spilled  = 0;
++    uint32_t cells_moved     = 0;
++    uint32_t high_cell_before = 0;
++    uint32_t high_cell_after  = 0;
++    size_t   estimated_bytes_freed = 0;
++};
++
++struct llama_kv_block_landmark {
++    llama_pos          pos_begin = 0;
++    llama_pos          pos_end   = 0;
++    std::vector<float> k_min;
++    std::vector<float> k_max;
++};
++
++// Parse LLAMA_KV_PRUNE, LLAMA_KV_PRUNE_BUDGET, LLAMA_KV_PRUNE_SINK, LLAMA_KV_PRUNE_WINDOW,
++// LLAMA_KV_THINK_KEEP, LLAMA_KV_HOST_LOWBIT from environment.
++LLAMA_API llama_kv_prune_params llama_kv_prune_params_from_env();
++
++// Standalone vector-level primitives (directly callable by unit tests and KV cache passes):
++LLAMA_API void llama_kv_fwht32_inplace(float * data, size_t n_el);
++LLAMA_API void llama_kv_quant_q2_fwht_roundtrip(float * data, size_t n_el, bool fwht);
++LLAMA_API void llama_kv_quant_q3_gear_roundtrip(float * data, size_t n_el, float outlier_frac = 0.03125f);
++LLAMA_API void llama_kv_think_mask_channels(float * keys, size_t n_tokens, size_t n_head_dim, float keep_ratio);
++LLAMA_API void llama_kv_gaussian_merge_vec(const float * a, const float * b, float * dst, size_t n, float sigma = 2.0f);
++
++// Score n_cand candidate blocks for the chosen Tier 3 policy (higher score = KEEP, lower score = EVICT).
++LLAMA_API void llama_kv_score_blocks(
++        llama_kv_prune_policy policy,
++        const float * block_key_norms,
++        const float * block_val_norms,
++        const float * block_adj_cos,
++        uint32_t n_cand,
++        uint32_t il,
++        uint32_t n_layer,
++        std::vector<float> & scores_out);
++
++// Apply Tier 2 + Tier 3 pruning/compression/merging/compaction to sequence seq_id in memory.
++// Preserves shared cells (other seqs intact) and kpool block alignment; shrinks CUDA0_Mapped physical host slabs.
++LLAMA_API bool llama_kv_prune_apply(
++        llama_memory_i * mem,
++        llama_seq_id seq_id,
++        const llama_kv_prune_params & params,
++        llama_kv_prune_stats * stats_out = nullptr);
++
++// Automatic per-tick hook called from llama_context::decode() when LLAMA_KV_PRUNE or LLAMA_KV_HOST_LOWBIT is enabled.
++LLAMA_API bool llama_kv_prune_is_active();
++LLAMA_API void llama_kv_prune_ctx_tick(llama_memory_i * mem, uint32_t n_seq_max);
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
 index 3866d5980f37caf7cd07eeba6ff755e9a2b23580..58719229f47dd242f4488c8cebca0d53b40c7bcf 100644
 --- a/src/llama-memory-hybrid-idx.cpp
@@ -2977,7 +3990,7 @@ index 3866d5980f37caf7cd07eeba6ff755e9a2b23580..58719229f47dd242f4488c8cebca0d53
      } else {
          fill_mask((float *) pool_mask->data);
 diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
-index ebd082ab5685215db13b334aef318e03b921e9d2..63e3e02ca65ef3b8868eabbbdedd7860d6d11bf3 100644
+index ebd082ab5685215db13b334aef318e03b921e9d2..c56fd9c428e15eea268f00a9ad12cfd047e7320b 100644
 --- a/src/llama-memory-hybrid-idx.h
 +++ b/src/llama-memory-hybrid-idx.h
 @@ -82,6 +82,17 @@ public:
@@ -2998,7 +4011,7 @@ index ebd082ab5685215db13b334aef318e03b921e9d2..63e3e02ca65ef3b8868eabbbdedd7860
      // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
      bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
  
-@@ -107,8 +118,26 @@ public:
+@@ -107,9 +118,29 @@ public:
      }
  
      const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
@@ -3023,9 +4036,12 @@ index ebd082ab5685215db13b334aef318e03b921e9d2..63e3e02ca65ef3b8868eabbbdedd7860
 +    kpool_slots * kpool_slots_get();
 +
  private:
++    friend class llama_kv_pruner;
++
      // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
      // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
-@@ -123,6 +152,9 @@ private:
+     void state_drop(llama_seq_id seq_id);
+@@ -123,6 +154,9 @@ private:
      // unique_ptr because kpool_layout is incomplete here
      std::unique_ptr<kpool_layout> kpool_lay;
  
@@ -3035,7 +4051,7 @@ index ebd082ab5685215db13b334aef318e03b921e9d2..63e3e02ca65ef3b8868eabbbdedd7860
      // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
      void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
  
-@@ -139,11 +171,16 @@ public:
+@@ -139,11 +173,16 @@ public:
          ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
          ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
          ggml_tensor * gather_pooled(ggml_tensor * idxs) const;

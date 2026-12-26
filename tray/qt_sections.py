@@ -5764,6 +5764,44 @@ def _models(window) -> QWidget:
                         "default; off only to compare.", default=True),
             "0003-", [f"{p}.kv_host"], lambda on: bool(on)), [f"{p}.path"], _idx_for))
         yield
+        _sl.addWidget(_patch_dep(
+            _enum_row_strs(f"{p}.kv_prune", "KV Cache Prune Policy (Tier 3)",
+                           [("Off (lossless exact)", ""), ("R-KV / ThinKV (CoT redundancy)", "r-kv"),
+                            ("KVzip (query-agnostic reconstruct)", "kvzip"), ("DuoAttention / Razor (retrieval heads)", "duo"),
+                            ("CAKE / PyramidKV (layer-adaptive)", "cake"), ("H2O / SnapKV (heavy hitters)", "h2o"),
+                            ("KVMerger (Gaussian merge)", "kvmerger"), ("ShadowKV / Quest (cold disk spill)", "shadowkv")],
+                           "LLAMA_KV_PRUNE (patch 0003): Tier 3 KV cache pruning, merging, or cold disk spill with physical "
+                           "vAttention slab compaction + unmap (off by default)."),
+            "0003-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _number_row(f"{p}.kv_prune_budget", "KV Prune Token Budget", 0, 1000000, 4096, 0, "tok",
+                        "LLAMA_KV_PRUNE_BUDGET (patch 0003): retained KV token budget per sequence when KV Prune is enabled.",
+                        default=32768),
+            "0003-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _enum_row_strs(f"{p}.kv_host_lowbit", "Host KV Low-Bit Subspace (Tier 2)",
+                           [("Off (preserve type_k/v)", ""), ("KIVI / KVLinC (FWHT + 2-bit)", "kivi_q2"),
+                            ("GEAR / KVQuant (3-bit + outliers)", "gear_q3"), ("ThinK (Key channel mask)", "think")],
+                           "LLAMA_KV_HOST_LOWBIT (patch 0003): Tier 2 in-place cold host KV subspace compression or ThinK "
+                           "channel pruning on unshared non-window cells (off by default)."),
+            "0003-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _enum_row_strs(f"{p}.rs_ckpt_quant", "Recurrent Checkpoint Quant (HybridQuant)",
+                           [("BF16 (exact exponent, default)", "bf16"), ("Q8_0 (raw 8-bit)", "q8_0"),
+                            ("HybridQuant Q8 (FWHT + Q8_0)", "hybrid_q8"), ("HybridQuant Q4 (FWHT + Q4_0)", "hybrid_q4")],
+                           "LLAMA_RS_CKPT_QUANT (patch 0005): recurrent DeltaNet checkpoint precision with orthonormal 32-pt "
+                           "Walsh-Hadamard pre-rotation (hybrid_q8 saves ~47% checkpoint RAM with lower MSE than raw q8_0)."),
+            "0005-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.moe_cold_trim", "HOBBIT: Unlock Cold MoE Host Pages",
+                        "LLAMA_MOE_COLD_TRIM (patch 0002): releases Windows working-set lock on cold off-slot MoE expert "
+                        "tensors so OS standby management trims unused weights cleanly under RAM pressure.", default=False),
+            "0002-"))
+        yield
         _sl.addWidget(_shown_when(_patch_dep(
             _toggle_row(f"{p}.mmid_chunk", "IQ1_M Experts in GPU Chunks",
                         "GGML_CUDA_MMID_CHUNK (patch 0004): IQ1_M expert matmuls above the small-batch size run as chunks of the "

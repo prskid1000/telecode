@@ -501,6 +501,15 @@ PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     ("kv_index_trim",         "LLAMA_KV_INDEX_TRIM",           "on"),
     ("tok_embd_lazy",         "LLAMA_TOK_EMBD_LAZY",           "on"),
     ("indexer_chunk",         "LLAMA_INDEXER_CHUNK",           "int0"),
+    # Tier 2 / Tier 3 RAM optimization switches (patches 0002, 0003, 0005)
+    ("kv_prune",              "LLAMA_KV_PRUNE",                "str"),
+    ("kv_prune_budget",       "LLAMA_KV_PRUNE_BUDGET",         "int0"),
+    ("kv_prune_sink",         "LLAMA_KV_PRUNE_SINK",           "int0"),
+    ("kv_prune_window",       "LLAMA_KV_PRUNE_WINDOW",         "int0"),
+    ("kv_think_keep",         "LLAMA_KV_THINK_KEEP",           "str"),
+    ("kv_host_lowbit",        "LLAMA_KV_HOST_LOWBIT",          "str"),
+    ("rs_ckpt_quant",         "LLAMA_RS_CKPT_QUANT",           "str"),
+    ("moe_cold_trim",         "LLAMA_MOE_COLD_TRIM",           "on"),
     # kernel switches, on in the build
     ("fattn_vec_pack",        "GGML_CUDA_FATTN_VEC_PACK",      "off"),
     ("fa_chunk_rows",         "GGML_CUDA_FA_CHUNK_ROWS",       "int"),

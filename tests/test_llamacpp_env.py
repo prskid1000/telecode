@@ -555,3 +555,46 @@ def test_cuda_sync_mode_thermal_pace_and_dvfs(monkeypatch):
     assert h1 == {"temp_c": 68, "sm_mhz": 1920, "power_w": 84.5}
     assert h2 == h1
     assert nvml_reads[0] == 1
+
+
+def test_tier1_to_tier3_ram_flags_and_env(monkeypatch):
+    import llamacpp.config as lcfg
+    import llamacpp.vram as lvram
+    from llamacpp.argv import build_argv
+
+    monkeypatch.setattr(lvram, "is_blackwell_gpu", lambda: False)
+    monkeypatch.setattr(lcfg.sys, "platform", "linux")
+
+    test_settings = {
+        "llamacpp": {
+            "lmcache": True,
+            "lmcache_ram_compress": True,
+            "lmcache_ckpt_offload": True,
+            "models": {
+                "m": {
+                    "path": "model.gguf",
+                    "kv_prune": "r-kv",
+                    "kv_prune_budget": 16384,
+                    "kv_host_lowbit": "kivi_q2",
+                    "rs_ckpt_quant": "hybrid_q8",
+                    "moe_cold_trim": True,
+                },
+            },
+        }
+    }
+    monkeypatch.setattr(app_config, "get_nested", lambda path, default=None: (
+        test_settings["llamacpp"]["models"] if path == "llamacpp.models"
+        else test_settings.get("llamacpp") if path == "llamacpp"
+        else default
+    ))
+
+    argv = build_argv("m")
+    assert "--lmcache-ram-compress" in argv
+    assert "--lmcache-ckpt-offload" in argv
+
+    env = extra_env("m")
+    assert env["LLAMA_KV_PRUNE"] == "r-kv"
+    assert env["LLAMA_KV_PRUNE_BUDGET"] == "16384"
+    assert env["LLAMA_KV_HOST_LOWBIT"] == "kivi_q2"
+    assert env["LLAMA_RS_CKPT_QUANT"] == "hybrid_q8"
+    assert env["LLAMA_MOE_COLD_TRIM"] == "1"

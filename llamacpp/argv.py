@@ -167,6 +167,8 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("lmcache_trunk_save",          ("--lmcache-trunk-save", "--no-lmcache-trunk-save"), "bool_pair"),
     ("lmcache_async_save",          ("--lmcache-async-save", "--no-lmcache-async-save"), "bool_pair"),
     ("lmcache_compress",            ("--lmcache-compress", "--no-lmcache-compress"),     "bool_pair"),
+    ("lmcache_ram_compress",        ("--lmcache-ram-compress", "--no-lmcache-ram-compress"), "bool_pair"),
+    ("lmcache_ckpt_offload",        ("--lmcache-ckpt-offload", "--no-lmcache-ckpt-offload"), "bool_pair"),
     ("lmcache_ram_q8",              "--lmcache-ram-q8",            "flag"),
     ("lmcache_impress",             "--lmcache-impress",           "flag"),
     ("slot_tool_ttl_sec",           "--slot-tool-ttl-sec",         "value"),
