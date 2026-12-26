@@ -462,6 +462,10 @@ def tool_env(key: str) -> dict[str, str]:
     # not at the window Claude Code assumes for the model name; a value set in the tool's env wins.
     base = str(env.get("ANTHROPIC_BASE_URL", "")).rstrip("/")
     if base.endswith(f":{proxy_port()}"):
+        mname = str(env.get("ANTHROPIC_MODEL", "")).strip()
+        if mname:
+            for tier in ("OPUS", "SONNET", "HAIKU", "FABLE"):
+                env.setdefault(f"ANTHROPIC_DEFAULT_{tier}_MODEL", mname)
         if "CLAUDE_CODE_GATEWAY_HINT_HEADERS" not in env:
             env["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] = "1"
         try:

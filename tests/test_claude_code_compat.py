@@ -81,6 +81,8 @@ def test_step1_claude_local_env_and_config_tool_env():
     assert env["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] == "1"
     assert env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] == "1"
     assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "16384"
+    for tier in ("OPUS", "SONNET", "HAIKU", "FABLE"):
+        assert env[f"ANTHROPIC_DEFAULT_{tier}_MODEL"] == "qwen4-35b-a3b"
 
     # Existing caller environment values win
     env_override = claude_adapter.local_env(
@@ -94,6 +96,8 @@ def test_step1_claude_local_env_and_config_tool_env():
     tc_env = config.tool_env("claude-local")
     assert tc_env.get("CLAUDE_CODE_GATEWAY_HINT_HEADERS") == "1"
     assert tc_env.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS") == "16384"
+    for tier in ("OPUS", "SONNET", "HAIKU", "FABLE"):
+        assert tc_env.get(f"ANTHROPIC_DEFAULT_{tier}_MODEL") == tc_env.get("ANTHROPIC_MODEL")
     assert int(tc_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "0")) > 0
     assert tc_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS") == tc_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
 
