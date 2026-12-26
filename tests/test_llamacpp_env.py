@@ -439,11 +439,13 @@ def test_lmcache_spill_min_tokens_and_defer_batch_argv(monkeypatch):
     assert "--no-lmcache-compress" not in b
     assert "--lmcache-impress" not in b
 
-    test_settings["llamacpp"]["models"]["m"]["moe_hybrid_adaptive"] = False
+    test_settings["llamacpp"]["models"]["m"]["moe_hybrid_adaptive"] = True
     test_settings["llamacpp"]["models"]["m"]["cuda_mapped_demand"] = False
+    test_settings["llamacpp"]["models"]["m"]["ws_limit_mib"] = 20480
     ev = lcfg.extra_env("m")
-    assert ev.get("LLAMA_MOE_HYBRID_ADAPTIVE") == "0"
+    assert ev.get("LLAMA_MOE_HYBRID_ADAPTIVE") == "1"
     assert ev.get("GGML_CUDA_MAPPED_DEMAND") == "0"
+    assert ev.get("LLAMA_WS_LIMIT_MIB") == "20480"
     assert "--lmcache-idle-flush-sec" not in b
     assert "--lmcache-min-tokens" in b
 

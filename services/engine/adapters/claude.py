@@ -125,10 +125,15 @@ def local_env(model: str, proxy_port: int, max_output_tokens: int,
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(max_output_tokens),
         "ENABLE_TOOL_SEARCH": "false",
     }
+    if not env.get("CLAUDE_CODE_GATEWAY_HINT_HEADERS"):
+        env["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] = "1"
     # Compact before the server's per-conversation room runs out (Claude Code would assume its own window
     # for the model name); a value already in the environment wins.
-    if window > 0 and not env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"):
-        env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(window)
+    if window > 0:
+        if not env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"):
+            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(window)
+        if not env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"):
+            env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(window)
     return env
 
 
@@ -157,9 +162,9 @@ class ClaudeAdapter(Adapter):
         env: Optional[Dict[str, str]] = None
         if req.is_local:
             import config as app_config
-            import llamacpp.state as llama_state
-            model = req.model or llama_state.last_active_model() or "local"
             import llamacpp.config as llama_cfg
+            import llamacpp.state as llama_state
+            model = req.model or llama_state.last_active_model() or llama_cfg.default_model() or "local"
             env = local_env(model, app_config.proxy_port(), app_config.tasks_local_max_output_tokens(),
                             window=llama_cfg.conversation_window(model))
             logger.info(f"Local mode: using model {model} at http://localhost:{app_config.proxy_port()}")

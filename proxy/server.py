@@ -1224,12 +1224,39 @@ def _trailing_user_text(messages: Any) -> str:
     return ""
 
 
+def _claude_hint_headers(headers: Any) -> dict[str, Any]:
+    """Read Claude Code gateway hint headers (CLAUDE_CODE_GATEWAY_HINT_HEADERS=1) safely."""
+    hdr = headers or {}
+    def _get(name: str) -> str:
+        val = hdr.get(name) if hasattr(hdr, "get") else None
+        if val is None and hasattr(hdr, "items"):
+            target = name.lower()
+            for k, v in hdr.items():
+                if isinstance(k, str) and k.lower() == target:
+                    val = v
+                    break
+        return str(val or "").strip()
+
+    compaction = _get("x-claude-code-compaction").lower()
+    req_class = _get("x-claude-code-request-class").lower()
+    compacted_raw = _get("x-claude-code-context-compacted").lower()
+    compacted = compacted_raw not in ("", "0", "false", "no", "off")
+    return {
+        "compaction": compaction,
+        "request_class": req_class,
+        "context_compacted": compacted,
+        "session_id": _get("x-claude-code-session-id"),
+        "agent_id": _get("x-claude-code-agent-id"),
+    }
+
+
 def _pin_side_request(
     internal: dict[str, Any],
     active_model: str,
     requested_model: str,
     *,
     client_has_tools: bool | None = None,
+    request_class: str = "",
 ) -> None:
     """Keep short 1-shot side requests (titles, summaries, suggestions) from polluting
     LMCache or evicting warm conversation slots.
@@ -1257,10 +1284,13 @@ def _pin_side_request(
     is_small_limit = 0 < mt <= _SIDE_MAX_TOKENS
     is_side_model = bool(_SIDE_MODEL_RE.search(requested_model or ""))
     is_large_prompt = _body_chars_hint(internal) >= _COLD_PP_MIN_BYTES
+    is_aux_header = request_class == "auxiliary"
+    if is_aux_header:
+        internal["cache_save"] = False
     is_one_shot_no_tools = (
         not has_tools
         and not is_large_prompt
-        and (non_sys <= 1 or is_small_limit or is_side_model)
+        and (non_sys <= 1 or is_small_limit or is_side_model or is_aux_header)
     )
     is_one_shot_small = non_sys <= 1 and is_small_limit and not is_large_prompt
     if is_one_shot_no_tools or is_one_shot_small:
@@ -1282,43 +1312,54 @@ def _msg_text(msg: dict[str, Any]) -> str:
     return ""
 
 
-def _prepare_compaction(internal: dict[str, Any]) -> bool:
+def _prepare_compaction(internal: dict[str, Any], *, headers: Any = None) -> bool:
     """Detect Claude Code automatic/manual compaction requests and prevent empty / 'No response requested.' replies.
 
-    Drops any trailing demoted `# Environment` block sitting after the compaction instructions, appends a brief
-    anchor telling Qwen4 to ignore preceding background-task notifications, and sets `cache_save = False` so a
-    dead-end compaction branch does not evict live conversations from LMCache while still reusing `cache_prompt = True`.
+    Uses gateway hint headers (`x-claude-code-compaction`, `x-claude-code-request-class: compaction`) first,
+    with `_COMPACTION_RE` text match kept as fallback. Drops any trailing demoted `# Environment` block sitting
+    after the compaction instructions, appends a brief anchor telling Qwen4 to ignore preceding background-task
+    notifications, and sets `cache_save = False` so a dead-end compaction branch does not evict live conversations
+    from LMCache while still reusing `cache_prompt = True`.
     """
     msgs = internal.get("messages")
     if not isinstance(msgs, list) or not msgs:
         return False
+    hdr = _claude_hint_headers(headers)
+    hdr_compaction = bool(hdr["compaction"]) or hdr["request_class"] == "compaction"
     tail_idx = None
     for idx in range(len(msgs) - 1, max(-1, len(msgs) - 3), -1):
         m = msgs[idx]
         if isinstance(m, dict) and m.get("role") == "user" and _COMPACTION_RE.search(_msg_text(m)):
             tail_idx = idx
             break
-    if tail_idx is None:
+    if tail_idx is None and not hdr_compaction:
         return False
-    if tail_idx < len(msgs) - 1 and isinstance(msgs[-1], dict) and msgs[-1].get("role") == "user":
-        if _msg_text(msgs[-1]).lstrip().startswith("# Environment\n"):
-            msgs.pop()
-    target = msgs[tail_idx]
-    c = target.get("content")
-    if isinstance(c, str) and "[COMPACTION REQUIRED:" not in c:
-        msgs[tail_idx] = {**target, "content": c + _COMPACTION_DIRECTIVE}
-    elif isinstance(c, list):
-        new_blocks = list(c)
-        last_txt = next(
-            (i for i in range(len(new_blocks) - 1, -1, -1)
-             if isinstance(new_blocks[i], dict) and new_blocks[i].get("type") == "text"),
+    if tail_idx is None:
+        tail_idx = next(
+            (i for i in range(len(msgs) - 1, -1, -1)
+             if isinstance(msgs[i], dict) and msgs[i].get("role") == "user"),
             None,
         )
-        if last_txt is not None:
-            txt = str(new_blocks[last_txt].get("text") or "")
-            if "[COMPACTION REQUIRED:" not in txt:
-                new_blocks[last_txt] = {**new_blocks[last_txt], "text": txt + _COMPACTION_DIRECTIVE}
-                msgs[tail_idx] = {**target, "content": new_blocks}
+    if tail_idx is not None and tail_idx < len(msgs) - 1 and isinstance(msgs[-1], dict) and msgs[-1].get("role") == "user":
+        if _msg_text(msgs[-1]).lstrip().startswith("# Environment\n"):
+            msgs.pop()
+    if tail_idx is not None and tail_idx < len(msgs):
+        target = msgs[tail_idx]
+        c = target.get("content")
+        if isinstance(c, str) and "[COMPACTION REQUIRED:" not in c:
+            msgs[tail_idx] = {**target, "content": c + _COMPACTION_DIRECTIVE}
+        elif isinstance(c, list):
+            new_blocks = list(c)
+            last_txt = next(
+                (i for i in range(len(new_blocks) - 1, -1, -1)
+                 if isinstance(new_blocks[i], dict) and new_blocks[i].get("type") == "text"),
+                None,
+            )
+            if last_txt is not None:
+                txt = str(new_blocks[last_txt].get("text") or "")
+                if "[COMPACTION REQUIRED:" not in txt:
+                    new_blocks[last_txt] = {**new_blocks[last_txt], "text": txt + _COMPACTION_DIRECTIVE}
+                    msgs[tail_idx] = {**target, "content": new_blocks}
     internal["cache_save"] = False
     return True
 
@@ -1329,9 +1370,14 @@ def _upstream_priority(
     warm: bool | None = None,
     compaction: bool = False,
     delta_chars: int | None = None,
+    request_class: str = "",
 ) -> int:
-    """Lower runs sooner: 0=fast warm/compaction, 1=heavy-PP warm, 2=cold start, 3=ephemeral 1-shot."""
-    if not compaction and (not internal_body.get("cache_prompt", True) or not internal_body.get("cache_save", True)):
+    """Lower runs sooner: 0=fast warm/compaction, 1=heavy-PP warm, 2=cold start, 3=ephemeral 1-shot/auxiliary."""
+    if not compaction and (
+        request_class == "auxiliary"
+        or not internal_body.get("cache_prompt", True)
+        or not internal_body.get("cache_save", True)
+    ):
         return 3
     msgs = internal_body.get("messages")
     if msgs is not None:
@@ -1827,10 +1873,14 @@ async def _acquire_upstream_slot(
     compaction: bool = False,
     delta_chars: int | None = None,
     conv_key: str | None = None,
+    request_class: str = "",
 ):
     model = str(internal_body.get("model") or "")
     limit = _upstream_limit(model)
-    prio = _upstream_priority(internal_body, warm=warm, compaction=compaction, delta_chars=delta_chars)
+    prio = _upstream_priority(
+        internal_body, warm=warm, compaction=compaction,
+        delta_chars=delta_chars, request_class=request_class,
+    )
     is_cold = prio == 2 and _body_chars_hint(internal_body) >= _COLD_PP_MIN_BYTES
     loop_id = id(asyncio.get_running_loop())
 
@@ -1849,7 +1899,7 @@ async def _acquire_upstream_slot(
             if _is_conv_warm(conv_key):
                 if is_cold:
                     warm = True
-                    prio = _upstream_priority(internal_body, warm=True, compaction=compaction, delta_chars=delta_chars)
+                    prio = _upstream_priority(internal_body, warm=True, compaction=compaction, delta_chars=delta_chars, request_class=request_class)
                     is_cold = False
                 elif prio == 3:
                     # Leader already warmed this conversation; release lock so ephemeral call proceeds cleanly.
@@ -1972,8 +2022,11 @@ async def _prepare_internal_body(
 
     # 3a. Per-conversation state (proxy/conv_state.py): keyed on the translated messages before any of our
     #     transforms, so settings and injections never change the key.
-    conv_key = conv_state.conversation_key(body, internal.get("messages") or [])
-    if (conv_state.session_id(body) is None
+    req_headers = getattr(request, "headers", None)
+    cc_hints = _claude_hint_headers(req_headers)
+    req_sid = conv_state.session_id(body, headers=req_headers)
+    conv_key = conv_state.conversation_key(body, internal.get("messages") or [], headers=req_headers)
+    if (req_sid is None
             and not request.path.endswith(("/count_tokens", ":countTokens"))  # only counts, starts nothing
             and not any(m.get("role") in ("assistant", "tool") for m in internal.get("messages") or [])):
         # No session id and nothing answered yet: a new conversation that only shares its first message with an
@@ -1983,6 +2036,13 @@ async def _prepare_internal_body(
         state = conv_state.STORE.get(conv_key)
     if state is not None and not request.path.endswith(("/count_tokens", ":countTokens")):
         state["day"] = _today()
+        if req_sid:
+            state["sid"] = req_sid
+        if cc_hints["agent_id"]:
+            state["aid"] = cc_hints["agent_id"]
+    if cc_hints["context_compacted"]:
+        for ck in conv_state.STORE.clear_compacted(conv_key, sid=req_sid, aid=cc_hints["agent_id"]):
+            _WARM_CONVS.pop(ck, None)
     _eff_hdr = (request.headers.get("X-Telecode-Uniform-Effort") or "").strip().lower()
     _uniform_effort = proxy_config.uniform_template_effort()
     if _eff_hdr in ("0", "false", "no", "off"):
@@ -1993,7 +2053,10 @@ async def _prepare_internal_body(
     _freeze_tool_descriptions(internal, state)
     _client_has_tools = bool(internal.get("tools"))
     _orig_has_exec_tools = _body_has_exec_tools(internal)
-    _pin_side_request(internal, active_model, requested_model, client_has_tools=_client_has_tools)
+    _pin_side_request(
+        internal, active_model, requested_model,
+        client_has_tools=_client_has_tools, request_class=cc_hints["request_class"],
+    )
 
     # 3b. Always-on system-prompt cleanup — billing header, `# Environment`
     #     and the `gitStatus:` snapshot. No setting: none of the three is
@@ -2134,14 +2197,21 @@ async def _prepare_internal_body(
         conv_state.STORE.save()
 
     # 8. Context overflow — last, so it sees the final prepared body.
-    internal = await _apply_context_overflow(
-        internal, active_model,
-        str(_pget("context_overflow", inference.get("context_overflow", "error")) or "error"),
-        state=state,
-    )
     synthetic_so = bool(internal.pop("_telecode_synthetic_so", False))
     xlate.reserve_structured_thinking_headroom(internal)
-    is_compaction = _prepare_compaction(internal)
+    is_compaction = _prepare_compaction(internal, headers=req_headers)
+    conv_window = llama_cfg.conversation_window(active_model) or llama_cfg.effective_ctx_size(active_model)
+    overflow_policy = str(_pget("context_overflow", inference.get("context_overflow", "error")) or "error")
+    if inbound_protocol == "anthropic":
+        if is_compaction:
+            comp_policy = overflow_policy if overflow_policy in ("truncate_middle", "truncate_left") else "truncate_left"
+            internal = await _apply_context_overflow(
+                internal, active_model, comp_policy, state=state, window_override=conv_window,
+            )
+    else:
+        internal = await _apply_context_overflow(
+            internal, active_model, overflow_policy, state=state,
+        )
     reuse_bucket = _apply_cache_admission(
         internal, getattr(request, "headers", None),
         synthetic_so=synthetic_so,
@@ -2192,6 +2262,9 @@ async def _prepare_internal_body(
         "total_chars": total_chars,
         "synthetic_structured_output": synthetic_so,
         "reuse_bucket": reuse_bucket,
+        "inbound_protocol": inbound_protocol,
+        "window_limit": conv_window,
+        "request_class": cc_hints["request_class"],
     }
 
 
@@ -2251,6 +2324,8 @@ async def _apply_context_overflow(
     active_model: str,
     policy: str,
     state: dict[str, Any] | None = None,
+    *,
+    window_override: int = 0,
 ) -> dict[str, Any]:
     """Trim the prepared body so it fits the model's context window.
 
@@ -2267,7 +2342,7 @@ async def _apply_context_overflow(
     if policy not in ("truncate_middle", "truncate_left", "truncate_right"):
         return internal
 
-    ctx = llama_cfg.effective_ctx_size(active_model)
+    ctx = int(window_override) if window_override > 0 else llama_cfg.effective_ctx_size(active_model)
     if ctx <= 0:
         return internal
 
@@ -2288,7 +2363,7 @@ async def _apply_context_overflow(
         return await _overflow_forward(internal, messages, policy, budget, state, active_model)
 
     try:
-        used = await toks.count_tokens(messages)
+        used = await _count_prompt_tokens(messages, internal.get("tools"))
     except Exception as exc:
         log.warning("context_overflow: token count failed (%s) — forwarding as-is", exc)
         return internal
@@ -2323,7 +2398,7 @@ async def _apply_context_overflow(
         dropped |= group
         kept = [m for i, m in enumerate(messages) if i not in dropped]
         try:
-            used = await toks.count_tokens(kept)
+            used = await _count_prompt_tokens(kept, internal.get("tools"))
         except Exception as exc:
             log.warning("context_overflow: token count failed mid-trim (%s)", exc)
             return internal
@@ -2369,7 +2444,7 @@ async def _overflow_forward(internal: dict[str, Any], messages: list[dict[str, A
             start, end = s0, e0
     try:
         kept = messages if start is None else messages[:start] + messages[end:]
-        used = await toks.count_tokens(kept)
+        used = await _count_prompt_tokens(kept, internal.get("tools"))
     except Exception as exc:
         log.warning("context_overflow: token count failed (%s), forwarding as-is", exc)
         return internal
@@ -2398,7 +2473,7 @@ async def _overflow_forward(internal: dict[str, Any], messages: list[dict[str, A
         end = _run_end(messages, end, last)
         kept = messages[:start] + messages[end:]
         try:
-            used = await toks.count_tokens(kept)
+            used = await _count_prompt_tokens(kept, internal.get("tools"))
         except Exception as exc:
             log.warning("context_overflow: token count failed mid-trim (%s)", exc)
             return internal
@@ -2587,6 +2662,139 @@ def _load_matched_tools(body: dict[str, Any], prep: dict[str, Any], names: set[s
     _sticky_add(prep.get("conv_key"), names)
 
 
+def _clamp_retry_after(raw: Any, default: int = 5) -> int:
+    try:
+        val = int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(60, val))
+
+
+def _parse_exceed_ctx(errtext: str) -> tuple[int, int] | None:
+    try:
+        data = json.loads(errtext)
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, dict):
+        err = data.get("error") if isinstance(data.get("error"), dict) else data
+        if isinstance(err, dict) and (
+            err.get("type") == "exceed_context_size_error"
+            or ("n_prompt_tokens" in err and "n_ctx" in err)
+        ):
+            try:
+                return int(err["n_prompt_tokens"]), int(err["n_ctx"])
+            except (KeyError, TypeError, ValueError):
+                pass
+    m = re.search(r"request \((\d+) tokens\).*?context size \((\d+) tokens\)", errtext, re.I | re.S)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def _prompt_too_long_message(used: int, limit: int) -> str:
+    return f"prompt is too long: {used} tokens > {limit} maximum (capability_rejected: prompt_too_long)"
+
+
+def _anthropic_error_parts(
+    status: int,
+    errtext: str,
+    retry_after_hdr: Any = None,
+) -> tuple[int, str, str, int | None]:
+    """Map an HTTP status and upstream error payload into Anthropic error fields."""
+    msg = ""
+    raw_type = ""
+    try:
+        data = json.loads(errtext)
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, dict):
+        err = data.get("error") if isinstance(data.get("error"), dict) else data
+        if isinstance(err, dict):
+            msg = str(err.get("message") or err.get("body") or "")
+            raw_type = str(err.get("type") or "")
+    if not msg:
+        msg = str(errtext or "").strip()[:500] or f"HTTP {status}"
+
+    exceed = _parse_exceed_ctx(errtext)
+    if exceed is not None or raw_type == "exceed_context_size_error" or "prompt is too long" in msg.lower():
+        if exceed is not None:
+            msg = _prompt_too_long_message(exceed[0], exceed[1])
+        return 400, "invalid_request_error", msg, None
+
+    low = (raw_type + " " + msg).lower()
+    if status in (503, 529) or any(k in low for k in ("overloaded", "loading model", "model_load_error", "slot unavailable")):
+        return 529, "overloaded_error", msg, _clamp_retry_after(retry_after_hdr, default=5)
+    if status == 429:
+        return 429, "rate_limit_error", msg, _clamp_retry_after(retry_after_hdr, default=5)
+    if status == 401:
+        return 401, "authentication_error", msg, None
+    if status == 403:
+        return 403, "permission_error", msg, None
+    if status == 404:
+        return 404, "not_found_error", msg, None
+    if 400 <= status < 500:
+        return status, "invalid_request_error", msg, None
+    return (status if status >= 500 else 502), "api_error", msg, None
+
+
+def _anthropic_json_error(
+    status: int,
+    message: str,
+    *,
+    error_type: str | None = None,
+    retry_after: int | None = None,
+) -> web.Response:
+    """Build a JSON error response in Anthropic's `{type:'error', error:{type, message}}` shape."""
+    if error_type is None:
+        status, error_type, message, inferred_ra = _anthropic_error_parts(status, message)
+        if retry_after is None:
+            retry_after = inferred_ra
+    headers = {"Retry-After": str(_clamp_retry_after(retry_after))} if retry_after is not None else None
+    return web.json_response(
+        {"type": "error", "error": {"type": error_type, "message": message}},
+        status=status,
+        headers=headers,
+    )
+
+
+async def _count_prompt_tokens(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
+    """Count exact rendered tokens including tools, falling back cleanly for 1-arg test mocks."""
+    if tools:
+        try:
+            return await toks.count_tokens(messages, tools=tools)
+        except TypeError:
+            pass
+    return await toks.count_tokens(messages)
+
+
+async def _check_anthropic_prompt_limit(prep: dict[str, Any]) -> web.Response | None:
+    """Reject oversized Anthropic prompts before message_start so Claude Code auto-compacts."""
+    if prep.get("is_compaction"):
+        return None
+    limit = int(prep.get("window_limit") or 0)
+    if limit <= 0:
+        return None
+    body = prep["body"]
+    est_chars = _body_chars_hint(body) + len(json.dumps(body.get("tools") or [], ensure_ascii=False, default=str))
+    if est_chars < limit:
+        return None
+    try:
+        used = await _count_prompt_tokens(body.get("messages") or [], body.get("tools"))
+    except Exception:
+        return None
+    if used > limit:
+        log.warning("anthropic prompt exceeds window (%d > %d) — returning 400 prompt_too_long", used, limit)
+        return _anthropic_json_error(
+            400,
+            _prompt_too_long_message(used, limit),
+            error_type="invalid_request_error",
+        )
+    return None
+
+
 async def _write_stream_error(
     resp: web.StreamResponse,
     request: web.Request,
@@ -2597,6 +2805,12 @@ async def _write_stream_error(
 ) -> None:
     async with write_lock:
         await _ensure_prepared(resp, request)
+        if adapter.protocol == "anthropic":
+            _, err_type, msg, _ = _anthropic_error_parts(status, errtext)
+            aerr = {"type": "error", "error": {"type": err_type, "message": msg}}
+            await _write_sse(resp, b"event: error\n")
+            await _write_sse(resp, f"data: {json.dumps(aerr)}\n\n".encode())
+            return
         err = {
             "type": "error",
             "error": {
@@ -2605,10 +2819,7 @@ async def _write_stream_error(
                 "body": errtext[:500],
             },
         }
-        if adapter.protocol == "anthropic":
-            await _write_sse(resp, b"event: error\n")
-            await _write_sse(resp, f"data: {json.dumps(err)}\n\n".encode())
-        elif adapter.protocol == "gemini":
+        if adapter.protocol == "gemini":
             gerr = {"error": {"code": status, "message": errtext[:500], "status": "INTERNAL"}}
             await _write_sse(resp, f"data: {json.dumps(gerr)}\n\n".encode())
         else:
@@ -2741,6 +2952,7 @@ async def _run_upstream_round(
     require_structured_tool: bool = False,
     delta_chars: int | None = None,
     conv_key: str | None = None,
+    request_class: str = "",
 ) -> Optional[InterceptedToolCall]:
     """One upstream round-trip. Returns InterceptedToolCall if the first
     content block is an intercepted tool_call (nothing written to client);
@@ -2794,7 +3006,14 @@ async def _run_upstream_round(
     # used to skip end_request and pin the inflight count (and with it the
     # idle-unload watcher) forever.
     try:
-        async with _acquire_upstream_slot(internal_body, warm=warm, compaction=compaction, delta_chars=delta_chars, conv_key=conv_key) as release_cold:
+        async with _acquire_upstream_slot(
+            internal_body,
+            warm=warm,
+            compaction=compaction,
+            delta_chars=delta_chars,
+            conv_key=conv_key,
+            request_class=request_class,
+        ) as release_cold:
             async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
                 async with session.post(url, json=internal_body, headers=headers) as upstream_resp:
                     if upstream_resp.status != 200:
@@ -2839,7 +3058,7 @@ async def _run_upstream_round(
                                     return None
                                 if require_text and flushed_buffered:
                                     decided = "passthrough"
-                                if decided == "passthrough":
+                                if decided == "passthrough" or (decided is None and adapter.protocol == "anthropic"):
                                     async with write_lock:
                                         await _write_sse(resp, adapter.end_stream())
                                 return None
@@ -3050,7 +3269,7 @@ async def _run_upstream_round(
                         return None
                     if require_text and flushed_buffered:
                         decided = "passthrough"
-                    if decided == "passthrough":
+                    if decided == "passthrough" or (decided is None and adapter.protocol == "anthropic"):
                         async with write_lock:
                             await _write_sse(resp, adapter.end_stream())
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -3127,8 +3346,9 @@ async def _run_streaming(
             return await _run_streaming_leased(prep, request, adapter)
     except ModelLoadError as exc:
         log.error("model swap failed: %s", exc, exc_info=True)
-        # Return a minimal error through the adapter's protocol
         err_msg = f"Failed to load model '{active_model}': {exc}"
+        if adapter.protocol == "anthropic":
+            return _anthropic_json_error(529, err_msg, error_type="overloaded_error", retry_after=5)
         return web.json_response(
             {"type": "error", "error": {"type": "model_load_error", "message": err_msg}},
             status=503,
@@ -3170,6 +3390,11 @@ async def _run_streaming_leased(
         prep["defer_refresh"] = None
 
     deferred_names = {t["name"] for t in deferred}
+
+    if adapter.protocol == "anthropic":
+        limit_err = await _check_anthropic_prompt_limit(prep)
+        if limit_err is not None:
+            return limit_err
 
     resp = web.StreamResponse()
     write_lock = asyncio.Lock()
@@ -3246,6 +3471,7 @@ async def _run_streaming_leased(
                         ),
                         delta_chars=prep.get("delta_chars") if _rt == 0 else None,
                         conv_key=prep.get("conv_key"),
+                        request_class=prep.get("request_class", ""),
                     )
                     prefix_report.finish(rep_ctx, round_stats)
                     _record_cache_reuse(prep.get("reuse_bucket"), round_stats)
@@ -3514,6 +3740,8 @@ async def _run_non_streaming(
         async with supervisor.use_model(prep["active_model"]):
             return await _run_non_streaming_leased(prep, request, inbound_protocol)
     except ModelLoadError as exc:
+        if inbound_protocol == "anthropic":
+            return _anthropic_json_error(529, str(exc), error_type="overloaded_error", retry_after=5)
         return web.json_response(
             {"type": "error", "error": {"type": "model_load_error", "message": str(exc)}},
             status=503,
@@ -3526,6 +3754,11 @@ async def _run_non_streaming_leased(
     inbound_protocol: str,
 ) -> web.Response:
     from proxy.managed_tools import is_managed, get_tool, format_visibility, run_pre_llm, run_post_llm
+
+    if inbound_protocol == "anthropic":
+        limit_err = await _check_anthropic_prompt_limit(prep)
+        if limit_err is not None:
+            return limit_err
 
     body = prep["body"]
     deferred = prep["deferred"]
@@ -3569,6 +3802,8 @@ async def _run_non_streaming_leased(
                 warm=True if _rt > 0 else _still_warm(prep),
                 compaction=bool(prep.get("is_compaction")),
                 delta_chars=prep.get("delta_chars") if _rt == 0 else None,
+                conv_key=prep.get("conv_key"),
+                request_class=prep.get("request_class", ""),
             ) as release_cold:
                 async with aiohttp.ClientSession(timeout=_UPSTREAM_TIMEOUT) as session:
                     async with session.post(url, json=body, headers=headers) as upstream_resp:
@@ -3576,6 +3811,13 @@ async def _run_non_streaming_leased(
                         if upstream_resp.status != 200:
                             errtext = await upstream_resp.text()
                             prefix_report.finish(rep_ctx, round_stats)
+                            if inbound_protocol == "anthropic":
+                                st, etype, emsg, ra = _anthropic_error_parts(
+                                    upstream_resp.status,
+                                    errtext,
+                                    retry_after_hdr=upstream_resp.headers.get("Retry-After"),
+                                )
+                                return _anthropic_json_error(st, emsg, error_type=etype, retry_after=ra)
                             return web.json_response(
                                 {"type": "error", "error": {"type": "upstream_error", "status": upstream_resp.status, "body": errtext[:500]}},
                                 status=502,
@@ -3585,6 +3827,8 @@ async def _run_non_streaming_leased(
             err_desc = str(exc) or type(exc).__name__
             log.warning("upstream connection error (non-stream): %s", err_desc)
             prefix_report.finish(rep_ctx, round_stats)
+            if inbound_protocol == "anthropic":
+                return _anthropic_json_error(502, f"upstream connection failed: {err_desc}"[:500], error_type="api_error")
             return web.json_response(
                 {"type": "error", "error": {"type": "upstream_error", "status": 502, "body": f"upstream connection failed: {err_desc}"[:500]}},
                 status=502,
@@ -3771,6 +4015,8 @@ async def _run_non_streaming_leased(
     else:
         # every round ended in a call of ours: the last one is not the client's to run
         log.warning("no answer after %d tool rounds (proxy.max_roundtrips)", max_roundtrips)
+        if inbound_protocol == "anthropic":
+            return _anthropic_json_error(502, f"no answer after {max_roundtrips} tool rounds", error_type="api_error")
         return web.json_response(
             {"type": "error", "error": {"type": "upstream_error", "status": 502, "body": f"no answer after {max_roundtrips} tool rounds"}},
             status=502,
@@ -3841,7 +4087,9 @@ async def handle_anthropic_messages(request: web.Request) -> web.StreamResponse:
     try:
         body = await request.json()
     except json.JSONDecodeError:
-        return web.json_response({"error": "Invalid JSON"}, status=400)
+        return _anthropic_json_error(400, "Invalid JSON", error_type="invalid_request_error")
+    if not isinstance(body, dict):
+        return _anthropic_json_error(400, "Request body must be a JSON object", error_type="invalid_request_error")
 
     rid = request_log.new_request("POST", "/v1/messages",
                                   client_model=body.get("model", ""),
@@ -3857,9 +4105,13 @@ async def handle_anthropic_messages(request: web.Request) -> web.StreamResponse:
             resp = await _until_client_leaves(request, _run_non_streaming(prep, request, "anthropic"))
         request_log.finish(rid, resp.status)
         return resp
+    except web.HTTPException as exc:
+        msg = exc.reason or str(exc) or f"HTTP {exc.status}"
+        request_log.finish(rid, exc.status, error=msg)
+        return _anthropic_json_error(exc.status, msg)
     except Exception as exc:
         request_log.finish(rid, 500, error=str(exc))
-        raise
+        return _anthropic_json_error(500, str(exc), error_type="api_error")
 
 
 async def handle_openai_chat_completions(request: web.Request) -> web.StreamResponse:
@@ -4274,13 +4526,29 @@ async def handle_gemini_unknown(request: web.Request) -> web.Response:
 
 async def handle_count_tokens(request: web.Request) -> web.Response:
     """POST /v1/messages/count_tokens — accurate via llama.cpp /tokenize."""
+    inbound_protocol = "anthropic" if _is_anthropic_request(request) else "openai"
     try:
         body = await request.json()
     except json.JSONDecodeError:
+        if inbound_protocol == "anthropic":
+            return _anthropic_json_error(400, "Invalid JSON", error_type="invalid_request_error")
         return web.json_response({"error": "Invalid JSON"}, status=400)
+    if not isinstance(body, dict):
+        if inbound_protocol == "anthropic":
+            return _anthropic_json_error(400, "Request body must be a JSON object", error_type="invalid_request_error")
+        return web.json_response({"error": "Request body must be a JSON object"}, status=400)
 
-    inbound_protocol = "anthropic" if _is_anthropic_request(request) else "openai"
-    prep = await _prepare_internal_body(body, request, inbound_protocol)
+    try:
+        prep = await _prepare_internal_body(body, request, inbound_protocol)
+    except web.HTTPException as exc:
+        if inbound_protocol == "anthropic":
+            return _anthropic_json_error(exc.status, exc.reason or str(exc) or f"HTTP {exc.status}")
+        raise
+    except Exception as exc:
+        if inbound_protocol == "anthropic":
+            return _anthropic_json_error(500, str(exc), error_type="api_error")
+        raise
+
     internal = prep["body"]
     active_model = prep["active_model"]
 
@@ -4288,8 +4556,10 @@ async def handle_count_tokens(request: web.Request) -> web.Response:
     try:
         supervisor = await get_supervisor()
         async with supervisor.use_model(active_model):
-            count = await toks.count_tokens(internal.get("messages", []))
+            count = await _count_prompt_tokens(internal.get("messages", []), internal.get("tools"))
     except ModelLoadError as exc:
+        if inbound_protocol == "anthropic":
+            return _anthropic_json_error(529, str(exc), error_type="overloaded_error", retry_after=5)
         return web.json_response(
             {"error": {"type": "model_load_error", "message": str(exc)}},
             status=503,

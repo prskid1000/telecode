@@ -5716,6 +5716,13 @@ def _models(window) -> QWidget:
                                   default=0))
         yield
         _sl.addWidget(_patch_dep(
+            _number_row(f"{p}.ws_limit_mib", "Windows: Server RAM Working-Set Ceiling", 0, 65536, 512, 0, "MiB",
+                        "LLAMA_WS_LIMIT_MIB (patch 0005, default 24576): soft Windows Working Set ceiling in MiB (24 GiB "
+                        "default; 0 = unlimited). Tightens LMCache RAM headroom and trims excess cold file-mapped pages "
+                        "(per_layer_token_embd) to Windows Standby when the server passes this limit.", default=24576),
+            "0005-"))
+        yield
+        _sl.addWidget(_patch_dep(
             _toggle_row(f"{p}.fattn_vec_pack", "Pack Heads in Decode Attention",
                         "GGML_CUDA_FATTN_VEC_PACK (patch 0004): single-token flash attention runs the query heads that share a "
                         "K/V head in one block, so a quantized cache row is dequantized once instead of once per head. On by "
@@ -6033,8 +6040,8 @@ def _models(window) -> QWidget:
         yield
         _sl_hy.addWidget(_patch_dep(
             _toggle_row(f"{p}.moe_hybrid_adaptive", "Layer-Adaptive Rebalance Decay",
-                        "LLAMA_MOE_HYBRID_ADAPTIVE (patch 0002, default on): weights MoE swaps and decay by per-layer routing "
-                        "skew so heavily focused layers keep hot experts longer while flatter layers adapt faster.", default=True),
+                        "LLAMA_MOE_HYBRID_ADAPTIVE (patch 0002, default off): opt-in; weights MoE swaps and decay by per-layer routing "
+                        "skew so heavily focused layers keep hot experts longer while flatter layers adapt faster. Off preserves lossless baseline.", default=False),
             "0002-", [f"{p}.moe_hybrid"], _hy_on))
         yield
         _sl_hy.addWidget(_patch_dep(

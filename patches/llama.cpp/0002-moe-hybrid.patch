@@ -2701,7 +2701,7 @@ index 000000000..019198b6f
 +}
 diff --git a/src/llama-moe-hybrid.cpp b/src/llama-moe-hybrid.cpp
 new file mode 100644
-index 000000000..fb19fd67c
+index 000000000..bb531d95a
 --- /dev/null
 +++ b/src/llama-moe-hybrid.cpp
 @@ -0,0 +1,1769 @@
@@ -3803,7 +3803,7 @@ index 000000000..fb19fd67c
 +        }
 +        static const bool adaptive_on = []() {
 +            const char * e = getenv("LLAMA_MOE_HYBRID_ADAPTIVE");
-+            return e == nullptr || atoi(e) != 0;
++            return e != nullptr && atoi(e) != 0;
 +        }();
 +        struct swap {
 +            double  prio;

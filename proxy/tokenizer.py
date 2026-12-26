@@ -13,7 +13,11 @@ import aiohttp
 from llamacpp import config as llama_cfg
 
 
-async def apply_template(messages: list[dict[str, Any]]) -> str:
+async def apply_template(
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+) -> str:
     """Render a chat-style message list through the active model's chat
     template. Returns the flattened string that will be tokenized.
 
@@ -21,11 +25,14 @@ async def apply_template(messages: list[dict[str, Any]]) -> str:
     the endpoint isn't available.
     """
     url = f"{llama_cfg.upstream_url()}/apply-template"
+    payload: dict[str, Any] = {"messages": messages}
+    if tools:
+        payload["tools"] = tools
     try:
         async with aiohttp.ClientSession() as session:
             async with session.post(
                 url,
-                json={"messages": messages},
+                json=payload,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 if resp.status != 200:
@@ -52,14 +59,18 @@ def _naive_flatten(messages: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
-async def count_tokens(text_or_messages: str | list[dict[str, Any]]) -> int:
+async def count_tokens(
+    text_or_messages: str | list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
     """Return the exact token count for a prompt string or message list.
 
     If a message list is passed, we first render it through the model's
     chat template, then tokenize the resulting string.
     """
     if isinstance(text_or_messages, list):
-        prompt = await apply_template(text_or_messages)
+        prompt = await apply_template(text_or_messages, tools=tools)
     else:
         prompt = text_or_messages
 

@@ -30,7 +30,10 @@ Public functions:
 """
 from __future__ import annotations
 
+import base64
 import copy
+import importlib
+import io
 import json
 import logging
 import re
@@ -38,6 +41,89 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterable
+
+log = logging.getLogger("telecode.proxy.translate")
+_WARNED_BLOCK_TYPES: set[str] = set()
+
+
+def _extract_pdf_text_bytes(raw_bytes: bytes) -> str:
+    """Best-effort PDF text extraction using an already-installed library, else ''."""
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = importlib.import_module(mod_name)
+            reader = mod.PdfReader(io.BytesIO(raw_bytes))
+            pages = [p.extract_text() or "" for p in getattr(reader, "pages", ())]
+            text = "\n".join(t for t in pages if t.strip()).strip()
+            if text:
+                return text
+        except Exception:
+            pass
+    try:
+        fitz = importlib.import_module("fitz")
+        doc = fitz.open(stream=raw_bytes, filetype="pdf")
+        pages = [page.get_text() or "" for page in doc]
+        text = "\n".join(t for t in pages if t.strip()).strip()
+        if text:
+            return text
+    except Exception:
+        pass
+    return ""
+
+
+def _render_document_block(block: dict[str, Any]) -> str:
+    """Render an Anthropic `document` block visibly (text, extracted PDF, or explicit placeholder)."""
+    src = block.get("source", {}) or {}
+    if not isinstance(src, dict):
+        return "[Document not shown: this model cannot read it]"
+    src_type = str(src.get("type") or "")
+    media_type = str(src.get("media_type") or "")
+    if src_type == "text":
+        return str(src.get("data") or "")
+    if src_type == "content":
+        nested = src.get("content")
+        if isinstance(nested, str):
+            return nested
+        if isinstance(nested, list):
+            parts: list[str] = []
+            for nb in nested:
+                if isinstance(nb, dict):
+                    nt = str(nb.get("type") or "")
+                    if nt == "text":
+                        parts.append(str(nb.get("text") or ""))
+                    elif nt == "document":
+                        parts.append(_render_document_block(nb))
+                    elif nt == "tool_reference":
+                        parts.append(_render_tool_reference_block(nb))
+                    else:
+                        parts.append(_render_unknown_block(nt))
+            return "\n".join(p for p in parts if p)
+    is_pdf = "pdf" in media_type.lower() or str(src.get("url") or "").lower().endswith(".pdf")
+    if is_pdf:
+        if src_type == "base64" and src.get("data"):
+            try:
+                raw = base64.b64decode(str(src["data"]), validate=False)
+                extracted = _extract_pdf_text_bytes(raw)
+                if extracted:
+                    title = str(block.get("title") or block.get("filename") or "").strip()
+                    return f"[PDF: {title}]\n{extracted}" if title else extracted
+            except Exception:
+                pass
+        return "[PDF not shown: this model cannot read it]"
+    label = media_type or src_type or "unknown"
+    return f"[Document ({label}) not shown: this model cannot read it]"
+
+
+def _render_tool_reference_block(block: dict[str, Any]) -> str:
+    name = str(block.get("tool_name") or block.get("name") or "").strip() or "unknown"
+    return f"[Tool reference: {name}]"
+
+
+def _render_unknown_block(btype: Any) -> str:
+    name = str(btype or "unknown")
+    if name not in _WARNED_BLOCK_TYPES:
+        _WARNED_BLOCK_TYPES.add(name)
+        log.warning("translate: unknown Anthropic content block type %r — replacing with placeholder", name)
+    return f"[Unsupported {name} block omitted]"
 
 
 # ── Utilities ────────────────────────────────────────────────────────────
@@ -332,10 +418,15 @@ def _anthropic_content_to_openai(content: Any) -> Any:
             else:
                 parts.append(_media_part_from_b64(btype, src.get("data", "")))
         elif btype == "document":
-            # llama.cpp doesn't have native PDF — surface as text if provided
-            src = block.get("source", {}) or {}
-            if src.get("type") == "text":
-                parts.append({"type": "text", "text": src.get("data", "")})
+            txt = _render_document_block(block)
+            if txt:
+                parts.append({"type": "text", "text": txt})
+        elif btype == "tool_reference":
+            parts.append({"type": "text", "text": _render_tool_reference_block(block)})
+        elif btype in ("thinking", "redacted_thinking"):
+            continue
+        else:
+            parts.append({"type": "text", "text": _render_unknown_block(btype)})
         # tool_use / tool_result handled separately (see _decompose_anthropic_message)
 
     # If the result is a single text part, collapse to a string — llama.cpp
@@ -389,6 +480,8 @@ def _decompose_anthropic_message(
                 raw = block.get("thinking", "") or ""
                 if raw:
                     thinking_text.append(raw)
+            elif btype == "redacted_thinking":
+                continue
             elif btype == "tool_use":
                 args = block.get("input", {})
                 tool_calls.append({
@@ -399,6 +492,8 @@ def _decompose_anthropic_message(
                         "arguments": json.dumps(args),
                     },
                 })
+            else:
+                text_parts.append({"type": "text", "text": _render_unknown_block(btype)})
         out_msg: dict[str, Any] = {"role": "assistant"}
         if thinking_text:
             # As reasoning_content, which llama-server hands to the chat template: the template then renders
@@ -459,6 +554,16 @@ def _decompose_anthropic_message(
                         "type": "image_url",
                         "image_url": {"url": src.get("url", "")},
                     })
+            elif btype == "document":
+                doc_text = _render_document_block(block)
+                if doc_text:
+                    plain_parts.append({"type": "text", "text": doc_text})
+            elif btype == "tool_reference":
+                plain_parts.append({"type": "text", "text": _render_tool_reference_block(block)})
+            elif btype in ("thinking", "redacted_thinking"):
+                continue
+            else:
+                plain_parts.append({"type": "text", "text": _render_unknown_block(btype)})
 
         if plain_parts:
             if len(plain_parts) == 1 and plain_parts[0].get("type") == "text":
@@ -507,6 +612,16 @@ def _split_tool_result_content(content: Any) -> tuple[str, list[dict[str, Any]]]
                     "type": "image_url",
                     "image_url": {"url": src.get("url", "")},
                 })
+        elif btype == "document":
+            doc_text = _render_document_block(block)
+            if doc_text:
+                text_parts.append(doc_text)
+        elif btype == "tool_reference":
+            text_parts.append(_render_tool_reference_block(block))
+        elif btype in ("thinking", "redacted_thinking"):
+            continue
+        else:
+            text_parts.append(_render_unknown_block(btype))
 
     text_out = "\n".join(text_parts)
     if images and not text_out:

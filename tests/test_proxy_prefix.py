@@ -691,7 +691,7 @@ def test_upstream_winerror64_emits_clean_sse_error(monkeypatch):
         assert res is None
         payload = b"".join(resp.chunks).decode("utf-8")
         assert "event: error" in payload
-        assert "upstream_error" in payload
+        assert "api_error" in payload
         assert "no longer available" in payload
 
     asyncio.run(_run())

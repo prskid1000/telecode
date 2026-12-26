@@ -2078,7 +2078,7 @@ index 146beba21c71f386d5f7b38922632f6fa17c1db4..58174a14fb57a72f30d82d06b234dc11
      llama_tokens get_text_tokens() const;
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index e04a99a95..05894f46a 100644
+index e04a99a95..89c66a4e8 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,9 @@
@@ -2374,7 +2374,7 @@ index e04a99a95..05894f46a 100644
  private:
      // note: accessing these fields outside of this class is not thread-safe
      // use server_context methods instead
-@@ -1150,7 +1352,191 @@ private:
+@@ -1150,7 +1352,301 @@ private:
  
      int n_empty_consecutive = 0;
  
@@ -2395,6 +2395,116 @@ index e04a99a95..05894f46a 100644
 +    int64_t decode_slice_us = 0; // accumulated decode step time since last pure-PP burst (time-budgeted decode share)
 +    int64_t last_pp_burst_us = 0; // target duration of the most recent pure-PP burst
 +    int64_t step_trace_draft_us = 0; // LLAMA_SERVER_STEP_TRACE: time of the last common_speculative_draft
++
++    mutable std::unordered_map<uint64_t, uint32_t> seen_prefix_sigs;
++    int64_t t_last_active_ws_check_us = 0;
++    int64_t t_last_ws_trim_us         = 0;
++
++    void note_prefix_sig(const server_tokens & tokens) const {
++        if (tokens.size() < 4096) {
++            return;
++        }
++        const uint64_t sig = server_prefix_sig(tokens, 4096);
++        if (sig == 0) {
++            return;
++        }
++        if (seen_prefix_sigs.size() > 512) {
++            seen_prefix_sigs.clear();
++        }
++        ++seen_prefix_sigs[sig];
++    }
++
++    bool has_shared_prefix_peer(const server_slot & slot) {
++        if (slot.prompt.n_tokens() < 4096) {
++            return false;
++        }
++        const uint64_t sig = server_prefix_sig(slot.prompt.tokens, 4096);
++        if (sig == 0) {
++            return false;
++        }
++        auto sit = seen_prefix_sigs.find(sig);
++        if (sit != seen_prefix_sigs.end() && sit->second >= 2) {
++            return true;
++        }
++        for (const auto & s : slots) {
++            if (s.id == slot.id) {
++                continue;
++            }
++            if (s.prompt.n_tokens() >= 4096 && server_prefix_sig(s.prompt.tokens, 4096) == sig) {
++                return true;
++            }
++            if (s.is_processing() && s.task && s.task->n_tokens() >= 4096 && server_prefix_sig(s.task->tokens, 4096) == sig) {
++                return true;
++            }
++        }
++        bool found_deferred = false;
++        queue_tasks.inspect_deferred_tasks([&](const std::deque<server_task> & dq) {
++            for (const auto & t : dq) {
++                if (t.n_tokens() >= 4096 && server_prefix_sig(t.tokens, 4096) == sig) {
++                    found_deferred = true;
++                    break;
++                }
++            }
++        });
++        return found_deferred;
++    }
++
++#if defined(_WIN32)
++    void enforce_ws_limit(int64_t now_us) {
++        static const int64_t ws_limit_mib = []() {
++            const char * v = std::getenv("LLAMA_WS_LIMIT_MIB");
++            return v != nullptr ? (int64_t) std::strtoll(v, nullptr, 10) : 24576LL;
++        }();
++        if (ws_limit_mib <= 0) {
++            return;
++        }
++        if (t_last_active_ws_check_us > 0 && now_us - t_last_active_ws_check_us < 5'000'000) {
++            return;
++        }
++        t_last_active_ws_check_us = now_us;
++        struct ws_counters {
++            DWORD cb;
++            DWORD PageFaultCount;
++            SIZE_T PeakWorkingSetSize;
++            SIZE_T WorkingSetSize;
++            SIZE_T QuotaPeakPagedPoolUsage;
++            SIZE_T QuotaPagedPoolUsage;
++            SIZE_T QuotaPeakNonPagedPoolUsage;
++            SIZE_T QuotaNonPagedPoolUsage;
++            SIZE_T PagefileUsage;
++            SIZE_T PeakPagefileUsage;
++            SIZE_T PrivateUsage;
++        };
++        using get_pmc_fn = BOOL (WINAPI *)(HANDLE, void *, DWORD);
++        static const auto fn = (get_pmc_fn) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo");
++        if (fn == nullptr) {
++            return;
++        }
++        ws_counters pmc{};
++        pmc.cb = sizeof(pmc);
++        HANDLE hproc = GetCurrentProcess();
++        if (!fn(hproc, &pmc, sizeof(pmc))) {
++            return;
++        }
++        const SIZE_T limit_bytes = (SIZE_T) ws_limit_mib * 1024ULL * 1024ULL;
++        if (pmc.WorkingSetSize <= limit_bytes) {
++            return;
++        }
++        HeapCompact(GetProcessHeap(), 0);
++        if (!fn(hproc, &pmc, sizeof(pmc)) || pmc.WorkingSetSize <= limit_bytes) {
++            return;
++        }
++        const SIZE_T min_keep = std::min<SIZE_T>(
++            pmc.PrivateUsage > (256ULL << 20) ? pmc.PrivateUsage - (128ULL << 20) : (64ULL << 20),
++            limit_bytes > (512ULL << 20) ? limit_bytes - (256ULL << 20) : (64ULL << 20));
++        SetProcessWorkingSetSizeEx(hproc, min_keep, limit_bytes, 0);
++        if (fn(hproc, &pmc, sizeof(pmc)) && pmc.WorkingSetSize > limit_bytes + (512ULL << 20) &&
++                now_us - t_last_ws_trim_us >= 10'000'000) {
++            t_last_ws_trim_us = now_us;
++            SetProcessWorkingSetSize(hproc, (SIZE_T) -1, (SIZE_T) -1);
++        }
++    }
++#endif
 +
 +    // TurboSpec closed-loop goodput + Ripple thermal/contention pacing (rate-limited <=0.5 Hz only while active)
 +    double  spec_ema_acc        = 0.60;
@@ -2566,7 +2676,7 @@ index e04a99a95..05894f46a 100644
  
      server_metrics metrics;
  
-@@ -1159,6 +1545,7 @@ private:
+@@ -1159,6 +1655,7 @@ private:
      int64_t  t_decode_start  = 0; // start of the last submitted decode
      int64_t  t_prompt_start  = 0; // start of the oldest queued prompt decode
      uint64_t n_prompt_queued = 0;
@@ -2574,7 +2684,7 @@ index e04a99a95..05894f46a 100644
  
      json json_ui_settings = json::object();
  
-@@ -1190,6 +1577,12 @@ private:
+@@ -1190,6 +1687,12 @@ private:
      void destroy() {
          flush_prompt_cache();
  
@@ -2587,7 +2697,7 @@ index e04a99a95..05894f46a 100644
          spec.reset();
          spec_init.reset();
  
-@@ -1423,6 +1816,13 @@ private:
+@@ -1423,6 +1926,13 @@ private:
  
                  params_base.speculative.draft.ctx_tgt = ctx_tgt;
                  params_base.speculative.draft.ctx_dft = ctx_dft;
@@ -2601,7 +2711,7 @@ index e04a99a95..05894f46a 100644
              }
  
              load_progress_callback(1.0f, &load_progress_spec);
-@@ -1503,6 +1903,8 @@ private:
+@@ -1503,6 +2013,8 @@ private:
  
          // Necessary similarity of prompt for slot selection
          slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
@@ -2610,7 +2720,7 @@ index e04a99a95..05894f46a 100644
  
          const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
  
-@@ -1606,7 +2008,9 @@ private:
+@@ -1606,7 +2118,9 @@ private:
              SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
  
              slot.callback_on_release = [this](int id_slot) {
@@ -2621,7 +2731,7 @@ index e04a99a95..05894f46a 100644
              };
  
              slot.callback_on_reset = [this](const server_slot & slot) {
-@@ -1692,6 +2096,30 @@ private:
+@@ -1692,6 +2206,30 @@ private:
          }
          SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
  
@@ -2652,7 +2762,7 @@ index e04a99a95..05894f46a 100644
          if (params_base.n_ctx_checkpoints > 0) {
              SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                      params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
-@@ -1874,14 +2302,168 @@ private:
+@@ -1874,14 +2412,169 @@ private:
          return nullptr;
      }
  
@@ -2684,6 +2794,7 @@ index e04a99a95..05894f46a 100644
 +        if (task.tokens.empty()) {
 +            return wait_ms;
 +        }
++        note_prefix_sig(task.tokens);
 +        // Check if an active processing slot is STILL computing a shared prefix ahead of task's current progress
 +        // (unless wait_ms has grown large or LMCache/idle slot already holds it): keep followers queued rather
 +        // than occupying an active GPU slot idle for tens of seconds.
@@ -2822,10 +2933,11 @@ index e04a99a95..05894f46a 100644
      // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
      void cache_idle_slots(int32_t id_slot_keep = -1) {
          if (!params_base.cache_idle_slots) {
-@@ -1987,6 +2569,53 @@ private:
+@@ -1987,6 +2680,54 @@ private:
      }
  
      bool launch_slot_with_task(server_slot & slot, server_task && task) {
++        note_prefix_sig(task.tokens);
 +        // --lmcache-lazy: save the slot's unsaved conversation before an unrelated task or sibling branch overwrites it.
 +        // Only skip when the incoming task continues virtually the exact same end state (within 64 tokens) AND won't wipe
 +        // the slot with another cached entry. Sibling subagents often share 15k+ prefixes and diverge by < 4096 tokens, so
@@ -2876,7 +2988,7 @@ index e04a99a95..05894f46a 100644
          auto task_loras = get_task_lora(task);
  
          // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
-@@ -2182,6 +2811,7 @@ private:
+@@ -2182,6 +2923,7 @@ private:
          n_empty_consecutive = 0;
  
          SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
@@ -2884,7 +2996,7 @@ index e04a99a95..05894f46a 100644
          return true;
      }
  
-@@ -2766,25 +3396,72 @@ private:
+@@ -2766,25 +3508,72 @@ private:
          return true;
      }
  
@@ -2961,7 +3073,7 @@ index e04a99a95..05894f46a 100644
  
                  if (!keep) {
                      SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-@@ -2798,14 +3475,26 @@ private:
+@@ -2798,14 +3587,26 @@ private:
              }
          }
  
@@ -2991,7 +3103,7 @@ index e04a99a95..05894f46a 100644
          }
  
          // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
-@@ -3092,7 +3781,11 @@ private:
+@@ -3092,7 +3893,11 @@ private:
  
                      const int id_task = task.id;
  
@@ -3004,7 +3116,7 @@ index e04a99a95..05894f46a 100644
  
                      server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
  
-@@ -3148,7 +3841,7 @@ private:
+@@ -3148,7 +3953,7 @@ private:
                      // release slot linked with the task id
                      for (auto & slot : slots) {
                          if (slot.task && slot.task->id == task.id_target) {
@@ -3013,7 +3125,7 @@ index e04a99a95..05894f46a 100644
                              break;
                          }
                      }
-@@ -3381,7 +4074,7 @@ private:
+@@ -3381,7 +4186,7 @@ private:
                          slot->prompt.clear();
                          slot->prompt.tokens = std::move(restored);
                      } catch (const std::exception & err) {
@@ -3022,7 +3134,7 @@ index e04a99a95..05894f46a 100644
                          send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                          break;
                      }
-@@ -3429,6 +4122,21 @@ private:
+@@ -3429,6 +4234,21 @@ private:
                      res->n_erased = n_erased;
                      queue_results.send(std::move(res));
                  } break;
@@ -3044,7 +3156,7 @@ index e04a99a95..05894f46a 100644
              case SERVER_TASK_TYPE_GET_LORA:
                  {
                      // TODO @ngxson : make lora_adapters a dedicated member of server_context
-@@ -3507,10 +4215,10 @@ private:
+@@ -3507,10 +4327,10 @@ private:
          for (auto & slot : slots) {
              if (slot.is_processing()) {
                  send_error(slot, reason, ERROR_TYPE_SERVER);
@@ -3057,13 +3169,13 @@ index e04a99a95..05894f46a 100644
              }
          }
      }
-@@ -3633,14 +4341,96 @@ private:
+@@ -3633,14 +4453,96 @@ private:
                  }
              }
  
 +#if defined(_WIN32)
 +            static int64_t t_ws_idle_since_us = -1;
-+            static int64_t t_last_ws_trim_us  = 0;
++            enforce_ws_limit(ggml_time_us());
 +#endif
              if (all_idle) {
                  SRV_TRC("%s", "all slots are idle\n");
@@ -3154,7 +3266,7 @@ index e04a99a95..05894f46a 100644
                  SRV_DBG("%s", "posting NEXT_RESPONSE\n");
  
                  server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
-@@ -3676,6 +4466,11 @@ private:
+@@ -3676,6 +4578,11 @@ private:
              abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
          }
  
@@ -3166,7 +3278,7 @@ index e04a99a95..05894f46a 100644
          GGML_ASSERT(batch.slot_batched || batch.size() == 0);
  
          if (batch.slot_batched) {
-@@ -3697,6 +4492,12 @@ private:
+@@ -3697,6 +4604,12 @@ private:
              llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
          }
  
@@ -3179,7 +3291,7 @@ index e04a99a95..05894f46a 100644
          int32_t off_next = 0;
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
-@@ -3903,6 +4704,53 @@ private:
+@@ -3903,6 +4816,53 @@ private:
          // track if given slot can be batched with slots already in the batch
          auto & slot_batched = batch.slot_batched;
  
@@ -3233,7 +3345,7 @@ index e04a99a95..05894f46a 100644
          std::vector<server_slot *> generating;
          std::vector<server_slot *> drafting;
  
-@@ -3911,6 +4759,11 @@ private:
+@@ -3911,6 +4871,11 @@ private:
              if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                  return;
              }
@@ -3245,7 +3357,7 @@ index e04a99a95..05894f46a 100644
  
              if (slot.audio_stream && !slot_audio_step(slot)) {
                  return; // waiting for audio, or the stream ended
-@@ -3953,9 +4806,11 @@ private:
+@@ -3953,9 +4918,11 @@ private:
                                  llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
  
                          if (use_ckpt_dft) {
@@ -3258,7 +3370,7 @@ index e04a99a95..05894f46a 100644
                          slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
  
                          const bool spec_reject = slot.use_spec_rejection();
-@@ -3979,10 +4834,76 @@ private:
+@@ -3979,10 +4946,76 @@ private:
          });
  
          // generate the actual drafts (if any)
@@ -3338,7 +3450,7 @@ index e04a99a95..05894f46a 100644
          }
  
          // make checkpoints if needed
-@@ -4016,7 +4937,8 @@ private:
+@@ -4016,7 +5049,8 @@ private:
                  if (use_ckpt_tgt) {
                      //const int64_t t_start = ggml_time_us();
  
@@ -3348,7 +3460,7 @@ index e04a99a95..05894f46a 100644
  
                      //const int64_t t_total = ggml_time_us() - t_start;
                      //printf("checkpoint total: %f ms\n", t_total / 1000.0);
-@@ -4028,55 +4950,245 @@ private:
+@@ -4028,55 +5062,245 @@ private:
                  }
  
                  if (use_ckpt_dft) {
@@ -3604,7 +3716,7 @@ index e04a99a95..05894f46a 100644
                      const auto & input_tokens = slot.task->tokens;
  
                      // used to determine the number of tokens added to the batch for the current slot
-@@ -4115,7 +5227,7 @@ private:
+@@ -4115,7 +5339,7 @@ private:
                              send_final_response(slot);
                              slot.release();
  
@@ -3613,7 +3725,7 @@ index e04a99a95..05894f46a 100644
                          }
  
                          // TODO: support memory-less logits computation
-@@ -4123,7 +5235,7 @@ private:
+@@ -4123,7 +5347,7 @@ private:
                          if (slot.task->need_logits() && !llama_get_memory(ctx_tgt) && slot.task->type != SERVER_TASK_TYPE_DECISION) {
                              send_error(slot, "the current context does not support logits computation. skipping", ERROR_TYPE_SERVER);
                              slot.release();
@@ -3622,7 +3734,7 @@ index e04a99a95..05894f46a 100644
                          }
  
                          if (!slot.can_split()) {
-@@ -4135,7 +5247,7 @@ private:
+@@ -4135,7 +5359,7 @@ private:
                                                 slot.task->n_tokens(), n_ubatch),
                                             ERROR_TYPE_SERVER);
                                  slot.release();
@@ -3631,7 +3743,7 @@ index e04a99a95..05894f46a 100644
                              }
  
                              if (slot.task->n_tokens() > slot.n_ctx) {
-@@ -4146,7 +5258,7 @@ private:
+@@ -4146,7 +5370,7 @@ private:
                                          slot.task->n_tokens(), slot.n_ctx),
                                      ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                                  slot.release();
@@ -3640,7 +3752,7 @@ index e04a99a95..05894f46a 100644
                              }
                          } else {
                              if (slot.task->n_tokens() >= slot.n_ctx) {
-@@ -4156,7 +5268,7 @@ private:
+@@ -4156,7 +5380,7 @@ private:
                                                           slot.task->n_tokens(), slot.n_ctx),
                                             ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                                  slot.release();
@@ -3649,7 +3761,7 @@ index e04a99a95..05894f46a 100644
                              }
  
                              // the outputs of a decision are read from one batch
-@@ -4168,13 +5280,173 @@ private:
+@@ -4168,13 +5392,173 @@ private:
                                                           slot.task->n_tokens() - n_decision_first, n_batch),
                                             ERROR_TYPE_INVALID_REQUEST);
                                  slot.release();
@@ -3824,7 +3936,7 @@ index e04a99a95..05894f46a 100644
  
                                  // the children start from the shared prefix, do not go past it
                                  if (slot.task->n_tokens_shared > 0) {
-@@ -4260,6 +5532,9 @@ private:
+@@ -4260,6 +5644,9 @@ private:
  
                              // number of cached tokens shared with the new prompt, before any checkpoint is restored
                              const int n_prefix = n_past;
@@ -3834,7 +3946,7 @@ index e04a99a95..05894f46a 100644
  
                              // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                              const bool has_new_tokens = (n_past < slot.task->n_tokens());
-@@ -4333,6 +5608,9 @@ private:
+@@ -4333,6 +5720,9 @@ private:
                                          common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
  
                                          SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
@@ -3844,7 +3956,7 @@ index e04a99a95..05894f46a 100644
                                      }
                                  }
  
-@@ -4370,6 +5648,13 @@ private:
+@@ -4370,6 +5760,13 @@ private:
                          slot.stats.n_prompt_processed = 0;
  
                          metrics.add_prompt_cached(n_past);
@@ -3858,7 +3970,7 @@ index e04a99a95..05894f46a 100644
  
                          slot.prompt.tokens.keep_first(n_past);
  
-@@ -4385,12 +5670,17 @@ private:
+@@ -4385,12 +5782,17 @@ private:
                          }
                      } // end of SLOT_STATE_STARTED
  
@@ -3877,7 +3989,7 @@ index e04a99a95..05894f46a 100644
                          }
                      }
  
-@@ -4405,6 +5695,56 @@ private:
+@@ -4405,6 +5807,57 @@ private:
  
                      slot.mem.seq_rm(slot.id, p0, -1);
  
@@ -3917,11 +4029,12 @@ index e04a99a95..05894f46a 100644
 +                            wake_matching_followers(slot, (int32_t) slot.prompt.n_tokens());
 +                        }
 +                    }
-+                    // Capture compact shared-prefix trunk once an active slot finishes its system/fork boundary
-+                    // (wait for sys_b when known >= 4k so the full shared system+tools trunk is captured together).
++                    // Capture compact shared-prefix trunk only when siblings/multi-turn traffic share this prefix,
++                    // preventing 1+ GiB trunk bloat on single-shot unrelated prompts.
 +                    if (lmcache && lmcache->trunk_save() && !slot.lmcache_trunk_saved &&
 +                        slot.prompt.n_tokens() >= 4096 && slot.prompt.n_tokens() <= 49152 &&
-+                        slot.task->n_tokens() >= slot.prompt.n_tokens() * 2) {
++                        slot.task->n_tokens() >= slot.prompt.n_tokens() * 2 &&
++                        has_shared_prefix_peer(slot)) {
 +                        const int32_t sys_b = std::max(slot.prompt.n_system, slot.lmcache_fork_pos);
 +                        const bool hit_sys_b = sys_b >= 4096 && slot.prompt.n_tokens() >= sys_b;
 +                        const bool hit_fallback = sys_b < 4096 && slot.prompt.n_tokens() >= 20480;
@@ -3934,7 +4047,7 @@ index e04a99a95..05894f46a 100644
                      // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                      bool wait_shared = false;
                      if (slot.task->n_tokens_shared > 0) {
-@@ -4451,15 +5791,18 @@ private:
+@@ -4451,15 +5904,18 @@ private:
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                              n_swa > 0);
@@ -3954,7 +4067,7 @@ index e04a99a95..05894f46a 100644
  
                      // check if we should process the mtmd chunk
                      while (true) {
-@@ -4486,8 +5829,10 @@ private:
+@@ -4486,8 +5942,10 @@ private:
                          if (res != 0) {
                              SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
                              send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
@@ -3967,7 +4080,7 @@ index e04a99a95..05894f46a 100644
                          }
  
                          metrics_queue_prompt(n_tokens_out);
-@@ -4503,6 +5848,9 @@ private:
+@@ -4503,6 +5961,9 @@ private:
  
                          has_mtmd = true;
                      }
@@ -3977,7 +4090,7 @@ index e04a99a95..05894f46a 100644
  
                      const auto & spans = slot.task->params.message_spans;
                      const auto last_user_pos = spans.last_user_message_pos();
-@@ -4510,7 +5858,7 @@ private:
+@@ -4510,7 +5971,7 @@ private:
                      const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
  
                      // add prompt tokens for processing in the current batch
@@ -3986,7 +4099,7 @@ index e04a99a95..05894f46a 100644
                          // get next token to process
                          llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                          if (cur_tok == LLAMA_TOKEN_NULL) {
-@@ -4518,6 +5866,9 @@ private:
+@@ -4518,6 +5979,9 @@ private:
                          }
  
                          // stop at the end of the shared prefix, the children are started from this state
@@ -3996,7 +4109,7 @@ index e04a99a95..05894f46a 100644
                          if (wait_shared && slot.prompt.n_tokens() == slot.task->n_tokens_shared) {
                              break;
                          }
-@@ -4556,16 +5907,30 @@ private:
+@@ -4556,16 +6020,30 @@ private:
                              }
                          }
  
@@ -4030,7 +4143,7 @@ index e04a99a95..05894f46a 100644
                                  const int n_last = std::min(n_batch, offset);
                                  if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                      should_break = true;
-@@ -4588,6 +5953,9 @@ private:
+@@ -4588,6 +6066,9 @@ private:
                      const bool is_user_start = spans.is_user_start(n_tokens_start);
                      const bool is_last_user_message = n_tokens_start == last_user_pos;
  
@@ -4040,7 +4153,7 @@ index e04a99a95..05894f46a 100644
                      // entire prompt has been processed
                      if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                          slot.state = SLOT_STATE_DONE_PROMPT;
-@@ -4608,8 +5976,8 @@ private:
+@@ -4608,8 +6089,8 @@ private:
                          slot.init_sampler();
                      } else {
                          // skip ordinary mid-prompt checkpoints, unless the batch starts a user
@@ -4051,7 +4164,7 @@ index e04a99a95..05894f46a 100644
                              do_checkpoint = false;
                          }
                      }
-@@ -4626,11 +5994,26 @@ private:
+@@ -4626,11 +6107,26 @@ private:
                      // do not checkpoint after mtmd chunks
                      do_checkpoint = do_checkpoint && !has_mtmd;
  
@@ -4083,7 +4196,7 @@ index e04a99a95..05894f46a 100644
                      SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
  
                      // note: we create the checkpoint before calling llama_decode(), so the current batch is not
-@@ -4638,12 +6021,34 @@ private:
+@@ -4638,12 +6134,34 @@ private:
                      if (do_checkpoint) {
                          create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                      }
@@ -4122,7 +4235,7 @@ index e04a99a95..05894f46a 100644
          }
      }
  
-@@ -4736,12 +6141,45 @@ private:
+@@ -4736,12 +6254,45 @@ private:
              has_output |= batch.tokens[i].output;
          }
  
@@ -4168,7 +4281,7 @@ index e04a99a95..05894f46a 100644
                  llama_synchronize(ctx_tgt);
              }
          });
-@@ -4773,11 +6211,11 @@ private:
+@@ -4773,11 +6324,11 @@ private:
                      for (auto & slot : slots) {
                          if (slot.is_processing()) {
                              send_error(slot, err);
@@ -4182,7 +4295,7 @@ index e04a99a95..05894f46a 100644
                          }
                      }
  
-@@ -4802,11 +6240,35 @@ private:
+@@ -4802,11 +6353,35 @@ private:
          // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
          //       for now, always re-evaluate for simplicity
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
@@ -4218,7 +4331,7 @@ index e04a99a95..05894f46a 100644
  
              if (!ok) {
                  SRV_ERR("%s", "failed to process speculative batch\n");
-@@ -4845,6 +6307,14 @@ private:
+@@ -4845,6 +6420,14 @@ private:
      }
  
      void post_decode(int32_t n_batch_tokens, int32_t off) {
@@ -4233,7 +4346,7 @@ index e04a99a95..05894f46a 100644
          // for checking if a given batch index is inside the current sub-batch
          auto is_inside_view = [&](int32_t idx) {
              return idx >= off && idx < off + n_batch_tokens;
-@@ -5047,7 +6517,11 @@ private:
+@@ -5047,7 +6630,11 @@ private:
                      SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                  }
  
@@ -4246,7 +4359,7 @@ index e04a99a95..05894f46a 100644
  
                  slot.spec_draft = std::move(accepted);
              }
-@@ -5065,6 +6539,11 @@ private:
+@@ -5065,6 +6652,11 @@ private:
              // update how many tokens out of those tested were accepted
              slot.stats.n_draft_accepted += n_accepted;
              slot.stats.n_draft_verif_steps += 1;
@@ -4258,7 +4371,7 @@ index e04a99a95..05894f46a 100644
  
              auto & n_accepted_per_pos = slot.n_accepted_per_pos;
              if (n_accepted_per_pos.empty()) {
-@@ -5110,6 +6589,8 @@ private:
+@@ -5110,6 +6702,8 @@ private:
  
              SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
          });
@@ -4267,7 +4380,7 @@ index e04a99a95..05894f46a 100644
      }
  
      // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
-@@ -6561,6 +8042,69 @@ void server_routes::init_routes() {
+@@ -6561,6 +8155,69 @@ void server_routes::init_routes() {
          return res;
      };
  
@@ -4352,10 +4465,10 @@ index 25b8e23df3502a915808b69c1c38ffdb2d16b998..5d89f36807fa9a878c05d287dbc3cbfb
      server_http_context::handler_t post_rerank;
 diff --git a/tools/server/server-lmcache.cpp b/tools/server/server-lmcache.cpp
 new file mode 100644
-index 000000000..df0100d2b
+index 000000000..2d9c9133c
 --- /dev/null
 +++ b/tools/server/server-lmcache.cpp
-@@ -0,0 +1,2185 @@
+@@ -0,0 +1,2382 @@
 +#include "server-lmcache.h"
 +
 +#include "log.h"
@@ -4367,6 +4480,16 @@ index 000000000..df0100d2b
 +#include <filesystem>
 +#include <fstream>
 +#include <unordered_set>
++
++#if defined(_WIN32)
++#    ifndef WIN32_LEAN_AND_MEAN
++#        define WIN32_LEAN_AND_MEAN
++#    endif
++#    ifndef NOMINMAX
++#        define NOMINMAX
++#    endif
++#    include <windows.h>
++#endif
 +
 +namespace fs = std::filesystem;
 +
@@ -4390,6 +4513,9 @@ index 000000000..df0100d2b
 +constexpr uint32_t LMCACHE_FLAG_TRUNK       = 1u << 0;
 +constexpr uint32_t LMCACHE_FLAG_STATE_COMP  = 1u << 1;
 +constexpr uint32_t LMCACHE_FLAG_DFT_COMP    = 1u << 2;
++constexpr uint32_t LMCACHE_FLAG_STATE_FRAMED = 1u << 3;
++constexpr uint32_t LMCACHE_FLAG_DFT_FRAMED   = 1u << 4;
++constexpr size_t   LMCACHE_COMP_FRAME_BYTES  = 4u << 20;
 +constexpr uint64_t FNV_OFFSET = 1469598103934665603ULL;
 +constexpr uint64_t FNV_PRIME  = 1099511628211ULL;
 +
@@ -4803,6 +4929,48 @@ index 000000000..df0100d2b
 +
 +} // namespace
 +
++void server_lmcache::raw_bytes::free_mem() {
++    if (buf == nullptr) {
++        sz = 0;
++        return;
++    }
++#if defined(_WIN32)
++    if (sz >= (1ULL << 20)) {
++        VirtualFree(buf, 0, MEM_RELEASE);
++    } else {
++        std::free(buf);
++    }
++#else
++    std::free(buf);
++#endif
++    buf = nullptr;
++    sz  = 0;
++}
++
++void server_lmcache::raw_bytes::resize(size_t n) {
++    if (n == sz) {
++        return;
++    }
++    free_mem();
++    if (n == 0) {
++        return;
++    }
++#if defined(_WIN32)
++    if (n >= (1ULL << 20)) {
++        buf = static_cast<uint8_t *>(VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
++    } else {
++        buf = static_cast<uint8_t *>(std::malloc(n));
++    }
++#else
++    buf = static_cast<uint8_t *>(std::malloc(n));
++#endif
++    if (!buf) {
++        sz = 0;
++        throw std::bad_alloc();
++    }
++    sz = n;
++}
++
 +void server_lmcache::chunked_bytes::assign(const uint8_t * src, size_t n, block_pool & pool) {
 +    blocks.clear();
 +    total_sz = n;
@@ -5190,11 +5358,14 @@ index 000000000..df0100d2b
 +    job.raw_bytes_sz = size + size_dft + spec_state.size();
 +
 +    if (params.async_save && save_worker.joinable()) {
-+        {
-+            std::lock_guard<std::mutex> lock(mutex);
-+            pending_save_bytes += job.raw_bytes_sz;
-+            save_queue.push_back(std::move(job));
++        std::unique_lock<std::mutex> lock(mutex);
++        if (pending_save_bytes >= (512ULL << 20) && (save_busy || !save_queue.empty())) {
++            save_done_cv.wait_for(lock, std::chrono::milliseconds(3000), [&]() {
++                return save_stop || pending_save_bytes < (512ULL << 20) || (!save_busy && save_queue.empty());
++            });
 +        }
++        pending_save_bytes += job.raw_bytes_sz;
++        save_queue.push_back(std::move(job));
 +        save_cv.notify_one();
 +    } else {
 +        commit_save_job(job);
@@ -5202,6 +5373,10 @@ index 000000000..df0100d2b
 +}
 +
 +void server_lmcache::commit_save_job(save_job & job) {
++    {
++        std::lock_guard<std::mutex> lock(mutex);
++        evict_ram(job.raw_bytes_sz);
++    }
 +    auto data = std::make_shared<payload>();
 +    data->state.assign(job.state_raw.data(), job.state_raw.size(), blocks);
 +    job.state_raw.clear();
@@ -5244,9 +5419,18 @@ index 000000000..df0100d2b
 +        e.ghost_promoted = true;
 +        ram_ghost.erase(rg_it);
 +    }
-+    const size_t max_bytes = (size_t) std::max(params.ram_mb, 0) * 1024 * 1024;
++    const size_t max_bytes = effective_max_bytes();
 +    const uint32_t eff_hits = e.hits + (e.ghost_promoted ? 1u : 0u);
 +    e.score = gdsf_score(inflation_l, eff_hits, e.tokens.size(), e.bytes, e.is_trunk);
++    auto count_heavy_spills = [&]() -> size_t {
++        size_t n = 0;
++        for (const auto & sq : spill_queue) {
++            if (!sq.data || sq.data->bytes() >= (32ULL << 20)) {
++                ++n;
++            }
++        }
++        return n;
++    };
 +    // S3-FIFO Huge-Tail Gate: an unseen non-trunk tail >= 64k under >= 85% RAM pressure enters disk/probation directly
 +    // instead of evicting warm shared trunks out of RAM.
 +    const bool tail_spill_direct = !e.is_trunk && !e.slot_keeps && eff_hits == 0 && e.tokens.size() >= 65536 &&
@@ -5262,7 +5446,7 @@ index 000000000..df0100d2b
 +        index.emplace(k, entries.begin());
 +    }
 +    if (tail_spill_direct && disk_eligible(entries.front().tokens.size()) && params.disk_spill &&
-+        !has_disk_cover(entries.front().tokens, entries.front().media) && spill_queue.size() < 16) {
++        !has_disk_cover(entries.front().tokens, entries.front().media) && count_heavy_spills() < 2 && spill_queue.size() < 8) {
 +        spill_queue.push_back({entries.front().hash, entries.front().tokens, entries.front().media,
 +                               entries.front().fork_pos, entries.front().is_trunk, entries.front().data});
 +        entries.front().spilling = true;
@@ -5659,7 +5843,7 @@ index 000000000..df0100d2b
 +}
 +
 +void server_lmcache::erase(entry_it it, bool remove_file) {
-+    const bool had_ram = (bool) it->data && !it->spilling;
++    const bool had_ram = (bool) it->data;
 +    if (remove_file && it->on_disk) {
 +        std::error_code ec;
 +        fs::remove(path_of(it->hash), ec);
@@ -5755,7 +5939,7 @@ index 000000000..df0100d2b
 +        }
 +    };
 +    for (const auto & e : entries) {
-+        if (!e.data || e.spilling) {
++        if (!e.data) {
 +            continue;
 +        }
 +        add_chunked(e.data->state);
@@ -5770,8 +5954,52 @@ index 000000000..df0100d2b
 +    return total;
 +}
 +
-+void server_lmcache::evict_ram() {
-+    const size_t max_bytes = (size_t) std::max(params.ram_mb, 0)*1024*1024;
++size_t server_lmcache::effective_max_bytes() const {
++    const size_t configured = (size_t) std::max(params.ram_mb, 0) * 1024 * 1024;
++    if (configured == 0) {
++        return 0;
++    }
++#if defined(_WIN32)
++    static const int64_t ws_limit_mib = []() {
++        const char * v = std::getenv("LLAMA_WS_LIMIT_MIB");
++        return v != nullptr ? (int64_t) std::strtoll(v, nullptr, 10) : 24576LL;
++    }();
++    if (ws_limit_mib > 0) {
++        struct ws_counters {
++            DWORD cb;
++            DWORD PageFaultCount;
++            SIZE_T PeakWorkingSetSize;
++            SIZE_T WorkingSetSize;
++            SIZE_T QuotaPeakPagedPoolUsage;
++            SIZE_T QuotaPagedPoolUsage;
++            SIZE_T QuotaPeakNonPagedPoolUsage;
++            SIZE_T QuotaNonPagedPoolUsage;
++            SIZE_T PagefileUsage;
++            SIZE_T PeakPagefileUsage;
++            SIZE_T PrivateUsage;
++        };
++        using get_pmc_fn = BOOL (WINAPI *)(HANDLE, void *, DWORD);
++        static const auto fn = (get_pmc_fn) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo");
++        if (fn != nullptr) {
++            ws_counters pmc{};
++            pmc.cb = sizeof(pmc);
++            if (fn(GetCurrentProcess(), &pmc, sizeof(pmc))) {
++                const size_t soft_trigger = (size_t) std::max<int64_t>(0, ws_limit_mib - 1024) * 1024 * 1024;
++                if (pmc.WorkingSetSize > soft_trigger) {
++                    const size_t excess = pmc.WorkingSetSize - soft_trigger;
++                    const size_t floor_bytes = std::min<size_t>(configured, 768ULL << 20);
++                    return configured > excess + floor_bytes ? configured - excess : floor_bytes;
++                }
++            }
++        }
++    }
++#endif
++    return configured;
++}
++
++void server_lmcache::evict_ram(size_t headroom_bytes) {
++    const size_t raw_max   = effective_max_bytes();
++    const size_t max_bytes = raw_max > headroom_bytes ? raw_max - headroom_bytes : (raw_max > 0 ? std::min<size_t>(raw_max, 512ULL << 20) : 0);
 +    bool notify_spill = false;
 +    ram_bytes = recompute_ram_bytes();
 +
@@ -5847,6 +6075,16 @@ index 000000000..df0100d2b
 +            entry_it  victim = entries.end();
 +            double    worst  = 0.0;
 +            bool      skipped_spill = false;
++            auto count_heavy_spills = [&]() -> size_t {
++                size_t n = 0;
++                for (const auto & sq : spill_queue) {
++                    if (!sq.data || sq.data->bytes() >= (32ULL << 20)) {
++                        ++n;
++                    }
++                }
++                return n;
++            };
++            const bool spill_busy = count_heavy_spills() >= 2 || spill_queue.size() >= 8;
 +            for (auto it = entries.end(); it != entries.begin(); ) {
 +                --it;
 +                if (!it->data || it->spilling || it->on_disk) {
@@ -5863,13 +6101,9 @@ index 000000000..df0100d2b
 +                const bool spill_admit = it->is_trunk || it->hits >= 1 || it->tokens.size() >= 49152 || ghost_hit;
 +                const bool spillable = spill_admit && disk_eligible(it->tokens.size()) && params.disk_spill && !has_disk_cover(it->tokens, it->media);
 +                if (it->slot_keeps) {
-+                    if (!allow_slot_spill || !spillable) {
++                    if (!allow_slot_spill || !spillable || spill_busy) {
 +                        continue; // never evict a live slot_keeps entry unless we can spill it cleanly to disk
 +                    }
-+                }
-+                if (spillable && spill_queue.size() >= 16) {
-+                    skipped_spill = true; // over budget until the writer drains: keep it in RAM, retry on the next eviction
-+                    continue;
 +                }
 +                if (victim == entries.end() || value < worst) {
 +                    victim = it;
@@ -5891,7 +6125,7 @@ index 000000000..df0100d2b
 +            const double   value = worst;
 +            const bool     ghost_hit = std::find(disk_ghost.begin(), disk_ghost.end(), vhash) != disk_ghost.end();
 +            const bool     spill_admit = victim->is_trunk || hits >= 1 || n_tok >= 49152 || ghost_hit;
-+            if (spill_admit && disk_eligible(n_tok) && params.disk_spill && !has_disk_cover(victim->tokens, victim->media)) {
++            if (spill_admit && disk_eligible(n_tok) && params.disk_spill && !has_disk_cover(victim->tokens, victim->media) && !spill_busy) {
 +                // keep victim->data readable in RAM while writer_loop writes it so returning prompts never miss mid-spill
 +                spill_queue.push_back({victim->hash, victim->tokens, victim->media, victim->fork_pos, victim->is_trunk, victim->data});
 +                victim->spilling = true;
@@ -6049,22 +6283,8 @@ index 000000000..df0100d2b
 +    const std::string path = path_of(e.hash);
 +    const std::string tmp  = path + ".tmp";
 +    bool ok = true;
-+    raw_bytes raw_state, raw_dft;
-+    std::vector<uint8_t> comp_state, comp_dft;
-+    bool state_comp = false;
-+    bool dft_comp   = false;
-+    if (params.disk_compress) {
-+        if (e.data->state.size() > 0) {
-+            raw_state.resize(e.data->state.size());
-+            e.data->state.copy_to(raw_state.data());
-+            state_comp = lz_compress_bytes(raw_state.data(), raw_state.size(), comp_state);
-+        }
-+        if (e.data->state_dft.size() > 0) {
-+            raw_dft.resize(e.data->state_dft.size());
-+            e.data->state_dft.copy_to(raw_dft.data());
-+            dft_comp = lz_compress_bytes(raw_dft.data(), raw_dft.size(), comp_dft);
-+        }
-+    }
++    const bool state_framed = params.disk_compress && e.data->state.size() > 0;
++    const bool dft_framed   = params.disk_compress && e.data->state_dft.size() > 0;
 +    std::vector<std::shared_ptr<const common_prompt_checkpoint>> disk_ckpts;
 +    if (params.disk_strip_checkpoints) {
 +        disk_ckpts = pick_stripped_ckpts(e.data->checkpoints, e.fork_pos);
@@ -6080,20 +6300,22 @@ index 000000000..df0100d2b
 +        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
 +        out.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize) io_buf.size());
 +        const uint32_t flags =
-+            (e.is_trunk   ? LMCACHE_FLAG_TRUNK      : 0u) |
-+            (state_comp   ? LMCACHE_FLAG_STATE_COMP : 0u) |
-+            (dft_comp     ? LMCACHE_FLAG_DFT_COMP   : 0u);
-+        const uint64_t state_comp_sz = state_comp ? (uint64_t) comp_state.size() : (uint64_t) e.data->state.size();
-+        const uint64_t dft_comp_sz   = dft_comp   ? (uint64_t) comp_dft.size()   : (uint64_t) e.data->state_dft.size();
++            (e.is_trunk   ? LMCACHE_FLAG_TRUNK        : 0u) |
++            (state_framed ? (LMCACHE_FLAG_STATE_COMP | LMCACHE_FLAG_STATE_FRAMED) : 0u) |
++            (dft_framed   ? (LMCACHE_FLAG_DFT_COMP   | LMCACHE_FLAG_DFT_FRAMED)   : 0u);
++        uint64_t state_comp_sz = (uint64_t) e.data->state.size();
++        uint64_t dft_comp_sz   = (uint64_t) e.data->state_dft.size();
 +        out.write(LMCACHE_MAGIC, 4);
 +        put(out, fingerprint);
 +        put(out, flags);
 +        put(out, e.fork_pos);
 +        put(out, (uint64_t) e.tokens.size());
 +        put(out, (uint64_t) e.data->state.size());
++        const std::streampos state_comp_sz_pos = out.tellp();
 +        put(out, state_comp_sz);
 +        put(out, (uint64_t) e.data->state_dft.size());
 +        put(out, (uint64_t) e.data->spec.size());
++        const std::streampos dft_comp_sz_pos = out.tellp();
 +        put(out, dft_comp_sz);
 +        put(out, (uint32_t) disk_ckpts.size());
 +        put(out, (uint32_t) e.media.size());
@@ -6106,24 +6328,62 @@ index 000000000..df0100d2b
 +                out.write(ms.id.data(), (std::streamsize) ms.id.size());
 +            }
 +        }
-+        if (state_comp) {
-+            out.write((const char *) comp_state.data(), (std::streamsize) comp_state.size());
-+        } else {
-+            for (const auto & blk : e.data->state.blocks) {
-+                if (blk && blk->sz > 0) {
-+                    out.write((const char *) blk->data, (std::streamsize) blk->sz);
++        // Stream state blocks in fixed <= 4 MiB frames so multi-GB saves avoid +2 GiB scratch peaks.
++        auto write_chunked = [&](const chunked_bytes & cb, bool use_comp) -> uint64_t {
++            if (!use_comp) {
++                for (const auto & blk : cb.blocks) {
++                    if (blk && blk->sz > 0) {
++                        out.write((const char *) blk->data, (std::streamsize) blk->sz);
++                    }
++                }
++                return (uint64_t) cb.size();
++            }
++            std::vector<uint8_t> raw_slice(LMCACHE_COMP_FRAME_BYTES);
++            std::vector<uint8_t> comp_slice;
++            uint64_t written = 0;
++            size_t bi = 0;
++            size_t boff = 0;
++            while (bi < cb.blocks.size()) {
++                size_t fill = 0;
++                while (bi < cb.blocks.size() && fill < LMCACHE_COMP_FRAME_BYTES) {
++                    const auto & blk = cb.blocks[bi];
++                    if (!blk || boff >= blk->sz) {
++                        ++bi;
++                        boff = 0;
++                        continue;
++                    }
++                    const size_t take = std::min(LMCACHE_COMP_FRAME_BYTES - fill, blk->sz - boff);
++                    std::memcpy(raw_slice.data() + fill, blk->data + boff, take);
++                    fill += take;
++                    boff += take;
++                    if (boff >= blk->sz) {
++                        ++bi;
++                        boff = 0;
++                    }
++                }
++                if (fill == 0) {
++                    break;
++                }
++                const bool ok_c = lz_compress_bytes(raw_slice.data(), fill, comp_slice);
++                const uint32_t rlen = (uint32_t) fill;
++                const uint32_t clen = ok_c ? (uint32_t) comp_slice.size() : 0u;
++                put(out, rlen);
++                put(out, clen);
++                if (clen > 0) {
++                    out.write((const char *) comp_slice.data(), (std::streamsize) clen);
++                    written += sizeof(rlen) + sizeof(clen) + clen;
++                } else {
++                    out.write((const char *) raw_slice.data(), (std::streamsize) rlen);
++                    written += sizeof(rlen) + sizeof(clen) + rlen;
 +                }
 +            }
-+        }
-+        if (dft_comp) {
-+            out.write((const char *) comp_dft.data(), (std::streamsize) comp_dft.size());
-+        } else {
-+            for (const auto & blk : e.data->state_dft.blocks) {
-+                if (blk && blk->sz > 0) {
-+                    out.write((const char *) blk->data, (std::streamsize) blk->sz);
-+                }
-+            }
-+        }
++            const uint32_t end_mark = 0;
++            put(out, end_mark);
++            written += sizeof(end_mark);
++            return written;
++        };
++        state_comp_sz = write_chunked(e.data->state, state_framed);
++        dft_comp_sz   = write_chunked(e.data->state_dft, dft_framed);
 +        out.write((const char *) e.data->spec.data(), e.data->spec.size());
 +        for (const auto & cp : disk_ckpts) {
 +            const common_prompt_checkpoint & c = *cp;
@@ -6136,6 +6396,14 @@ index 000000000..df0100d2b
 +            out.write((const char *) c.data_dft.data(), c.data_dft.size());
 +            put(out, (uint64_t) c.data_spec.size());
 +            out.write((const char *) c.data_spec.data(), c.data_spec.size());
++        }
++        if (state_framed || dft_framed) {
++            const std::streampos end_pos = out.tellp();
++            out.seekp(state_comp_sz_pos);
++            put(out, state_comp_sz);
++            out.seekp(dft_comp_sz_pos);
++            put(out, dft_comp_sz);
++            out.seekp(end_pos);
 +        }
 +        ok = (bool) out;
 +    }
@@ -6176,48 +6444,90 @@ index 000000000..df0100d2b
 +    if (!in || tokens != e.tokens || !read_media(in, h.n_media, media) || media != e.media) {
 +        return false;
 +    }
-+    if (h.flags & LMCACHE_FLAG_STATE_COMP) {
-+        std::vector<uint8_t> comp(h.state_comp_size);
-+        in.read((char *) comp.data(), h.state_comp_size);
++    auto read_chunked_field = [&](uint64_t raw_sz, uint64_t comp_sz, uint32_t comp_flag, uint32_t framed_flag, chunked_bytes & dst) -> bool {
++        if (h.flags & framed_flag) {
++            dst.clear();
++            raw_bytes assembled;
++            assembled.resize(raw_sz);
++            size_t got = 0;
++            uint64_t bytes_left = comp_sz;
++            std::vector<uint8_t> comp_slice;
++            while (bytes_left >= sizeof(uint32_t)) {
++                uint32_t rlen = 0;
++                if (!get(in, rlen)) {
++                    return false;
++                }
++                bytes_left -= sizeof(rlen);
++                if (rlen == 0) {
++                    break;
++                }
++                uint32_t clen = 0;
++                if (bytes_left < sizeof(clen) || !get(in, clen)) {
++                    return false;
++                }
++                bytes_left -= sizeof(clen);
++                if (rlen > LMCACHE_COMP_FRAME_BYTES || got + rlen > raw_sz) {
++                    return false;
++                }
++                if (clen > 0) {
++                    if (clen > bytes_left) {
++                        return false;
++                    }
++                    comp_slice.resize(clen);
++                    in.read((char *) comp_slice.data(), clen);
++                    if (!in || !lz_decompress_bytes(comp_slice.data(), clen, assembled.data() + got, rlen)) {
++                        return false;
++                    }
++                    bytes_left -= clen;
++                } else {
++                    if (rlen > bytes_left) {
++                        return false;
++                    }
++                    in.read((char *) (assembled.data() + got), rlen);
++                    if (!in) {
++                        return false;
++                    }
++                    bytes_left -= rlen;
++                }
++                got += rlen;
++            }
++            if (got != raw_sz) {
++                return false;
++            }
++            dst.assign(assembled.data(), raw_sz, blocks);
++            return true;
++        }
++        if (h.flags & comp_flag) {
++            std::vector<uint8_t> comp(comp_sz);
++            in.read((char *) comp.data(), comp_sz);
++            if (!in) {
++                return false;
++            }
++            raw_bytes tmp;
++            tmp.resize(raw_sz);
++            if (!lz_decompress_bytes(comp.data(), comp.size(), tmp.data(), raw_sz)) {
++                return false;
++            }
++            comp.clear();
++            comp.shrink_to_fit();
++            dst.assign(tmp.data(), raw_sz, blocks);
++            return true;
++        }
++        raw_bytes tmp;
++        tmp.resize(raw_sz);
++        in.read((char *) tmp.data(), raw_sz);
 +        if (!in) {
 +            return false;
 +        }
-+        raw_bytes tmp_state;
-+        tmp_state.resize(h.state_size);
-+        if (!lz_decompress_bytes(comp.data(), comp.size(), tmp_state.data(), h.state_size)) {
-+            return false;
-+        }
-+        out.state.assign(tmp_state.data(), h.state_size, blocks);
-+    } else {
-+        raw_bytes tmp_state;
-+        tmp_state.resize(h.state_size);
-+        in.read((char *) tmp_state.data(), h.state_size);
-+        if (!in) {
-+            return false;
-+        }
-+        out.state.assign(tmp_state.data(), h.state_size, blocks);
++        dst.assign(tmp.data(), raw_sz, blocks);
++        return true;
++    };
++    if (!read_chunked_field(h.state_size, h.state_comp_size, LMCACHE_FLAG_STATE_COMP, LMCACHE_FLAG_STATE_FRAMED, out.state)) {
++        return false;
 +    }
 +    if (h.dft_size > 0) {
-+        if (h.flags & LMCACHE_FLAG_DFT_COMP) {
-+            std::vector<uint8_t> comp(h.dft_comp_size);
-+            in.read((char *) comp.data(), h.dft_comp_size);
-+            if (!in) {
-+                return false;
-+            }
-+            raw_bytes tmp_dft;
-+            tmp_dft.resize(h.dft_size);
-+            if (!lz_decompress_bytes(comp.data(), comp.size(), tmp_dft.data(), h.dft_size)) {
-+                return false;
-+            }
-+            out.state_dft.assign(tmp_dft.data(), h.dft_size, blocks);
-+        } else {
-+            raw_bytes tmp_dft;
-+            tmp_dft.resize(h.dft_size);
-+            in.read((char *) tmp_dft.data(), h.dft_size);
-+            if (!in) {
-+                return false;
-+            }
-+            out.state_dft.assign(tmp_dft.data(), h.dft_size, blocks);
++        if (!read_chunked_field(h.dft_size, h.dft_comp_size, LMCACHE_FLAG_DFT_COMP, LMCACHE_FLAG_DFT_FRAMED, out.state_dft)) {
++            return false;
 +        }
 +    } else {
 +        out.state_dft.clear();
@@ -6543,10 +6853,10 @@ index 000000000..df0100d2b
 +}
 diff --git a/tools/server/server-lmcache.h b/tools/server/server-lmcache.h
 new file mode 100644
-index 000000000..4f120fd89
+index 000000000..523853d07
 --- /dev/null
 +++ b/tools/server/server-lmcache.h
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,317 @@
 +#pragma once
 +
 +#include "common.h"
@@ -6652,7 +6962,7 @@ index 000000000..4f120fd89
 +        size_t    sz  = 0;
 +
 +        raw_bytes() = default;
-+        ~raw_bytes() { std::free(buf); }
++        ~raw_bytes() { free_mem(); }
 +        raw_bytes(const raw_bytes &) = delete;
 +        raw_bytes & operator=(const raw_bytes &) = delete;
 +        raw_bytes(raw_bytes && o) noexcept : buf(o.buf), sz(o.sz) {
@@ -6661,7 +6971,7 @@ index 000000000..4f120fd89
 +        }
 +        raw_bytes & operator=(raw_bytes && o) noexcept {
 +            if (this != &o) {
-+                std::free(buf);
++                free_mem();
 +                buf   = o.buf;
 +                sz    = o.sz;
 +                o.buf = nullptr;
@@ -6670,19 +6980,10 @@ index 000000000..4f120fd89
 +            return *this;
 +        }
 +
-+        // allocate uninitialized storage so multi-hundred-MiB saves skip single-threaded zero-fill
-+        void resize(size_t n) {
-+            if (n == sz) {
-+                return;
-+            }
-+            std::free(buf);
-+            buf = n ? static_cast<uint8_t *>(std::malloc(n)) : nullptr;
-+            if (n && !buf) {
-+                sz = 0;
-+                throw std::bad_alloc();
-+            }
-+            sz = n;
-+        }
++        // allocate uninitialized storage so multi-hundred-MiB saves skip single-threaded zero-fill;
++        // on Windows >=1 MiB buffers use VirtualAlloc/VirtualFree so pages return to the OS working set immediately.
++        void resize(size_t n);
++        void free_mem();
 +
 +        void clear() { resize(0); }
 +        uint8_t * data() { return buf; }
@@ -6860,7 +7161,8 @@ index 000000000..4f120fd89
 +    void note_restore(const entry & e, bool ok);
 +    void drop_earlier_turns(entry_it newest);
 +    size_t recompute_ram_bytes() const;
-+    void evict_ram();
++    size_t effective_max_bytes() const;
++    void evict_ram(size_t headroom_bytes = 0);
 +    void evict_disk();
 +    void load_disk_index();
 +    std::string path_of(uint64_t hash) const;

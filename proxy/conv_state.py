@@ -47,8 +47,25 @@ def sha(obj: Any, n: int = 16) -> str:
     return hashlib.sha1(obj.encode("utf-8", "replace")).hexdigest()[:n]
 
 
-def session_id(client_body: dict[str, Any]) -> str | None:
-    """Claude Code's session id from metadata.user_id (a JSON blob), else that opaque string."""
+def _header_value(headers: Any, name: str) -> str | None:
+    if not headers:
+        return None
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val:
+            return str(val).strip()
+        target = name.lower()
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == target and v:
+                return str(v).strip()
+    return None
+
+
+def session_id(client_body: dict[str, Any], headers: Any = None) -> str | None:
+    """Claude Code's session id from `x-claude-code-session-id` header or `metadata.user_id`."""
+    hdr_sid = _header_value(headers, "x-claude-code-session-id")
+    if hdr_sid:
+        return hdr_sid[:128]
     meta = client_body.get("metadata")
     raw = meta.get("user_id") if isinstance(meta, dict) else None
     if not isinstance(raw, str) or not raw:
@@ -60,16 +77,20 @@ def session_id(client_body: dict[str, Any]) -> str | None:
     return str(sid) if sid else None
 
 
-def conversation_key(client_body: dict[str, Any], messages: list[dict[str, Any]]) -> str | None:
+def conversation_key(client_body: dict[str, Any], messages: list[dict[str, Any]], headers: Any = None) -> str | None:
     """Stable id of one conversation (see the module docstring), or None when there is nothing to key on.
 
     `messages` is the translated (internal, OpenAI-shape) list BEFORE any proxy transform, so stripping
     settings and our own injections never change the key."""
     first = next((m for m in messages if isinstance(m, dict) and m.get("role") == "user"), None)
-    sid = session_id(client_body)
-    if first is None and not sid:
+    sid = session_id(client_body, headers=headers)
+    aid = _header_value(headers, "x-claude-code-agent-id")
+    if first is None and not sid and not aid:
         return None
-    return sha({"s": sid or "", "u": first.get("content") if first else None}, 20)
+    payload: dict[str, Any] = {"s": sid or "", "u": first.get("content") if first else None}
+    if aid:
+        payload["a"] = aid[:128]
+    return sha(payload, 20)
 
 
 def _default_path() -> Path:
@@ -173,6 +194,23 @@ class ConvStore:
                 for f in fields:
                     if st.pop(f, None) is not None:
                         self._dirty = True
+
+    def clear_compacted(self, active_key: str | None, sid: str | None = None, aid: str | None = None) -> list[str]:
+        """Clear stale prefix/cut/clearing state after compaction for `active_key` and prior keys in the session."""
+        fields = ("cut", "clear_point", "warm", "last_chars")
+        cleared: list[str] = []
+        with self._lock:
+            self._load()
+            for k, st in self._convs.items():
+                match = (active_key and k == active_key) or (
+                    sid and st.get("sid") == sid and (not aid or st.get("aid") == aid)
+                )
+                if not match:
+                    continue
+                if [f for f in fields if st.pop(f, None) is not None]:
+                    self._dirty = True
+                cleared.append(k)
+        return cleared
 
     def peek(self, key: str | None) -> dict[str, Any]:
         if not key:

@@ -461,12 +461,17 @@ def tool_env(key: str) -> dict[str, str]:
     # A Claude Code tool pointed at this proxy (claude-local) compacts at the server's per-conversation room,
     # not at the window Claude Code assumes for the model name; a value set in the tool's env wins.
     base = str(env.get("ANTHROPIC_BASE_URL", "")).rstrip("/")
-    if base.endswith(f":{proxy_port()}") and "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env:
+    if base.endswith(f":{proxy_port()}"):
+        if "CLAUDE_CODE_GATEWAY_HINT_HEADERS" not in env:
+            env["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] = "1"
         try:
             import llamacpp.config as llama_cfg
             w = llama_cfg.conversation_window(str(env.get("ANTHROPIC_MODEL", "")))
             if w > 0:
-                env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(w)
+                if "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env:
+                    env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(w)
+                if "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in env:
+                    env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(w)
         except Exception:
             pass
     return env
