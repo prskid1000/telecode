@@ -892,10 +892,10 @@ index d0213417f..3ab0904a5 100644
  #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index bb8bbac86..1c1ed6712 100644
+index bb8bbac86..396a39c24 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1952,6 +1952,302 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+@@ -1952,6 +1952,345 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
      return &ggml_backend_cuda_buffer_type_host;
  }
  
@@ -966,6 +966,49 @@ index bb8bbac86..1c1ed6712 100644
 +    ggml_backend_cuda_mapped_buffer_context * ctx = (ggml_backend_cuda_mapped_buffer_context *) buffer->context;
 +    ggml_cuda_set_device(ctx->device);
 +    CUDA_CHECK(cudaDeviceSynchronize());
++}
++
++static void ggml_backend_cuda_mapped_buffer_decommit(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
++#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (!buffer || !buffer->context) {
++        return;
++    }
++    auto * ctx = (ggml_backend_cuda_mapped_buffer_context *) buffer->context;
++    if (!ctx->vmm || size == 0 || ctx->gran == 0 || offset >= ctx->reserve_size) {
++        return;
++    }
++    const size_t end = std::min(offset + size, ctx->reserve_size);
++    // Only unmap slabs that lie strictly inside [offset, end) so straddling neighbors stay mapped
++    const size_t s0  = (offset + ctx->gran - 1) / ctx->gran;
++    const size_t s1  = end / ctx->gran;
++    if (s0 >= s1 || s1 > ctx->handles.size()) {
++        return;
++    }
++    bool any_committed = false;
++    {
++        std::lock_guard<std::mutex> lock(ctx->vmm_mutex);
++        for (size_t si = s0; si < s1; ++si) {
++            if (ctx->handles[si] != 0) {
++                any_committed = true;
++                break;
++            }
++        }
++    }
++    if (!any_committed) {
++        return;
++    }
++    ggml_backend_cuda_mapped_buffer_wait(buffer);
++    std::lock_guard<std::mutex> lock(ctx->vmm_mutex);
++    for (size_t si = s0; si < s1; ++si) {
++        if (ctx->handles[si] != 0) {
++            CU_CHECK(cuMemUnmap((CUdeviceptr) ((char *) ctx->ptr + si * ctx->gran), ctx->gran));
++            CU_CHECK(cuMemRelease(ctx->handles[si]));
++            ctx->handles[si] = 0;
++        }
++    }
++#else
++    GGML_UNUSED(buffer); GGML_UNUSED(offset); GGML_UNUSED(size);
++#endif
 +}
 +
 +static void ggml_backend_cuda_mapped_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -1198,7 +1241,7 @@ index bb8bbac86..1c1ed6712 100644
  //static bool ggml_backend_buffer_is_cuda_host(ggml_backend_buffer_t buffer) {
  //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
  //}
-@@ -2346,6 +2642,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -2346,6 +2685,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -1211,7 +1254,7 @@ index bb8bbac86..1c1ed6712 100644
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
-@@ -2355,6 +2657,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+@@ -2355,6 +2700,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -1224,7 +1267,7 @@ index bb8bbac86..1c1ed6712 100644
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
-@@ -2365,6 +2673,14 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+@@ -2365,6 +2716,14 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -1239,7 +1282,7 @@ index bb8bbac86..1c1ed6712 100644
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -2376,6 +2692,14 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+@@ -2376,6 +2735,14 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
  
@@ -1254,7 +1297,7 @@ index bb8bbac86..1c1ed6712 100644
      GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
  
      CUDA_CHECK(cudaMemcpy2DAsync(
-@@ -4093,7 +4417,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4093,7 +4460,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  #else
              return true;
  #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -1262,7 +1305,7 @@ index bb8bbac86..1c1ed6712 100644
          default:
              return false;
      }
-@@ -4102,7 +4425,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4102,7 +4468,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
      const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
@@ -1272,7 +1315,7 @@ index bb8bbac86..1c1ed6712 100644
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -4157,6 +4481,20 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
+@@ -4157,6 +4524,20 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
      CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
  }
  
@@ -1293,7 +1336,7 @@ index bb8bbac86..1c1ed6712 100644
  static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .get_name                = */ ggml_backend_cuda_device_get_name,
      /* .get_description         = */ ggml_backend_cuda_device_get_description,
-@@ -4173,6 +4511,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -4173,6 +4554,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -1301,7 +1344,7 @@ index bb8bbac86..1c1ed6712 100644
  };
  
  // backend reg
-@@ -4268,6 +4607,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -4268,6 +4650,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_comm_init") == 0) {
          return (void *)ggml_backend_cuda_comm_init;
      }
@@ -1310,6 +1353,9 @@ index bb8bbac86..1c1ed6712 100644
 +    }
 +    if (strcmp(name, "ggml_backend_cuda_mapped_buffer_commit") == 0) {
 +        return (void *)ggml_backend_cuda_mapped_buffer_commit;
++    }
++    if (strcmp(name, "ggml_backend_cuda_mapped_buffer_decommit") == 0) {
++        return (void *)ggml_backend_cuda_mapped_buffer_decommit;
 +    }
      if (strcmp(name, "ggml_backend_comm_free") == 0) {
          return (void *)ggml_backend_cuda_comm_free;
@@ -2051,10 +2097,10 @@ index af382cc3e..3ffa24f04 100644
  
 diff --git a/src/llama-moe-hybrid-cpu.h b/src/llama-moe-hybrid-cpu.h
 new file mode 100644
-index 000000000..a36cf68a7
+index 000000000..d67ab4e89
 --- /dev/null
 +++ b/src/llama-moe-hybrid-cpu.h
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,322 @@
 +#pragma once
 +
 +// --moe-hybrid-fused-cpu: the CPU branch of a hybrid MoE layer as two CPU ops (ggml_custom_4d), with ggml-cpu's own row quantization and
@@ -2111,6 +2157,9 @@ index 000000000..a36cf68a7
 +    int32_t end;
 +};
 +
++inline thread_local std::vector<fused_expert_hit>   tl_hits;
++inline thread_local std::vector<fused_expert_group> tl_groups;
++
 +// Group active (non-negative) routed (t, k) entries by expert id e so multi-token CPU MoE batches
 +// reuse each expert's host-RAM weight rows across all tokens hitting that expert (L1/L2 cache hit).
 +inline void build_fused_expert_groups(
@@ -2158,16 +2207,32 @@ index 000000000..a36cf68a7
 +    const int32_t * ids  = (const int32_t *) route->data;
 +
 +    const auto * tg = ggml_get_type_traits_cpu(gate->type);
++    const auto * tu = merged ? tg : ggml_get_type_traits_cpu(up->type);
 +    const auto * tq = ggml_get_type_traits_cpu(tg->vec_dot_type);
++    if (!merged && up->type != gate->type && tu->vec_dot_type != tg->vec_dot_type) {
++        // Guard: up/gate must share vec_dot_type if both consume xq
++        tu = tg;
++    }
 +    tl_rows.reset((size_t) n_tok, ggml_row_size(tg->vec_dot_type, n_embd));
 +
-+    std::vector<fused_expert_hit> hits;
-+    std::vector<fused_expert_group> groups;
-+    build_fused_expert_groups(ids, n_used, n_tok, hits, groups);
++#ifdef GGML_CPU_HAS_VEC_DOT_X4_XN_API
++    const ggml_cpu_vec_dot_x4_t x4_g = ggml_cpu_vec_dot_x4_fn(gate->type);
++    const ggml_cpu_vec_dot_x4_t x4_u = merged ? x4_g : ggml_cpu_vec_dot_x4_fn(up->type);
++    ggml_cpu_vec_dot_xn_t xn_g[9] = { nullptr };
++    ggml_cpu_vec_dot_xn_t xn_u[9] = { nullptr };
++    for (int nt = 2; nt <= 8; ++nt) {
++        xn_g[nt] = ggml_cpu_vec_dot_xn_fn(gate->type, nt);
++        xn_u[nt] = merged ? xn_g[nt] : ggml_cpu_vec_dot_xn_fn(up->type, nt);
++    }
++#endif
 +
++    build_fused_expert_groups(ids, n_used, n_tok, tl_hits, tl_groups);
++
++    const size_t g_nb1 = gate->nb[1];
++    const size_t u_nb1 = merged ? gate->nb[1] : up->nb[1];
 +    const int64_t n_blk = (n_ff + FUSED_ROW_BLOCK - 1)/FUSED_ROW_BLOCK;
 +    int64_t item = 0;
-+    for (const fused_expert_group & grp : groups) {
++    for (const fused_expert_group & grp : tl_groups) {
 +        const char * gw_base = (const char *) gate->data + (size_t) grp.e*gate->nb[2];
 +        const char * uw_base = merged ? gw_base + (size_t) n_ff*gate->nb[1]
 +                                      : (const char *) up->data + (size_t) grp.e*up->nb[2];
@@ -2177,20 +2242,69 @@ index 000000000..a36cf68a7
 +            }
 +            const int64_t r0 = b*FUSED_ROW_BLOCK;
 +            const int64_t r1 = std::min(n_ff, r0 + FUSED_ROW_BLOCK);
-+            for (int64_t r = r0; r < r1; ++r) {
-+                const char * gw = gw_base + (size_t) r*gate->nb[1];
-+                const char * uw = uw_base + (size_t) r*(merged ? gate->nb[1] : up->nb[1]);
-+                for (int32_t hi = grp.beg; hi < grp.end; ++hi) {
-+                    const int64_t t = hits[hi].t;
-+                    const int64_t k = hits[hi].k;
-+                    const void * xq = tl_rows.get((size_t) t, (const float *) ((const char *) cur->data + t*cur->nb[2]), n_embd, tq->from_float);
-+                    float * out = (float *) ((char *) dst->data + t*dst->nb[2] + k*dst->nb[1]);
++            int32_t hi = grp.beg;
++            while (hi < grp.end) {
++                const int32_t left = grp.end - hi;
++#ifdef GGML_CPU_HAS_VEC_DOT_X4_XN_API
++                int nt = 1;
++                if (left >= 2) {
++                    for (int cand = std::min<int>(left, 8); cand >= 2; --cand) {
++                        if (xn_g[cand] != nullptr && xn_u[cand] != nullptr) {
++                            nt = cand;
++                            break;
++                        }
++                    }
++                }
++                if (nt >= 2) {
++                    const void * cols[8];
++                    float * outs[8];
++                    for (int j = 0; j < nt; ++j) {
++                        const int64_t t = tl_hits[hi + j].t;
++                        const int64_t k = tl_hits[hi + j].k;
++                        cols[j] = tl_rows.get((size_t) t, (const float *) ((const char *) cur->data + t*cur->nb[2]), n_embd, tq->from_float);
++                        outs[j] = (float *) ((char *) dst->data + t*dst->nb[2] + k*dst->nb[1]);
++                    }
++                    const ggml_cpu_vec_dot_xn_t kg = xn_g[nt];
++                    const ggml_cpu_vec_dot_xn_t ku = xn_u[nt];
++                    for (int64_t r = r0; r < r1; ++r) {
++                        float gv[8], uv[8];
++                        kg((int) n_embd, gv, gw_base + (size_t) r*g_nb1, cols);
++                        ku((int) n_embd, uv, uw_base + (size_t) r*u_nb1, cols);
++                        for (int j = 0; j < nt; ++j) {
++                            const float g = gv[j];
++                            outs[j][r] = g/(1.0f + expf(-g))*uv[j];
++                        }
++                    }
++                    hi += nt;
++                    continue;
++                }
++#endif
++                const int64_t t = tl_hits[hi].t;
++                const int64_t k = tl_hits[hi].k;
++                const void * xq = tl_rows.get((size_t) t, (const float *) ((const char *) cur->data + t*cur->nb[2]), n_embd, tq->from_float);
++                float * out = (float *) ((char *) dst->data + t*dst->nb[2] + k*dst->nb[1]);
++                int64_t r = r0;
++#ifdef GGML_CPU_HAS_VEC_DOT_X4_XN_API
++                if (x4_g != nullptr && x4_u != nullptr) {
++                    for (; r + 4 <= r1; r += 4) {
++                        float gv[4], uv[4];
++                        x4_g((int) n_embd, gv, gw_base + (size_t) r*g_nb1, g_nb1, xq);
++                        x4_u((int) n_embd, uv, uw_base + (size_t) r*u_nb1, u_nb1, xq);
++                        for (int j = 0; j < 4; ++j) {
++                            const float g = gv[j];
++                            out[r + j] = g/(1.0f + expf(-g))*uv[j];
++                        }
++                    }
++                }
++#endif
++                for (; r < r1; ++r) {
 +                    float g = 0.0f;
 +                    float u = 0.0f;
-+                    tg->vec_dot((int) n_embd, &g, 0, gw, 0, xq, 0, 1);
-+                    tg->vec_dot((int) n_embd, &u, 0, uw, 0, xq, 0, 1);
++                    tg->vec_dot((int) n_embd, &g, 0, gw_base + (size_t) r*g_nb1, 0, xq, 0, 1);
++                    tu->vec_dot((int) n_embd, &u, 0, uw_base + (size_t) r*u_nb1, 0, xq, 0, 1);
 +                    out[r] = g/(1.0f + expf(-g))*u;
 +                }
++                ++hi;
 +            }
 +        }
 +    }
@@ -2214,11 +2328,18 @@ index 000000000..a36cf68a7
 +    const auto * tq = ggml_get_type_traits_cpu(td->vec_dot_type);
 +    tl_rows.reset((size_t) (n_tok*n_used), ggml_row_size(td->vec_dot_type, n_ff));
 +
-+    std::vector<fused_expert_hit> hits;
-+    std::vector<fused_expert_group> groups;
-+    build_fused_expert_groups(ids, n_used, n_tok, hits, groups);
++#ifdef GGML_CPU_HAS_VEC_DOT_X4_XN_API
++    const ggml_cpu_vec_dot_x4_t x4_d = ggml_cpu_vec_dot_x4_fn(down->type);
++    ggml_cpu_vec_dot_xn_t xn_d[9] = { nullptr };
++    for (int nt = 2; nt <= 8; ++nt) {
++        xn_d[nt] = ggml_cpu_vec_dot_xn_fn(down->type, nt);
++    }
++#endif
++
++    build_fused_expert_groups(ids, n_used, n_tok, tl_hits, tl_groups);
 +
 +    // output rows in blocks, every thread its own: zero owned slices once, then stream each active expert row across all tokens hitting it
++    const size_t d_nb1 = down->nb[1];
 +    const int64_t n_blk = (n_embd + FUSED_ROW_BLOCK - 1)/FUSED_ROW_BLOCK;
 +    for (int64_t b = ith; b < n_blk; b += nth) {
 +        const int64_t r0 = b*FUSED_ROW_BLOCK;
@@ -2227,21 +2348,69 @@ index 000000000..a36cf68a7
 +            float * out = (float *) ((char *) dst->data + t*dst->nb[1]);
 +            std::fill(out + r0, out + r1, 0.0f);
 +        }
-+        for (const fused_expert_group & grp : groups) {
++        for (const fused_expert_group & grp : tl_groups) {
 +            const char * dw_base = (const char *) down->data + (size_t) grp.e*down->nb[2];
-+            for (int64_t r = r0; r < r1; ++r) {
-+                const char * dw = dw_base + (size_t) r*down->nb[1];
-+                for (int32_t hi = grp.beg; hi < grp.end; ++hi) {
-+                    const int64_t t = hits[hi].t;
-+                    const int64_t k = hits[hi].k;
-+                    const float wk = w[t*n_used + k];
-+                    const void * aq = tl_rows.get((size_t) (t*n_used + k),
-+                            (const float *) ((const char *) act->data + t*act->nb[2] + k*act->nb[1]), n_ff, tq->from_float);
++            int32_t hi = grp.beg;
++            while (hi < grp.end) {
++                const int32_t left = grp.end - hi;
++#ifdef GGML_CPU_HAS_VEC_DOT_X4_XN_API
++                int nt = 1;
++                if (left >= 2) {
++                    for (int cand = std::min<int>(left, 8); cand >= 2; --cand) {
++                        if (xn_d[cand] != nullptr) {
++                            nt = cand;
++                            break;
++                        }
++                    }
++                }
++                if (nt >= 2) {
++                    const void * cols[8];
++                    float        wkv[8];
++                    float      * outs[8];
++                    for (int j = 0; j < nt; ++j) {
++                        const int64_t t = tl_hits[hi + j].t;
++                        const int64_t k = tl_hits[hi + j].k;
++                        wkv[j]  = w[t*n_used + k];
++                        cols[j] = tl_rows.get((size_t) (t*n_used + k),
++                                (const float *) ((const char *) act->data + t*act->nb[2] + k*act->nb[1]), n_ff, tq->from_float);
++                        outs[j] = (float *) ((char *) dst->data + t*dst->nb[1]);
++                    }
++                    const ggml_cpu_vec_dot_xn_t kd = xn_d[nt];
++                    for (int64_t r = r0; r < r1; ++r) {
++                        float sv[8];
++                        kd((int) n_ff, sv, dw_base + (size_t) r*d_nb1, cols);
++                        for (int j = 0; j < nt; ++j) {
++                            outs[j][r] += wkv[j]*sv[j];
++                        }
++                    }
++                    hi += nt;
++                    continue;
++                }
++#endif
++                const int64_t t  = tl_hits[hi].t;
++                const int64_t k  = tl_hits[hi].k;
++                const float   wk = w[t*n_used + k];
++                const void * aq = tl_rows.get((size_t) (t*n_used + k),
++                        (const float *) ((const char *) act->data + t*act->nb[2] + k*act->nb[1]), n_ff, tq->from_float);
++                float * out = (float *) ((char *) dst->data + t*dst->nb[1]);
++                int64_t r = r0;
++#ifdef GGML_CPU_HAS_VEC_DOT_X4_XN_API
++                if (x4_d != nullptr) {
++                    for (; r + 4 <= r1; r += 4) {
++                        float sv[4];
++                        x4_d((int) n_ff, sv, dw_base + (size_t) r*d_nb1, d_nb1, aq);
++                        for (int j = 0; j < 4; ++j) {
++                            out[r + j] += wk*sv[j];
++                        }
++                    }
++                }
++#endif
++                for (; r < r1; ++r) {
 +                    float s = 0.0f;
-+                    td->vec_dot((int) n_ff, &s, 0, dw, 0, aq, 0, 1);
-+                    float * out = (float *) ((char *) dst->data + t*dst->nb[1]);
++                    td->vec_dot((int) n_ff, &s, 0, dw_base + (size_t) r*d_nb1, 0, aq, 0, 1);
 +                    out[r] += wk*s;
 +                }
++                ++hi;
 +            }
 +        }
 +    }
@@ -2532,10 +2701,10 @@ index 000000000..019198b6f
 +}
 diff --git a/src/llama-moe-hybrid.cpp b/src/llama-moe-hybrid.cpp
 new file mode 100644
-index 000000000..0e555d637
+index 000000000..fb19fd67c
 --- /dev/null
 +++ b/src/llama-moe-hybrid.cpp
-@@ -0,0 +1,1628 @@
+@@ -0,0 +1,1769 @@
 +#include "llama-moe-hybrid.h"
 +
 +#include "llama-impl.h"
@@ -2724,6 +2893,10 @@ index 000000000..0e555d637
 +    static constexpr double sw_margin = 1.5;
 +    ggml_backend_event_t swap_event = nullptr;
 +    bool host_pending = false; // --moe-hybrid-dedup: swaps queued copies of evicted experts into host rows (pending_rows)
++    // --moe-hybrid-lend: pipelined async refill of lent layers on pf.copy_be while lent layers still run on CPU
++    std::vector<int32_t> refill_inflight;
++    ggml_backend_event_t ev_refill_start = nullptr;
++    ggml_backend_event_t ev_refill       = nullptr;
 +
 +    // --moe-hybrid-dedup with a copy stream (the prefetch's): a swap of a compacted layer is done in two steps so the copy of the
 +    // evicted expert out of its slot never waits in front of a graph. First its slot is copied into a free row on the copy stream
@@ -3288,16 +3461,124 @@ index 000000000..0e555d637
 +        }
 +    }
 +
-+    // the lent layers the graph about to run does not reach get their experts back, queued on the device's stream in front of it
-+    void lend_refill(size_t reach) {
++    // commit lent layers whose banks finished uploading asynchronously on pf.copy_be during the previous step
++    void refill_commit(size_t reach) {
++        if (refill_inflight.empty()) {
++            return;
++        }
++        if (ev_refill != nullptr) {
++            ggml_backend_event_wait(backend, ev_refill);
++        }
++        bool changed = false;
++        for (int32_t il : refill_inflight) {
++            layer & l = layers[il];
++            if (!l.lent || l.lend_begin < reach) {
++                continue; // re-lent immediately by this step's arena reach: stay lent (slot_tab already holds no_slot)
++            }
++            ggml_backend_tensor_set_async(backend, l.slot_tab, l.slot_of.data(), 0, l.slot_of.size()*sizeof(int32_t));
++            if (l.bias_tab != nullptr) {
++                update_bias(l);
++                ggml_backend_tensor_set_async(backend, l.bias_tab, l.bias_of.data(), 0, l.bias_of.size()*sizeof(float));
++            }
++            l.lent = false;
++            changed = true;
++            n_refill++;
++        }
++        refill_inflight.clear();
++        if (changed) {
++            version++;
++            copies_queued();
++        }
++    }
++
++    // the lent layers the graph about to run does not reach get their experts back; during small batches with a copy stream
++    // available (LLAMA_MOE_LEND_ASYNC_MB, default 512 MiB/step), the hottest layers upload asynchronously on pf.copy_be while
++    // this step executes so decode suffers no upfront PCIe stall
++    void lend_refill(int64_t n_tokens, size_t reach) {
 +        if (!lending || no_alloc) {
 +            return;
 +        }
-+        bool changed = false;
++        static const int64_t async_mb = []() {
++            const char * e = getenv("LLAMA_MOE_LEND_ASYNC_MB");
++            return e != nullptr ? atoll(e) : 512LL;
++        }();
++        std::vector<int32_t> cand;
 +        for (layer & l : layers) {
-+            if (!l.lent || l.lend_begin < reach) {
-+                continue;
++            if (l.lent && l.lend_begin >= reach) {
++                cand.push_back(l.il);
 +            }
++        }
++        if (cand.empty()) {
++            return;
++        }
++        const bool can_async = async_mb > 0 && n_tokens <= params.max_tokens && !pf.active && pf.copy_be != nullptr &&
++                std::none_of(cand.begin(), cand.end(), [&](int32_t il) { return layers[il].compact; });
++        if (can_async) {
++            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++            if (ev_refill_start == nullptr && dev != nullptr) {
++                ev_refill_start = ggml_backend_event_new(dev);
++            }
++            if (ev_refill == nullptr && dev != nullptr) {
++                ev_refill = ggml_backend_event_new(dev);
++            }
++        }
++        if (can_async && ev_refill_start != nullptr && ev_refill != nullptr) {
++            // hottest lent layers come back to VRAM slots first
++            std::vector<double> hot(layers.size(), 0.0);
++            for (int32_t il : cand) {
++                const layer & l = layers[il];
++                double sum = 0.0;
++                for (int32_t s = 0; s < n_slots; ++s) {
++                    const int32_t e = l.exp_in_slot[s];
++                    if (e >= 0) {
++                        sum += l.score[e];
++                    }
++                }
++                hot[il] = sum;
++            }
++            std::stable_sort(cand.begin(), cand.end(), [&](int32_t a, int32_t b) {
++                if (hot[a] != hot[b]) {
++                    return hot[a] > hot[b];
++                }
++                return layers[a].lend_begin > layers[b].lend_begin;
++            });
++            ggml_backend_event_record(ev_refill_start, backend);
++            ggml_backend_event_wait(pf.copy_be, ev_refill_start);
++            const size_t budget = (size_t) async_mb * 1024u * 1024u;
++            size_t queued_bytes = 0;
++            for (int32_t il : cand) {
++                layer & l = layers[il];
++                size_t l_bytes = 0;
++                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                    const ggml_tensor * w = l.experts[ip];
++                    for (int32_t s = 0; s < n_slots; ) {
++                        int32_t n = 1;
++                        while (s + n < n_slots && l.exp_in_slot[s + n] == l.exp_in_slot[s] + n) {
++                            n++;
++                        }
++                        ggml_backend_tensor_set_async(pf.copy_be, l.banks[ip], (const uint8_t *) w->data + (size_t) l.exp_in_slot[s]*w->nb[2],
++                                (size_t) s*w->nb[2], (size_t) n*w->nb[2]);
++                        s += n;
++                    }
++                    l_bytes += (size_t) n_slots*w->nb[2];
++                }
++                refill_bytes += l_bytes;
++                queued_bytes += l_bytes;
++                refill_inflight.push_back(il);
++                if (queued_bytes >= budget) {
++                    break;
++                }
++            }
++            ggml_backend_event_record(ev_refill, pf.copy_be);
++            if (lend_trace) {
++                LLAMA_LOG_WARN("llama_moe_hybrid: lend: async refill of %zu/%zu layers (%.1f MiB) started on copy stream, generated batch %lld\n",
++                        refill_inflight.size(), cand.size(), queued_bytes/1024.0/1024.0, (long long) tick);
++            }
++            return;
++        }
++        bool changed = false;
++        for (int32_t il : cand) {
++            layer & l = layers[il];
 +            if (!changed) {
 +                copies_wait();
 +            }
@@ -3352,6 +3633,12 @@ index 000000000..0e555d637
 +        }
 +        if (ev_out != nullptr) {
 +            ggml_backend_event_free(ev_out);
++        }
++        if (ev_refill_start != nullptr) {
++            ggml_backend_event_free(ev_refill_start);
++        }
++        if (ev_refill != nullptr) {
++            ggml_backend_event_free(ev_refill);
 +        }
 +        pf.buf.reset();
 +        if (pf.copy_be != nullptr) {
@@ -3509,13 +3796,17 @@ index 000000000..0e555d637
 +        }
 +    }
 +
-+    // move up to max_swaps experts, the largest score gains first, over all layers; then halve every score
++    // move up to max_swaps experts, the largest score gains first, over all layers; then decay scores
 +    void rebalance(int32_t max_swaps, bool all_slots = false) {
 +        if (no_alloc) {
 +            return;
 +        }
++        static const bool adaptive_on = []() {
++            const char * e = getenv("LLAMA_MOE_HYBRID_ADAPTIVE");
++            return e == nullptr || atoi(e) != 0;
++        }();
 +        struct swap {
-+            double  gain;
++            double  prio;
 +            int32_t il;
 +            int32_t x; // expert that gets a slot
 +            int32_t s; // slot it takes
@@ -3523,6 +3814,7 @@ index 000000000..0e555d637
 +        std::vector<swap> cand;
 +        std::vector<int32_t> order(n_expert);
 +        std::vector<int32_t> victims(n_slots);
++        std::vector<double> layer_decay(layers.size(), sw_decay);
 +        for (layer & l : layers) {
 +            if (!l.tracked || max_swaps <= 0) {
 +                continue;
@@ -3534,6 +3826,23 @@ index 000000000..0e555d637
 +            std::partial_sort(order.begin(), order.begin() + n_slots, order.end(), [&](int32_t a, int32_t b) {
 +                return l.score[a] > l.score[b];
 +            });
++            // Layer-adaptive hit elasticity (CAKE): measure top-n_slots score concentration.
++            // Highly skewed layers keep their hot working set longer (decay 0.78) and earn priority swaps;
++            // flatter layers adapt slightly faster (decay 0.62) without starving focused layers.
++            double sum_all = 0.0;
++            double sum_top = 0.0;
++            if (adaptive_on) {
++                for (int32_t x = 0; x < n_expert; ++x) {
++                    sum_all += l.score[x];
++                }
++                for (int32_t i = 0; i < n_slots; ++i) {
++                    sum_top += l.score[order[i]];
++                }
++                const double conc = sum_all > 1e-6 ? (sum_top / sum_all) : 0.0;
++                layer_decay[l.il] = std::clamp(0.60 + 0.22 * conc, 0.62, 0.78);
++            }
++            const double layer_weight = adaptive_on && sum_all > 1e-6 ? (0.75 + 0.50 * (sum_top / sum_all)) : 1.0;
++
 +            // the resident experts, lowest score first (all of them: the previous layer kept only its coldest half)
 +            victims.resize(n_slots);
 +            for (int32_t s = 0; s < n_slots; ++s) {
@@ -3564,11 +3873,11 @@ index 000000000..0e555d637
 +                if (gain < sw_margin) {
 +                    break; // additive margin: must beat victim by at least sw_margin routed weight
 +                }
-+                cand.push_back({ gain, l.il, x, s });
++                cand.push_back({ gain * layer_weight, l.il, x, s });
 +                vi++;
 +            }
 +        }
-+        std::sort(cand.begin(), cand.end(), [](const swap & a, const swap & b) { return a.gain > b.gain; });
++        std::sort(cand.begin(), cand.end(), [](const swap & a, const swap & b) { return a.prio > b.prio; });
 +        if (cand.size() > (size_t) std::max(max_swaps, 0)) {
 +            cand.resize(std::max(max_swaps, 0));
 +        }
@@ -3580,9 +3889,9 @@ index 000000000..0e555d637
 +        apply(mv);
 +        if (!cand.empty()) {
 +            for (layer & l : layers) {
-+                // Strata Breakthrough #3: 0.7 exponential decay per round preserves routing stability
++                const double dec = layer_decay[l.il];
 +                for (double & v : l.score) {
-+                    v *= sw_decay;
++                    v *= dec;
 +                }
 +            }
 +        }
@@ -3921,16 +4230,17 @@ index 000000000..0e555d637
 +        return (const int32_t *) ids->data;
 +    }
 +
-+    void before_compute(int64_t n_tokens, size_t reach) {
-+        lend_mark(reach);
-+        if (lending && !lend_warned && n_tokens <= params.max_tokens && reach > small_size) {
++    void before_compute(int64_t n_tokens, size_t layout_size) {
++        refill_commit(layout_size);
++        lend_mark(layout_size);
++        if (lending && !lend_warned && n_tokens <= params.max_tokens && layout_size > small_size) {
 +            lend_warned = true;
 +            LLAMA_LOG_WARN("llama_moe_hybrid: lend: a batch of %lld tokens needs %.2f MiB, more than the %.2f MiB kept free: it takes the "
-+                    "slots of the last layers (slower); lower --moe-hybrid-max-tokens\n", (long long) n_tokens, reach/1024.0/1024.0,
++                    "slots of the last layers (slower); lower --moe-hybrid-max-tokens\n", (long long) n_tokens, layout_size/1024.0/1024.0,
 +                    small_size/1024.0/1024.0);
 +        }
 +        before_compute_inner(n_tokens);
-+        lend_refill(reach);
++        lend_refill(n_tokens, layout_size);
 +    }
 +
 +    void before_compute_inner(int64_t n_tokens) {

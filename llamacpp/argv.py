@@ -164,6 +164,11 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("lmcache_disk_preload_pct",    "--lmcache-disk-preload-pct",  "value_nz"),
     ("lmcache_idle_flush_sec",      "--lmcache-idle-flush-sec",    "value"),
     ("lmcache_disk_strip_checkpoints", "--lmcache-disk-strip-checkpoints", "flag"),
+    ("lmcache_trunk_save",          ("--lmcache-trunk-save", "--no-lmcache-trunk-save"), "bool_pair"),
+    ("lmcache_async_save",          ("--lmcache-async-save", "--no-lmcache-async-save"), "bool_pair"),
+    ("lmcache_compress",            ("--lmcache-compress", "--no-lmcache-compress"),     "bool_pair"),
+    ("lmcache_ram_q8",              "--lmcache-ram-q8",            "flag"),
+    ("lmcache_impress",             "--lmcache-impress",           "flag"),
     ("slot_tool_ttl_sec",           "--slot-tool-ttl-sec",         "value"),
 
     # Speculative decoding:
@@ -760,12 +765,14 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
                                   "lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec", "lmcache_lazy",
                                   "lmcache_no_previous", "lmcache_min_tokens", "lmcache_disk_min_tokens",
                                   "lmcache_disk_min_delta", "lmcache_disk_spill", "lmcache_disk_preload_pct",
-                                  "lmcache_idle_flush_sec", "lmcache_disk_strip_checkpoints"})
+                                  "lmcache_idle_flush_sec", "lmcache_disk_strip_checkpoints",
+                                  "lmcache_trunk_save", "lmcache_async_save", "lmcache_compress",
+                                  "lmcache_ram_q8", "lmcache_impress"})
     elif not gcfg.get("lmcache_disk"):
         suppressed_global.update({"lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec",
                                   "lmcache_disk_min_tokens", "lmcache_disk_min_delta", "lmcache_disk_spill",
                                   "lmcache_disk_preload_pct", "lmcache_idle_flush_sec",
-                                  "lmcache_disk_strip_checkpoints"})
+                                  "lmcache_disk_strip_checkpoints", "lmcache_compress", "lmcache_impress"})
     for k, flag, kind in _GLOBAL_FLAG_SPECS:
         if k in mcfg and k not in _GLOBAL_ONLY_KEYS:
             suppressed_global.add(k)      # the model table emits it

@@ -6031,6 +6031,18 @@ def _models(window) -> QWidget:
                         "experts in pinned memory (mmap off).", default=False),
             [f"{p}.moe_hybrid"], _hy_on))
         yield
+        _sl_hy.addWidget(_patch_dep(
+            _toggle_row(f"{p}.moe_hybrid_adaptive", "Layer-Adaptive Rebalance Decay",
+                        "LLAMA_MOE_HYBRID_ADAPTIVE (patch 0002, default on): weights MoE swaps and decay by per-layer routing "
+                        "skew so heavily focused layers keep hot experts longer while flatter layers adapt faster.", default=True),
+            "0002-", [f"{p}.moe_hybrid"], _hy_on))
+        yield
+        _sl_hy.addWidget(_patch_dep(
+            _toggle_row(f"{p}.cuda_mapped_demand", "Mapped Host VMM Demand Commit & Uncommit",
+                        "GGML_CUDA_MAPPED_DEMAND (patch 0002/0003, default on): reserve mapped host KV VMM virtually, commit 2 MiB "
+                        "pinned slabs on demand, and decommit unused tail slabs on slot clear/shrink.", default=True),
+            "0002-"))
+        yield
         _sl_hy.addWidget(_dependent(
             _number_row(f"{p}.moe_hybrid_prompt_seed", "Prompt Weight", 0, 4096, 16, 0, "tok",
                         help_text="--moe-hybrid-prompt-seed N: after a prompt, its routing counts weigh as N tokens at most. "

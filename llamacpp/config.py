@@ -492,6 +492,8 @@ def parse_env_text(text: Any, source: str = "env") -> dict[str, str]:
 PATCHED_ENV_KNOBS: list[tuple[str, str, str]] = [
     # (setting, variable, kind); the patch that reads a variable is the one whose added lines name it (patcher.setting_patch_map)
     ("moe_lend_small_pools",  "LLAMA_MOE_LEND_SMALL_POOLS",    "on"),
+    ("moe_hybrid_adaptive",   "LLAMA_MOE_HYBRID_ADAPTIVE",     "off"),
+    ("cuda_mapped_demand",    "GGML_CUDA_MAPPED_DEMAND",       "off"),
     # Qwen4 attention index
     ("kv_index_vram",         "LLAMA_KV_INDEX_VRAM",           "str"),
     ("indexer_inplace",       "LLAMA_INDEXER_INPLACE",         "on"),

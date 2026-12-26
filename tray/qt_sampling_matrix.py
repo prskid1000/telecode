@@ -674,8 +674,23 @@ CACHE_ROWS: list[_Row] = [
          "--lmcache-idle-flush-sec (patch 0005): with Lazy Save + Disk Tier, wait this many seconds of continuous idle "
          "before snapshotting slots for disk so active tool turns do not stall. 0 = immediate.", 0, 3600, 5, 15),
     _Row("lmcache_disk_strip_checkpoints", "LMCache Strip Disk Checkpoints", "bool",
-         "--lmcache-disk-strip-checkpoints (patch 0005): keep only the single trailing checkpoint in disk .bin files to cut "
-         "SSD write size while preserving tail edits and append resumes."),
+         "--lmcache-disk-strip-checkpoints (patch 0005): keep only the earliest shared-prefix/fork anchor and trailing "
+         "checkpoint in disk .bin files to cut SSD write size while preserving shared prefix resumes and tail edits."),
+    _Row("lmcache_trunk_save", "LMCache Shared Trunk Snapshot", "bool",
+         "--lmcache-trunk-save / --no-lmcache-trunk-save (patch 0005): separately extract and pin compact shared-prefix "
+         "trunk snapshots (~20k) alongside long tails so full conversations never crowd out shared prefixes."),
+    _Row("lmcache_async_save", "LMCache Async Save Worker", "bool",
+         "--lmcache-async-save / --no-lmcache-async-save (patch 0005): offload chunk hashing, block deduplication, and "
+         "eviction to a background worker thread so evictions never stall active decode slots."),
+    _Row("lmcache_compress", "LMCache Disk Compression", "bool",
+         "--lmcache-compress / --no-lmcache-compress (patch 0005): lossless fast byte compression on cold disk .bin "
+         "payloads (default: on)."),
+    _Row("lmcache_ram_q8", "LMCache L2 RAM INT8 Pack (Lossy)", "bool",
+         "--lmcache-ram-q8 (patch 0005, opt-in lossy L2): INT8-quantize cooled non-trunk host RAM states when near RAM "
+         "limit to ~2x effective capacity (off by default for bit-exact outputs)."),
+    _Row("lmcache_impress", "LMCache IMPRESS Partial Disk (Lossy)", "bool",
+         "--lmcache-impress (patch 0005, opt-in lossy disk): importance-informed partial cold disk KV loading under heavy "
+         "I/O budgets (off by default for bit-exact outputs)."),
     _Row("slot_tool_ttl_sec", "Slot Tool Pause TTL (s)", "int",
          "--slot-tool-ttl-sec (patch 0005): Continuum TTL pinning for recently finished non-empty slots between agent tool calls. "
          "0 = off.", 0, 300, 5, 20),
@@ -710,7 +725,8 @@ CACHE_DEFAULTS = {"cache_ram": 8192, "cache_idle_slots": True, "ctx_checkpoints"
                   "lmcache_disk_max_mb": 65536, "lmcache_disk_idle_sec": 30, "lmcache_min_tokens": 0,
                   "lmcache_disk_min_tokens": 0, "lmcache_disk_min_delta": 0,
                   "lmcache_disk_spill": False, "lmcache_disk_preload_pct": 0, "lmcache_idle_flush_sec": 15, "lmcache_lazy": False,
-                  "lmcache_disk_strip_checkpoints": False, "slot_tool_ttl_sec": 20,
+                  "lmcache_disk_strip_checkpoints": False, "lmcache_trunk_save": True, "lmcache_async_save": True,
+                  "lmcache_compress": True, "lmcache_ram_q8": False, "lmcache_impress": False, "slot_tool_ttl_sec": 20,
                   "lmcache_no_previous": False, "ctx_checkpoint_tool_call": False,
                   "ctx_checkpoint_place": False, "prompt_share_min": 0}
 

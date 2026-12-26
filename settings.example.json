@@ -230,6 +230,12 @@
     "lmcache_disk_spill": false,
     "lmcache_disk_preload_pct": 0,
     "lmcache_idle_flush_sec": 15,
+    "lmcache_disk_strip_checkpoints": false,
+    "lmcache_trunk_save": true,
+    "lmcache_async_save": true,
+    "lmcache_compress": true,
+    "lmcache_ram_q8": false,
+    "lmcache_impress": false,
 
     "_comment_spec_type":
       "spec_type accepts a comma-separated list (v9243+). Values: none, draft-simple, draft-eagle3, draft-mtp, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache. Set spec_default=true instead to let the server auto-pick based on model heads.",

@@ -419,10 +419,31 @@ def test_lmcache_spill_min_tokens_and_defer_batch_argv(monkeypatch):
     assert a[a.index("--prompt-defer-steps") + 1] == "12"
     assert a[a.index("--prompt-defer-batch") + 1] == "512"
 
+    test_settings["llamacpp"]["lmcache_trunk_save"] = False
+    test_settings["llamacpp"]["lmcache_async_save"] = False
+    test_settings["llamacpp"]["lmcache_compress"] = False
+    test_settings["llamacpp"]["lmcache_ram_q8"] = True
+    test_settings["llamacpp"]["lmcache_impress"] = True
+    c = build_argv("m")
+    assert "--no-lmcache-trunk-save" in c
+    assert "--no-lmcache-async-save" in c
+    assert "--no-lmcache-compress" in c
+    assert "--lmcache-ram-q8" in c
+    assert "--lmcache-impress" in c
+
     test_settings["llamacpp"]["lmcache_disk"] = False
     b = build_argv("m")
     assert "--lmcache-disk-spill" not in b
     assert "--lmcache-disk-preload-pct" not in b
+    assert "--lmcache-compress" not in b
+    assert "--no-lmcache-compress" not in b
+    assert "--lmcache-impress" not in b
+
+    test_settings["llamacpp"]["models"]["m"]["moe_hybrid_adaptive"] = False
+    test_settings["llamacpp"]["models"]["m"]["cuda_mapped_demand"] = False
+    ev = lcfg.extra_env("m")
+    assert ev.get("LLAMA_MOE_HYBRID_ADAPTIVE") == "0"
+    assert ev.get("GGML_CUDA_MAPPED_DEMAND") == "0"
     assert "--lmcache-idle-flush-sec" not in b
     assert "--lmcache-min-tokens" in b
 

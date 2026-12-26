@@ -190,19 +190,24 @@ def asst_msg(text: str) -> dict:
 class Plan:
     """Every text of every scenario, drawn up front in one fixed order (independent of --scenarios)."""
 
-    def __init__(self, a: argparse.Namespace, srv: Server, src: TextSource) -> None:
-        # S: preamble + tool definitions of about --tool-tokens each until --system-tokens
-        tools, total, last_n = [], srv.count(PREAMBLE), 0
+    @staticmethod
+    def _make_system(a: argparse.Namespace, srv: Server, src: TextSource, prefix: str = "") -> tuple[str, list[str], int, int]:
+        preamble = prefix + PREAMBLE
+        tools, total, last_n = [], srv.count(preamble), 0
         while total < a.system_tokens:
             last_n = min(a.tool_tokens, max(64, a.system_tokens - total))
             t = tool_def(len(tools), src.take(last_n))
             tools.append(t)
             total += srv.count(t)
-        self.system = PREAMBLE + "".join(tools)
+        text = preamble + "".join(tools)
+        return text, tools, last_n, srv.count(text)
+
+    def __init__(self, a: argparse.Namespace, srv: Server, src: TextSource) -> None:
+        # S: preamble + tool definitions of about --tool-tokens each until --system-tokens
+        self.system, tools, last_n, self.system_tokens = self._make_system(a, srv, src)
         # the last tool's description replaced by different text of the same size: S differs in its last ~--tool-tokens
         self.system_changed = PREAMBLE + "".join(tools[:-1]) + tool_def(len(tools) - 1, src.take(last_n))
         self.n_tools = len(tools)
-        self.system_tokens = srv.count(self.system)
         sys_m = {"role": "system", "content": self.system}
 
         # continue: history to --history-tokens, ending on a user message
@@ -226,7 +231,19 @@ class Plan:
         self.rotate_turns = [[user_msg(src.take(a.turn_tokens)) for _ in range(max(0, a.rotate_rounds - 1))]
                              for _ in range(a.rotate_convs)]
         # parallel
-        self.parallel = [user_msg(src.take(a.parallel_tokens)) for _ in range(a.parallel_n)]
+        if a.parallel_group_size > 0:
+            n_groups = max(1, (a.parallel_n + a.parallel_group_size - 1) // a.parallel_group_size)
+            self.parallel_systems = [
+                {"role": "system", "content": self._make_system(a, srv, src, f"# Session Group {g}\n")[0]}
+                for g in range(n_groups)
+            ]
+            self.parallel = [
+                user_msg(f"# Request p{k} (group {k % n_groups})\n" + src.take(a.parallel_tokens))
+                for k in range(a.parallel_n)
+            ]
+        else:
+            self.parallel_systems = []
+            self.parallel = [user_msg(src.take(a.parallel_tokens)) for _ in range(a.parallel_n)]
 
 
 # ---------------------------------------------------------------------------------------------------------------- measuring
@@ -429,7 +446,13 @@ def run_scenarios(a: argparse.Namespace, plan: Plan, run: Runner, ram_sampler: R
                         convs[k] += [run.answer(last[k]), plan.rotate_turns[k][rnd - 1]]
                     last[k] = run.send(sc, f"r{k}", rnd, convs[k])
         elif sc == "parallel":
-            run.send_parallel(sc, [(f"p{k}", 0, [sys_m, plan.parallel[k]]) for k in range(a.parallel_n)])
+            if plan.parallel_systems:
+                n_groups = len(plan.parallel_systems)
+                items = [(f"p{k}_g{k % n_groups}", 0, [plan.parallel_systems[k % n_groups], plan.parallel[k]])
+                         for k in range(a.parallel_n)]
+            else:
+                items = [(f"p{k}", 0, [sys_m, plan.parallel[k]]) for k in range(a.parallel_n)]
+            run.send_parallel(sc, items)
         if marks:
             marks.end(sc)
 
@@ -718,6 +741,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--rotate-rounds", type=int, default=2, help="rotate: round-robin rounds")
     ap.add_argument("--parallel-n", type=int, default=5, help="parallel: requests sent at once")
     ap.add_argument("--parallel-tokens", type=int, default=1000, help="parallel: size of each user message")
+    ap.add_argument("--parallel-group-size", type=int, default=0,
+                    help="parallel: if > 0, requests share a ~--system-tokens prefix in groups of this size (k %% n_groups)")
     ap.add_argument("--n-predict", type=int, default=32)
     ap.add_argument("--n-probs", type=int, default=5, help="top-N probabilities per generated token")
     ap.add_argument("--seed", type=int, default=1)
@@ -801,7 +826,7 @@ def _run(args: argparse.Namespace) -> int:
     child_env = lcfg.spawn_env(args.model)
     workload = {k: getattr(args, k) for k in ("scenarios", "system_tokens", "tool_tokens", "history_tokens", "turns", "turn_tokens",
                                               "summary_tokens", "rotate_convs", "rotate_tokens", "rotate_rounds", "rotate_burst", "parallel_n",
-                                              "parallel_tokens", "n_probs", "seed", "sampling", "answers", "no_template", "no_cache", "no_system")}
+                                              "parallel_tokens", "parallel_group_size", "n_probs", "seed", "sampling", "answers", "no_template", "no_cache", "no_system")}
     rec.set_config(model=args.model, model_file=next((cmd[i + 1] for i, x in enumerate(cmd[:-1]) if x in ("--model", "-m")), ""),
                    argv=cmd, env=child_env if child_env is not None else dict(os.environ), slots=args.slots,
                    depth=args.system_tokens, prompts=None, n_predict=args.n_predict, sampling=args.sampling, sets=args.set,

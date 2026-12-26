@@ -23,8 +23,8 @@ from pathlib import Path
 KERNELS = [
     ("q4_0_q8_0", "GGML_TYPE_Q4_0"), ("q4_1_q8_1", "GGML_TYPE_Q4_1"), ("q5_0_q8_0", "GGML_TYPE_Q5_0"),
 ]
-# hand-written in quants.c (IQ4_XS, IQ3_S: leaner per-row algorithms, four calls each)
-HAND = [("iq4_xs_q8_K", "GGML_TYPE_IQ4_XS"), ("iq3_s_q8_K", "GGML_TYPE_IQ3_S")]
+# hand-written in quants.c (IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS: shared-activation four-row loops)
+HAND = [("iq4_xs_q8_K", "GGML_TYPE_IQ4_XS"), ("iq3_s_q8_K", "GGML_TYPE_IQ3_S"), ("iq3_xxs_q8_K", "GGML_TYPE_IQ3_XXS"), ("iq2_s_q8_K", "GGML_TYPE_IQ2_S"), ("iq2_xxs_q8_K", "GGML_TYPE_IQ2_XXS")]
 
 LOOP_VARS = {"i", "ib", "ibl"}
 DECL = re.compile(r"^\s+(?:static\s+)?(?:const\s+)?(?:unsigned\s+)?\w+(?:\s+GGML_RESTRICT)?[\s\*]+(\w+)\s*(\[[^\]]*\])?\s*(=|;)")
