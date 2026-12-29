@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Telecode — Model Lab &amp; Live Weight Editor</title>
+  <link rel="stylesheet" href="/shared/lab.css" />
+</head>
+<body>
+  <div id="telecode-appnav" data-app="lab"></div>
+  <main class="lab-shell">
+    <header class="lab-header">
+      <div class="lab-title">
+        <h1>Model Lab &amp; Live Weight Surgery</h1>
+        <p>Engine-native tensor editor, AlphaEdit nullspace steering, McNemar damage maps, MoE/QSA telemetry &amp; KV tier analytics.</p>
+      </div>
+      <div class="lab-pills" id="lab-status-pills">
+        <span class="pill" id="pill-model">model: —</span>
+        <span class="pill" id="pill-lw">live-weights: —</span>
+        <span class="pill" id="pill-rt">routing-trace: —</span>
+      </div>
+    </header>
+
+    <nav class="lab-tabs">
+      <button class="tab-btn active" data-tab="weights">Weight Inspector &amp; Editor</button>
+      <button class="tab-btn" data-tab="damage">Causal Damage Map</button>
+      <button class="tab-btn" data-tab="routing">MoE / QSA &amp; GGUF Scanner</button>
+      <button class="tab-btn" data-tab="kv">KV Cache &amp; Valkey L3</button>
+      <button class="tab-btn" data-tab="evolve">Harness Evolution (DGM)</button>
+    </nav>
+
+    <!-- Tab 1: Weight Inspector & Editor -->
+    <section class="tab-panel active" id="tab-weights">
+      <div class="grid-2">
+        <div class="card">
+          <h2><span>Loaded Tensors</span><button class="btn" id="btn-refresh-tensors">Refresh</button></h2>
+          <div class="row">
+            <input id="tensor-filter" placeholder="Filter e.g. blk.4.ffn_down" style="flex:1" />
+          </div>
+          <div class="tensor-list" id="tensor-list"></div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span id="sel-tensor-title">Select a tensor to inspect</span>
+            <span style="display:flex;gap:6px">
+              <button class="btn" id="btn-undo">Undo</button>
+              <button class="btn danger" id="btn-restore">Restore All</button>
+              <button class="btn primary" id="btn-export-gguf">Export Patched GGUF</button>
+            </span>
+          </h2>
+
+          <div class="metric-grid" id="tensor-metrics"></div>
+          <canvas class="heatmap" id="weight-canvas" width="760" height="150"></canvas>
+
+          <div class="row" style="margin-top:12px">
+            <label>Block/Expert<input id="ed-block" type="number" value="0" min="0" style="width:90px" /></label>
+            <label>Row<input id="ed-row" type="number" value="0" min="0" style="width:90px" /></label>
+            <label>Scope
+              <select id="ed-scope">
+                <option value="row">row</option>
+                <option value="block" selected>block</option>
+                <option value="cell">cell</option>
+                <option value="tensor">tensor</option>
+              </select>
+            </label>
+            <label>Op
+              <select id="ed-op">
+                <option value="scale">scale (*v)</option>
+                <option value="add">add (+v)</option>
+                <option value="set">set (=v)</option>
+                <option value="zero">zero</option>
+                <option value="noise">noise (±v)</option>
+                <option value="row_vector">row_vector</option>
+              </select>
+            </label>
+            <label>Value / Scale<input id="ed-value" type="number" step="0.01" value="0.95" style="width:95px" /></label>
+            <label>Col<input id="ed-col" type="number" value="0" min="0" style="width:80px" /></label>
+            <label>Seed<input id="ed-seed" type="number" value="42" style="width:80px" /></label>
+          </div>
+          <div class="row">
+            <label style="flex:1">Row Vector / AlphaEdit Nullspace Basis (optional JSON)
+              <input id="ed-nullspace" placeholder='optional JSON: {"vector_vals":[...], "nullspace_basis":[[...]]}' />
+            </label>
+          </div>
+          <div class="row">
+            <label style="flex:1">Hypothesis / Audit Note
+              <input id="ed-hyp" placeholder="e.g. dampening blk.4 ffn_down outlier improves syntax compliance without hurting math" />
+            </label>
+            <button class="btn" id="btn-read-slice" style="margin-top:16px">Read Slice</button>
+            <button class="btn primary" id="btn-apply-edit" style="margin-top:16px">Apply Surgical Edit</button>
+          </div>
+
+          <h2 style="margin-top:12px">Quantization Honesty &amp; Audit Timeline</h2>
+          <pre class="logbox" id="edit-journal"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Causal Damage Map -->
+    <section class="tab-panel" id="tab-damage">
+      <div class="card">
+        <h2>
+          <span>Paired Deterministic Evaluation (temp=0, fixed seed, McNemar exact test)</span>
+          <button class="btn primary" id="btn-run-damage">Run Paired Before/After Probe</button>
+        </h2>
+        <p style="color:var(--muted);margin-top:0">Tests baseline vs your active surgical edit spec (and optional random-sibling control) across coding, math, JSON, and tool selection probes, restoring cleanly afterwards.</p>
+        <div class="row">
+          <label style="flex:1">Control Tensor (optional random sibling for specificity check)
+            <input id="dm-ctrl-tensor" placeholder="e.g. blk.5.ffn_down.weight" />
+          </label>
+          <label>Seed<input id="dm-seed" type="number" value="42" style="width:90px" /></label>
+        </div>
+        <div class="metric-grid" id="damage-summary"></div>
+        <table class="tbl" id="damage-table">
+          <thead><tr><th>Probe</th><th>Before</th><th>After</th><th>Before Output</th><th>After Output</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Tab 3: MoE / QSA & GGUF Scanner -->
+    <section class="tab-panel" id="tab-routing">
+      <div class="grid-even">
+        <div class="card">
+          <h2><span>Live Layer Skip Mask (--live-weights)</span></h2>
+          <div class="row">
+            <label>Skip Start Layer<input id="mask-start" type="number" value="0" style="width:90px" /></label>
+            <label>Skip End Layer (exclusive)<input id="mask-end" type="number" value="0" style="width:90px" /></label>
+            <button class="btn primary" id="btn-layer-mask" style="margin-top:16px">Apply Layer Mask</button>
+          </div>
+          <h2><span>Live MoE &amp; QSA Routing Diagnostics</span><button class="btn" id="btn-refresh-routing">Poll /diag/routing</button></h2>
+          <pre class="logbox" id="routing-box"></pre>
+        </div>
+
+        <div class="card">
+          <h2><span>Offline GGUF MoE &amp; Super Weight Scanner</span></h2>
+          <div class="row">
+            <label style="flex:1">Model Key or GGUF Path<input id="scan-path" placeholder="model key from settings or D:/path/to/model.gguf" /></label>
+            <button class="btn primary" id="btn-scan-gguf" style="margin-top:16px">Scan GGUF</button>
+          </div>
+          <pre class="logbox" id="scan-box"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: KV Cache & Valkey L3 -->
+    <section class="tab-panel" id="tab-kv">
+      <div class="card">
+        <h2><span>KV Tiering, Recompute Share &amp; Valkey L3 Telemetry</span><button class="btn" id="btn-refresh-kv">Refresh</button></h2>
+        <div class="metric-grid" id="kv-metrics"></div>
+        <div class="grid-even">
+          <div>
+            <h2>Context Length Buckets</h2>
+            <table class="tbl" id="kv-buckets">
+              <thead><tr><th>Bucket</th><th>Requests</th><th>Hit Rate %</th><th>Avg TTFT (ms)</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div>
+            <h2>GGUF KV Working-Set Capacity &amp; Valkey L3</h2>
+            <pre class="logbox" id="kv-capacity-box"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 5: Harness Evolution (DGM + Verifiable Replay) -->
+    <section class="tab-panel" id="tab-evolve">
+      <div class="card">
+        <h2>
+          <span>Self-Evolving Skills, System Prompts &amp; Tool Rules (DGM Archive + temp=0 Verifier)</span>
+          <button class="btn" id="btn-evolve-load">Load Archive</button>
+        </h2>
+        <div class="row">
+          <label>Kind
+            <select id="ev-kind">
+              <option value="skill">skill (SKILL.md)</option>
+              <option value="tool_rule">tool_rule</option>
+              <option value="system_instruction">system_instruction</option>
+            </select>
+          </label>
+          <label style="flex:1">Target Name / Path<input id="ev-target" placeholder="e.g. coding-rules or tool_formatting" /></label>
+          <label>Rollback Node ID<input id="ev-rollback-id" placeholder="gen0" style="width:95px" /></label>
+          <button class="btn danger" id="btn-evolve-rollback" style="margin-top:16px">Rollback</button>
+        </div>
+        <div class="row">
+          <label style="flex:1">Candidate Text (leave blank to auto-synthesize failure-targeted improvement)
+            <textarea id="ev-candidate" rows="4" style="width:100%" placeholder="Optional candidate SKILL.md / system prompt / tool rule..."></textarea>
+          </label>
+        </div>
+        <div class="row">
+          <label style="flex:1">Mutation Note<input id="ev-note" placeholder="e.g. enforce raw JSON + AST verify before edit" /></label>
+          <button class="btn primary" id="btn-evolve-run" style="margin-top:16px">Evaluate &amp; Promote If Better</button>
+        </div>
+        <pre class="logbox" id="evolve-box"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script src="/shared/appnav.js"></script>
+  <script src="/shared/lab.js"></script>
+</body>
+</html>

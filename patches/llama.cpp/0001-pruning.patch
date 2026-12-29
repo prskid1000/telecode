@@ -3,10 +3,10 @@ Add-on: Memory savers that drop work or weights, each off by default. --head-sub
 Base: upstream master 571cefad8 (b13368 + 4). Independent: applies alone or with any of the others (git apply --3way, llamacpp/patch_union.py).
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index fba91052e11f7c59fde107aba9c070e80537fa13..b3a618de47aaf537861c572fdd308e23d2251642 100644
+index fba91052e11f7c59fde107aba9c070e80537fa13..6e8d7c58410fca794dbd2fdf03346fabb657cb5b 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -2811,6 +2811,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2811,6 +2811,70 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_cache_cpu_share = share;
          }
      ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
@@ -53,6 +53,27 @@ index fba91052e11f7c59fde107aba9c070e80537fa13..b3a618de47aaf537861c572fdd308e23
 +            params.speculative.draft.head_subset_ids = value;
 +        }
 +    ).set_env("LLAMA_ARG_SPEC_DRAFT_HEAD_SUBSET_IDS"));
++    add_opt(common_arg(
++        {"--live-weights"},
++        "enable opt-in live tensor inspection/editing endpoints (/weights/*) in llama-server (default: off)",
++        [](common_params & params) {
++            params.live_weights = true;
++        }
++    ).set_env("LLAMA_ARG_LIVE_WEIGHTS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--live-weights-token"}, "TOKEN",
++        "owner token required in X-Telecode-Owner for mutating /weights/* calls (default: auto-generated when --live-weights is set)",
++        [](common_params & params, const std::string & value) {
++            params.live_weights_token = value;
++        }
++    ).set_env("LLAMA_ARG_LIVE_WEIGHTS_TOKEN").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--routing-trace"},
++        "enable opt-in MoE router & QSA sparse-indexer telemetry exposed at /diag/routing (default: off)",
++        [](common_params & params) {
++            params.routing_trace = true;
++        }
++    ).set_env("LLAMA_ARG_ROUTING_TRACE").set_examples({LLAMA_EXAMPLE_SERVER}));
      add_opt(common_arg(
          {"-ncffn", "--n-cpu-ffn"}, "N",
          "keep the dense FFN weights of the first N layers in the CPU\n"
@@ -71,7 +92,7 @@ index 5cd1fcbb909126651d7bc81702917ca3c1f69794..7640167a05a36a5e5abf6f923ac7f169
  }
  
 diff --git a/common/common.h b/common/common.h
-index ae99a08097aab7e27e1c5c6a4bd5e956bfba78e3..7cda04f5f38552ec63cd1dbc842721f8e615d3f7 100644
+index ae99a08097aab7e27e1c5c6a4bd5e956bfba78e3..ce8bed7d4360fd34ac653ad60ab56f5747becbd1 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -358,6 +358,9 @@ struct common_params_speculative_draft {
@@ -84,13 +105,16 @@ index ae99a08097aab7e27e1c5c6a4bd5e956bfba78e3..7cda04f5f38552ec63cd1dbc842721f8
      common_params_model mparams;
  
      llama_context * ctx_tgt = nullptr;
-@@ -625,6 +628,10 @@ struct common_params {
+@@ -625,6 +628,13 @@ struct common_params {
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
  
 +
 +    int32_t     head_subset = 0; // rows of the output head kept in device memory, set for the draft context
 +    std::string head_subset_ids;
++    bool        live_weights = false; // --live-weights: opt-in engine-native tensor read/edit/undo API
++    std::string live_weights_token;   // --live-weights-token: owner secret for mutating routes
++    bool        routing_trace = false; // --routing-trace: opt-in MoE router & QSA indexer telemetry
 +
      common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
  
@@ -197,14 +221,15 @@ index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..96f667b24270467297a8b1070260e5de
          // if it returns true, execution of llama_decode() will be aborted
          // currently works only with CPU execution
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487411eeead95e75076f936ab4c1e2518e2a..6279b02d1aa4a6839a358c2a3828bfc7cd4ce482 100644
+index 426c487411eeead95e75076f936ab4c1e2518e2a..de0b567ed53f2f18f8fcfbc013fc853827909b18 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -37,6 +37,7 @@ set(LLAMA_CORE_SOURCES
+@@ -37,6 +37,8 @@ set(LLAMA_CORE_SOURCES
      llama-model-loader.cpp
      llama-model-saver.cpp
      llama-model.cpp
 +    llama-pruning.cpp
++    llama-live-weights.cpp
      llama-quant.cpp
      llama-sampler.cpp
      llama-vocab.cpp
@@ -394,6 +419,825 @@ index af382cc3e315edbbcf10a7b35afd59d857b296de..ac037589def6bdb086ec9a044790c467
  
      const llama_hadamard * hdmd;
  
+diff --git a/src/llama-live-weights.cpp b/src/llama-live-weights.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7c457c7ed
+--- /dev/null
++++ b/src/llama-live-weights.cpp
+@@ -0,0 +1,645 @@
++#include "llama-live-weights.h"
++
++#include "llama-model.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <numeric>
++#include <random>
++
++namespace {
++
++int64_t lw_now_ms() {
++    return (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::system_clock::now().time_since_epoch()).count();
++}
++
++std::string lw_backend_name(const ggml_tensor * t) {
++    if (!t || !t->buffer) {
++        return "none";
++    }
++    const char * bn = ggml_backend_buffer_name(t->buffer);
++    return bn ? std::string(bn) : std::string("unknown");
++}
++
++bool lw_is_contiguous_2d_or_3d(const ggml_tensor * t) {
++    if (!t || t->ne[3] != 1) {
++        return false;
++    }
++    const size_t row_bytes = ggml_row_size(t->type, t->ne[0]);
++    if (t->nb[1] != row_bytes) {
++        return false;
++    }
++    if (t->ne[2] > 1 && t->nb[2] != row_bytes * (size_t) t->ne[1]) {
++        return false;
++    }
++    return true;
++}
++
++} // namespace
++
++bool llama_live_weights_store::tensor_supports_rw(const ggml_tensor * t, bool & requires_imatrix) {
++    requires_imatrix = false;
++    if (!t || !t->buffer || !lw_is_contiguous_2d_or_3d(t)) {
++        return false;
++    }
++    if (t->type == GGML_TYPE_F32) {
++        return true;
++    }
++    const auto * traits = ggml_get_type_traits(t->type);
++    if (!traits || !traits->to_float) {
++        return false;
++    }
++    requires_imatrix = ggml_quantize_requires_imatrix(t->type);
++    switch (t->type) {
++        case GGML_TYPE_F16:
++        case GGML_TYPE_BF16:
++        case GGML_TYPE_Q4_0:
++        case GGML_TYPE_Q4_1:
++        case GGML_TYPE_Q5_0:
++        case GGML_TYPE_Q5_1:
++        case GGML_TYPE_Q8_0:
++        case GGML_TYPE_Q2_K:
++        case GGML_TYPE_Q3_K:
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_K:
++        case GGML_TYPE_Q6_K:
++        case GGML_TYPE_IQ2_XXS:
++        case GGML_TYPE_IQ2_XS:
++        case GGML_TYPE_IQ3_XXS:
++        case GGML_TYPE_IQ3_S:
++        case GGML_TYPE_IQ2_S:
++        case GGML_TYPE_IQ1_S:
++        case GGML_TYPE_IQ1_M:
++        case GGML_TYPE_IQ4_NL:
++        case GGML_TYPE_IQ4_XS:
++            return true;
++        default:
++            return false;
++    }
++}
++
++void llama_live_weights_store::dequantize_row(ggml_type type, const uint8_t * raw, float * dst, int64_t n) {
++    if (type == GGML_TYPE_F32) {
++        std::memcpy(dst, raw, (size_t) n * sizeof(float));
++        return;
++    }
++    const auto * traits = ggml_get_type_traits(type);
++    traits->to_float(raw, dst, n);
++}
++
++bool llama_live_weights_store::quantize_row(ggml_type type, const float * src, uint8_t * dst, int64_t n) {
++    if (type == GGML_TYPE_F32) {
++        std::memcpy(dst, src, (size_t) n * sizeof(float));
++        return true;
++    }
++    const auto * traits = ggml_get_type_traits(type);
++    if (!traits || (n % traits->blck_size) != 0) {
++        return false;
++    }
++    std::vector<float> unit_imatrix;
++    const float * imatrix = nullptr;
++    if (ggml_quantize_requires_imatrix(type)) {
++        unit_imatrix.assign((size_t) n, 1.0f);
++        imatrix = unit_imatrix.data();
++    }
++    const size_t written = ggml_quantize_chunk(type, src, dst, 0, 1, n, imatrix);
++    return written > 0;
++}
++
++void llama_live_weights_store::project_nullspace(std::vector<float> & delta, const std::vector<std::vector<float>> & basis) {
++    if (delta.empty() || basis.empty()) {
++        return;
++    }
++    const size_t d = delta.size();
++    std::vector<std::vector<double>> ortho;
++    ortho.reserve(basis.size());
++    for (const auto & row : basis) {
++        if (row.size() != d) {
++            continue;
++        }
++        std::vector<double> v(d);
++        for (size_t i = 0; i < d; ++i) {
++            v[i] = (double) row[i];
++        }
++        for (const auto & q : ortho) {
++            double dot = 0.0;
++            for (size_t i = 0; i < d; ++i) dot += v[i] * q[i];
++            for (size_t i = 0; i < d; ++i) v[i] -= dot * q[i];
++        }
++        double norm2 = 0.0;
++        for (double x : v) norm2 += x * x;
++        if (norm2 > 1e-18) {
++            const double inv = 1.0 / std::sqrt(norm2);
++            for (double & x : v) x *= inv;
++            ortho.push_back(std::move(v));
++        }
++    }
++    std::vector<double> d64(d);
++    for (size_t i = 0; i < d; ++i) d64[i] = (double) delta[i];
++    for (const auto & q : ortho) {
++        double dot = 0.0;
++        for (size_t i = 0; i < d; ++i) dot += d64[i] * q[i];
++        for (size_t i = 0; i < d; ++i) d64[i] -= dot * q[i];
++    }
++    for (size_t i = 0; i < d; ++i) delta[i] = (float) d64[i];
++}
++
++void llama_live_weights_store::attach_tensors(std::vector<std::pair<std::string, ggml_tensor *>> tensors) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    tensors_ = std::move(tensors);
++    by_name_.clear();
++    pristine_.clear();
++    undo_stack_.clear();
++    for (const auto & kv : tensors_) {
++        if (kv.second) {
++            by_name_[kv.first] = kv.second;
++        }
++    }
++}
++
++void llama_live_weights_store::attach_model(const llama_model * model) {
++    if (!model) {
++        attach_tensors({});
++        return;
++    }
++    attach_tensors(llama_internal_get_tensor_map(model));
++}
++
++void llama_lw_get_layer_mask(const llama_model * model, int32_t & start, int32_t & end, int32_t & n_layer) {
++    if (!model) {
++        start = -1;
++        end = -1;
++        n_layer = 0;
++        return;
++    }
++    start = model->prune_layer_start;
++    end = model->prune_layer_end;
++    n_layer = (int32_t) model->hparams.n_layer();
++}
++
++void llama_lw_set_layer_mask(llama_model * model, int32_t start, int32_t end, int32_t & n_layer) {
++    if (!model) {
++        n_layer = 0;
++        return;
++    }
++    n_layer = (int32_t) model->hparams.n_layer();
++    if (start < 0 || end < start) {
++        model->prune_layer_start = -1;
++        model->prune_layer_end = -1;
++    } else {
++        model->prune_layer_start = std::max<int32_t>(0, start);
++        model->prune_layer_end = std::min<int32_t>(n_layer - 2, end);
++    }
++}
++
++ggml_tensor * llama_live_weights_store::find_tensor_locked(const std::string & name) const {
++    auto it = by_name_.find(name);
++    return it == by_name_.end() ? nullptr : it->second;
++}
++
++void llama_live_weights_store::save_pristine_locked(const std::string & name, size_t off, size_t len, const std::vector<uint8_t> & raw) {
++    slice_key key{name, off, len};
++    if (pristine_.find(key) != pristine_.end()) {
++        return;
++    }
++    // Check if an existing pristine slice covers [off, off+len)
++    for (const auto & [k, buf] : pristine_) {
++        if (k.name == name && k.offset <= off && k.offset + k.len >= off + len) {
++            return;
++        }
++    }
++    pristine_.emplace(std::move(key), raw);
++}
++
++std::vector<uint8_t> llama_live_weights_store::read_pristine_or_current_locked(ggml_tensor * t, const std::string & name, size_t off, size_t len) const {
++    for (const auto & [k, buf] : pristine_) {
++        if (k.name == name && k.offset <= off && k.offset + k.len >= off + len) {
++            const size_t rel = off - k.offset;
++            return std::vector<uint8_t>(buf.begin() + rel, buf.begin() + rel + len);
++        }
++    }
++    std::vector<uint8_t> cur(len);
++    ggml_backend_tensor_get(t, cur.data(), off, len);
++    return cur;
++}
++
++std::vector<llama_lw_tensor_info> llama_live_weights_store::list_tensors() const {
++    std::lock_guard<std::mutex> lock(mtx_);
++    std::map<std::string, bool> edited_map;
++    for (const auto & u : undo_stack_) {
++        edited_map[u.tensor_name] = true;
++    }
++    std::vector<llama_lw_tensor_info> out;
++    out.reserve(tensors_.size());
++    for (const auto & [name, t] : tensors_) {
++        if (!t) continue;
++        bool req_im = false;
++        const bool ok = tensor_supports_rw(t, req_im);
++        llama_lw_tensor_info info;
++        info.name = name;
++        info.type = ggml_type_name(t->type);
++        info.ne = {t->ne[0], t->ne[1], t->ne[2], t->ne[3]};
++        info.nbytes = ggml_nbytes(t);
++        info.backend = lw_backend_name(t);
++        info.editable = ok;
++        info.edited = edited_map.count(name) > 0;
++        info.requires_imatrix = req_im;
++        out.push_back(std::move(info));
++    }
++    return out;
++}
++
++llama_lw_read_result llama_live_weights_store::read_slice(const std::string & name, int64_t row, int64_t block, int64_t col, int64_t count) const {
++    std::lock_guard<std::mutex> lock(mtx_);
++    llama_lw_read_result res;
++    res.name = name;
++    ggml_tensor * t = find_tensor_locked(name);
++    if (!t) {
++        res.error = "tensor not found";
++        return res;
++    }
++    bool req_im = false;
++    if (!tensor_supports_rw(t, req_im)) {
++        res.error = "tensor format or layout is not readable";
++        return res;
++    }
++    if (block < 0 || block >= t->ne[2] || row < 0 || row >= t->ne[1]) {
++        res.error = "row or block out of range";
++        return res;
++    }
++    const int64_t width = t->ne[0];
++    const int64_t c0 = std::max<int64_t>(0, std::min(col, width - 1));
++    const int64_t n_take = std::max<int64_t>(1, std::min(count, width - c0));
++    const size_t row_bytes = ggml_row_size(t->type, width);
++    const size_t off = (size_t) block * (size_t) t->ne[1] * row_bytes + (size_t) row * row_bytes;
++
++    std::vector<uint8_t> cur_raw(row_bytes);
++    ggml_backend_tensor_get(t, cur_raw.data(), off, row_bytes);
++    std::vector<uint8_t> orig_raw = read_pristine_or_current_locked(t, name, off, row_bytes);
++
++    std::vector<float> cur_f((size_t) width);
++    std::vector<float> orig_f((size_t) width);
++    dequantize_row(t->type, cur_raw.data(), cur_f.data(), width);
++    dequantize_row(t->type, orig_raw.data(), orig_f.data(), width);
++
++    float mn = cur_f[0], mx = cur_f[0];
++    double norm2 = 0.0;
++    for (int64_t i = 0; i < width; ++i) {
++        const float v = cur_f[(size_t) i];
++        mn = std::min(mn, v);
++        mx = std::max(mx, v);
++        norm2 += (double) v * (double) v;
++    }
++
++    res.ok = true;
++    res.type = ggml_type_name(t->type);
++    res.ne = {t->ne[0], t->ne[1], t->ne[2], t->ne[3]};
++    res.row = row;
++    res.block = block;
++    res.col = c0;
++    res.row_width = width;
++    res.row_min = mn;
++    res.row_max = mx;
++    res.row_norm = (float) std::sqrt(norm2);
++    res.values.assign(cur_f.begin() + c0, cur_f.begin() + c0 + n_take);
++    res.original.assign(orig_f.begin() + c0, orig_f.begin() + c0 + n_take);
++    return res;
++}
++
++llama_lw_stats_result llama_live_weights_store::tensor_stats(const std::string & name, int64_t block, size_t max_rows) const {
++    std::lock_guard<std::mutex> lock(mtx_);
++    llama_lw_stats_result res;
++    res.name = name;
++    ggml_tensor * t = find_tensor_locked(name);
++    if (!t) {
++        res.error = "tensor not found";
++        return res;
++    }
++    bool req_im = false;
++    if (!tensor_supports_rw(t, req_im)) {
++        res.error = "tensor format or layout is not readable";
++        return res;
++    }
++    if (block < 0 || block >= t->ne[2]) {
++        res.error = "block out of range";
++        return res;
++    }
++    const int64_t width = t->ne[0];
++    const int64_t total_rows = t->ne[1];
++    const int64_t n_rows = (max_rows > 0 && total_rows > (int64_t) max_rows) ? (int64_t) max_rows : total_rows;
++    res.partial = n_rows < total_rows;
++    const size_t row_bytes = ggml_row_size(t->type, width);
++    const size_t block_off = (size_t) block * (size_t) total_rows * row_bytes;
++
++    std::vector<uint8_t> raw_row(row_bytes);
++    std::vector<float> vals;
++    vals.reserve((size_t) n_rows * (size_t) width);
++    std::vector<float> row_f((size_t) width);
++
++    double sum = 0.0, sum2 = 0.0;
++    size_t zeros = 0, diffs = 0;
++    std::vector<llama_lw_stats_result::outlier_entry> top;
++
++    for (int64_t r = 0; r < n_rows; ++r) {
++        const size_t off = block_off + (size_t) r * row_bytes;
++        ggml_backend_tensor_get(t, raw_row.data(), off, row_bytes);
++        dequantize_row(t->type, raw_row.data(), row_f.data(), width);
++        const auto orig_raw = read_pristine_or_current_locked(t, name, off, row_bytes);
++        std::vector<float> orig_f;
++        const bool check_diff = orig_raw != raw_row;
++        if (check_diff) {
++            orig_f.resize((size_t) width);
++            dequantize_row(t->type, orig_raw.data(), orig_f.data(), width);
++        }
++        for (int64_t c = 0; c < width; ++c) {
++            const float v = row_f[(size_t) c];
++            vals.push_back(v);
++            sum += v;
++            sum2 += (double) v * (double) v;
++            if (v == 0.0f) ++zeros;
++            if (check_diff && orig_f[(size_t) c] != v) ++diffs;
++            if (top.size() < 8 || std::fabs(v) > std::fabs(top.back().value)) {
++                top.push_back({r, c, v});
++                std::sort(top.begin(), top.end(), [](const auto & a, const auto & b) {
++                    return std::fabs(a.value) > std::fabs(b.value);
++                });
++                if (top.size() > 8) top.pop_back();
++            }
++        }
++    }
++
++    if (vals.empty()) {
++        res.error = "empty tensor";
++        return res;
++    }
++    const size_t n = vals.size();
++    const double mean = sum / (double) n;
++    const double var = std::max(0.0, (sum2 / (double) n) - mean * mean);
++    const double sd = std::sqrt(var);
++    std::sort(vals.begin(), vals.end());
++    auto pct = [&](double p) -> float {
++        const size_t idx = std::min(n - 1, (size_t) (p * (double) (n - 1)));
++        return vals[idx];
++    };
++
++    const float max_abs = top.empty() ? 0.0f : std::fabs(top.front().value);
++    res.ok = true;
++    res.type = ggml_type_name(t->type);
++    res.ne = {t->ne[0], t->ne[1], t->ne[2], t->ne[3]};
++    res.block = block;
++    res.n_values = n;
++    res.min_val = vals.front();
++    res.max_val = vals.back();
++    res.mean = mean;
++    res.std_dev = sd;
++    res.norm = std::sqrt(sum2);
++    res.zeros_frac = (double) zeros / (double) n;
++    res.percentiles = {pct(0.01), pct(0.25), pct(0.50), pct(0.75), pct(0.99)};
++    res.top_outliers = std::move(top);
++    res.diff_count = diffs;
++    // Yu et al. 2024 ("The Super Weight in LLMs"): extreme outlier spikes in down-projections
++    res.super_weight_risk = (sd > 0.0 && (double) max_abs > 10.0 * sd && max_abs > 4.0f) ||
++        (name.find("ffn_down") != std::string::npos && (name.find("blk.0.") != std::string::npos || name.find("blk.1.") != std::string::npos || name.find("blk.2.") != std::string::npos));
++    return res;
++}
++
++llama_lw_edit_result llama_live_weights_store::apply_edit(const llama_lw_edit_req & req) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    llama_lw_edit_result res;
++    res.tensor_name = req.tensor_name;
++    ggml_tensor * t = find_tensor_locked(req.tensor_name);
++    if (!t) {
++        res.error = "tensor not found";
++        return res;
++    }
++    bool req_im = false;
++    if (!tensor_supports_rw(t, req_im)) {
++        res.error = "tensor format or layout is not editable";
++        return res;
++    }
++    const int64_t width = t->ne[0];
++    const int64_t n_rows = t->ne[1];
++    const int64_t n_blocks = t->ne[2];
++    const size_t row_bytes = ggml_row_size(t->type, width);
++
++    int64_t b0 = 0, b1 = n_blocks;
++    int64_t r0 = 0, r1 = n_rows;
++    if (req.scope == "cell" || req.scope == "row" || req.op == "row_vector") {
++        if (req.block < 0 || req.block >= n_blocks || req.row < 0 || req.row >= n_rows) {
++            res.error = "row or block out of range";
++            return res;
++        }
++        b0 = req.block; b1 = req.block + 1;
++        r0 = req.row;   r1 = req.row + 1;
++        if (req.scope == "cell" && (req.col < 0 || req.col >= width)) {
++            res.error = "column out of range";
++            return res;
++        }
++    } else if (req.scope == "block") {
++        if (req.block < 0 || req.block >= n_blocks) {
++            res.error = "block out of range";
++            return res;
++        }
++        b0 = req.block; b1 = req.block + 1;
++    } else if (req.scope != "tensor") {
++        res.error = "invalid scope (use cell, row, block, or tensor)";
++        return res;
++    }
++
++    if (req.op == "row_vector" && (int64_t) req.vector_vals.size() != width) {
++        res.error = "row_vector length must equal tensor row width";
++        return res;
++    }
++
++    std::mt19937 rng(req.seed);
++    std::normal_distribution<float> gauss(0.0f, req.value);
++
++    const size_t total_slice_bytes = (size_t) (b1 - b0) * (size_t) (r1 - r0) * row_bytes;
++    const size_t base_off = (size_t) b0 * (size_t) n_rows * row_bytes + (size_t) r0 * row_bytes;
++
++    // For multi-row scopes, store a single undo entry covering the contiguous region when contiguous, else row-by-row
++    std::vector<uint8_t> old_all(total_slice_bytes);
++    ggml_backend_tensor_get(t, old_all.data(), base_off, total_slice_bytes);
++    save_pristine_locked(req.tensor_name, base_off, total_slice_bytes, old_all);
++
++    std::vector<uint8_t> new_all = old_all;
++    std::vector<float> f_row((size_t) width);
++    std::vector<float> target_row((size_t) width);
++    std::vector<float> actual_row((size_t) width);
++    std::vector<uint8_t> q_row(row_bytes);
++
++    double req_sq = 0.0, act_sq = 0.0, err_abs = 0.0;
++    double max_err = 0.0;
++    size_t n_changed = 0;
++
++    std::vector<float> vec_delta;
++    if (req.op == "row_vector" && req.vector_mode == "add") {
++        vec_delta = req.vector_vals;
++        if (!req.nullspace_basis.empty()) {
++            project_nullspace(vec_delta, req.nullspace_basis);
++            res.nullspace_projected = true;
++        }
++    }
++
++    for (int64_t b = b0; b < b1; ++b) {
++        for (int64_t r = r0; r < r1; ++r) {
++            const size_t rel_off = ((size_t) (b - b0) * (size_t) (r1 - r0) + (size_t) (r - r0)) * row_bytes;
++            dequantize_row(t->type, new_all.data() + rel_off, f_row.data(), width);
++            target_row = f_row;
++
++            int64_t c0 = 0, c1 = width;
++            if (req.scope == "cell") {
++                c0 = req.col; c1 = req.col + 1;
++            }
++            if (req.op == "row_vector") {
++                if (req.vector_mode == "set") {
++                    target_row = req.vector_vals;
++                    if (!req.nullspace_basis.empty()) {
++                        std::vector<float> diff((size_t) width);
++                        for (int64_t c = 0; c < width; ++c) diff[(size_t) c] = target_row[(size_t) c] - f_row[(size_t) c];
++                        project_nullspace(diff, req.nullspace_basis);
++                        for (int64_t c = 0; c < width; ++c) target_row[(size_t) c] = f_row[(size_t) c] + diff[(size_t) c];
++                        res.nullspace_projected = true;
++                    }
++                } else {
++                    for (int64_t c = 0; c < width; ++c) target_row[(size_t) c] += vec_delta[(size_t) c];
++                }
++            } else if (req.op == "set") {
++                for (int64_t c = c0; c < c1; ++c) target_row[(size_t) c] = req.value;
++            } else if (req.op == "scale") {
++                for (int64_t c = c0; c < c1; ++c) target_row[(size_t) c] *= req.value;
++            } else if (req.op == "add") {
++                for (int64_t c = c0; c < c1; ++c) target_row[(size_t) c] += req.value;
++            } else if (req.op == "zero") {
++                for (int64_t c = c0; c < c1; ++c) target_row[(size_t) c] = 0.0f;
++            } else if (req.op == "noise") {
++                std::vector<float> d((size_t) (c1 - c0));
++                for (auto & x : d) x = gauss(rng);
++                if (req.scope != "cell" && !req.nullspace_basis.empty() && c0 == 0 && c1 == width) {
++                    project_nullspace(d, req.nullspace_basis);
++                    res.nullspace_projected = true;
++                }
++                for (int64_t c = c0; c < c1; ++c) target_row[(size_t) c] += d[(size_t) (c - c0)];
++            } else {
++                res.error = "unknown edit op";
++                return res;
++            }
++
++            if (!quantize_row(t->type, target_row.data(), q_row.data(), width)) {
++                res.error = "quantization failed for row";
++                return res;
++            }
++            dequantize_row(t->type, q_row.data(), actual_row.data(), width);
++            std::memcpy(new_all.data() + rel_off, q_row.data(), row_bytes);
++
++            for (int64_t c = c0; c < c1; ++c) {
++                const double dr = (double) target_row[(size_t) c] - (double) f_row[(size_t) c];
++                const double da = (double) actual_row[(size_t) c] - (double) f_row[(size_t) c];
++                const double qe = std::fabs((double) actual_row[(size_t) c] - (double) target_row[(size_t) c]);
++                req_sq += dr * dr;
++                act_sq += da * da;
++                err_abs += qe;
++                max_err = std::max(max_err, qe);
++                ++n_changed;
++            }
++        }
++    }
++
++    ggml_backend_tensor_set(t, new_all.data(), base_off, total_slice_bytes);
++
++    llama_lw_undo_entry u;
++    u.id = next_id_++;
++    u.tensor_name = req.tensor_name;
++    u.op = req.op;
++    u.scope = req.scope;
++    u.byte_offset = base_off;
++    u.byte_len = total_slice_bytes;
++    u.old_bytes = std::move(old_all);
++    u.timestamp_ms = lw_now_ms();
++    undo_stack_.push_back(std::move(u));
++
++    res.ok = true;
++    res.undo_id = undo_stack_.back().id;
++    res.elements_changed = n_changed;
++    res.requested_rms = n_changed ? std::sqrt(req_sq / (double) n_changed) : 0.0;
++    res.actual_rms = n_changed ? std::sqrt(act_sq / (double) n_changed) : 0.0;
++    res.quant_error_mae = n_changed ? (err_abs / (double) n_changed) : 0.0;
++    res.quant_error_max = max_err;
++    return res;
++}
++
++bool llama_live_weights_store::undo_last(uint64_t * undone_id, std::string * tensor_out) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    if (undo_stack_.empty()) {
++        return false;
++    }
++    auto u = std::move(undo_stack_.back());
++    undo_stack_.pop_back();
++    if (ggml_tensor * t = find_tensor_locked(u.tensor_name)) {
++        ggml_backend_tensor_set(t, u.old_bytes.data(), u.byte_offset, u.byte_len);
++    }
++    if (undone_id) *undone_id = u.id;
++    if (tensor_out) *tensor_out = u.tensor_name;
++    return true;
++}
++
++size_t llama_live_weights_store::restore_tensor(const std::string & name) {
++    std::lock_guard<std::mutex> lock(mtx_);
++    size_t restored = 0;
++    for (auto it = undo_stack_.rbegin(); it != undo_stack_.rend(); ++it) {
++        if (!name.empty() && it->tensor_name != name) {
++            continue;
++        }
++        if (ggml_tensor * t = find_tensor_locked(it->tensor_name)) {
++            ggml_backend_tensor_set(t, it->old_bytes.data(), it->byte_offset, it->byte_len);
++            ++restored;
++        }
++    }
++    if (name.empty()) {
++        undo_stack_.clear();
++        pristine_.clear();
++    } else {
++        undo_stack_.erase(
++            std::remove_if(undo_stack_.begin(), undo_stack_.end(),
++                [&](const llama_lw_undo_entry & u) { return u.tensor_name == name; }),
++            undo_stack_.end());
++        for (auto it = pristine_.begin(); it != pristine_.end(); ) {
++            it = (it->first.name == name) ? pristine_.erase(it) : std::next(it);
++        }
++    }
++    return restored;
++}
++
++std::vector<llama_lw_undo_entry> llama_live_weights_store::timeline() const {
++    std::lock_guard<std::mutex> lock(mtx_);
++    return undo_stack_;
++}
++
++std::vector<std::string> llama_live_weights_store::edited_tensor_names() const {
++    std::lock_guard<std::mutex> lock(mtx_);
++    std::vector<std::string> names;
++    for (const auto & u : undo_stack_) {
++        if (std::find(names.begin(), names.end(), u.tensor_name) == names.end()) {
++            names.push_back(u.tensor_name);
++        }
++    }
++    return names;
++}
++
++bool llama_live_weights_store::export_modified_tensor(const std::string & name, llama_lw_export_slice & out) const {
++    std::lock_guard<std::mutex> lock(mtx_);
++    ggml_tensor * t = find_tensor_locked(name);
++    if (!t || !t->buffer) {
++        return false;
++    }
++    const size_t nbytes = ggml_nbytes(t);
++    out.name = name;
++    out.type = ggml_type_name(t->type);
++    out.ne = {t->ne[0], t->ne[1], t->ne[2], t->ne[3]};
++    out.raw_bytes.resize(nbytes);
++    ggml_backend_tensor_get(t, out.raw_bytes.data(), 0, nbytes);
++    return true;
++}
+diff --git a/src/llama-live-weights.h b/src/llama-live-weights.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c2600f944ed76e534c25bf7979a8338a1047ce8
+--- /dev/null
++++ b/src/llama-live-weights.h
+@@ -0,0 +1,162 @@
++#pragma once
++
++#include "llama.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <cstdint>
++#include <map>
++#include <mutex>
++#include <string>
++#include <vector>
++
++struct llama_model;
++
++struct llama_lw_tensor_info {
++    std::string name;
++    std::string type;
++    std::vector<int64_t> ne;
++    size_t nbytes = 0;
++    std::string backend;
++    bool editable = false;
++    bool edited = false;
++    bool requires_imatrix = false;
++};
++
++struct llama_lw_read_result {
++    bool ok = false;
++    std::string error;
++    std::string name;
++    std::string type;
++    std::vector<int64_t> ne;
++    int64_t row = 0;
++    int64_t block = 0;
++    int64_t col = 0;
++    int64_t row_width = 0;
++    std::vector<float> values;
++    std::vector<float> original;
++    float row_min = 0.0f;
++    float row_max = 0.0f;
++    float row_norm = 0.0f;
++};
++
++struct llama_lw_stats_result {
++    bool ok = false;
++    std::string error;
++    std::string name;
++    std::string type;
++    std::vector<int64_t> ne;
++    int64_t block = 0;
++    size_t n_values = 0;
++    bool partial = false;
++    float min_val = 0.0f;
++    float max_val = 0.0f;
++    double mean = 0.0;
++    double std_dev = 0.0;
++    double norm = 0.0;
++    double zeros_frac = 0.0;
++    std::vector<float> percentiles; // p1, p25, p50, p75, p99
++    struct outlier_entry {
++        int64_t row = 0;
++        int64_t col = 0;
++        float value = 0.0f;
++    };
++    std::vector<outlier_entry> top_outliers;
++    size_t diff_count = 0;
++    bool super_weight_risk = false;
++};
++
++struct llama_lw_edit_req {
++    std::string tensor_name;
++    std::string op;     // "set" | "scale" | "add" | "zero" | "noise" | "row_vector"
++    std::string scope;  // "cell" | "row" | "block" | "tensor"
++    int64_t row = 0;
++    int64_t block = 0;
++    int64_t col = 0;
++    float value = 0.0f;
++    uint32_t seed = 42;
++    std::vector<float> vector_vals;
++    std::string vector_mode = "add"; // "add" | "set"
++    std::vector<std::vector<float>> nullspace_basis; // AlphaEdit-inspired orthogonal projection
++};
++
++struct llama_lw_edit_result {
++    bool ok = false;
++    std::string error;
++    uint64_t undo_id = 0;
++    std::string tensor_name;
++    size_t elements_changed = 0;
++    double requested_rms = 0.0;
++    double actual_rms = 0.0;
++    double quant_error_mae = 0.0;
++    double quant_error_max = 0.0;
++    bool nullspace_projected = false;
++};
++
++struct llama_lw_undo_entry {
++    uint64_t id = 0;
++    std::string tensor_name;
++    std::string op;
++    std::string scope;
++    size_t byte_offset = 0;
++    size_t byte_len = 0;
++    std::vector<uint8_t> old_bytes;
++    int64_t timestamp_ms = 0;
++};
++
++struct llama_lw_export_slice {
++    std::string name;
++    std::string type;
++    std::vector<int64_t> ne;
++    std::vector<uint8_t> raw_bytes;
++};
++
++// Engine-native, Windows-safe live tensor inspector/editor over ggml_backend_tensor_get/set.
++class llama_live_weights_store {
++public:
++    LLAMA_API void attach_tensors(std::vector<std::pair<std::string, ggml_tensor *>> tensors);
++    LLAMA_API void attach_model(const llama_model * model);
++
++    LLAMA_API std::vector<llama_lw_tensor_info> list_tensors() const;
++    LLAMA_API llama_lw_read_result read_slice(const std::string & name, int64_t row, int64_t block, int64_t col, int64_t count) const;
++    LLAMA_API llama_lw_stats_result tensor_stats(const std::string & name, int64_t block, size_t max_rows = 256) const;
++
++    LLAMA_API llama_lw_edit_result apply_edit(const llama_lw_edit_req & req);
++    LLAMA_API bool undo_last(uint64_t * undone_id = nullptr, std::string * tensor_out = nullptr);
++    LLAMA_API size_t restore_tensor(const std::string & name); // empty = restore all
++    LLAMA_API std::vector<llama_lw_undo_entry> timeline() const;
++    LLAMA_API std::vector<std::string> edited_tensor_names() const;
++    LLAMA_API bool export_modified_tensor(const std::string & name, llama_lw_export_slice & out) const;
++
++    // AlphaEdit helper: projects delta orthogonal to rows in basis using modified Gram-Schmidt.
++    LLAMA_API static void project_nullspace(std::vector<float> & delta, const std::vector<std::vector<float>> & basis);
++
++private:
++    struct slice_key {
++        std::string name;
++        size_t offset = 0;
++        size_t len = 0;
++        bool operator<(const slice_key & o) const {
++            if (name != o.name) return name < o.name;
++            if (offset != o.offset) return offset < o.offset;
++            return len < o.len;
++        }
++    };
++
++    mutable std::mutex mtx_;
++    std::vector<std::pair<std::string, ggml_tensor *>> tensors_;
++    std::map<std::string, ggml_tensor *> by_name_;
++    std::map<slice_key, std::vector<uint8_t>> pristine_;
++    std::vector<llama_lw_undo_entry> undo_stack_;
++    uint64_t next_id_ = 1;
++
++    ggml_tensor * find_tensor_locked(const std::string & name) const;
++    static bool tensor_supports_rw(const ggml_tensor * t, bool & requires_imatrix);
++    static void dequantize_row(ggml_type type, const uint8_t * raw, float * dst, int64_t n);
++    static bool quantize_row(ggml_type type, const float * src, uint8_t * dst, int64_t n);
++    void save_pristine_locked(const std::string & name, size_t off, size_t len, const std::vector<uint8_t> & raw);
++    std::vector<uint8_t> read_pristine_or_current_locked(ggml_tensor * t, const std::string & name, size_t off, size_t len) const;
++};
++
++LLAMA_API void llama_lw_get_layer_mask(const llama_model * model, int32_t & start, int32_t & end, int32_t & n_layer);
++LLAMA_API void llama_lw_set_layer_mask(llama_model * model, int32_t start, int32_t end, int32_t & n_layer);
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 0cc4421fe51c9390df2a7b7e7a27d1691124209b..b6fdd7a6674f54bf57bfe853d7c0f5d7a6d16db4 100644
 --- a/src/llama-model.cpp
@@ -751,3 +1595,758 @@ index f8b5b05dc7f44c1c08912d8ed07b6e0a5ce77eaa..6dfdce5315414a1cd9d59cfdca36ee78
          if (hparams.is_ple(il)) {
              res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
          }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 263e20b62d2c977d83f17c0024a28f1140bf5d60..67b4a697ee3202bbeb4fd0908686fb939c5ba717 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -450,6 +450,10 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+ endif()
+ 
++llama_build(test-live-weights.cpp LINK llama ggml)
++target_include_directories(test-live-weights PRIVATE ${CMAKE_SOURCE_DIR}/src)
++llama_test(test-live-weights LABEL behavior)
++
+ llama_build(test-export-graph-ops.cpp)
+ if (TARGET gguf-model-data)
+     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
+diff --git a/tests/test-live-weights.cpp b/tests/test-live-weights.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d21ab1df769474d120c9bcfd16ed11b2fb259c5a
+--- /dev/null
++++ b/tests/test-live-weights.cpp
+@@ -0,0 +1,112 @@
++#include "../src/llama-live-weights.h"
++#include "ggml.h"
++#include "ggml-cpp.h"
++#include "ggml-backend.h"
++
++#undef NDEBUG
++#include <cassert>
++#include <cmath>
++#include <cstdio>
++#include <vector>
++
++static void test_store_for_type(ggml_type type) {
++    ggml_init_params params = {
++        /*.mem_size   =*/ 8 * ggml_tensor_overhead(),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx(ggml_init(params));
++    assert(ctx);
++
++    const int64_t width = 256;
++    const int64_t nrows = 4;
++    ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), type, width, nrows);
++    ggml_set_name(t, "blk.0.ffn_down.weight");
++
++    ggml_backend_ptr cpu(ggml_backend_cpu_init());
++    assert(cpu);
++    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), cpu.get()));
++    assert(buf);
++
++    std::vector<float> init_f((size_t)(width * nrows));
++    for (size_t i = 0; i < init_f.size(); ++i) {
++        init_f[i] = std::sin((float)i * 0.05f) * 0.25f;
++    }
++    init_f[3] = 18.0f; // Super Weight spike
++
++    const size_t row_bytes = ggml_row_size(type, width);
++    std::vector<uint8_t> raw((size_t)nrows * row_bytes);
++    if (type == GGML_TYPE_F32) {
++        std::memcpy(raw.data(), init_f.data(), raw.size());
++    } else {
++        for (int64_t r = 0; r < nrows; ++r) {
++            ggml_quantize_chunk(type, init_f.data() + r * width, raw.data() + (size_t)r * row_bytes, 0, 1, width, nullptr);
++        }
++    }
++    ggml_backend_tensor_set(t, raw.data(), 0, raw.size());
++
++    llama_live_weights_store store;
++    store.attach_tensors({{"blk.0.ffn_down.weight", t}});
++
++    // 1. Read & Stats + Super Weight flag
++    const auto rd = store.read_slice("blk.0.ffn_down.weight", 0, 0, 0, 16);
++    assert(rd.ok && rd.values.size() == 16);
++    assert(std::fabs(rd.values[3] - 18.0f) < 0.25f);
++
++    const auto st = store.tensor_stats("blk.0.ffn_down.weight", 0);
++    assert(st.ok && st.super_weight_risk);
++    assert(!st.top_outliers.empty() && st.top_outliers[0].row == 0 && st.top_outliers[0].col == 3);
++
++    // 2. Scale edit + quantization honesty + undo + restore
++    llama_lw_edit_req er;
++    er.tensor_name = "blk.0.ffn_down.weight";
++    er.op = "scale";
++    er.scope = "row";
++    er.row = 1;
++    er.value = 0.5f;
++    const auto ed = store.apply_edit(er);
++    assert(ed.ok && ed.elements_changed == (size_t)width);
++    assert(store.edited_tensor_names().size() == 1);
++
++    const auto rd_after = store.read_slice("blk.0.ffn_down.weight", 1, 0, 0, 16);
++    assert(rd_after.ok);
++    for (size_t i = 0; i < 16; ++i) {
++        assert(std::fabs(rd_after.values[i] - rd_after.original[i] * 0.5f) < 0.08f);
++    }
++
++    // 3. Undo
++    uint64_t uid = 0;
++    assert(store.undo_last(&uid) && uid == ed.undo_id);
++    assert(store.edited_tensor_names().empty());
++    const auto rd_undone = store.read_slice("blk.0.ffn_down.weight", 1, 0, 0, 16);
++    for (size_t i = 0; i < 16; ++i) {
++        assert(std::fabs(rd_undone.values[i] - rd_undone.original[i]) < 1e-6f);
++    }
++
++    // 4. AlphaEdit nullspace projection
++    std::vector<float> k_preserve((size_t)width, 0.0f);
++    k_preserve[0] = 1.0f;
++    k_preserve[1] = 2.0f;
++    std::vector<float> delta((size_t)width, 1.0f);
++    llama_live_weights_store::project_nullspace(delta, {k_preserve});
++    double dot = 0.0;
++    for (int64_t i = 0; i < width; ++i) {
++        dot += (double)delta[(size_t)i] * (double)k_preserve[(size_t)i];
++    }
++    assert(std::fabs(dot) < 1e-5);
++
++    // 5. Restore all
++    assert(store.apply_edit(er).ok);
++    assert(store.restore_tensor("") >= 1);
++    assert(store.edited_tensor_names().empty());
++    printf("[PASS] live-weights store test for %s\n", ggml_type_name(type));
++}
++
++int main() {
++    test_store_for_type(GGML_TYPE_F32);
++    test_store_for_type(GGML_TYPE_F16);
++    test_store_for_type(GGML_TYPE_Q8_0);
++    test_store_for_type(GGML_TYPE_Q4_K);
++    printf("ALL LIVE-WEIGHTS TESTS PASSED\n");
++    return 0;
++}
+diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
+index 055dab8800dcb622ec433985c3909f9fd7a30848..10079c4e35d1f178869afb46aa5d925c8fa8ecd4 100644
+--- a/tools/server/CMakeLists.txt
++++ b/tools/server/CMakeLists.txt
+@@ -23,6 +23,8 @@ add_library(${TARGET} STATIC
+     server-stream.h
+     server-tools.cpp
+     server-tools.h
++    server-live-weights.cpp
++    server-live-weights.h
+     server-mcp.cpp
+     server-mcp.h
+     server-schema.cpp
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index e04a99a95f64c622f735977512d0ebbf61eca3f1..b1d6a99ba9902e928098b278ae28118610db72f7 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5,6 +5,7 @@
+ #include "server-chat.h"
+ #include "server-common.h"
+ #include "server-decision.h"
++#include "server-live-weights.h"
+ #include "server-http.h"
+ #include "server-task.h"
+ #include "server-queue.h"
+@@ -1164,6 +1165,12 @@ private:
+ 
+     server_slot_sched slot_sched;
+ 
++public:
++    // --live-weights & --routing-trace controller + loop synchronization
++    server_live_weights live_weights;
++    std::mutex lw_step_mutex;
++private:
++
+     std::string model_name; // name of the loaded model, to be used by API
+     std::set<std::string> model_aliases; // additional names for the model
+     std::set<std::string> model_tags;    // informational tags
+@@ -1395,6 +1402,29 @@ private:
+ 
+         add_bos_token = llama_vocab_get_add_bos(vocab);
+ 
++        live_weights.init(params_base, model_tgt, ctx_tgt,
++            [this](const std::function<void()> & fn, std::string & err) -> bool {
++                for (int i = 0; i < 1000; ++i) {
++                    {
++                        std::lock_guard<std::mutex> lk(lw_step_mutex);
++                        bool busy = false;
++                        for (const auto & s : slots) {
++                            if (s.is_processing() && !s.audio_wait) {
++                                busy = true;
++                                break;
++                            }
++                        }
++                        if (!busy) {
++                            fn();
++                            return true;
++                        }
++                    }
++                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
++                }
++                err = "active inference slots did not drain within 5s";
++                return false;
++            });
++
+         if (has_spec) {
+             // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
+             load_progress_callback(0.0f, &load_progress_spec);
+@@ -1727,9 +1757,11 @@ private:
+ 
+         // wiring up server queues
+         queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
++            std::lock_guard<std::mutex> lw_lk(lw_step_mutex);
+             return process_single_task(std::move(task), is_yielding);
+         });
+         queue_tasks.on_update_slots([this]() {
++            std::lock_guard<std::mutex> lw_lk(lw_step_mutex);
+             update_slots();
+         });
+         queue_tasks.on_sleeping_state([this](bool sleeping) {
+@@ -5989,6 +6021,37 @@ void server_routes::init_routes() {
+         return res;
+     };
+ 
++    this->get_diag_routing = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_diag_routing(req);
++    };
++    this->get_weights_tensors = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_tensors(req);
++    };
++    this->get_weights_read = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_read(req);
++    };
++    this->get_weights_stats = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_stats(req);
++    };
++    this->get_weights_timeline = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_timeline(req);
++    };
++    this->post_weights_edit = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_edit(req);
++    };
++    this->post_weights_undo = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_undo(req);
++    };
++    this->post_weights_restore = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_restore(req);
++    };
++    this->post_weights_layer_mask = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_layer_mask(req);
++    };
++    this->get_weights_export = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_export(req);
++    };
++
+     this->post_infill = [this](const server_http_req & req) {
+         auto res = create_response();
+         // check model compatibility
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 25b8e23df3502a915808b69c1c38ffdb2d16b998..e4379660841f4d3cd235e94898c8c4ce750a7fb9 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -119,6 +119,16 @@ struct server_routes {
+     server_http_context::handler_t post_slots;
+     server_http_context::handler_t get_props;
+     server_http_context::handler_t post_props;
++    server_http_context::handler_t get_diag_routing;
++    server_http_context::handler_t get_weights_tensors;
++    server_http_context::handler_t get_weights_read;
++    server_http_context::handler_t get_weights_stats;
++    server_http_context::handler_t get_weights_timeline;
++    server_http_context::handler_t post_weights_edit;
++    server_http_context::handler_t post_weights_undo;
++    server_http_context::handler_t post_weights_restore;
++    server_http_context::handler_t post_weights_layer_mask;
++    server_http_context::handler_t get_weights_export;
+     server_http_context::handler_t post_infill;
+     server_http_context::handler_t post_completions;
+     server_http_context::handler_t post_completions_oai;
+diff --git a/tools/server/server-live-weights.cpp b/tools/server/server-live-weights.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c035c94fe20aad739438d3d5078582777db195f
+--- /dev/null
++++ b/tools/server/server-live-weights.cpp
+@@ -0,0 +1,389 @@
++#include "server-live-weights.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <random>
++#include <sstream>
++
++namespace {
++
++std::string lw_make_res_json(const json & j, int status = 200) {
++    return j.dump();
++}
++
++server_http_res_ptr lw_json_res(const json & j, int status = 200) {
++    auto res = std::make_unique<server_http_res>();
++    res->status = status;
++    res->data = lw_make_res_json(j, status);
++    return res;
++}
++
++server_http_res_ptr lw_err_res(const std::string & msg, int status = 400) {
++    return lw_json_res(json{{"error", {{"message", msg}, {"type", "live_weights_error"}}}}, status);
++}
++
++std::string lw_random_token() {
++    std::random_device rd;
++    std::mt19937_64 gen(rd());
++    std::ostringstream ss;
++    ss << std::hex;
++    for (int i = 0; i < 4; ++i) {
++        ss << gen();
++    }
++    return ss.str();
++}
++
++std::string lw_get_header_ci(const std::map<std::string, std::string> & hdrs, const std::string & want) {
++    std::string want_l = want;
++    std::transform(want_l.begin(), want_l.end(), want_l.begin(), ::tolower);
++    for (const auto & [k, v] : hdrs) {
++        std::string kl = k;
++        std::transform(kl.begin(), kl.end(), kl.begin(), ::tolower);
++        if (kl == want_l) {
++            return v;
++        }
++    }
++    return {};
++}
++
++} // namespace
++
++void server_live_weights::init(const common_params & params, llama_model * model, llama_context * ctx, write_barrier_fn barrier) {
++    enabled_       = params.live_weights;
++    routing_trace_ = params.routing_trace || params.endpoint_metrics;
++    model_         = model;
++    ctx_           = ctx;
++    barrier_       = std::move(barrier);
++    if (enabled_) {
++        owner_token_ = !params.live_weights_token.empty() ? params.live_weights_token : lw_random_token();
++        store_.attach_model(model_);
++        SRV_INF("%s: --live-weights enabled (%zu tensors indexed; owner token length=%zu)\n",
++                __func__, store_.list_tensors().size(), owner_token_.size());
++    }
++#ifdef LLAMA_HAS_MOE_HYBRID_DIAG
++    if (ctx_) {
++        llama_moe_hybrid_diag_enable(ctx_, params.routing_trace);
++    }
++#endif
++#ifdef LLAMA_HAS_QSA_DIAG
++    if (ctx_) {
++        llama_qsa_diag_enable(ctx_, params.routing_trace);
++    }
++#endif
++}
++
++bool server_live_weights::check_enabled(server_http_res_ptr & res) const {
++    if (!enabled_ || !model_) {
++        res = lw_err_res("Live weights editor is disabled. Start llama-server with --live-weights.", 403);
++        return false;
++    }
++    return true;
++}
++
++bool server_live_weights::check_owner(const server_http_req & req, server_http_res_ptr & res) const {
++    if (!check_enabled(res)) {
++        return false;
++    }
++    if (!owner_token_.empty()) {
++        const std::string got = lw_get_header_ci(req.headers, "X-Telecode-Owner");
++        if (got != owner_token_) {
++            res = lw_err_res("Missing or invalid X-Telecode-Owner token", 403);
++            return false;
++        }
++    }
++    return true;
++}
++
++server_http_res_ptr server_live_weights::handle_diag_routing(const server_http_req &) const {
++    json out = json::object();
++    out["routing_trace"] = routing_trace_;
++    out["live_weights"]  = enabled_;
++    if (model_) {
++        int32_t ps = -1, pe = -1, nl = 0;
++        llama_lw_get_layer_mask(model_, ps, pe, nl);
++        out["pruning"] = {
++            {"prune_layer_start", ps},
++            {"prune_layer_end", pe},
++            {"n_layer", nl},
++        };
++    }
++#ifdef LLAMA_HAS_MOE_HYBRID_DIAG
++    if (ctx_) {
++        const size_t need = llama_moe_hybrid_get_routing_json(ctx_, nullptr, 0);
++        if (need > 0) {
++            std::string buf(need + 1, '\0');
++            llama_moe_hybrid_get_routing_json(ctx_, buf.data(), buf.size());
++            buf.resize(need);
++            try {
++                out["moe_hybrid"] = json::parse(buf);
++            } catch (...) {}
++        }
++    }
++#endif
++#ifdef LLAMA_HAS_QSA_DIAG
++    if (ctx_) {
++        const size_t need = llama_qsa_get_diag_json(ctx_, nullptr, 0);
++        if (need > 0) {
++            std::string buf(need + 1, '\0');
++            llama_qsa_get_diag_json(ctx_, buf.data(), buf.size());
++            buf.resize(need);
++            try {
++                out["qsa_indexer"] = json::parse(buf);
++            } catch (...) {}
++        }
++    }
++#endif
++    return lw_json_res(out);
++}
++
++server_http_res_ptr server_live_weights::handle_tensors(const server_http_req &) const {
++    server_http_res_ptr err_res;
++    if (!check_enabled(err_res)) return err_res;
++    const auto list = store_.list_tensors();
++    json arr = json::array();
++    size_t n_editable = 0;
++    for (const auto & t : list) {
++        if (t.editable) ++n_editable;
++        arr.push_back({
++            {"name", t.name},
++            {"type", t.type},
++            {"ne", t.ne},
++            {"nbytes", t.nbytes},
++            {"backend", t.backend},
++            {"editable", t.editable},
++            {"edited", t.edited},
++            {"requires_imatrix", t.requires_imatrix},
++        });
++    }
++    return lw_json_res({
++        {"count", list.size()},
++        {"editable_count", n_editable},
++        {"edited_tensors", store_.edited_tensor_names()},
++        {"tensors", std::move(arr)},
++    });
++}
++
++server_http_res_ptr server_live_weights::handle_read(const server_http_req & req) const {
++    server_http_res_ptr err_res;
++    if (!check_enabled(err_res)) return err_res;
++    const std::string t = req.get_param("t");
++    if (t.empty()) return lw_err_res("missing tensor parameter 't'");
++    const int64_t row   = std::stoll(req.get_param("row", "0"));
++    const int64_t block = std::stoll(req.get_param("block", "0"));
++    const int64_t col   = std::stoll(req.get_param("col", "0"));
++    const int64_t n     = std::clamp<int64_t>(std::stoll(req.get_param("n", "64")), 1, 512);
++    const auto r = store_.read_slice(t, row, block, col, n);
++    if (!r.ok) return lw_err_res(r.error);
++    return lw_json_res({
++        {"name", r.name},
++        {"type", r.type},
++        {"ne", r.ne},
++        {"row", r.row},
++        {"block", r.block},
++        {"col", r.col},
++        {"row_width", r.row_width},
++        {"row_min", r.row_min},
++        {"row_max", r.row_max},
++        {"row_norm", r.row_norm},
++        {"values", r.values},
++        {"original", r.original},
++    });
++}
++
++server_http_res_ptr server_live_weights::handle_stats(const server_http_req & req) const {
++    server_http_res_ptr err_res;
++    if (!check_enabled(err_res)) return err_res;
++    const std::string t = req.get_param("t");
++    if (t.empty()) return lw_err_res("missing tensor parameter 't'");
++    const int64_t block = std::stoll(req.get_param("block", "0"));
++    const size_t max_rows = (size_t) std::clamp<int64_t>(std::stoll(req.get_param("max_rows", "256")), 16, 4096);
++    const auto s = store_.tensor_stats(t, block, max_rows);
++    if (!s.ok) return lw_err_res(s.error);
++    json outs = json::array();
++    for (const auto & o : s.top_outliers) {
++        outs.push_back({{"row", o.row}, {"col", o.col}, {"value", o.value}});
++    }
++    return lw_json_res({
++        {"name", s.name},
++        {"type", s.type},
++        {"ne", s.ne},
++        {"block", s.block},
++        {"n_values", s.n_values},
++        {"partial", s.partial},
++        {"min", s.min_val},
++        {"max", s.max_val},
++        {"mean", s.mean},
++        {"std", s.std_dev},
++        {"norm", s.norm},
++        {"zeros_frac", s.zeros_frac},
++        {"percentiles", s.percentiles},
++        {"top_outliers", std::move(outs)},
++        {"diff_count", s.diff_count},
++        {"super_weight_risk", s.super_weight_risk},
++    });
++}
++
++server_http_res_ptr server_live_weights::handle_timeline(const server_http_req &) const {
++    server_http_res_ptr err_res;
++    if (!check_enabled(err_res)) return err_res;
++    const auto tl = store_.timeline();
++    json arr = json::array();
++    for (const auto & u : tl) {
++        arr.push_back({
++            {"id", u.id},
++            {"tensor", u.tensor_name},
++            {"op", u.op},
++            {"scope", u.scope},
++            {"byte_offset", u.byte_offset},
++            {"byte_len", u.byte_len},
++            {"timestamp_ms", u.timestamp_ms},
++        });
++    }
++    return lw_json_res({{"timeline", std::move(arr)}, {"edited_tensors", store_.edited_tensor_names()}});
++}
++
++server_http_res_ptr server_live_weights::handle_edit(const server_http_req & req) {
++    server_http_res_ptr err_res;
++    if (!check_owner(req, err_res)) return err_res;
++    json body;
++    try {
++        body = json::parse(req.body);
++    } catch (...) {
++        return lw_err_res("invalid JSON body");
++    }
++    llama_lw_edit_req er;
++    er.tensor_name = body.value("t", "");
++    er.op          = body.value("op", "scale");
++    er.scope       = body.value("scope", "row");
++    er.row         = body.value("row", int64_t(0));
++    er.block       = body.value("block", int64_t(0));
++    er.col         = body.value("col", int64_t(0));
++    er.value       = body.value("value", 1.0f);
++    er.seed        = body.value("seed", uint32_t(42));
++    er.vector_mode = body.value("vector_mode", "add");
++    if (body.contains("vector_vals") && body.at("vector_vals").is_array()) {
++        er.vector_vals = body.at("vector_vals").get<std::vector<float>>();
++    }
++    if (body.contains("nullspace_basis") && body.at("nullspace_basis").is_array()) {
++        const auto & nb = body.at("nullspace_basis");
++        for (size_t i = 0; i < nb.size(); ++i) {
++            if (nb.at(i).is_array()) {
++                er.nullspace_basis.push_back(nb.at(i).get<std::vector<float>>());
++            }
++        }
++    }
++    llama_lw_edit_result r;
++    std::string berr;
++    auto run = [&]() { r = store_.apply_edit(er); };
++    if (barrier_) {
++        if (!barrier_(run, berr)) {
++            return lw_err_res(berr.empty() ? "slots busy; retry" : berr, 409);
++        }
++    } else {
++        run();
++    }
++    if (!r.ok) return lw_err_res(r.error);
++    return lw_json_res({
++        {"ok", true},
++        {"undo_id", r.undo_id},
++        {"tensor", r.tensor_name},
++        {"elements_changed", r.elements_changed},
++        {"requested_rms", r.requested_rms},
++        {"actual_rms", r.actual_rms},
++        {"quant_error_mae", r.quant_error_mae},
++        {"quant_error_max", r.quant_error_max},
++        {"nullspace_projected", r.nullspace_projected},
++    });
++}
++
++server_http_res_ptr server_live_weights::handle_undo(const server_http_req & req) {
++    server_http_res_ptr err_res;
++    if (!check_owner(req, err_res)) return err_res;
++    bool ok = false;
++    uint64_t uid = 0;
++    std::string tname;
++    std::string berr;
++    auto run = [&]() { ok = store_.undo_last(&uid, &tname); };
++    if (barrier_) {
++        if (!barrier_(run, berr)) {
++            return lw_err_res(berr.empty() ? "slots busy; retry" : berr, 409);
++        }
++    } else {
++        run();
++    }
++    return lw_json_res({{"ok", ok}, {"undone_id", uid}, {"tensor", tname}});
++}
++
++server_http_res_ptr server_live_weights::handle_restore(const server_http_req & req) {
++    server_http_res_ptr err_res;
++    if (!check_owner(req, err_res)) return err_res;
++    std::string target;
++    if (!req.body.empty()) {
++        try {
++            json body = json::parse(req.body);
++            target = body.value("t", "");
++        } catch (...) {}
++    } else {
++        target = req.get_param("t");
++    }
++    size_t n = 0;
++    std::string berr;
++    auto run = [&]() { n = store_.restore_tensor(target); };
++    if (barrier_) {
++        if (!barrier_(run, berr)) {
++            return lw_err_res(berr.empty() ? "slots busy; retry" : berr, 409);
++        }
++    } else {
++        run();
++    }
++    return lw_json_res({{"ok", true}, {"restored_ops", n}, {"tensor", target.empty() ? "all" : target}});
++}
++
++server_http_res_ptr server_live_weights::handle_layer_mask(const server_http_req & req) {
++    server_http_res_ptr err_res;
++    if (!check_owner(req, err_res)) return err_res;
++    json body;
++    try {
++        body = json::parse(req.body);
++    } catch (...) {
++        return lw_err_res("invalid JSON body");
++    }
++    int32_t n_layer = 0;
++    const int32_t s = body.value("start", -1);
++    const int32_t e = body.value("end", -1);
++    std::string berr;
++    auto run = [&]() { llama_lw_set_layer_mask(model_, s, e, n_layer); };
++    if (barrier_) {
++        if (!barrier_(run, berr)) {
++            return lw_err_res(berr.empty() ? "slots busy; retry" : berr, 409);
++        }
++    } else {
++        run();
++    }
++    int32_t out_s = -1, out_e = -1;
++    llama_lw_get_layer_mask(model_, out_s, out_e, n_layer);
++    return lw_json_res({
++        {"ok", true},
++        {"prune_layer_start", out_s},
++        {"prune_layer_end", out_e},
++        {"n_layer", n_layer},
++    });
++}
++
++server_http_res_ptr server_live_weights::handle_export(const server_http_req & req) const {
++    server_http_res_ptr err_res;
++    if (!check_owner(req, err_res)) return err_res;
++    const std::string t = req.get_param("t");
++    if (t.empty()) return lw_err_res("missing tensor parameter 't'");
++    llama_lw_export_slice sl;
++    if (!store_.export_modified_tensor(t, sl)) {
++        return lw_err_res("tensor not found or has no buffer", 404);
++    }
++    auto res = std::make_unique<server_http_res>();
++    res->status = 200;
++    res->content_type = "application/octet-stream";
++    res->headers["X-Tensor-Name"] = sl.name;
++    res->headers["X-Tensor-Type"] = sl.type;
++    res->data.assign(reinterpret_cast<const char *>(sl.raw_bytes.data()), sl.raw_bytes.size());
++    return res;
++}
+diff --git a/tools/server/server-live-weights.h b/tools/server/server-live-weights.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..668d37ab2254708bfe90ef7869d54ce0637bea76
+--- /dev/null
++++ b/tools/server/server-live-weights.h
+@@ -0,0 +1,44 @@
++#pragma once
++
++#include "server-common.h"
++#include "server-http.h"
++#include "../../src/llama-live-weights.h"
++
++#include <functional>
++#include <string>
++
++struct llama_context;
++struct llama_model;
++
++// HTTP controller for --live-weights & --routing-trace (patch 0001).
++// All mutating routes require --live-weights, owner token match, and exclusive slot drain.
++class server_live_weights {
++public:
++    using write_barrier_fn = std::function<bool(const std::function<void()> &, std::string & err)>;
++
++    void init(const common_params & params, llama_model * model, llama_context * ctx, write_barrier_fn barrier);
++    const std::string & owner_token() const { return owner_token_; }
++
++    server_http_res_ptr handle_diag_routing(const server_http_req & req) const;
++    server_http_res_ptr handle_tensors(const server_http_req & req) const;
++    server_http_res_ptr handle_read(const server_http_req & req) const;
++    server_http_res_ptr handle_stats(const server_http_req & req) const;
++    server_http_res_ptr handle_timeline(const server_http_req & req) const;
++    server_http_res_ptr handle_edit(const server_http_req & req);
++    server_http_res_ptr handle_undo(const server_http_req & req);
++    server_http_res_ptr handle_restore(const server_http_req & req);
++    server_http_res_ptr handle_layer_mask(const server_http_req & req);
++    server_http_res_ptr handle_export(const server_http_req & req) const;
++
++private:
++    bool enabled_ = false;
++    bool routing_trace_ = false;
++    std::string owner_token_;
++    llama_model * model_ = nullptr;
++    llama_context * ctx_ = nullptr;
++    write_barrier_fn barrier_;
++    llama_live_weights_store store_;
++
++    bool check_enabled(server_http_res_ptr & res) const;
++    bool check_owner(const server_http_req & req, server_http_res_ptr & res) const;
++};
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 73762ddcb0cfa48f276feb254a0433007529f438..c07961c5554a3cd612c4025a44f58717dc1b99df 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -200,6 +200,16 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
+     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
+     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
+     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
++    ctx_http.get ("/diag/routing",             ex_wrapper(routes.get_diag_routing));
++    ctx_http.get ("/weights/tensors",          ex_wrapper(routes.get_weights_tensors));
++    ctx_http.get ("/weights/read",             ex_wrapper(routes.get_weights_read));
++    ctx_http.get ("/weights/stats",            ex_wrapper(routes.get_weights_stats));
++    ctx_http.get ("/weights/timeline",         ex_wrapper(routes.get_weights_timeline));
++    ctx_http.post("/weights/edit",             ex_wrapper(routes.post_weights_edit));
++    ctx_http.post("/weights/undo",             ex_wrapper(routes.post_weights_undo));
++    ctx_http.post("/weights/restore",          ex_wrapper(routes.post_weights_restore));
++    ctx_http.post("/weights/layer-mask",       ex_wrapper(routes.post_weights_layer_mask));
++    ctx_http.get ("/weights/export",           ex_wrapper(routes.get_weights_export));
+     ctx_http.get ("/models",                   ex_wrapper(routes.get_models));
+     ctx_http.get ("/v1/models",                ex_wrapper(routes.get_models));
+     ctx_http.post("/completion",               ex_wrapper(routes.post_completions)); // legacy
+@@ -598,6 +608,16 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+     // note: routes.get_health stays the same
+     routes.get_metrics                 = models_routes->proxy_get;
+     routes.post_props                  = models_routes->proxy_post;
++    routes.get_diag_routing            = models_routes->proxy_get;
++    routes.get_weights_tensors         = models_routes->proxy_get;
++    routes.get_weights_read            = models_routes->proxy_get;
++    routes.get_weights_stats           = models_routes->proxy_get;
++    routes.get_weights_timeline        = models_routes->proxy_get;
++    routes.post_weights_edit           = models_routes->proxy_post;
++    routes.post_weights_undo           = models_routes->proxy_post;
++    routes.post_weights_restore        = models_routes->proxy_post;
++    routes.post_weights_layer_mask     = models_routes->proxy_post;
++    routes.get_weights_export          = models_routes->proxy_get;
+     routes.post_completions            = models_routes->proxy_post;
+     routes.post_completions_oai        = models_routes->proxy_post;
+     routes.post_chat_completions       = models_routes->proxy_post;

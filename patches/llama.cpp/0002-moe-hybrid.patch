@@ -1361,7 +1361,7 @@ index bb8bbac86eaefdf4434939f5c46d38826d343a44..396a39c2426aaec9d4ea65ea74668dd2
          return (void *)ggml_backend_cuda_comm_free;
      }
 diff --git a/include/llama.h b/include/llama.h
-index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..8c004ea416cba5a76451e3c021e873100618538f 100644
+index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..bd38a2f8d1af859864b026d38e4194442f279d50 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -410,6 +410,20 @@ extern "C" {
@@ -1385,7 +1385,7 @@ index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..8c004ea416cba5a76451e3c021e87310
          // Abort callback
          // if it returns true, execution of llama_decode() will be aborted
          // currently works only with CPU execution
-@@ -1733,6 +1747,23 @@ extern "C" {
+@@ -1733,6 +1747,29 @@ extern "C" {
      LLAMA_API void                           llama_perf_context_print(const struct llama_context * ctx);
      LLAMA_API void                           llama_perf_context_reset(      struct llama_context * ctx);
  
@@ -1405,6 +1405,12 @@ index 3fb2bb3cc31e3d45f008cf008f741ba77521e65b..8c004ea416cba5a76451e3c021e87310
 +    LLAMA_API void llama_moe_hybrid_set_generation(struct llama_context * ctx, bool gen);
 +
 +#define LLAMA_HAS_MOE_HYBRID_HOOKS 1
++
++    // Opt-in routing diagnostics (--routing-trace / LLAMA_ROUTING_TRACE): zero overhead when off
++    LLAMA_API void   llama_moe_hybrid_diag_enable(struct llama_context * ctx, bool enable);
++    LLAMA_API size_t llama_moe_hybrid_get_routing_json(const struct llama_context * ctx, char * buf, size_t buf_size);
++
++#define LLAMA_HAS_MOE_HYBRID_DIAG 1
 +
      // NOTE: the following work only with samplers constructed via llama_sampler_chain_init
      LLAMA_API struct llama_perf_sampler_data llama_perf_sampler      (const struct llama_sampler * chain);
@@ -1731,7 +1737,7 @@ index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..0a81c487614d18823ea053cd7f1fb603
          /*.abort_callback_data         =*/ nullptr,
          /*.embeddings                  =*/ false,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 2fe0db37774666788da70dbeece2da6ac2cf1b5a..dad1cc798857434bbef47047f3e67baba4752d09 100644
+index 2fe0db37774666788da70dbeece2da6ac2cf1b5a..9c720c3e7334eced13e8a7c8d2a25d51bf55b091 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -8,6 +8,7 @@
@@ -1742,7 +1748,7 @@ index 2fe0db37774666788da70dbeece2da6ac2cf1b5a..dad1cc798857434bbef47047f3e67bab
  
  #include "ggml-cpp.h"
  #include "ggml-opt.h"
-@@ -359,6 +360,27 @@ private:
+@@ -359,6 +360,30 @@ private:
  
      llama_memory_ptr memory;
      llama_moe_cache_ptr moe_cache;
@@ -1755,6 +1761,9 @@ index 2fe0db37774666788da70dbeece2da6ac2cf1b5a..dad1cc798857434bbef47047f3e67bab
 +    void share_arena(llama_context & owner);
 +    // llama_moe_hybrid_set_generation
 +    void moe_hybrid_set_generation(bool gen);
++    // llama_moe_hybrid_diag
++    void moe_hybrid_diag_enable(bool on);
++    std::string moe_hybrid_routing_json() const;
 +
 +private:
 +    llama_moe_hybrid * arena_owner = nullptr; // another context's hybrid mode whose lent memory this one computes in
@@ -2425,10 +2434,10 @@ index 0000000000000000000000000000000000000000..d67ab4e891fc819baeb14f13cfb95745
 +} // namespace llama_moe_hybrid_cpu
 diff --git a/src/llama-moe-hybrid-ctx.cpp b/src/llama-moe-hybrid-ctx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..019198b6f34bbc73ea1f10266de5f7a3bae79b99
+index 0000000000000000000000000000000000000000..0e11aa465f26aa3d2efccea93e62b76ddb6410f3
 --- /dev/null
 +++ b/src/llama-moe-hybrid-ctx.cpp
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,302 @@
 +// MoE hybrid mode (telecode patch series): the parts of llama_context that create it, lend its memory to the scheduler and share it
 +// with another context. Members of llama_context, so llama-context.cpp only calls them.
 +
@@ -2657,6 +2666,38 @@ index 0000000000000000000000000000000000000000..019198b6f34bbc73ea1f10266de5f7a3
 +    }
 +}
 +
++void llama_moe_hybrid_diag_enable(struct llama_context * ctx, bool enable) {
++    if (ctx != nullptr) {
++        ctx->moe_hybrid_diag_enable(enable);
++    }
++}
++
++size_t llama_moe_hybrid_get_routing_json(const struct llama_context * ctx, char * buf, size_t buf_size) {
++    if (ctx == nullptr) {
++        return 0;
++    }
++    const std::string s = ctx->moe_hybrid_routing_json();
++    if (buf != nullptr && buf_size > 0) {
++        const size_t n = std::min(s.size(), buf_size - 1);
++        std::memcpy(buf, s.data(), n);
++        buf[n] = '\0';
++    }
++    return s.size();
++}
++
++void llama_context::moe_hybrid_diag_enable(bool on) {
++    if (moe_hybrid) {
++        moe_hybrid->set_diag(on);
++    }
++}
++
++std::string llama_context::moe_hybrid_routing_json() const {
++    if (!moe_hybrid) {
++        return {};
++    }
++    return moe_hybrid->routing_diag_json();
++}
++
 +ggml_backend_t llama_context::arena_backend() const {
 +    if (arena_owner == nullptr || arena_owner->arena() == nullptr) {
 +        return nullptr;
@@ -2701,10 +2742,10 @@ index 0000000000000000000000000000000000000000..019198b6f34bbc73ea1f10266de5f7a3
 +}
 diff --git a/src/llama-moe-hybrid.cpp b/src/llama-moe-hybrid.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..fa42d419d707f44eaae8f4aa885b3118bf89f416
+index 0000000000000000000000000000000000000000..d0dd3d32a9e9ea2276758aff9dfe7f236a4188fd
 --- /dev/null
 +++ b/src/llama-moe-hybrid.cpp
-@@ -0,0 +1,1802 @@
+@@ -0,0 +1,1884 @@
 +#include "llama-moe-hybrid.h"
 +
 +#include "llama-impl.h"
@@ -2718,12 +2759,15 @@ index 0000000000000000000000000000000000000000..fa42d419d707f44eaae8f4aa885b3118
 +#endif
 +
 +#include <algorithm>
++#include <atomic>
 +#include <chrono>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
 +#include <filesystem>
++#include <mutex>
++#include <sstream>
 +#include <stdexcept>
 +#include <unordered_map>
 +#include <vector>
@@ -2803,6 +2847,10 @@ index 0000000000000000000000000000000000000000..fa42d419d707f44eaae8f4aa885b3118
 +        std::vector<int32_t> row_of;         // expert -> its row in the host tensors, -1 while it is in a slot
 +        std::vector<int32_t> free_rows;      // rows that hold no expert
 +        std::vector<int32_t> pending_rows;   // rows the queued swaps are still copying evicted experts into
++        // opt-in per-layer routing telemetry (active only when diag_enabled)
++        uint64_t diag_hits = 0;
++        uint64_t diag_misses = 0;
++        std::vector<uint64_t> diag_exp_counts;
 +    };
 +
 +    // --moe-hybrid-cache-bias: e^F for the experts in a slot, 1 for the others
@@ -2823,6 +2871,8 @@ index 0000000000000000000000000000000000000000..fa42d419d707f44eaae8f4aa885b3118
 +    stats st_win;  // since the last report
 +    stats st_all;  // since the start
 +    int64_t tick = 0; // generated batches so far
++    std::atomic<bool> diag_enabled{false};
++    mutable std::mutex diag_mutex;
 +
 +    // LLAMA_MOE_HYBRID_DUMP=file: every routing decision is appended to the file, to replay slot policies offline
 +    // (tools/moe_route_sim.py). Record: int32 kind (0 = hybrid batch, 1 = prompt batch copied to the device), il, n_used, n_tokens,
@@ -4232,19 +4282,36 @@ index 0000000000000000000000000000000000000000..fa42d419d707f44eaae8f4aa885b3118
 +        }
 +        int32_t * out = (int32_t *) dst->data;
 +        stats & st = o.st_win;
++        const bool diag_on = o.diag_enabled.load(std::memory_order_relaxed);
++        std::unique_lock<std::mutex> dlock(o.diag_mutex, std::defer_lock);
++        if (diag_on) {
++            dlock.lock();
++            if ((int32_t) l->diag_exp_counts.size() != n_expert) {
++                l->diag_exp_counts.assign(n_expert, 0);
++            }
++        }
 +        for (int64_t i = 0; i < n; ++i) {
 +            const int32_t e = src[i];
 +            const bool valid = e >= 0 && e < n_expert;
 +            if (valid) {
 +                l->score[e] += 1.0;
 +                st.sel += gen;
++                if (diag_on) {
++                    l->diag_exp_counts[e] += 1;
++                }
 +            }
 +            if (!valid || (l->slot_of[e] >= 0 && !l->lent)) {
 +                st.hit += gen && valid;
++                if (diag_on && valid) {
++                    l->diag_hits += 1;
++                }
 +                out[i] = -1;
 +                continue;
 +            }
 +            st.cpu += gen;
++            if (diag_on) {
++                l->diag_misses += 1;
++            }
 +            if (l->compact && !l->pending_rows.empty() &&
 +                    std::find(l->pending_rows.begin(), l->pending_rows.end(), l->row_of[e]) != l->pending_rows.end()) {
 +                // an expert evicted by the last swaps, its copy into this row may still be on the way
@@ -4430,6 +4497,62 @@ index 0000000000000000000000000000000000000000..fa42d419d707f44eaae8f4aa885b3118
 +    tokens   = a.tokens + w.tokens;
 +}
 +
++void llama_moe_hybrid::set_diag(bool on) {
++    pimpl->diag_enabled.store(on, std::memory_order_relaxed);
++}
++
++std::string llama_moe_hybrid::routing_diag_json() const {
++    uint64_t sel = 0, hit = 0, cpu = 0, tok = 0;
++    totals(sel, hit, cpu, tok);
++    std::ostringstream ss;
++    std::lock_guard<std::mutex> lock(pimpl->diag_mutex);
++    ss << "{\"enabled\":" << (pimpl->diag_enabled.load(std::memory_order_relaxed) ? "true" : "false")
++       << ",\"n_expert\":" << pimpl->n_expert
++       << ",\"n_slots\":" << pimpl->n_slots
++       << ",\"totals\":{\"selected\":" << sel << ",\"resident\":" << hit
++       << ",\"cpu\":" << cpu << ",\"tokens\":" << tok
++       << ",\"hit_rate\":" << (sel > 0 ? (double) hit / (double) sel : 0.0) << "}"
++       << ",\"layers\":[";
++    bool first_l = true;
++    for (const auto & l : pimpl->layers) {
++        if (l.experts.empty()) {
++            continue;
++        }
++        if (!first_l) {
++            ss << ",";
++        }
++        first_l = false;
++        std::vector<std::pair<uint64_t, int32_t>> top;
++        if (!l.diag_exp_counts.empty()) {
++            top.reserve(l.diag_exp_counts.size());
++            for (int32_t e = 0; e < (int32_t) l.diag_exp_counts.size(); ++e) {
++                if (l.diag_exp_counts[e] > 0) {
++                    top.emplace_back(l.diag_exp_counts[e], e);
++                }
++            }
++            std::sort(top.rbegin(), top.rend());
++        }
++        ss << "{\"layer\":" << l.il
++           << ",\"hits\":" << l.diag_hits
++           << ",\"misses\":" << l.diag_misses
++           << ",\"lent\":" << (l.lent ? "true" : "false")
++           << ",\"top_experts\":[";
++        const size_t n_top = std::min<size_t>(top.size(), 8);
++        for (size_t i = 0; i < n_top; ++i) {
++            if (i > 0) ss << ",";
++            ss << "[" << top[i].second << "," << top[i].first << "]";
++        }
++        ss << "],\"resident_slots\":[";
++        for (size_t s = 0; s < l.exp_in_slot.size(); ++s) {
++            if (s > 0) ss << ",";
++            ss << l.exp_in_slot[s];
++        }
++        ss << "]}";
++    }
++    ss << "]}";
++    return ss.str();
++}
++
 +int64_t llama_moe_hybrid::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) const {
 +    return pimpl->copy_experts_impl(backend, w, dst, e, last);
 +}
@@ -4509,10 +4632,10 @@ index 0000000000000000000000000000000000000000..fa42d419d707f44eaae8f4aa885b3118
 +}
 diff --git a/src/llama-moe-hybrid.h b/src/llama-moe-hybrid.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..6960093e60a7e7e695360bc7396714677af9d8ee
+index 0000000000000000000000000000000000000000..f6f78e6fb431cd63a1c85e27684ca342972c7599
 --- /dev/null
 +++ b/src/llama-moe-hybrid.h
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,145 @@
 +#pragma once
 +
 +#include "ggml-backend.h"
@@ -4627,6 +4750,10 @@ index 0000000000000000000000000000000000000000..6960093e60a7e7e695360bc739671467
 +
 +    // generated batches since the start: selected experts, resident ones, computed on the CPU, tokens
 +    void totals(uint64_t & selected, uint64_t & resident, uint64_t & cpu, uint64_t & tokens) const;
++
++    // opt-in routing trace diagnostics (--routing-trace): off by default
++    void set_diag(bool on);
++    std::string routing_diag_json() const;
 +
 +    // prompt batches (the scheduler copies host expert tensor w to the device as dst): copy the experts from e on (up to last) that
 +    // are resident, from device memory, so only the others cross PCIe. Returns the number copied, 0 if expert e is not resident

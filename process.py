@@ -546,6 +546,7 @@ class LlamaSupervisor:
     def __init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None
         self._active_model: str = ""
+        self._live_weights_token: str = ""
         self._lock = asyncio.Lock()  # held by every stop / spawn
         self._log_fp = None  # file object for llama.log
         self._swap_token = 0  # increments on every swap; cancels readers
@@ -649,6 +650,9 @@ class LlamaSupervisor:
 
     def active_model(self) -> str:
         return self._active_model
+
+    def live_weights_token(self) -> str:
+        return self._live_weights_token
 
     def alive(self) -> bool:
         return bool(self._proc and self._proc.poll() is None)
@@ -1068,6 +1072,16 @@ class LlamaSupervisor:
             overrides = await asyncio.get_running_loop().run_in_executor(None, auto_cache.plan, model_name, cache_scale)
         key = auto_cache.target_key(model_name)
         self._planned_mib = int(overrides[key]) if overrides and overrides.get(key) else None
+        if cfg.live_weights_enabled(model_name):
+            import secrets
+            tok = cfg.live_weights_token(model_name)
+            if not tok:
+                tok = secrets.token_hex(24)
+                overrides = dict(overrides or {})
+                overrides["live_weights_token"] = tok
+            self._live_weights_token = tok
+        else:
+            self._live_weights_token = ""
         argv = build_argv(model_name, overrides)
         binary = argv[0]
         resolved_binary = shutil.which(binary) or binary

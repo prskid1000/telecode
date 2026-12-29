@@ -325,6 +325,73 @@ def _kv_bytes_per_token(kv: dict[str, Any], arch: str, n_layers: int) -> tuple[i
         f"{layers} attention layers x {int(kv_heads)} KV heads x dim {head_dim_k}, f16"
 
 
+def estimate_kv_working_set(
+    kv: dict[str, Any],
+    arch: str,
+    n_layers: int,
+    ctx_size: int,
+    parallel: int = 1,
+    kv_factor: float = 1.0,
+    active_requests: int = 1,
+) -> dict[str, Any]:
+    """Valkey-style KV + hybrid recurrent `S` working-set capacity model (with 30% headroom).
+
+    Combines K/V attention cache footprint across attention layers with hybrid linear-attention
+    recurrent state (`S`) estimates when `full_attention_interval > 1` or `ssm.state_size` exists.
+    Also recommends `valkey_chunk_mb` <= 32 MiB to prevent IO/event-loop stalls.
+    """
+    n_layers = max(1, int(n_layers or 1))
+    ctx_size = max(1, int(ctx_size or 8192))
+    slots = max(1, int(parallel or 1))
+    conc = max(1, int(active_requests or slots))
+    per_tok_f16, how = _kv_bytes_per_token(kv, arch, n_layers)
+    kv_bytes_per_req = int(ctx_size * per_tok_f16 * max(0.05, float(kv_factor)))
+
+    # Hybrid linear-attention / DeltaNet / Mamba recurrent matrix `S` per non-full-attention layer
+    interval = _num(kv.get(f"{arch}.full_attention_interval")) or 0
+    ssm_inner = _num(kv.get(f"{arch}.ssm.inner_size")) or _num(kv.get(f"{arch}.embedding_length")) or 0
+    ssm_state = _num(kv.get(f"{arch}.ssm.state_size")) or 0
+    recurrent_layers = max(0, n_layers - (-(-n_layers // interval))) if interval > 1 else 0
+    recurrent_per_req = 0
+    if recurrent_layers > 0:
+        d_state = ssm_state or 128
+        d_inner = ssm_inner or 2048
+        recurrent_per_req = recurrent_layers * d_inner * d_state * 2  # f16 state matrix S
+
+    single_req_bytes = kv_bytes_per_req + recurrent_per_req
+    working_set_bytes = single_req_bytes * conc
+    headroom_bytes = int(working_set_bytes * 1.30)  # +30% burst headroom
+    # Recommend chunk size <= 32 MiB to avoid large single-key event-loop / Valkey stalls
+    raw_chunk_mb = max(4, min(32, int(max(1, single_req_bytes // (1 << 20)) // 4 or 8)))
+    return {
+        "ctx_size": ctx_size,
+        "parallel": slots,
+        "active_requests": conc,
+        "kv_factor": round(float(kv_factor), 3),
+        "per_token_f16_bytes": per_tok_f16,
+        "kv_bytes_per_request": kv_bytes_per_req,
+        "recurrent_layers": recurrent_layers,
+        "recurrent_s_bytes_per_request": recurrent_per_req,
+        "single_request_mib": round(single_req_bytes / _MIB, 2),
+        "working_set_mib": round(working_set_bytes / _MIB, 2),
+        "recommended_ram_mb": max(64, int(math.ceil(headroom_bytes / _MIB))),
+        "valkey_chunk_mb": raw_chunk_mb,
+        "how": how,
+    }
+
+
+def lmcache_capacity_estimate(path: str, ctx_size: Optional[int] = None,
+                              parallel: int = 1, kv_factor: float = 1.0) -> dict[str, Any]:
+    """Convenience header-only KV working-set & LMCache RAM capacity calculator."""
+    h = read_header(path)
+    kv = h["kv"]
+    arch = str(kv.get("general.architecture") or "")
+    n_layers = _num(kv.get(f"{arch}.block_count")) or 1
+    ctx_len = _num(kv.get(f"{arch}.context_length")) or 8192
+    ctx = int(ctx_size or min(ctx_len, 8192))
+    return estimate_kv_working_set(kv, arch, n_layers, ctx, parallel=parallel, kv_factor=kv_factor)
+
+
 def summarize(path: str, ctx_size: Optional[int] = None, free_vram_mib: Optional[int] = None,
               kv_factor: float = 1.0, unset_ctx_is_trained: bool = False) -> dict[str, Any]:
     """Facts and a starting config for a GGUF; header only.
@@ -380,6 +447,12 @@ def summarize(path: str, ctx_size: Optional[int] = None, free_vram_mib: Optional
         "quant_bytes": dict(sorted(quants.items(), key=lambda kvp: -kvp[1])),
     }
 
+    out["kv_sizing"] = estimate_kv_working_set(
+        kv, arch, n_layers or len(experts_per_layer) or 1,
+        ctx_size or ((ctx_len or 8192) if unset_ctx_is_trained else min(ctx_len or 8192, 8192)),
+        kv_factor=kv_factor,
+    )
+
     if expert_total and (n_exp or 0) > 1:
         # llama-server loads the trained context for ctx_size 0; the tray estimate keeps the small default
         ctx = ctx_size or ((ctx_len or 8192) if unset_ctx_is_trained else min(ctx_len or 8192, 8192))
@@ -429,6 +502,13 @@ def format_summary(s: dict[str, Any]) -> str:
     if s.get("expert_count"):
         lines.append(f"experts {s['expert_count']}  used/token {s['expert_used_count']}  shared {s['expert_shared_count'] or 0}")
     lines.append("quant (by bytes): " + ", ".join(f"{k} {g(v)}" for k, v in s["quant_bytes"].items()))
+    ks = s.get("kv_sizing")
+    if ks:
+        lines.append(
+            f"KV working set @ ctx {ks['ctx_size']}: {ks['single_request_mib']:.1f} MiB/req "
+            f"(recommend lmcache_ram_mb >= {ks['recommended_ram_mb']} MiB w/ 30% headroom, "
+            f"chunk <= {ks['valkey_chunk_mb']} MiB)"
+        )
     sg = s.get("suggested")
     if sg:
         lines += ["", f"suggested: n_cpu_moe {sg['n_cpu_moe']}   moe_cache_mib {sg['moe_cache_mib']}", sg["explanation"]]

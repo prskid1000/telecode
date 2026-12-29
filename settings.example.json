@@ -236,8 +236,13 @@
     "lmcache_compress": true,
     "lmcache_ram_compress": true,
     "lmcache_ckpt_offload": false,
+    "lmcache_ttl_sec": 0,
+    "lmcache_disk_chunk_mb": 16,
     "lmcache_ram_q8": false,
     "lmcache_impress": false,
+    "live_weights": false,
+    "live_weights_token": "",
+    "routing_trace": false,
     "kv_prune": "off",
     "kv_prune_budget": 32768,
     "kv_prune_sink": 128,
@@ -440,6 +445,14 @@
 
     "core_tools": ["Bash", "Edit", "Read", "Write", "Glob", "Grep", "Agent", "Skill"],
     "cors_origins": [],
+
+    "valkey_cache": {
+      "enabled": false,
+      "url": "redis://127.0.0.1:6379",
+      "ttl_sec": 3600,
+      "chunk_mb": 16,
+      "max_skew": 3
+    },
 
     "model_mapping": {
       "claude-opus-4-6": "your-model",

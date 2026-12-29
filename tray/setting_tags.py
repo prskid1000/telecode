@@ -82,6 +82,7 @@ SETTING_TAGS: dict[str, tuple[tuple[Tag, str], ...]] = {
     "unload_confirm_timeout_sec": ((LIVE, ""),),
     "structured_output": ((LIVE, "Per request (proxy)."),),
     "thinking_budget": ((LIVE, "Per request (proxy)."),),
+    "live_weights": ((LIVE, "Enables in-memory tensor surgery, AlphaEdit steering, and layer masking without reload."),),
 
     # -- model scope (rows outside a card that already says so)
     "kv_index_unshared": ((INDEX_ATTN, ""),),

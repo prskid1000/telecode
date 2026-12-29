@@ -172,10 +172,39 @@ async def task_telemetry(request: web.Request) -> web.Response:
     return web.json_response({"success": True, **(await asyncio.to_thread(_task_telemetry, tid))})
 
 
+async def kv_telemetry(request: web.Request) -> web.Response:
+    from proxy import prefix_report, valkey_cache
+    snap = prefix_report.kv_telemetry_snapshot()
+    sizing = None
+    try:
+        from llamacpp import config as llama_cfg, gguf_info
+        import process
+        sup = getattr(process, "_SUPERVISOR", None)
+        model = sup.active_model() if sup else llama_cfg.default_model()
+        mcfg = llama_cfg.model_cfg(model) if model else {}
+        path = mcfg.get("path")
+        if path:
+            resolved_path = llama_cfg.resolve_path(path)
+            ctx_sz = llama_cfg.effective_ctx_size(model) or 8192
+            parallel = llama_cfg.as_int(mcfg.get("parallel")) or 1
+            sizing = await asyncio.to_thread(
+                gguf_info.lmcache_capacity_estimate, resolved_path, ctx_sz, parallel
+            )
+    except Exception:
+        sizing = None
+    return web.json_response({
+        "success": True,
+        "kv": snap,
+        "valkey": valkey_cache.stats_snapshot(),
+        "capacity_estimate": sizing,
+    })
+
+
 def register_routes(app: web.Application) -> None:
     app.router.add_post("/otlp/v1/{signal}", otlp_receive)
     app.router.add_get("/api/telemetry/status", status)
     app.router.add_get("/api/telemetry/summary", get_summary)
+    app.router.add_get("/api/telemetry/kv", kv_telemetry)
     app.router.add_get("/api/telemetry/runs/{run_id}/timeline", run_timeline)
     app.router.add_get("/api/telemetry/triggers/{trigger_id}/passk", trigger_passk)
     app.router.add_get("/api/telemetry/tasks/{task_id}", task_telemetry)

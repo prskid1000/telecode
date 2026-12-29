@@ -213,6 +213,25 @@ def api_key() -> str:
     return str(app_config.get_nested("llamacpp.api_key", "") or "")
 
 
+def live_weights_enabled(model_name: str = "") -> bool:
+    """True when `--live-weights` is enabled globally or for `model_name`."""
+    if model_name:
+        m = model_cfg(resolve_model(model_name) or model_name)
+        if "live_weights" in m and m["live_weights"] is not None:
+            return bool(m["live_weights"])
+    return bool(app_config.get_nested("llamacpp.live_weights", False))
+
+
+def live_weights_token(model_name: str = "") -> str:
+    """Optional static auth token for `--live-weights-token`."""
+    if model_name:
+        m = model_cfg(resolve_model(model_name) or model_name)
+        tok = m.get("live_weights_token")
+        if tok:
+            return str(tok).strip()
+    return str(app_config.get_nested("llamacpp.live_weights_token", "") or "").strip()
+
+
 def log_file() -> str:
     """Absolute path to the llama-server log (stdout+stderr merged)."""
     import os

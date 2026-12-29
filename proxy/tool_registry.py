@@ -137,6 +137,28 @@ _FALLBACK_INSTRUCTION = (
 )
 
 
+def _evolved_tool_rules_block() -> str:
+    """Load promoted DGM tool/formatting rules from `./data/evolve/tool_rules.json` (deterministic sort)."""
+    try:
+        from llamacpp import config as llama_cfg
+        rules_path = Path(llama_cfg.resolve_path("./data/evolve/tool_rules.json"))
+    except Exception:
+        rules_path = Path("./data/evolve/tool_rules.json")
+    if not rules_path.is_file():
+        return ""
+    try:
+        import json
+        data = json.loads(rules_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data:
+            return ""
+        parts = [f"[{k}]\n{str(data[k]).strip()}" for k in sorted(data) if str(data[k] or "").strip()]
+        if not parts:
+            return ""
+        return "\n\n# Evolved Harness Rules\n" + "\n\n".join(parts)
+    except Exception:
+        return ""
+
+
 def proxy_system_instruction(filename: str = "system.md", profile: dict | None = None) -> str:
     """Load a proxy system instruction markdown file and resolve `<if>` conditionals.
 
@@ -146,9 +168,10 @@ def proxy_system_instruction(filename: str = "system.md", profile: dict | None =
     md_path = Path(__file__).resolve().parent / "instructions" / filename
     try:
         text = md_path.read_text(encoding="utf-8")
+        base = _preprocess_conditionals(text, profile).strip()
     except FileNotFoundError:
-        return _FALLBACK_INSTRUCTION
-    return _preprocess_conditionals(text, profile).strip()
+        base = _FALLBACK_INSTRUCTION
+    return base + _evolved_tool_rules_block()
 
 
 # ── Message rewriting ──────────────────────────────────────────────────────

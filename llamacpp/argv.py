@@ -169,9 +169,16 @@ _GLOBAL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("lmcache_compress",            ("--lmcache-compress", "--no-lmcache-compress"),     "bool_pair"),
     ("lmcache_ram_compress",        ("--lmcache-ram-compress", "--no-lmcache-ram-compress"), "bool_pair"),
     ("lmcache_ckpt_offload",        ("--lmcache-ckpt-offload", "--no-lmcache-ckpt-offload"), "bool_pair"),
+    ("lmcache_ttl_sec",             "--lmcache-ttl-sec",           "value"),
+    ("lmcache_disk_chunk_mb",       "--lmcache-disk-chunk-mb",     "value_nz"),
     ("lmcache_ram_q8",              "--lmcache-ram-q8",            "flag"),
     ("lmcache_impress",             "--lmcache-impress",           "flag"),
     ("slot_tool_ttl_sec",           "--slot-tool-ttl-sec",         "value"),
+
+    # Engine-native Live Weights & Routing Telemetry (patches 0001 / 0002 / 0003)
+    ("live_weights",                "--live-weights",              "flag"),
+    ("live_weights_token",          "--live-weights-token",        "value"),
+    ("routing_trace",               "--routing-trace",             "flag"),
 
     # Speculative decoding:
     # - spec_type is dispatched in _emit_spec_type() so the "none" sentinel
@@ -762,6 +769,8 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         suppressed_global.add("spec_draft_n_ubatch")
     # LMCache works with a draft context too since the 2026-12-08 build (the entry carries the draft state); an older build
     # skips it there (server-context.cpp: slot.ctx_dft == nullptr), which is harmless
+    if not gcfg.get("live_weights"):
+        suppressed_global.add("live_weights_token")
     if not gcfg.get("lmcache"):
         suppressed_global.update({"lmcache", "lmcache_chunk_size", "lmcache_ram_mb", "lmcache_checkpoints", "lmcache_disk",
                                   "lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec", "lmcache_lazy",
@@ -769,12 +778,15 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
                                   "lmcache_disk_min_delta", "lmcache_disk_spill", "lmcache_disk_preload_pct",
                                   "lmcache_idle_flush_sec", "lmcache_disk_strip_checkpoints",
                                   "lmcache_trunk_save", "lmcache_async_save", "lmcache_compress",
+                                  "lmcache_ram_compress", "lmcache_ckpt_offload",
+                                  "lmcache_ttl_sec", "lmcache_disk_chunk_mb",
                                   "lmcache_ram_q8", "lmcache_impress"})
     elif not gcfg.get("lmcache_disk"):
         suppressed_global.update({"lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec",
                                   "lmcache_disk_min_tokens", "lmcache_disk_min_delta", "lmcache_disk_spill",
                                   "lmcache_disk_preload_pct", "lmcache_idle_flush_sec",
-                                  "lmcache_disk_strip_checkpoints", "lmcache_compress", "lmcache_impress"})
+                                  "lmcache_disk_strip_checkpoints", "lmcache_compress",
+                                  "lmcache_disk_chunk_mb", "lmcache_impress"})
     for k, flag, kind in _GLOBAL_FLAG_SPECS:
         if k in mcfg and k not in _GLOBAL_ONLY_KEYS:
             suppressed_global.add(k)      # the model table emits it
@@ -866,7 +878,8 @@ def moe_hybrid_state_path(model_name: str):
 _PATCHED_PREFIXES = ("--kv-host", "--kv-index-unshared", "--kv-rows-per-token", "--prompt-defer-", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
                      "--ctx-checkpoint-tool-call", "--spec-suffix-", "--spec-verify",
                      "--ctx-checkpoint-place", "--prefix-log", "--prompt-share-min", "--spec-dflash-far-pages",
-                     "--slot-tool-ttl-sec", "--no-swa-full")
+                     "--slot-tool-ttl-sec", "--no-swa-full",
+                     "--live-weights", "--routing-trace")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}
 
 
@@ -944,12 +957,22 @@ def _drop_unsupported(argv: list[str]) -> list[str]:
 
 
 def describe(model_name: str, overrides: Optional[dict] = None) -> str:
-    """Human-readable argv preview for logs."""
+    """Human-readable argv preview for logs (masks secret tokens)."""
     try:
         argv = build_argv(model_name, overrides)
     except KeyError as exc:
         return f"<{exc}>"
+    masked: list[str] = []
+    redact_next = False
+    for a in argv:
+        if redact_next:
+            masked.append("<redacted>")
+            redact_next = False
+            continue
+        masked.append(a)
+        if a in ("--live-weights-token", "--api-key"):
+            redact_next = True
     # Quote args containing spaces for copy-paste
     return " ".join(
-        f'"{a}"' if " " in a else a for a in argv
+        f'"{a}"' if " " in a else a for a in masked
     )

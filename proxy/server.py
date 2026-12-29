@@ -46,6 +46,7 @@ from proxy import api_sessions
 from proxy import api_tasks
 from proxy import api_agents
 from proxy import api_jobs
+from proxy import api_lab
 from proxy import api_skills
 from proxy import api_runs
 from proxy import api_events
@@ -5062,6 +5063,12 @@ async def handle_legacy_ui(request: web.Request) -> web.FileResponse:
     return web.FileResponse(path)
 
 
+async def handle_lab_ui(request: web.Request) -> web.FileResponse:
+    """Serve the Model Lab & Live Weight Editor web UI."""
+    path = Path(__file__).parent / "static" / "lab.html"
+    return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # App factory
 # ═══════════════════════════════════════════════════════════════════════
@@ -5170,6 +5177,7 @@ def create_app() -> web.Application:
     # Clean URLs for the three apps; the old ones redirect so bookmarks keep working.
     app.router.add_get("/team", handle_ui)
     app.router.add_get("/tasks", handle_legacy_ui)
+    app.router.add_get("/lab", handle_lab_ui)
     app.router.add_get("/ui", _redirect_to("/team"))
     app.router.add_get("/shared/{path:.*}", handle_shared_static)
 
@@ -5185,6 +5193,7 @@ def create_app() -> web.Application:
     api_approvals.register_routes(app)
     api_telemetry.register_routes(app)       # P5: OTLP receiver (loopback only) + dashboards
     api_continue.register_routes(app)        # P5: cross-engine continue
+    api_lab.register_routes(app)             # Live Weights, MoE/QSA Diagnostics & GGUF Lab
     api_design.register_routes(app)
     api_design_export.register_routes(app)
     api_design_systems.register_routes(app)

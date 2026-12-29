@@ -691,6 +691,12 @@ CACHE_ROWS: list[_Row] = [
     _Row("lmcache_ckpt_offload", "HiState Checkpoint Offload", "bool",
          "--lmcache-ckpt-offload / --no-lmcache-ckpt-offload (patch 0005): offload historical non-latest checkpoints "
          "to disk once persisted, keeping only the latest checkpoint in RAM (default: off)."),
+    _Row("lmcache_ttl_sec", "LMCache Entry TTL (s)", "int",
+         "--lmcache-ttl-sec (patch 0005): expire stale RAM/disk KV entries after this many seconds without reuse "
+         "(0 = no TTL).", 0, 604800, 300, 0),
+    _Row("lmcache_disk_chunk_mb", "LMCache Disk Chunk Cap (MiB)", "int",
+         "--lmcache-disk-chunk-mb (patch 0005): slice large disk cache writes into <=32 MiB chunks to avoid I/O "
+         "stalls (Valkey guideline; default: 16).", 1, 32, 4, 16),
     _Row("lmcache_ram_q8", "LMCache L2 RAM SplitZip Pack", "bool",
          "--lmcache-ram-q8 (patch 0005): SplitZip CKZ1 Huffman compaction of cooled non-trunk host RAM states when near RAM "
          "limit (safe lossless compaction, off by default)."),
@@ -732,7 +738,7 @@ CACHE_DEFAULTS = {"cache_ram": 8192, "cache_idle_slots": True, "ctx_checkpoints"
                   "lmcache_disk_min_tokens": 0, "lmcache_disk_min_delta": 0,
                   "lmcache_disk_spill": False, "lmcache_disk_preload_pct": 0, "lmcache_idle_flush_sec": 15, "lmcache_lazy": False,
                   "lmcache_disk_strip_checkpoints": False, "lmcache_trunk_save": True, "lmcache_async_save": True,
-                  "lmcache_compress": True, "lmcache_ram_compress": True, "lmcache_ckpt_offload": False, "lmcache_ram_q8": False, "lmcache_impress": False, "slot_tool_ttl_sec": 20,
+                  "lmcache_compress": True, "lmcache_ram_compress": True, "lmcache_ckpt_offload": False, "lmcache_ttl_sec": 0, "lmcache_disk_chunk_mb": 16, "lmcache_ram_q8": False, "lmcache_impress": False, "slot_tool_ttl_sec": 20,
                   "lmcache_no_previous": False, "ctx_checkpoint_tool_call": False,
                   "ctx_checkpoint_place": False, "prompt_share_min": 0}
 

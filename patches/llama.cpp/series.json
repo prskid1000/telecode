@@ -59,7 +59,12 @@
     "tests/test-ckpt-splitzip.cpp",
     "src/llama-kv-prune.h",
     "src/llama-kv-prune.cpp",
-    "tests/test-ram-tiers.cpp"
+    "tests/test-ram-tiers.cpp",
+    "src/llama-live-weights.h",
+    "src/llama-live-weights.cpp",
+    "tools/server/server-live-weights.h",
+    "tools/server/server-live-weights.cpp",
+    "tests/test-live-weights.cpp"
   ],
   "patches": [
     {

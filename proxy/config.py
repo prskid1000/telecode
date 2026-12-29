@@ -236,3 +236,37 @@ def model_mapping() -> dict[str, str]:
       the supervisor picks which model to run
     """
     return app_config.get_nested("proxy.model_mapping", {}) or {}
+
+
+def valkey_cache_enabled() -> bool:
+    """Opt-in remote Valkey L3 KV cache & CacheAwareRouter (off by default)."""
+    return bool(app_config.get_nested("proxy.valkey_cache.enabled", False))
+
+
+def valkey_url() -> str:
+    """RESP endpoint (`redis://host:port` or `valkey://host:port`)."""
+    return str(app_config.get_nested("proxy.valkey_cache.url", "redis://127.0.0.1:6379") or "redis://127.0.0.1:6379")
+
+
+def valkey_ttl_sec() -> int:
+    """Optional TTL in seconds for Valkey L3 KV chunks (0 = no TTL)."""
+    try:
+        return max(0, int(app_config.get_nested("proxy.valkey_cache.ttl_sec", 3600) or 0))
+    except (TypeError, ValueError):
+        return 3600
+
+
+def valkey_chunk_mb() -> int:
+    """Maximum chunk size (<= 32 MiB) stored per Valkey key/field."""
+    try:
+        return max(1, min(32, int(app_config.get_nested("proxy.valkey_cache.chunk_mb", 16) or 16)))
+    except (TypeError, ValueError):
+        return 16
+
+
+def valkey_router_max_skew() -> int:
+    """Max queue skew before CacheAwareRouter routes away from the prefix-hot worker."""
+    try:
+        return max(1, int(app_config.get_nested("proxy.valkey_cache.max_skew", 3) or 3))
+    except (TypeError, ValueError):
+        return 3

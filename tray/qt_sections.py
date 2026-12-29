@@ -1158,6 +1158,7 @@ def _gguf_inspector_card(p: str) -> QWidget:
     apply_btn.setEnabled(False)
     mtp_btn = QPushButton("MTP layer to CPU")
     mtp_btn.setEnabled(False)
+    scan_btn = QPushButton("Scan MoE & Super Weights")
     mtp_blocks: dict[str, int] = {}
     out = QPlainTextEdit()
     out.setReadOnly(True)
@@ -1233,9 +1234,45 @@ def _gguf_inspector_card(p: str) -> QWidget:
                 have.append(entry)
         patch_settings(f"{p}.override_tensor", ",".join(have))
 
+    def _scan_moe() -> None:
+        from llamacpp import config as _lcfg
+        snap = read_settings()
+        raw = str(get_path(snap, f"{p}.path", "") or "").strip()
+        if not raw:
+            _show("This model has no GGUF Path set.")
+            return
+        scan_btn.setEnabled(False)
+        _show("Scanning GGUF tensors for MoE dead experts & Super Weights…")
+        fpath = _lcfg.resolve_path(raw)
+
+        def _worker() -> None:
+            try:
+                from tools.moe_scanner import scan_gguf
+                rep = scan_gguf(fpath, top_n=10)
+                lines = [
+                    f"MoE & Super Weight Scan: {rep['architecture']} (experts={rep['expert_count']}, scanned={rep['tensors_scanned']})",
+                    f"Super Weight Outliers: {len(rep['super_weight_outliers'])}",
+                ]
+                for o in rep["super_weight_outliers"][:6]:
+                    lines.append(f"  ! {o['tensor']} exp={o['expert']} ratio={o['outlier_ratio']}x rms={o['rms']}")
+                lines.append(f"Dead/Cold Experts: {len(rep['dead_experts'])}")
+                for d in rep["dead_experts"][:6]:
+                    lines.append(f"  - {d['tensor']} exp={d['expert']} rms={d['rms']} (med={d['layer_median_rms']})")
+                lines.append("Top Bit-Sensitive Tensors:")
+                for s in rep["top_bit_sensitive"][:6]:
+                    lines.append(f"  * {s['tensor']} sens={s['bit_sensitivity']} ({s['type']})")
+                bridge.done.emit("\n".join(lines))
+            except Exception as exc:
+                bridge.done.emit(f"MoE scan failed: {exc}")
+            finally:
+                scan_btn.setEnabled(True)
+
+        submit(_worker)
+
     inspect_btn.clicked.connect(_inspect)
     apply_btn.clicked.connect(_apply)
     mtp_btn.clicked.connect(_mtp_to_cpu)
+    scan_btn.clicked.connect(_scan_moe)
     btns = QWidget()
     bl = QHBoxLayout(btns)
     bl.setContentsMargins(0, 0, 0, 0)
@@ -1243,6 +1280,7 @@ def _gguf_inspector_card(p: str) -> QWidget:
     bl.addWidget(inspect_btn)
     bl.addWidget(apply_btn)
     bl.addWidget(mtp_btn)
+    bl.addWidget(scan_btn)
     bl.addStretch(1)
     body.addWidget(btns)
     body.addWidget(out)
@@ -3567,6 +3605,33 @@ def _llama(window) -> QWidget:
                   "--prefix-log (patch 0005): one JSON line per prompt to this file, saying where the prompt left the slot "
                   "cache (reused tokens, checkpoint, recompute). Empty = off. Diagnostics only."),
         "0005-"))
+    yield
+    sdef.addWidget(_patch_dep(
+        _toggle_row("llamacpp.routing_trace", "MoE & QSA Routing Trace",
+                    "--routing-trace (patches 0002/0003): opt-in zero-overhead router & sparse-indexer telemetry "
+                    "exposed at /diag/routing and the web Model Lab.", default=False),
+        "0002-"))
+    yield
+    sdef.addWidget(_patch_dep(
+        _toggle_row("llamacpp.live_weights", "Live Weight Editor API",
+                    "--live-weights (patch 0001): expose authenticated in-memory tensor read/edit/undo/restore and "
+                    "live layer-masking to the Model Lab (/lab).", default=False),
+        "0001-"))
+    yield
+    sdef.addWidget(_dependent(
+        _line_row("llamacpp.live_weights_token", "Live Weights Auth Token", "",
+                  "--live-weights-token (patch 0001): optional fixed secret for X-Telecode-Owner (empty = automatic "
+                  "ephemeral per-spawn token)."),
+        ["llamacpp.live_weights"], lambda on: bool(on)))
+    yield
+    _lab_btn = QPushButton("Open Model Lab (/lab)")
+    _lab_btn.setToolTip("Open the web Model Lab in your browser (Live Weight Editor, Damage Maps, MoE/QSA Heatmaps & KV Telemetry).")
+    def _open_lab() -> None:
+        import webbrowser
+        port = int(get_path(read_settings(), "proxy.port", 1235) or 1235)
+        webbrowser.open(f"http://127.0.0.1:{port}/lab")
+    _lab_btn.clicked.connect(_open_lab)
+    sdef.addWidget(_lab_btn)
     yield
     from tray.qt_sampling_matrix import build_cache_matrix
     cache_body.addWidget(build_cache_matrix())
