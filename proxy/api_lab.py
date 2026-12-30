@@ -78,6 +78,12 @@ def _journal_path() -> Path:
     return d / "journal.jsonl"
 
 
+def _export_dir() -> Path:
+    d = Path(llama_cfg.resolve_path("./data/live_weights/exports"))
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def _append_journal(entry: dict[str, Any]) -> None:
     try:
         line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
@@ -141,7 +147,13 @@ async def lab_status(request: web.Request) -> web.Response:
         "server_alive": alive,
         "live_weights_enabled": llama_cfg.live_weights_enabled(active),
         "routing_trace_enabled": bool(app_config.get_nested("llamacpp.routing_trace", False)),
-        "models": {k: {"path": v.get("path", ""), "architecture": v.get("architecture", "")}
+        "models": {k: {
+                       "path": v.get("path", ""),
+                       "architecture": v.get("architecture", ""),
+                       "backend": v.get("backend", ""),
+                       "lora": v.get("lora", ""),
+                       "lora_scale": v.get("lora_scale", ""),
+                   }
                    for k, v in llama_cfg.models().items() if isinstance(v, dict)},
     })
 
@@ -231,12 +243,108 @@ async def weights_undo(request: web.Request) -> web.Response:
 
 async def weights_restore(request: web.Request) -> web.Response:
     try:
-        st, data = await _proxy_llama("POST", "/weights/restore", json_body={}, timeout=30.0)
+        body = await request.json()
+    except Exception:
+        body = {}
+    payload: dict[str, Any] = {}
+    if isinstance(body, dict) and body.get("t"):
+        payload["t"] = str(body["t"])
+    try:
+        st, data = await _proxy_llama("POST", "/weights/restore", json_body=payload, timeout=30.0)
         if st == 200:
-            _append_journal({"ts": round(time.time(), 3), "action": "restore", "result": data})
+            _append_journal({"ts": round(time.time(), 3), "action": "restore", "tensor": payload.get("t", "all"), "result": data})
         return web.json_response(data, status=st)
     except Exception as exc:
         return _err(f"upstream restore failed: {exc}", 502)
+
+
+async def lora_list(request: web.Request) -> web.Response:
+    """List loaded runtime LoRA adapters from llama-server (`GET /lora-adapters`) + model config fallback."""
+    import process
+    sup = getattr(process, "_SUPERVISOR", None)
+    active = sup.active_model() if sup else ""
+    mcfg = llama_cfg.model_cfg(active) if active else {}
+    configured = {
+        "lora": mcfg.get("lora", ""),
+        "lora_scale": mcfg.get("lora_scale", ""),
+        "lora_init_without_apply": bool(mcfg.get("lora_init_without_apply", False)),
+    }
+    try:
+        st, data = await _proxy_llama("GET", "/lora-adapters", timeout=10.0)
+        adapters = data if isinstance(data, list) else (data.get("adapters") if isinstance(data, dict) else [])
+        return web.json_response({"success": st == 200, "adapters": adapters or [], "configured": configured}, status=st)
+    except Exception as exc:
+        return web.json_response({"success": False, "adapters": [], "configured": configured, "error": f"upstream unavailable: {exc}"}, status=200)
+
+
+async def lora_update(request: web.Request) -> web.Response:
+    """Hot-update runtime LoRA adapter scales via llama-server `POST /lora-adapters`."""
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    raw_items = body if isinstance(body, list) else (body.get("adapters") if isinstance(body, dict) else None)
+    if not isinstance(raw_items, list) or not raw_items:
+        return _err("array of {id, scale} adapters is required")
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict) or "id" not in item:
+            return _err("each adapter entry must include 'id'")
+        cleaned.append({"id": int(item["id"]), "scale": float(item.get("scale", 1.0))})
+    try:
+        st, data = await _proxy_llama("POST", "/lora-adapters", json_body=cleaned, timeout=15.0)
+        if st == 200:
+            _append_journal({"ts": round(time.time(), 3), "action": "lora_update", "adapters": cleaned, "result": data})
+        return web.json_response({"success": st == 200, "adapters": cleaned, "result": data}, status=st)
+    except Exception as exc:
+        return _err(f"upstream lora-adapters failed: {exc}", 502)
+
+
+async def gguf_offline_ablate(request: web.Request) -> web.Response:
+    """Offline zero-GPU vectorized rank-1 orthogonalization (`tools/gguf_patch_export.py`)."""
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    src = _resolve_model_or_path(body)
+    if not src:
+        return _err("source model or path not found", 404)
+    direction = body.get("direction")
+    if not isinstance(direction, list) or not direction:
+        return _err("non-empty 'direction' float vector is required")
+    dst_raw = str(body.get("dst") or "").strip()
+    if dst_raw:
+        dst = llama_cfg.resolve_path(dst_raw)
+    else:
+        src_p = Path(src)
+        out_dir = _export_dir()
+        dst = str(out_dir / f"{src_p.stem}.ablate-{int(time.time())}{src_p.suffix}")
+
+    from tools.gguf_patch_export import orthogonalize_gguf_tensors
+    try:
+        res = await asyncio.to_thread(
+            orthogonalize_gguf_tensors,
+            src,
+            dst,
+            [float(x) for x in direction],
+            pattern=str(body.get("pattern") or "") or None,
+            alpha=float(body.get("alpha", 1.0)),
+            axis=str(body.get("axis") or "auto"),
+            preserve_norm=bool(body.get("preserve_norm", True)),
+        )
+        _append_journal({
+            "ts": round(time.time(), 3),
+            "action": "offline_ablate",
+            "src": src,
+            "dst": dst,
+            "alpha": float(body.get("alpha", 1.0)),
+            "tensors_patched": len(res.get("patched_tensors") or {}),
+        })
+        return web.json_response({"success": True, **res})
+    except Exception as exc:
+        return _err(f"offline ablate failed: {exc}", 500)
 
 
 async def weights_layer_mask(request: web.Request) -> web.Response:
@@ -368,8 +476,7 @@ async def weights_ablate_pipeline(request: web.Request) -> web.Response:
                 if est == 200:
                     replacements[str(tname)] = payload
             if replacements:
-                out_dir = Path(llama_cfg.resolve_path("./data/live_weights/exports"))
-                out_dir.mkdir(parents=True, exist_ok=True)
+                out_dir = _export_dir()
                 dst_path = str(out_dir / f"{Path(src_path).stem}-orthogonalized-{int(time.time())}.gguf")
                 from tools.gguf_patch_export import export_patched_gguf
                 export_res = await asyncio.to_thread(export_patched_gguf, src_path, dst_path, replacements)
@@ -406,8 +513,7 @@ async def weights_export(request: web.Request) -> web.Response:
             return _err(f"upstream export for {tname} failed ({st})", st)
         replacements[str(tname)] = payload
 
-    out_dir = Path(llama_cfg.resolve_path("./data/live_weights/exports"))
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = _export_dir()
     stem = Path(src_path).stem
     dst_path = str(out_dir / f"{stem}-patched-{int(time.time())}.gguf")
 
@@ -650,9 +756,12 @@ def register_routes(app: web.Application) -> None:
     app.router.add_get("/api/lab/weights/ablate-presets", weights_ablate_presets)
     app.router.add_post("/api/lab/weights/ablate-pipeline", weights_ablate_pipeline)
     app.router.add_post("/api/lab/weights/export", weights_export)
+    app.router.add_get("/api/lab/lora", lora_list)
+    app.router.add_post("/api/lab/lora", lora_update)
     app.router.add_get("/api/lab/routing", routing_diag)
     app.router.add_post("/api/lab/gguf/scan", gguf_scan_api)
     app.router.add_post("/api/lab/gguf/diff", gguf_diff_api)
+    app.router.add_post("/api/lab/gguf/offline-ablate", gguf_offline_ablate)
     app.router.add_post("/api/lab/damage-map/run", damage_map_run)
     app.router.add_get("/api/lab/damage-map/status", damage_map_list)
     app.router.add_get("/api/lab/evolve/archive", evolve_archive_get)

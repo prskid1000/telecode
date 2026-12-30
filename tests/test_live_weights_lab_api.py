@@ -118,6 +118,19 @@ async def test_lab_api_edit_journal_mask_damage_and_export(tmp_path: Path, monke
     async def up_diag(req):
         return web.json_response({"moe": {"enabled": True, "layers": []}, "qsa": {"enabled": True}})
 
+    state["loras"] = [{"id": 0, "path": "demo.lora.gguf", "scale": 1.0}]
+
+    async def up_get_lora(req):
+        return web.json_response(state["loras"])
+
+    async def up_post_lora(req):
+        items = await req.json()
+        for it in items:
+            for a in state["loras"]:
+                if a["id"] == it["id"]:
+                    a["scale"] = it["scale"]
+        return web.json_response({"ok": True})
+
     async def up_chat(req):
         assert state["arr"].shape == (16,)
         edited = not np.allclose(state["arr"], arr)
@@ -135,6 +148,8 @@ async def test_lab_api_edit_journal_mask_damage_and_export(tmp_path: Path, monke
     up_app.router.add_post("/weights/ablate-batch", up_ablate_batch)
     up_app.router.add_post("/weights/activations", up_activations)
     up_app.router.add_get("/weights/export", up_export)
+    up_app.router.add_get("/lora-adapters", up_get_lora)
+    up_app.router.add_post("/lora-adapters", up_post_lora)
     up_app.router.add_get("/diag/routing", up_diag)
     up_app.router.add_post("/v1/chat/completions", up_chat)
 
@@ -223,6 +238,43 @@ async def test_lab_api_edit_journal_mask_damage_and_export(tmp_path: Path, monke
             r_pre = await cli.get("/api/lab/weights/ablate-presets")
             assert r_pre.status == 200
             assert "refusal_direction" in (await r_pre.json())["presets"]
+
+            # 6. Runtime LoRA hot-swap & scale + offline GGUF orthogonalization
+            r_lg = await cli.get("/api/lab/lora")
+            assert r_lg.status == 200
+            assert (await r_lg.json())["adapters"][0]["scale"] == 1.0
+
+            r_lp = await cli.post("/api/lab/lora", json=[{"id": 0, "scale": 0.65}])
+            assert r_lp.status == 200
+            assert state["loras"][0]["scale"] == pytest.approx(0.65)
+
+            # Offline 2D GGUF orthogonalization test
+            off_src = tmp_path / "tiny_2d.gguf"
+            mat = np.ones((4, 4), dtype="<f4")
+            kv2 = {"general.architecture": "llama", "general.alignment": 32}
+
+            def _ps(s: str) -> bytes:
+                b = s.encode("utf-8")
+                return struct.pack("<Q", len(b)) + b
+
+            h2 = bytearray(b"GGUF")
+            h2 += struct.pack("<I", 3) + struct.pack("<Q", 1) + struct.pack("<Q", len(kv2))
+            for k, v in kv2.items():
+                h2 += _ps(k)
+                h2 += struct.pack("<I", 8) + _ps(v) if isinstance(v, str) else struct.pack("<I", 4) + struct.pack("<i", v)
+            h2 += _ps("blk.0.ffn_down.weight") + struct.pack("<I", 2) + struct.pack("<QQ", 4, 4) + struct.pack("<I", 0) + struct.pack("<Q", 0)
+            h2 += b"\x00" * ((-len(h2)) % 32)
+            off_src.write_bytes(bytes(h2) + mat.tobytes())
+
+            off_dst = tmp_path / "tiny_off_orth.gguf"
+            r_off = await cli.post("/api/lab/gguf/offline-ablate", json={
+                "path": str(off_src),
+                "dst": str(off_dst),
+                "direction": [1.0, 0.0, 0.0, 0.0],
+                "alpha": 1.0,
+            })
+            assert r_off.status == 200
+            assert off_dst.exists()
 
             jpath = tmp_path / "data" / "live_weights" / "journal.jsonl"
             assert jpath.exists()
