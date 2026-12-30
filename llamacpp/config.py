@@ -31,6 +31,7 @@ def enabled() -> bool:
 
 # where the llama.cpp install lives when llamacpp.binary is empty (relative to the settings.json directory)
 DEFAULT_BINARY = "./llama/llama-server.exe" if sys.platform == "win32" else "llama-server"
+DEFAULT_OMNI_BINARY = "./llama-omni/llama-omni-server.exe" if sys.platform == "win32" else "llama-omni-server"
 
 
 def as_int(value: Any, default: int = 0) -> int:
@@ -61,6 +62,45 @@ def binary() -> str:
     if ("/" in raw or "\\" in raw) and not Path(raw).is_absolute():
         return resolve_path(raw)
     return raw
+
+
+def omni_binary() -> str:
+    """Path to OpenBMB `llama-omni-server` executable for full-duplex omni models."""
+    raw = str(app_config.get_nested("llamacpp.omni_binary", "") or "").strip() or DEFAULT_OMNI_BINARY
+    if ("/" in raw or "\\" in raw) and not Path(raw).is_absolute():
+        return resolve_path(raw)
+    return raw
+
+
+def _looks_like_omni_bundle(model_path_raw: str) -> bool:
+    """True if `model_path_raw` sits in an OpenBMB omni bundle (`{dir}/audio/*.gguf` & `{dir}/tts/*.gguf`)."""
+    if not model_path_raw:
+        return False
+    p = Path(resolve_path(model_path_raw))
+    parent = p.parent
+    if not parent.is_dir():
+        return False
+    audio_dir = parent / "audio"
+    tts_dir = parent / "tts"
+    return (
+        audio_dir.is_dir()
+        and tts_dir.is_dir()
+        and any(audio_dir.glob("*.gguf"))
+        and any(tts_dir.glob("*.gguf"))
+    )
+
+
+def is_omni_model(model_name: str = "") -> bool:
+    """True when the resolved model uses `backend: "omni"` (or auto-detected omni bundle layout)."""
+    if not model_name:
+        return False
+    m = model_cfg(resolve_model(model_name) or model_name)
+    backend = str(m.get("backend") or "").strip().lower()
+    if backend == "omni":
+        return True
+    if backend in ("llama", "standard", "server"):
+        return False
+    return _looks_like_omni_bundle(str(m.get("path") or ""))
 
 
 def host() -> str:
@@ -700,6 +740,24 @@ def extra_env(model_name: str = "") -> dict[str, str]:
         for k, v in env_for(m_cfg).items():
             if k not in (m_cfg.get("env") or {}):
                 env[k] = v
+
+        # OpenBMB llama.cpp-omni LES 2.0 + TDM duplex defaults when using an omni model
+        if is_omni_model(resolved):
+            omni_defaults = {
+                "OMNI_TTS_RETRY_FIRST": "1",
+                "LLAMA_MOE_KEEP_DECODE": "1",
+                "LLAMA_MOE_LOOKAHEAD_PREFETCH": "1",
+                "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH": "8",
+                "LLAMA_MOE_IO_THREADS": "8",
+                "LLAMA_MOE_F_NOCACHE": "0",
+                "OMNI_O5_WINDOW_MODE": "capacity",
+                "OMNI_O5_EAGER_PCM": "1",
+                "OMNI_O5_AUDIO_GRACE_MS": "120",
+                "OMNI_O5_REQUIRE_PROMPT_CACHE": "1",
+            }
+            for ok, ov in omni_defaults.items():
+                if ok not in own_env:
+                    env.setdefault(ok, ov)
 
     # When Blackwell GPU is detected, keep GGML_CUDA_REGISTER_HOST=1 automatically on
     # (page-locks host model buffers for high-speed PCIe DMA saturation) unless user explicitly opted out.

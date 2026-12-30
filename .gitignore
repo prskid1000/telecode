@@ -22,4 +22,5 @@ build/
 
 # llama.cpp release install (llamacpp.binary default ./llama/llama-server.exe; updater overlays here)
 llama/
+llama-omni/
 tools/realwork/scorer/node_modules/

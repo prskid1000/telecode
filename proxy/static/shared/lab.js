@@ -148,6 +148,73 @@
     await refreshTimeline();
   };
 
+  let _extractedDir = null;
+  $("btn-extract-dir").onclick = async () => {
+    const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const layer = Number($("dir-layer").value ?? -1);
+    const { data } = await api("POST", "/api/lab/weights/activations", {
+      prompts_pos: pos,
+      prompts_neg: neg,
+      layer,
+    });
+    if (data.layers) {
+      const keys = Object.keys(data.layers);
+      const pick = data.layers[String(layer)] || (keys.length ? data.layers[keys[0]] : null);
+      if (Array.isArray(pick)) {
+        _extractedDir = pick;
+        $("ed-nullspace").value = JSON.stringify({ vector_vals: pick.slice(0, pick.length) });
+      }
+    }
+    $("edit-journal").textContent = JSON.stringify({ extracted_layers: Object.keys(data.layers || {}), n_embd: data.n_embd }, null, 2);
+  };
+
+  $("btn-ablate-batch").onclick = async () => {
+    const dir = _extractedDir || (() => {
+      try { return JSON.parse($("ed-nullspace").value || "{}").vector_vals || null; } catch (_) { return null; }
+    })();
+    if (!Array.isArray(dir) || !dir.length) {
+      $("edit-journal").textContent = "Extract or supply vector_vals direction first.";
+      return;
+    }
+    const { data } = await api("POST", "/api/lab/weights/ablate-batch", {
+      pattern: $("ab-pattern").value,
+      alpha: Number($("ab-alpha").value || 1.0),
+      preserve_norm: Boolean($("ab-preserve").checked),
+      direction: dir,
+      hypothesis: $("ed-hyp").value || "batch rank-1 projection",
+    });
+    $("edit-journal").textContent = JSON.stringify(data, null, 2);
+    if (_selected) await selectTensor(_selected);
+    await refreshTimeline();
+  };
+
+  $("btn-load-preset").onclick = async () => {
+    const { ok, data } = await api("GET", "/api/lab/weights/ablate-presets");
+    if (ok && data.presets && data.presets.refusal_direction) {
+      $("dir-pos").value = data.presets.refusal_direction.pos.join("\n");
+      $("dir-neg").value = data.presets.refusal_direction.neg.join("\n");
+      $("dir-layer").value = "-1";
+    }
+  };
+
+  $("btn-ablate-pipeline").onclick = async () => {
+    const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const { data } = await api("POST", "/api/lab/weights/ablate-pipeline", {
+      prompts_pos: pos,
+      prompts_neg: neg,
+      preset: (!pos.length || !neg.length) ? "refusal_direction" : "",
+      layer: Number($("dir-layer").value ?? -1),
+      pattern: $("ab-pattern").value,
+      alpha: Number($("ab-alpha").value || 1.0),
+      preserve_norm: Boolean($("ab-preserve").checked),
+      hypothesis: $("ed-hyp").value || "one-click contrast orthogonalization",
+    });
+    $("edit-journal").textContent = JSON.stringify(data, null, 2);
+    await refreshTimeline();
+  };
+
   $("btn-undo").onclick = async () => {
     await api("POST", "/api/lab/weights/undo", {});
     if (_selected) await selectTensor(_selected);

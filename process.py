@@ -1177,6 +1177,7 @@ class LlamaSupervisor:
 
         try:
             await self._wait_ready()
+            await self._init_omni_if_needed(model_name)
         except Exception:
             await self._stop_locked()
             raise
@@ -1262,6 +1263,28 @@ class LlamaSupervisor:
             f"llama-server did not become ready within {cfg.ready_timeout_sec()}s "
             f"(last error: {last_err}); see {cfg.log_file()}"
         )
+
+    async def _init_omni_if_needed(self, model_name: str) -> None:
+        """Initialize OpenBMB `llama-omni-server` via `/v1/stream/omni_init` when `backend == 'omni'`."""
+        if not cfg.is_omni_model(model_name):
+            return
+        m = cfg.model_cfg(cfg.resolve_model(model_name) or model_name)
+        if m.get("omni_auto_init") is False:
+            return
+        payload = {
+            "media_type": int(m.get("omni_media_type", 2)),
+            "duplex_mode": bool(m.get("omni_duplex", True)),
+            "use_tts": bool(m.get("omni_tts", True)),
+            "fc_mode": bool(m.get("omni_fc", True)),
+            "vision_backend": str(m.get("omni_vision_backend") or "cuda"),
+            "output_dir": cfg.resolve_path(str(m.get("omni_output_dir") or "./data/omni")),
+        }
+        url = f"{cfg.upstream_url()}/v1/stream/omni_init"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as session:
+            async with session.post(url, json=payload) as resp:
+                if resp.status != 200:
+                    txt = await resp.text()
+                    raise RuntimeError(f"omni_init failed ({resp.status}): {txt[:240]}")
 
     async def _save_conversations(self, model: str, timeout: float = 20.0) -> None:
         """Before a planned stop: the server is killed, not shut down, and what its slots hold would be lost. The patched

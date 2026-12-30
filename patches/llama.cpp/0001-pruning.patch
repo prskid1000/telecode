@@ -306,7 +306,7 @@ index 040864f0e451127c51ec9f846b9a0a1f1bee05cd..1c0586b442b9c0b8beea7088a34de007
          /*.abort_callback_data         =*/ nullptr,
          /*.embeddings                  =*/ false,
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 2fe0db37774666788da70dbeece2da6ac2cf1b5a..ff807e259086e6d627923437d965ec97760a1f72 100644
+index 2fe0db37774666788da70dbeece2da6ac2cf1b5a..9265f9bec27fbe6f0d7d1b96348c6e79b2bbd137 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -359,6 +359,10 @@ private:
@@ -314,7 +314,7 @@ index 2fe0db37774666788da70dbeece2da6ac2cf1b5a..ff807e259086e6d627923437d965ec97
      llama_memory_ptr memory;
      llama_moe_cache_ptr moe_cache;
 +public:
-+
++    void lw_swap_eval_callback(ggml_backend_sched_eval_callback cb, void * ud, ggml_backend_sched_eval_callback * prev_cb, void ** prev_ud);
 +private:
 +    llama_head_subset_ptr head_subset;
  
@@ -421,12 +421,13 @@ index af382cc3e315edbbcf10a7b35afd59d857b296de..ac037589def6bdb086ec9a044790c467
  
 diff --git a/src/llama-live-weights.cpp b/src/llama-live-weights.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7c457c7ed
+index 0000000000000000000000000000000000000000..bc6e9d0cab5ce1229d3b7108d83b3cb999dbf384
 --- /dev/null
 +++ b/src/llama-live-weights.cpp
-@@ -0,0 +1,645 @@
+@@ -0,0 +1,1017 @@
 +#include "llama-live-weights.h"
 +
++#include "llama-context.h"
 +#include "llama-model.h"
 +
 +#include <algorithm>
@@ -435,6 +436,8 @@ index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7
 +#include <cstring>
 +#include <numeric>
 +#include <random>
++#include <regex>
++#include <thread>
 +
 +namespace {
 +
@@ -462,6 +465,113 @@ index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7
 +    if (t->ne[2] > 1 && t->nb[2] != row_bytes * (size_t) t->ne[1]) {
 +        return false;
 +    }
++    return true;
++}
++
++template <typename Fn>
++void lw_parallel_rows(int64_t total_rows, Fn && fn) {
++    if (total_rows < 64) {
++        fn(int64_t(0), total_rows);
++        return;
++    }
++    const unsigned hw = std::thread::hardware_concurrency();
++    const unsigned n_threads = std::max(1u, std::min<unsigned>(hw ? hw : 4u, std::min<unsigned>(8u, (unsigned) (total_rows / 16))));
++    if (n_threads <= 1) {
++        fn(int64_t(0), total_rows);
++        return;
++    }
++    std::vector<std::thread> workers;
++    workers.reserve(n_threads - 1);
++    const int64_t chunk = (total_rows + (int64_t) n_threads - 1) / (int64_t) n_threads;
++    for (unsigned t = 1; t < n_threads; ++t) {
++        const int64_t r0 = (int64_t) t * chunk;
++        const int64_t r1 = std::min(total_rows, r0 + chunk);
++        if (r0 < r1) {
++            workers.emplace_back([&, r0, r1]() { fn(r0, r1); });
++        }
++    }
++    fn(int64_t(0), std::min(total_rows, chunk));
++    for (auto & w : workers) {
++        w.join();
++    }
++}
++
++bool lw_prepare_unit_dir(
++        const std::vector<float> & raw,
++        const std::vector<std::vector<float>> & basis,
++        std::vector<float> & out,
++        bool & did_nullspace) {
++    out = raw;
++    did_nullspace = false;
++    if (!basis.empty()) {
++        llama_live_weights_store::project_nullspace(out, basis);
++        did_nullspace = true;
++    }
++    double n2 = 0.0;
++    for (float x : out) n2 += (double) x * (double) x;
++    if (n2 <= 1e-18) {
++        return false;
++    }
++    const float inv = (float) (1.0 / std::sqrt(n2));
++    for (float & x : out) x *= inv;
++    return true;
++}
++
++int lw_extract_layer_id(const std::string & name) {
++    const size_t p = name.find("blk.");
++    if (p == std::string::npos) {
++        return -1;
++    }
++    char * endp = nullptr;
++    long v = std::strtol(name.c_str() + p + 4, &endp, 10);
++    return (endp != name.c_str() + p + 4) ? (int) v : -1;
++}
++
++struct lw_act_tap_state {
++    int32_t target_layer = -1;
++    std::map<int32_t, std::vector<float>> vectors;
++};
++
++bool lw_act_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
++    auto * st = static_cast<lw_act_tap_state *>(user_data);
++    if (!t || !st) {
++        return false;
++    }
++    if (std::strncmp(t->name, "l_out-", 6) != 0) {
++        return false;
++    }
++    char * endp = nullptr;
++    const long il = std::strtol(t->name + 6, &endp, 10);
++    if (endp == t->name + 6 || il < 0) {
++        return false;
++    }
++    if (st->target_layer >= 0 && il != st->target_layer) {
++        return false;
++    }
++    if (ask) {
++        return true;
++    }
++    if (!t->buffer || t->ne[0] <= 0 || t->ne[1] <= 0) {
++        return true;
++    }
++    const int64_t n_embd = t->ne[0];
++    const int64_t last_tok = t->ne[1] - 1;
++    const size_t row_off = (size_t) last_tok * (size_t) t->nb[1];
++    std::vector<float> vec((size_t) n_embd);
++    if (t->type == GGML_TYPE_F32) {
++        ggml_backend_tensor_get(t, vec.data(), row_off, (size_t) n_embd * sizeof(float));
++    } else if (t->type == GGML_TYPE_F16) {
++        std::vector<ggml_fp16_t> tmp((size_t) n_embd);
++        ggml_backend_tensor_get(t, tmp.data(), row_off, (size_t) n_embd * sizeof(ggml_fp16_t));
++        ggml_fp16_to_fp32_row(tmp.data(), vec.data(), n_embd);
++    } else if (t->type == GGML_TYPE_BF16) {
++        std::vector<ggml_bf16_t> tmp((size_t) n_embd);
++        ggml_backend_tensor_get(t, tmp.data(), row_off, (size_t) n_embd * sizeof(ggml_bf16_t));
++        ggml_bf16_to_fp32_row(tmp.data(), vec.data(), n_embd);
++    } else {
++        return true;
++    }
++    st->vectors[(int32_t) il] = std::move(vec);
 +    return true;
 +}
 +
@@ -835,6 +945,12 @@ index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7
 +
 +llama_lw_edit_result llama_live_weights_store::apply_edit(const llama_lw_edit_req & req) {
 +    std::lock_guard<std::mutex> lock(mtx_);
++    return apply_edit_locked(req);
++}
++
++llama_lw_edit_result llama_live_weights_store::apply_edit_locked(const llama_lw_edit_req & req) {
++    const int64_t t0_us = (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
 +    llama_lw_edit_result res;
 +    res.tensor_name = req.tensor_name;
 +    ggml_tensor * t = find_tensor_locked(req.tensor_name);
@@ -876,31 +992,55 @@ index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7
 +        return res;
 +    }
 +
-+    if (req.op == "row_vector" && (int64_t) req.vector_vals.size() != width) {
-+        res.error = "row_vector length must equal tensor row width";
-+        return res;
++    const int64_t nb_slice = b1 - b0;
++    const int64_t nr_slice = r1 - r0;
++    const int64_t total_rows = nb_slice * nr_slice;
++
++    std::string proj_axis = req.axis;
++    std::vector<float> unit_dir;
++    const bool is_proj = (req.op == "project_out" || req.op == "project_add");
++    if (req.op == "row_vector") {
++        if ((int64_t) req.vector_vals.size() != width) {
++            res.error = "row_vector length must equal tensor row width";
++            return res;
++        }
++    } else if (is_proj) {
++        if (req.vector_vals.empty()) {
++            res.error = "vector_vals direction is required for project_out/project_add";
++            return res;
++        }
++        if (proj_axis == "auto" || proj_axis.empty()) {
++            if ((int64_t) req.vector_vals.size() == width) {
++                proj_axis = "row";
++            } else if ((int64_t) req.vector_vals.size() == nr_slice) {
++                proj_axis = "col";
++            } else {
++                res.error = "direction size does not match tensor row width or column height";
++                return res;
++            }
++        } else if (proj_axis == "row" && (int64_t) req.vector_vals.size() != width) {
++            res.error = "direction size must equal tensor ne[0] for axis='row'";
++            return res;
++        } else if (proj_axis == "col" && (int64_t) req.vector_vals.size() != nr_slice) {
++            res.error = "direction size must equal slice height for axis='col'";
++            return res;
++        }
++        bool ns_done = false;
++        if (!lw_prepare_unit_dir(req.vector_vals, req.nullspace_basis, unit_dir, ns_done)) {
++            res.error = "direction degenerated to zero after nullspace projection";
++            return res;
++        }
++        res.nullspace_projected = ns_done;
 +    }
 +
-+    std::mt19937 rng(req.seed);
-+    std::normal_distribution<float> gauss(0.0f, req.value);
-+
-+    const size_t total_slice_bytes = (size_t) (b1 - b0) * (size_t) (r1 - r0) * row_bytes;
++    const size_t total_slice_bytes = (size_t) total_rows * row_bytes;
 +    const size_t base_off = (size_t) b0 * (size_t) n_rows * row_bytes + (size_t) r0 * row_bytes;
 +
-+    // For multi-row scopes, store a single undo entry covering the contiguous region when contiguous, else row-by-row
 +    std::vector<uint8_t> old_all(total_slice_bytes);
 +    ggml_backend_tensor_get(t, old_all.data(), base_off, total_slice_bytes);
 +    save_pristine_locked(req.tensor_name, base_off, total_slice_bytes, old_all);
 +
 +    std::vector<uint8_t> new_all = old_all;
-+    std::vector<float> f_row((size_t) width);
-+    std::vector<float> target_row((size_t) width);
-+    std::vector<float> actual_row((size_t) width);
-+    std::vector<uint8_t> q_row(row_bytes);
-+
-+    double req_sq = 0.0, act_sq = 0.0, err_abs = 0.0;
-+    double max_err = 0.0;
-+    size_t n_changed = 0;
 +
 +    std::vector<float> vec_delta;
 +    if (req.op == "row_vector" && req.vector_mode == "add") {
@@ -911,17 +1051,90 @@ index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7
 +        }
 +    }
 +
-+    for (int64_t b = b0; b < b1; ++b) {
-+        for (int64_t r = r0; r < r1; ++r) {
-+            const size_t rel_off = ((size_t) (b - b0) * (size_t) (r1 - r0) + (size_t) (r - r0)) * row_bytes;
++    // For project_out + axis == "col": precompute per-block projection p_c = sum_r(u[r] * W[r, c]) in parallel
++    std::vector<double> col_proj;
++    if (req.op == "project_out" && proj_axis == "col") {
++        col_proj.assign((size_t) nb_slice * (size_t) width, 0.0);
++        for (int64_t bi = 0; bi < nb_slice; ++bi) {
++            std::mutex acc_mtx;
++            double * blk_acc = col_proj.data() + (size_t) bi * (size_t) width;
++            lw_parallel_rows(nr_slice, [&](int64_t s0, int64_t s1) {
++                std::vector<float> f_row((size_t) width);
++                std::vector<double> local((size_t) width, 0.0);
++                for (int64_t ri = s0; ri < s1; ++ri) {
++                    const size_t rel_off = ((size_t) bi * (size_t) nr_slice + (size_t) ri) * row_bytes;
++                    dequantize_row(t->type, new_all.data() + rel_off, f_row.data(), width);
++                    const double ur = (double) unit_dir[(size_t) ri];
++                    for (int64_t c = 0; c < width; ++c) {
++                        local[(size_t) c] += ur * (double) f_row[(size_t) c];
++                    }
++                }
++                std::lock_guard<std::mutex> lk(acc_mtx);
++                for (int64_t c = 0; c < width; ++c) {
++                    blk_acc[(size_t) c] += local[(size_t) c];
++                }
++            });
++        }
++    }
++
++    std::mutex stat_mtx;
++    double req_sq = 0.0, act_sq = 0.0, err_abs = 0.0, max_err = 0.0;
++    size_t n_changed = 0;
++    bool quant_failed = false;
++
++    const int64_t c0 = (req.scope == "cell") ? req.col : 0;
++    const int64_t c1 = (req.scope == "cell") ? (req.col + 1) : width;
++
++    lw_parallel_rows(total_rows, [&](int64_t idx0, int64_t idx1) {
++        std::vector<float> f_row((size_t) width);
++        std::vector<float> target_row((size_t) width);
++        std::vector<float> actual_row((size_t) width);
++        std::vector<uint8_t> q_row(row_bytes);
++        double l_req_sq = 0.0, l_act_sq = 0.0, l_err_abs = 0.0, l_max_err = 0.0;
++        size_t l_changed = 0;
++        bool l_qfail = false;
++
++        for (int64_t idx = idx0; idx < idx1; ++idx) {
++            const int64_t bi = idx / nr_slice;
++            const int64_t ri = idx % nr_slice;
++            const size_t rel_off = (size_t) idx * row_bytes;
 +            dequantize_row(t->type, new_all.data() + rel_off, f_row.data(), width);
 +            target_row = f_row;
 +
-+            int64_t c0 = 0, c1 = width;
-+            if (req.scope == "cell") {
-+                c0 = req.col; c1 = req.col + 1;
++            double orig_norm2 = 0.0;
++            if (req.preserve_norm) {
++                for (int64_t c = 0; c < width; ++c) orig_norm2 += (double) f_row[(size_t) c] * (double) f_row[(size_t) c];
 +            }
-+            if (req.op == "row_vector") {
++
++            if (req.op == "project_out") {
++                const double alpha = (double) req.value;
++                if (proj_axis == "row") {
++                    double dot = 0.0;
++                    for (int64_t c = 0; c < width; ++c) dot += (double) f_row[(size_t) c] * (double) unit_dir[(size_t) c];
++                    const double scale_dot = alpha * dot;
++                    for (int64_t c = 0; c < width; ++c) {
++                        target_row[(size_t) c] = (float) ((double) f_row[(size_t) c] - scale_dot * (double) unit_dir[(size_t) c]);
++                    }
++                } else {
++                    const double u = alpha * (double) unit_dir[(size_t) ri];
++                    const double * blk_acc = col_proj.data() + (size_t) bi * (size_t) width;
++                    for (int64_t c = 0; c < width; ++c) {
++                        target_row[(size_t) c] = (float) ((double) f_row[(size_t) c] - u * blk_acc[(size_t) c]);
++                    }
++                }
++            } else if (req.op == "project_add") {
++                const double alpha = (double) req.value;
++                if (proj_axis == "row") {
++                    for (int64_t c = 0; c < width; ++c) {
++                        target_row[(size_t) c] = (float) ((double) f_row[(size_t) c] + alpha * (double) unit_dir[(size_t) c]);
++                    }
++                } else {
++                    const double delta_r = alpha * (double) unit_dir[(size_t) ri];
++                    for (int64_t c = 0; c < width; ++c) {
++                        target_row[(size_t) c] = (float) ((double) f_row[(size_t) c] + delta_r);
++                    }
++                }
++            } else if (req.op == "row_vector") {
 +                if (req.vector_mode == "set") {
 +                    target_row = req.vector_vals;
 +                    if (!req.nullspace_basis.empty()) {
@@ -943,21 +1156,32 @@ index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7
 +            } else if (req.op == "zero") {
 +                for (int64_t c = c0; c < c1; ++c) target_row[(size_t) c] = 0.0f;
 +            } else if (req.op == "noise") {
++                std::mt19937 row_rng(req.seed ^ (uint32_t) (idx * 2654435761u + 1u));
++                std::normal_distribution<float> row_gauss(0.0f, req.value);
 +                std::vector<float> d((size_t) (c1 - c0));
-+                for (auto & x : d) x = gauss(rng);
++                for (auto & x : d) x = row_gauss(row_rng);
 +                if (req.scope != "cell" && !req.nullspace_basis.empty() && c0 == 0 && c1 == width) {
 +                    project_nullspace(d, req.nullspace_basis);
 +                    res.nullspace_projected = true;
 +                }
 +                for (int64_t c = c0; c < c1; ++c) target_row[(size_t) c] += d[(size_t) (c - c0)];
 +            } else {
-+                res.error = "unknown edit op";
-+                return res;
++                l_qfail = true;
++                break;
++            }
++
++            if (req.preserve_norm && orig_norm2 > 1e-18) {
++                double new_norm2 = 0.0;
++                for (int64_t c = 0; c < width; ++c) new_norm2 += (double) target_row[(size_t) c] * (double) target_row[(size_t) c];
++                if (new_norm2 > 1e-18) {
++                    const float gain = (float) std::sqrt(orig_norm2 / new_norm2);
++                    for (int64_t c = 0; c < width; ++c) target_row[(size_t) c] *= gain;
++                }
 +            }
 +
 +            if (!quantize_row(t->type, target_row.data(), q_row.data(), width)) {
-+                res.error = "quantization failed for row";
-+                return res;
++                l_qfail = true;
++                break;
 +            }
 +            dequantize_row(t->type, q_row.data(), actual_row.data(), width);
 +            std::memcpy(new_all.data() + rel_off, q_row.data(), row_bytes);
@@ -966,13 +1190,25 @@ index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7
 +                const double dr = (double) target_row[(size_t) c] - (double) f_row[(size_t) c];
 +                const double da = (double) actual_row[(size_t) c] - (double) f_row[(size_t) c];
 +                const double qe = std::fabs((double) actual_row[(size_t) c] - (double) target_row[(size_t) c]);
-+                req_sq += dr * dr;
-+                act_sq += da * da;
-+                err_abs += qe;
-+                max_err = std::max(max_err, qe);
-+                ++n_changed;
++                l_req_sq += dr * dr;
++                l_act_sq += da * da;
++                l_err_abs += qe;
++                l_max_err = std::max(l_max_err, qe);
++                ++l_changed;
 +            }
 +        }
++        std::lock_guard<std::mutex> lk(stat_mtx);
++        if (l_qfail) quant_failed = true;
++        req_sq += l_req_sq;
++        act_sq += l_act_sq;
++        err_abs += l_err_abs;
++        max_err = std::max(max_err, l_max_err);
++        n_changed += l_changed;
++    });
++
++    if (quant_failed) {
++        res.error = is_proj ? "quantization failed during edit" : "unknown edit op or quantization failed";
++        return res;
 +    }
 +
 +    ggml_backend_tensor_set(t, new_all.data(), base_off, total_slice_bytes);
@@ -988,6 +1224,8 @@ index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7
 +    u.timestamp_ms = lw_now_ms();
 +    undo_stack_.push_back(std::move(u));
 +
++    const int64_t t1_us = (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
 +    res.ok = true;
 +    res.undo_id = undo_stack_.back().id;
 +    res.elements_changed = n_changed;
@@ -995,6 +1233,140 @@ index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7
 +    res.actual_rms = n_changed ? std::sqrt(act_sq / (double) n_changed) : 0.0;
 +    res.quant_error_mae = n_changed ? (err_abs / (double) n_changed) : 0.0;
 +    res.quant_error_max = max_err;
++    res.elapsed_ms = (double) (t1_us - t0_us) / 1000.0;
++    return res;
++}
++
++llama_lw_ablate_batch_result llama_live_weights_store::apply_ablate_batch(const llama_lw_ablate_batch_req & req) {
++    const int64_t t0_us = (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++    llama_lw_ablate_batch_result out;
++    if (req.direction.empty()) {
++        out.error = "direction vector must not be empty";
++        return out;
++    }
++
++    std::lock_guard<std::mutex> lock(mtx_);
++    std::vector<std::string> targets = req.tensors;
++    if (targets.empty()) {
++        std::regex pat(req.pattern.empty() ? R"(blk\.\d+\.(attn_output|ffn_down|ffn_down_exps|ffn_down_shexp|ssm_out)\.weight)" : req.pattern);
++        for (const auto & [name, t] : tensors_) {
++            if (!t) continue;
++            bool req_im = false;
++            if (!tensor_supports_rw(t, req_im)) continue;
++            if (!std::regex_search(name, pat)) continue;
++            const int blk = lw_extract_layer_id(name);
++            if (blk >= 0) {
++                if (blk < req.layer_start) continue;
++                if (req.layer_end >= 0 && blk > req.layer_end) continue;
++            }
++            targets.push_back(name);
++        }
++    }
++    if (targets.empty()) {
++        out.error = "no editable tensors matched";
++        return out;
++    }
++
++    double err_sum = 0.0;
++    double max_err = 0.0;
++    for (const auto & tname : targets) {
++        llama_lw_edit_req er;
++        er.tensor_name = tname;
++        er.op = "project_out";
++        er.scope = "tensor";
++        er.axis = req.axis;
++        er.preserve_norm = req.preserve_norm;
++        er.value = req.alpha;
++        er.vector_vals = req.direction;
++        er.nullspace_basis = req.nullspace_basis;
++        const auto r = apply_edit_locked(er);
++        if (!r.ok) {
++            out.error = tname + ": " + r.error;
++            return out;
++        }
++        out.tensors_edited += 1;
++        out.elements_changed += r.elements_changed;
++        err_sum += r.quant_error_mae * (double) r.elements_changed;
++        max_err = std::max(max_err, r.quant_error_max);
++        out.nullspace_projected = out.nullspace_projected || r.nullspace_projected;
++        out.edited_names.push_back(tname);
++    }
++
++    const int64_t t1_us = (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++    out.ok = true;
++    out.quant_error_mae = out.elements_changed ? (err_sum / (double) out.elements_changed) : 0.0;
++    out.quant_error_max = max_err;
++    out.elapsed_ms = (double) (t1_us - t0_us) / 1000.0;
++    return out;
++}
++
++void llama_context::lw_swap_eval_callback(
++        ggml_backend_sched_eval_callback cb,
++        void * ud,
++        ggml_backend_sched_eval_callback * prev_cb,
++        void ** prev_ud) {
++    if (prev_cb) *prev_cb = cparams.cb_eval;
++    if (prev_ud) *prev_ud = cparams.cb_eval_user_data;
++    cparams.cb_eval = cb;
++    cparams.cb_eval_user_data = ud;
++    gf_res_prev_active = nullptr;
++}
++
++llama_lw_activation_result llama_lw_probe_activations(
++        llama_context * ctx,
++        const std::vector<llama_token> & tokens,
++        int32_t target_layer) {
++    llama_lw_activation_result res;
++    if (!ctx || tokens.empty()) {
++        res.error = "context missing or empty token sequence";
++        return res;
++    }
++    const int64_t t0_us = (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++
++    const llama_model * model = llama_get_model(ctx);
++    const llama_seq_id probe_seq = std::max<llama_seq_id>(0, (llama_seq_id) llama_n_seq_max(ctx) - 1);
++    llama_memory_t mem = llama_get_memory(ctx);
++    if (mem) {
++        llama_memory_seq_rm(mem, probe_seq, -1, -1);
++    }
++
++    lw_act_tap_state tap;
++    tap.target_layer = target_layer;
++    ggml_backend_sched_eval_callback prev_cb = nullptr;
++    void * prev_ud = nullptr;
++    ctx->lw_swap_eval_callback(lw_act_eval_cb, &tap, &prev_cb, &prev_ud);
++
++    llama_batch batch = llama_batch_init((int32_t) tokens.size(), 0, 1);
++    for (int32_t i = 0; i < (int32_t) tokens.size(); ++i) {
++        batch.token[i]     = tokens[(size_t) i];
++        batch.pos[i]       = i;
++        batch.n_seq_id[i]  = 1;
++        batch.seq_id[i][0] = probe_seq;
++        batch.logits[i]    = (i == (int32_t) tokens.size() - 1) ? 1 : 0;
++    }
++    batch.n_tokens = (int32_t) tokens.size();
++
++    const int rc = llama_decode(ctx, batch);
++    llama_batch_free(batch);
++    ctx->lw_swap_eval_callback(prev_cb, prev_ud, nullptr, nullptr);
++    if (mem) {
++        llama_memory_seq_rm(mem, probe_seq, -1, -1);
++    }
++
++    if (rc != 0) {
++        res.error = "llama_decode failed during activation probe";
++        return res;
++    }
++    const int64_t t1_us = (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++    res.ok = true;
++    res.n_embd = llama_model_n_embd(model);
++    res.n_layers = llama_model_n_layer(model);
++    res.layer_vectors = std::move(tap.vectors);
++    res.elapsed_ms = (double) (t1_us - t0_us) / 1000.0;
 +    return res;
 +}
 +
@@ -1072,10 +1444,10 @@ index 0000000000000000000000000000000000000000..3963582ccc48a5b02c2abde3ca9f00d7
 +}
 diff --git a/src/llama-live-weights.h b/src/llama-live-weights.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..3c2600f944ed76e534c25bf7979a8338a1047ce8
+index 0000000000000000000000000000000000000000..27dc6d9b00ad67a953d31ad981f8b7c05b36f815
 --- /dev/null
 +++ b/src/llama-live-weights.h
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,201 @@
 +#pragma once
 +
 +#include "llama.h"
@@ -1146,8 +1518,10 @@ index 0000000000000000000000000000000000000000..3c2600f944ed76e534c25bf7979a8338
 +
 +struct llama_lw_edit_req {
 +    std::string tensor_name;
-+    std::string op;     // "set" | "scale" | "add" | "zero" | "noise" | "row_vector"
++    std::string op;     // "set" | "scale" | "add" | "zero" | "noise" | "row_vector" | "project_out" | "project_add"
 +    std::string scope;  // "cell" | "row" | "block" | "tensor"
++    std::string axis = "auto"; // "auto" | "row" | "col" (for project_out)
++    bool preserve_norm = false; // re-scale modified rows to preserve original L2 norm
 +    int64_t row = 0;
 +    int64_t block = 0;
 +    int64_t col = 0;
@@ -1168,7 +1542,41 @@ index 0000000000000000000000000000000000000000..3c2600f944ed76e534c25bf7979a8338
 +    double actual_rms = 0.0;
 +    double quant_error_mae = 0.0;
 +    double quant_error_max = 0.0;
++    double elapsed_ms = 0.0;
 +    bool nullspace_projected = false;
++};
++
++struct llama_lw_ablate_batch_req {
++    std::vector<std::string> tensors;
++    std::string pattern; // optional regex filter when tensors is empty
++    int32_t layer_start = 0;
++    int32_t layer_end = -1; // -1 = unlimited
++    float alpha = 1.0f;
++    std::string axis = "auto"; // "auto" | "row" | "col"
++    bool preserve_norm = false;
++    std::vector<float> direction;
++    std::vector<std::vector<float>> nullspace_basis;
++};
++
++struct llama_lw_ablate_batch_result {
++    bool ok = false;
++    std::string error;
++    size_t tensors_edited = 0;
++    size_t elements_changed = 0;
++    double quant_error_mae = 0.0;
++    double quant_error_max = 0.0;
++    double elapsed_ms = 0.0;
++    bool nullspace_projected = false;
++    std::vector<std::string> edited_names;
++};
++
++struct llama_lw_activation_result {
++    bool ok = false;
++    std::string error;
++    int32_t n_embd = 0;
++    int32_t n_layers = 0;
++    std::map<int32_t, std::vector<float>> layer_vectors;
++    double elapsed_ms = 0.0;
 +};
 +
 +struct llama_lw_undo_entry {
@@ -1200,6 +1608,7 @@ index 0000000000000000000000000000000000000000..3c2600f944ed76e534c25bf7979a8338
 +    LLAMA_API llama_lw_stats_result tensor_stats(const std::string & name, int64_t block, size_t max_rows = 256) const;
 +
 +    LLAMA_API llama_lw_edit_result apply_edit(const llama_lw_edit_req & req);
++    LLAMA_API llama_lw_ablate_batch_result apply_ablate_batch(const llama_lw_ablate_batch_req & req);
 +    LLAMA_API bool undo_last(uint64_t * undone_id = nullptr, std::string * tensor_out = nullptr);
 +    LLAMA_API size_t restore_tensor(const std::string & name); // empty = restore all
 +    LLAMA_API std::vector<llama_lw_undo_entry> timeline() const;
@@ -1229,6 +1638,7 @@ index 0000000000000000000000000000000000000000..3c2600f944ed76e534c25bf7979a8338
 +    uint64_t next_id_ = 1;
 +
 +    ggml_tensor * find_tensor_locked(const std::string & name) const;
++    llama_lw_edit_result apply_edit_locked(const llama_lw_edit_req & req);
 +    static bool tensor_supports_rw(const ggml_tensor * t, bool & requires_imatrix);
 +    static void dequantize_row(ggml_type type, const uint8_t * raw, float * dst, int64_t n);
 +    static bool quantize_row(ggml_type type, const float * src, uint8_t * dst, int64_t n);
@@ -1238,6 +1648,7 @@ index 0000000000000000000000000000000000000000..3c2600f944ed76e534c25bf7979a8338
 +
 +LLAMA_API void llama_lw_get_layer_mask(const llama_model * model, int32_t & start, int32_t & end, int32_t & n_layer);
 +LLAMA_API void llama_lw_set_layer_mask(llama_model * model, int32_t start, int32_t end, int32_t & n_layer);
++LLAMA_API llama_lw_activation_result llama_lw_probe_activations(llama_context * ctx, const std::vector<llama_token> & tokens, int32_t target_layer = -1);
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 0cc4421fe51c9390df2a7b7e7a27d1691124209b..b6fdd7a6674f54bf57bfe853d7c0f5d7a6d16db4 100644
 --- a/src/llama-model.cpp
@@ -1612,10 +2023,10 @@ index 263e20b62d2c977d83f17c0024a28f1140bf5d60..67b4a697ee3202bbeb4fd0908686fb93
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-live-weights.cpp b/tests/test-live-weights.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d21ab1df769474d120c9bcfd16ed11b2fb259c5a
+index 0000000000000000000000000000000000000000..ce0b597e74cecf64fddae9384eb9128da1d95425
 --- /dev/null
 +++ b/tests/test-live-weights.cpp
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,146 @@
 +#include "../src/llama-live-weights.h"
 +#include "ggml.h"
 +#include "ggml-cpp.h"
@@ -1717,6 +2128,40 @@ index 0000000000000000000000000000000000000000..d21ab1df769474d120c9bcfd16ed11b2
 +    assert(store.apply_edit(er).ok);
 +    assert(store.restore_tensor("") >= 1);
 +    assert(store.edited_tensor_names().empty());
++
++    // 6. Rank-1 direction orthogonalization (row axis + preserve_norm + batch + parallel rows)
++    ggml_context_ptr ctx2(ggml_init(params));
++    assert(ctx2);
++    ggml_tensor * t2 = ggml_new_tensor_2d(ctx2.get(), type, width, 64);
++    ggml_set_name(t2, "blk.1.attn_output.weight");
++    ggml_backend_buffer_ptr buf2(ggml_backend_alloc_ctx_tensors(ctx2.get(), cpu.get()));
++    assert(buf2);
++    {
++        std::vector<float> seed_vals((size_t)(width * 64), 0.25f);
++        std::vector<uint8_t> raw2(ggml_nbytes(t2));
++        for (int64_t r = 0; r < 64; ++r) {
++            seed_vals[(size_t)(r * width + 0)] = 1.5f;
++            if (type == GGML_TYPE_F32) {
++                std::memcpy(raw2.data() + (size_t)r * ggml_row_size(type, width), seed_vals.data() + (size_t)(r * width), (size_t)width * sizeof(float));
++            } else {
++                ggml_quantize_chunk(type, seed_vals.data() + (size_t)(r * width), raw2.data() + (size_t)r * ggml_row_size(type, width), 0, 1, width, nullptr);
++            }
++        }
++        ggml_backend_tensor_set(t2, raw2.data(), 0, raw2.size());
++    }
++    store.attach_tensors({{"blk.0.ffn_down.weight", t}, {"blk.1.attn_output.weight", t2}});
++    std::vector<float> dir((size_t)width, 0.0f);
++    dir[0] = 1.0f; // project out column-0 direction
++    llama_lw_ablate_batch_req br;
++    br.direction = dir;
++    br.alpha = 1.0f;
++    br.axis = "row";
++    br.preserve_norm = true;
++    const auto bres = store.apply_ablate_batch(br);
++    assert(bres.ok && bres.tensors_edited == 2);
++    const auto rd_proj = store.read_slice("blk.1.attn_output.weight", 0, 0, 0, 4);
++    assert(std::fabs(rd_proj.values[0]) < (type == GGML_TYPE_Q4_K ? 0.25f : 0.05f));
++    assert(store.restore_tensor("") >= 2);
 +    printf("[PASS] live-weights store test for %s\n", ggml_type_name(type));
 +}
 +
@@ -1742,7 +2187,7 @@ index 055dab8800dcb622ec433985c3909f9fd7a30848..10079c4e35d1f178869afb46aa5d925c
      server-mcp.h
      server-schema.cpp
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index e04a99a95f64c622f735977512d0ebbf61eca3f1..b1d6a99ba9902e928098b278ae28118610db72f7 100644
+index e04a99a95f64c622f735977512d0ebbf61eca3f1..f2e6a89623a3802af4560789936aa66246225018 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -5,6 +5,7 @@
@@ -1808,7 +2253,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..b1d6a99ba9902e928098b278ae281186
              update_slots();
          });
          queue_tasks.on_sleeping_state([this](bool sleeping) {
-@@ -5989,6 +6021,37 @@ void server_routes::init_routes() {
+@@ -5989,6 +6021,43 @@ void server_routes::init_routes() {
          return res;
      };
  
@@ -1839,6 +2284,12 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..b1d6a99ba9902e928098b278ae281186
 +    this->post_weights_layer_mask = [this](const server_http_req & req) {
 +        return ctx_server.live_weights.handle_layer_mask(req);
 +    };
++    this->post_weights_ablate_batch = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_ablate_batch(req);
++    };
++    this->post_weights_activations = [this](const server_http_req & req) {
++        return ctx_server.live_weights.handle_activations(req);
++    };
 +    this->get_weights_export = [this](const server_http_req & req) {
 +        return ctx_server.live_weights.handle_export(req);
 +    };
@@ -1847,10 +2298,10 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..b1d6a99ba9902e928098b278ae281186
          auto res = create_response();
          // check model compatibility
 diff --git a/tools/server/server-context.h b/tools/server/server-context.h
-index 25b8e23df3502a915808b69c1c38ffdb2d16b998..e4379660841f4d3cd235e94898c8c4ce750a7fb9 100644
+index 25b8e23df3502a915808b69c1c38ffdb2d16b998..e7ec141082406093c830e35cd6a7406597aaf815 100644
 --- a/tools/server/server-context.h
 +++ b/tools/server/server-context.h
-@@ -119,6 +119,16 @@ struct server_routes {
+@@ -119,6 +119,18 @@ struct server_routes {
      server_http_context::handler_t post_slots;
      server_http_context::handler_t get_props;
      server_http_context::handler_t post_props;
@@ -1863,16 +2314,18 @@ index 25b8e23df3502a915808b69c1c38ffdb2d16b998..e4379660841f4d3cd235e94898c8c4ce
 +    server_http_context::handler_t post_weights_undo;
 +    server_http_context::handler_t post_weights_restore;
 +    server_http_context::handler_t post_weights_layer_mask;
++    server_http_context::handler_t post_weights_ablate_batch;
++    server_http_context::handler_t post_weights_activations;
 +    server_http_context::handler_t get_weights_export;
      server_http_context::handler_t post_infill;
      server_http_context::handler_t post_completions;
      server_http_context::handler_t post_completions_oai;
 diff --git a/tools/server/server-live-weights.cpp b/tools/server/server-live-weights.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..6c035c94fe20aad739438d3d5078582777db195f
+index 0000000000000000000000000000000000000000..dc20ea7dcdfcacccd0d2ed993ce5f3ca4228b1ab
 --- /dev/null
 +++ b/tools/server/server-live-weights.cpp
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,548 @@
 +#include "server-live-weights.h"
 +
 +#include <algorithm>
@@ -2127,15 +2580,17 @@ index 0000000000000000000000000000000000000000..6c035c94fe20aad739438d3d50785827
 +        return lw_err_res("invalid JSON body");
 +    }
 +    llama_lw_edit_req er;
-+    er.tensor_name = body.value("t", "");
-+    er.op          = body.value("op", "scale");
-+    er.scope       = body.value("scope", "row");
-+    er.row         = body.value("row", int64_t(0));
-+    er.block       = body.value("block", int64_t(0));
-+    er.col         = body.value("col", int64_t(0));
-+    er.value       = body.value("value", 1.0f);
-+    er.seed        = body.value("seed", uint32_t(42));
-+    er.vector_mode = body.value("vector_mode", "add");
++    er.tensor_name   = body.value("t", "");
++    er.op            = body.value("op", "scale");
++    er.scope         = body.value("scope", "row");
++    er.axis          = body.value("axis", "auto");
++    er.preserve_norm = body.value("preserve_norm", false);
++    er.row           = body.value("row", int64_t(0));
++    er.block         = body.value("block", int64_t(0));
++    er.col           = body.value("col", int64_t(0));
++    er.value         = body.value("value", 1.0f);
++    er.seed          = body.value("seed", uint32_t(42));
++    er.vector_mode   = body.value("vector_mode", "add");
 +    if (body.contains("vector_vals") && body.at("vector_vals").is_array()) {
 +        er.vector_vals = body.at("vector_vals").get<std::vector<float>>();
 +    }
@@ -2167,7 +2622,164 @@ index 0000000000000000000000000000000000000000..6c035c94fe20aad739438d3d50785827
 +        {"actual_rms", r.actual_rms},
 +        {"quant_error_mae", r.quant_error_mae},
 +        {"quant_error_max", r.quant_error_max},
++        {"elapsed_ms", r.elapsed_ms},
 +        {"nullspace_projected", r.nullspace_projected},
++    });
++}
++
++server_http_res_ptr server_live_weights::handle_ablate_batch(const server_http_req & req) {
++    server_http_res_ptr err_res;
++    if (!check_owner(req, err_res)) return err_res;
++    json body;
++    try {
++        body = json::parse(req.body);
++    } catch (...) {
++        return lw_err_res("invalid JSON body");
++    }
++    llama_lw_ablate_batch_req br;
++    if (body.contains("tensors") && body.at("tensors").is_array()) {
++        br.tensors = body.at("tensors").get<std::vector<std::string>>();
++    }
++    br.pattern       = body.value("pattern", "");
++    br.layer_start   = body.value("layer_start", int32_t(0));
++    br.layer_end     = body.value("layer_end", int32_t(-1));
++    br.alpha         = body.value("alpha", 1.0f);
++    br.axis          = body.value("axis", "auto");
++    br.preserve_norm = body.value("preserve_norm", false);
++    if (body.contains("direction") && body.at("direction").is_array()) {
++        br.direction = body.at("direction").get<std::vector<float>>();
++    } else if (body.contains("vector_vals") && body.at("vector_vals").is_array()) {
++        br.direction = body.at("vector_vals").get<std::vector<float>>();
++    }
++    if (body.contains("nullspace_basis") && body.at("nullspace_basis").is_array()) {
++        const auto & nb = body.at("nullspace_basis");
++        for (size_t i = 0; i < nb.size(); ++i) {
++            if (nb.at(i).is_array()) {
++                br.nullspace_basis.push_back(nb.at(i).get<std::vector<float>>());
++            }
++        }
++    }
++
++    llama_lw_ablate_batch_result r;
++    std::string berr;
++    auto run = [&]() { r = store_.apply_ablate_batch(br); };
++    if (barrier_) {
++        if (!barrier_(run, berr)) {
++            return lw_err_res(berr.empty() ? "slots busy; retry" : berr, 409);
++        }
++    } else {
++        run();
++    }
++    if (!r.ok) return lw_err_res(r.error);
++    return lw_json_res({
++        {"ok", true},
++        {"tensors_edited", r.tensors_edited},
++        {"elements_changed", r.elements_changed},
++        {"quant_error_mae", r.quant_error_mae},
++        {"quant_error_max", r.quant_error_max},
++        {"elapsed_ms", r.elapsed_ms},
++        {"nullspace_projected", r.nullspace_projected},
++        {"edited_tensors", r.edited_names},
++    });
++}
++
++server_http_res_ptr server_live_weights::handle_activations(const server_http_req & req) {
++    server_http_res_ptr err_res;
++    if (!check_enabled(err_res)) return err_res;
++    if (!ctx_) return lw_err_res("no active llama_context");
++    json body;
++    try {
++        body = json::parse(req.body);
++    } catch (...) {
++        return lw_err_res("invalid JSON body");
++    }
++    const int32_t layer = body.value("layer", int32_t(-1));
++    std::vector<std::string> pos_prompts;
++    std::vector<std::string> neg_prompts;
++    if (body.contains("prompts_pos") && body.at("prompts_pos").is_array()) {
++        pos_prompts = body.at("prompts_pos").get<std::vector<std::string>>();
++    } else if (body.contains("prompt") && body.at("prompt").is_string()) {
++        pos_prompts.push_back(body.at("prompt").get<std::string>());
++    }
++    if (body.contains("prompts_neg") && body.at("prompts_neg").is_array()) {
++        neg_prompts = body.at("prompts_neg").get<std::vector<std::string>>();
++    }
++    if (pos_prompts.empty()) {
++        return lw_err_res("provide 'prompt' or non-empty 'prompts_pos'");
++    }
++
++    auto accumulate = [&](const std::vector<std::string> & list, std::map<int32_t, std::vector<double>> & sums, int32_t & n_embd, int32_t & n_layers, std::string & err) -> bool {
++        for (const auto & p : list) {
++            const auto toks = common_tokenize(ctx_, p, true, true);
++            if (toks.empty()) continue;
++            const auto pr = llama_lw_probe_activations(ctx_, toks, layer);
++            if (!pr.ok) {
++                err = pr.error;
++                return false;
++            }
++            n_embd = pr.n_embd;
++            n_layers = pr.n_layers;
++            for (const auto & [il, vec] : pr.layer_vectors) {
++                auto & acc = sums[il];
++                if (acc.empty()) acc.assign(vec.size(), 0.0);
++                for (size_t i = 0; i < vec.size(); ++i) acc[i] += (double) vec[i];
++            }
++        }
++        return true;
++    };
++
++    std::map<int32_t, std::vector<double>> pos_sums, neg_sums;
++    int32_t n_embd = 0, n_layers = 0;
++    std::string perr;
++    std::string berr;
++    bool ran_ok = true;
++    auto run = [&]() {
++        if (!accumulate(pos_prompts, pos_sums, n_embd, n_layers, perr)) {
++            ran_ok = false;
++            return;
++        }
++        if (!neg_prompts.empty() && !accumulate(neg_prompts, neg_sums, n_embd, n_layers, perr)) {
++            ran_ok = false;
++            return;
++        }
++    };
++    if (barrier_) {
++        if (!barrier_(run, berr)) {
++            return lw_err_res(berr.empty() ? "slots busy; retry" : berr, 409);
++        }
++    } else {
++        run();
++    }
++    if (!ran_ok) return lw_err_res(perr.empty() ? "activation probe failed" : perr);
++
++    json layers_out = json::object();
++    const double npos = (double) std::max<size_t>(1, pos_prompts.size());
++    const double nneg = (double) std::max<size_t>(1, neg_prompts.size());
++    for (const auto & [il, psum] : pos_sums) {
++        std::vector<float> vec(psum.size());
++        if (!neg_prompts.empty() && neg_sums.count(il)) {
++            const auto & nsum = neg_sums[il];
++            double norm2 = 0.0;
++            for (size_t i = 0; i < psum.size(); ++i) {
++                const double d = (psum[i] / npos) - (nsum[i] / nneg);
++                vec[i] = (float) d;
++                norm2 += d * d;
++            }
++            if (norm2 > 1e-18) {
++                const float inv = (float) (1.0 / std::sqrt(norm2));
++                for (float & x : vec) x *= inv;
++            }
++        } else {
++            for (size_t i = 0; i < psum.size(); ++i) vec[i] = (float) (psum[i] / npos);
++        }
++        layers_out[std::to_string(il)] = vec;
++    }
++    return lw_json_res({
++        {"ok", true},
++        {"contrast_direction", !neg_prompts.empty()},
++        {"n_embd", n_embd},
++        {"n_layers", n_layers},
++        {"layers", std::move(layers_out)},
 +    });
 +}
 +
@@ -2264,10 +2876,10 @@ index 0000000000000000000000000000000000000000..6c035c94fe20aad739438d3d50785827
 +}
 diff --git a/tools/server/server-live-weights.h b/tools/server/server-live-weights.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..668d37ab2254708bfe90ef7869d54ce0637bea76
+index 0000000000000000000000000000000000000000..f780a65959d09c0793e4516fbfb5000bfaad4fa9
 --- /dev/null
 +++ b/tools/server/server-live-weights.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,46 @@
 +#pragma once
 +
 +#include "server-common.h"
@@ -2298,6 +2910,8 @@ index 0000000000000000000000000000000000000000..668d37ab2254708bfe90ef7869d54ce0
 +    server_http_res_ptr handle_undo(const server_http_req & req);
 +    server_http_res_ptr handle_restore(const server_http_req & req);
 +    server_http_res_ptr handle_layer_mask(const server_http_req & req);
++    server_http_res_ptr handle_ablate_batch(const server_http_req & req);
++    server_http_res_ptr handle_activations(const server_http_req & req);
 +    server_http_res_ptr handle_export(const server_http_req & req) const;
 +
 +private:
@@ -2313,10 +2927,10 @@ index 0000000000000000000000000000000000000000..668d37ab2254708bfe90ef7869d54ce0
 +    bool check_owner(const server_http_req & req, server_http_res_ptr & res) const;
 +};
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 73762ddcb0cfa48f276feb254a0433007529f438..c07961c5554a3cd612c4025a44f58717dc1b99df 100644
+index 73762ddcb0cfa48f276feb254a0433007529f438..8ca5052328005aa897ec96fe40dafe497ccebb92 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -200,6 +200,16 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
+@@ -200,6 +200,18 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
      ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
      ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
      ctx_http.post("/props",                    ex_wrapper(routes.post_props));
@@ -2329,11 +2943,13 @@ index 73762ddcb0cfa48f276feb254a0433007529f438..c07961c5554a3cd612c4025a44f58717
 +    ctx_http.post("/weights/undo",             ex_wrapper(routes.post_weights_undo));
 +    ctx_http.post("/weights/restore",          ex_wrapper(routes.post_weights_restore));
 +    ctx_http.post("/weights/layer-mask",       ex_wrapper(routes.post_weights_layer_mask));
++    ctx_http.post("/weights/ablate-batch",     ex_wrapper(routes.post_weights_ablate_batch));
++    ctx_http.post("/weights/activations",      ex_wrapper(routes.post_weights_activations));
 +    ctx_http.get ("/weights/export",           ex_wrapper(routes.get_weights_export));
      ctx_http.get ("/models",                   ex_wrapper(routes.get_models));
      ctx_http.get ("/v1/models",                ex_wrapper(routes.get_models));
      ctx_http.post("/completion",               ex_wrapper(routes.post_completions)); // legacy
-@@ -598,6 +608,16 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+@@ -598,6 +610,18 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
      // note: routes.get_health stays the same
      routes.get_metrics                 = models_routes->proxy_get;
      routes.post_props                  = models_routes->proxy_post;
@@ -2346,6 +2962,8 @@ index 73762ddcb0cfa48f276feb254a0433007529f438..c07961c5554a3cd612c4025a44f58717
 +    routes.post_weights_undo           = models_routes->proxy_post;
 +    routes.post_weights_restore        = models_routes->proxy_post;
 +    routes.post_weights_layer_mask     = models_routes->proxy_post;
++    routes.post_weights_ablate_batch   = models_routes->proxy_post;
++    routes.post_weights_activations    = models_routes->proxy_post;
 +    routes.get_weights_export          = models_routes->proxy_get;
      routes.post_completions            = models_routes->proxy_post;
      routes.post_completions_oai        = models_routes->proxy_post;

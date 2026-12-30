@@ -255,6 +255,133 @@ async def weights_layer_mask(request: web.Request) -> web.Response:
         return _err(f"layer-mask failed: {exc}", 502)
 
 
+async def weights_ablate_batch(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    hypothesis = str(body.pop("hypothesis", "") or "")
+    try:
+        st, data = await _proxy_llama("POST", "/weights/ablate-batch", json_body=body, timeout=120.0)
+    except Exception as exc:
+        return _err(f"upstream ablate-batch failed: {exc}", 502)
+    if st == 200:
+        _append_journal({
+            "ts": round(time.time(), 3),
+            "action": "ablate_batch",
+            "pattern": body.get("pattern"),
+            "alpha": body.get("alpha"),
+            "hypothesis": hypothesis,
+            "result": data,
+        })
+    return web.json_response(data, status=st)
+
+
+async def weights_activations(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    try:
+        st, data = await _proxy_llama("POST", "/weights/activations", json_body=body, timeout=60.0)
+        return web.json_response(data, status=st)
+    except Exception as exc:
+        return _err(f"activation probe failed: {exc}", 502)
+
+
+async def weights_ablate_presets(request: web.Request) -> web.Response:
+    from tools.ablate_gguf import PRESET_CONTRASTS
+    return web.json_response({"success": True, "presets": PRESET_CONTRASTS})
+
+
+async def weights_ablate_pipeline(request: web.Request) -> web.Response:
+    """One-click directional ablation/debiasing pipeline: activations -> auto layer -> norm-preserving batch project -> optional export."""
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+
+    from tools.ablate_gguf import PRESET_CONTRASTS, select_best_contrast_layer
+    preset_key = str(body.get("preset") or "").strip()
+    preset = PRESET_CONTRASTS.get(preset_key, {})
+    pos = body.get("prompts_pos") or preset.get("pos") or []
+    neg = body.get("prompts_neg") or preset.get("neg") or []
+    direction = body.get("direction")
+    chosen_layer = int(body.get("layer", -1))
+
+    if not direction:
+        if not pos or not neg:
+            return _err("provide 'direction' or both 'prompts_pos' and 'prompts_neg' (or valid 'preset')")
+        st, act = await _proxy_llama("POST", "/weights/activations", json_body={
+            "prompts_pos": pos,
+            "prompts_neg": neg,
+            "layer": chosen_layer,
+        }, timeout=90.0)
+        if st != 200 or not isinstance(act, dict) or not act.get("layers"):
+            return web.json_response(act if isinstance(act, dict) else {"error": "activation probe failed"}, status=st)
+        chosen_layer, direction = select_best_contrast_layer(act["layers"], act.get("n_layers"))
+
+    ab_req = {
+        "pattern": body.get("pattern") or r"blk\.\d+\.(attn_output|ffn_down|ffn_down_exps|ffn_down_shexp|ssm_out)\.weight",
+        "layer_start": int(body.get("layer_start", 0)),
+        "layer_end": int(body.get("layer_end", -1)),
+        "alpha": float(body.get("alpha", 1.0)),
+        "axis": str(body.get("axis") or "auto"),
+        "preserve_norm": bool(body.get("preserve_norm", True)),
+        "direction": direction,
+    }
+    if isinstance(body.get("nullspace_basis"), list):
+        ab_req["nullspace_basis"] = body["nullspace_basis"]
+
+    st, ab_res = await _proxy_llama("POST", "/weights/ablate-batch", json_body=ab_req, timeout=120.0)
+    if st != 200:
+        return web.json_response(ab_res, status=st)
+
+    hypothesis = str(body.get("hypothesis") or f"directional orthogonalization ({preset_key or 'custom'})")
+    _append_journal({
+        "ts": round(time.time(), 3),
+        "action": "ablate_pipeline",
+        "layer": chosen_layer,
+        "alpha": ab_req["alpha"],
+        "preserve_norm": ab_req["preserve_norm"],
+        "hypothesis": hypothesis,
+        "result": ab_res,
+    })
+
+    export_res = None
+    if body.get("export") and isinstance(ab_res, dict) and ab_res.get("edited_tensors"):
+        import process
+        sup = getattr(process, "_SUPERVISOR", None)
+        model = body.get("model") or (sup.active_model() if sup else llama_cfg.default_model())
+        src_raw = (llama_cfg.model_cfg(model) or {}).get("path")
+        if src_raw:
+            src_path = llama_cfg.resolve_path(src_raw)
+            replacements: dict[str, bytes] = {}
+            for tname in ab_res["edited_tensors"]:
+                est, payload = await _proxy_llama("GET", "/weights/export", params={"t": str(tname)}, raw_bytes=True, timeout=60.0)
+                if est == 200:
+                    replacements[str(tname)] = payload
+            if replacements:
+                out_dir = Path(llama_cfg.resolve_path("./data/live_weights/exports"))
+                out_dir.mkdir(parents=True, exist_ok=True)
+                dst_path = str(out_dir / f"{Path(src_path).stem}-orthogonalized-{int(time.time())}.gguf")
+                from tools.gguf_patch_export import export_patched_gguf
+                export_res = await asyncio.to_thread(export_patched_gguf, src_path, dst_path, replacements)
+
+    return web.json_response({
+        "success": True,
+        "chosen_layer": chosen_layer,
+        "ablation": ab_res,
+        "export": export_res,
+    })
+
+
 async def weights_export(request: web.Request) -> web.Response:
     try:
         body = await request.json()
@@ -518,6 +645,10 @@ def register_routes(app: web.Application) -> None:
     app.router.add_post("/api/lab/weights/undo", weights_undo)
     app.router.add_post("/api/lab/weights/restore", weights_restore)
     app.router.add_post("/api/lab/weights/layer-mask", weights_layer_mask)
+    app.router.add_post("/api/lab/weights/ablate-batch", weights_ablate_batch)
+    app.router.add_post("/api/lab/weights/activations", weights_activations)
+    app.router.add_get("/api/lab/weights/ablate-presets", weights_ablate_presets)
+    app.router.add_post("/api/lab/weights/ablate-pipeline", weights_ablate_pipeline)
     app.router.add_post("/api/lab/weights/export", weights_export)
     app.router.add_get("/api/lab/routing", routing_diag)
     app.router.add_post("/api/lab/gguf/scan", gguf_scan_api)

@@ -3624,6 +3624,10 @@ def _llama(window) -> QWidget:
                   "ephemeral per-spawn token)."),
         ["llamacpp.live_weights"], lambda on: bool(on)))
     yield
+    sdef.addWidget(_line_row("llamacpp.omni_binary", "Omni Server Binary", "./llama-omni/llama-omni-server.exe",
+                             "Optional OpenBMB llama-omni-server executable used when a model has backend='omni' "
+                             "(MiniCPM-o 5.5 full-duplex vision + audio + TTS + token2wav)."))
+    yield
     _lab_btn = QPushButton("Open Model Lab (/lab)")
     _lab_btn.setToolTip("Open the web Model Lab in your browser (Live Weight Editor, Damage Maps, MoE/QSA Heatmaps & KV Telemetry).")
     def _open_lab() -> None:

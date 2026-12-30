@@ -103,6 +103,18 @@ async def test_lab_api_edit_journal_mask_damage_and_export(tmp_path: Path, monke
     async def up_export(req):
         return web.Response(body=state["arr"].astype("<f4").tobytes(), content_type="application/octet-stream")
 
+    async def up_ablate_batch(req):
+        bad = need_owner(req)
+        if bad:
+            return bad
+        b = await req.json()
+        state["undo"].append(state["arr"].copy())
+        return web.json_response({"ok": True, "tensors_edited": 1, "alpha": b.get("alpha", 1.0), "elapsed_ms": 0.4})
+
+    async def up_activations(req):
+        b = await req.json()
+        return web.json_response({"ok": True, "contrast_direction": bool(b.get("prompts_neg")), "n_embd": 16, "layers": {"0": [0.25] * 16}})
+
     async def up_diag(req):
         return web.json_response({"moe": {"enabled": True, "layers": []}, "qsa": {"enabled": True}})
 
@@ -120,6 +132,8 @@ async def test_lab_api_edit_journal_mask_damage_and_export(tmp_path: Path, monke
     up_app.router.add_post("/weights/undo", up_undo)
     up_app.router.add_post("/weights/restore", up_restore)
     up_app.router.add_post("/weights/layer-mask", up_mask)
+    up_app.router.add_post("/weights/ablate-batch", up_ablate_batch)
+    up_app.router.add_post("/weights/activations", up_activations)
     up_app.router.add_get("/weights/export", up_export)
     up_app.router.add_get("/diag/routing", up_diag)
     up_app.router.add_post("/v1/chat/completions", up_chat)
@@ -191,8 +205,27 @@ async def test_lab_api_edit_journal_mask_damage_and_export(tmp_path: Path, monke
             assert dm_body["summary"]["discordant_gain_n01"] == 1
             assert np.allclose(state["arr"], arr)  # restored cleanly after probe!
 
-            # 5. Journal exists
+            # 5. Journal exists + activation probe + ablate-batch routes
+            r_act = await cli.post("/api/lab/weights/activations", json={"prompts_pos": ["hi"], "prompts_neg": ["no"], "layer": 0})
+            assert r_act.status == 200
+            assert (await r_act.json())["contrast_direction"] is True
+
+            r_ab = await cli.post("/api/lab/weights/ablate-batch", json={"direction": [0.25] * 16, "alpha": 1.0, "preserve_norm": True})
+            assert r_ab.status == 200
+            assert (await r_ab.json())["tensors_edited"] == 1
+
+            r_pipe = await cli.post("/api/lab/weights/ablate-pipeline", json={"preset": "refusal_direction", "export": True})
+            assert r_pipe.status == 200
+            pipe_body = await r_pipe.json()
+            assert pipe_body["chosen_layer"] == 0
+            assert pipe_body["ablation"]["tensors_edited"] == 1
+
+            r_pre = await cli.get("/api/lab/weights/ablate-presets")
+            assert r_pre.status == 200
+            assert "refusal_direction" in (await r_pre.json())["presets"]
+
             jpath = tmp_path / "data" / "live_weights" / "journal.jsonl"
             assert jpath.exists()
             entries = [json.loads(ln) for ln in jpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
             assert any(e["action"] == "edit" and e["hypothesis"] == "test scale" for e in entries)
+            assert any(e["action"] == "ablate_batch" for e in entries)

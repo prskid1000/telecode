@@ -72,6 +72,8 @@
                 <option value="zero">zero</option>
                 <option value="noise">noise (±v)</option>
                 <option value="row_vector">row_vector</option>
+                <option value="project_out">project_out (dir)</option>
+                <option value="project_add">project_add (dir)</option>
               </select>
             </label>
             <label>Value / Scale<input id="ed-value" type="number" step="0.01" value="0.95" style="width:95px" /></label>
@@ -82,6 +84,27 @@
             <label style="flex:1">Row Vector / AlphaEdit Nullspace Basis (optional JSON)
               <input id="ed-nullspace" placeholder='optional JSON: {"vector_vals":[...], "nullspace_basis":[[...]]}' />
             </label>
+          </div>
+          <div class="card" style="margin-top:10px;background:var(--panel-alt)">
+            <h2><span>Contrast Direction Extraction &amp; Batch Orthogonalization</span></h2>
+            <div class="row">
+              <label style="flex:1">Positive Prompts (one per line)
+                <textarea id="dir-pos" rows="2" placeholder="Prompt set A..."></textarea>
+              </label>
+              <label style="flex:1">Negative Prompts (one per line)
+                <textarea id="dir-neg" rows="2" placeholder="Prompt set B..."></textarea>
+              </label>
+            </div>
+            <div class="row">
+              <label>Layer (-1=all)<input id="dir-layer" type="number" value="16" style="width:90px" /></label>
+              <label style="flex:1">Tensor Regex<input id="ab-pattern" value="blk\.\d+\.(attn_output|ffn_down)\.weight" /></label>
+              <label>Alpha<input id="ab-alpha" type="number" step="0.05" value="1.0" style="width:75px" /></label>
+              <label><input id="ab-preserve" type="checkbox" checked /> Preserve Row Norm</label>
+              <button class="btn" id="btn-load-preset" style="margin-top:12px">Load Refusal Preset</button>
+              <button class="btn" id="btn-extract-dir" style="margin-top:12px">Extract Direction</button>
+              <button class="btn primary" id="btn-ablate-batch" style="margin-top:12px">Apply Batch Projection</button>
+              <button class="btn primary" id="btn-ablate-pipeline" style="margin-top:12px">One-Click Pipeline</button>
+            </div>
           </div>
           <div class="row">
             <label style="flex:1">Hypothesis / Audit Note

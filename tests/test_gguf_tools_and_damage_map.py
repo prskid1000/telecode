@@ -8,7 +8,7 @@ import pytest
 
 from tools.damage_map import DEFAULT_PROBES, exact_mcnemar_p, run_probe_suite, score_probe_results
 from tools.gguf_diff import diff_ggufs
-from tools.gguf_patch_export import export_patched_gguf
+from tools.gguf_patch_export import export_patched_gguf, orthogonalize_gguf_tensors
 from tools.moe_scanner import scan_gguf
 
 
@@ -99,6 +99,51 @@ def test_gguf_surgical_export_and_diff(tmp_path: Path):
     assert len(diff["data_changed"]) == 1
     assert diff["data_changed"][0]["tensor"] == "blk.1.ffn_down.weight"
     assert diff["data_changed"][0]["sample_delta_l2"] == pytest.approx(8.0, rel=1e-3)
+
+    # Vectorized offline rank-1 orthogonalization (F32 + Q4_K + Q6_K)
+    dst_orth = tmp_path / "dst_orth.gguf"
+    direction = [1.0] + [0.0] * 7
+    orth = orthogonalize_gguf_tensors(str(src), str(dst_orth), direction, alpha=1.0, preserve_norm=False)
+    assert len(orth["patched_tensors"]) == 2
+    diff_orth = diff_ggufs(str(src), str(dst_orth), compare_data=True)
+    assert len(diff_orth["data_changed"]) == 2
+
+    # Q4_K & Q6_K codec roundtrip + rank-1 orthogonalization
+    from tools.gguf_patch_export import _dequantize_q4_k, _quantize_q4_k, _dequantize_q6_k, _quantize_q6_k
+    rng_k = np.random.default_rng(11)
+    mat_k = rng_k.normal(0.0, 0.5, size=(4, 256)).astype(np.float32)
+    q4_bytes = _quantize_q4_k(mat_k)
+    assert len(q4_bytes) == 4 * 144
+    rec4 = _dequantize_q4_k(q4_bytes, 4, 256)
+    assert float(np.mean(np.abs(rec4 - mat_k))) < 0.08
+
+    q6_bytes = _quantize_q6_k(mat_k)
+    assert len(q6_bytes) == 4 * 210
+    rec6 = _dequantize_q6_k(q6_bytes, 4, 256)
+    assert float(np.mean(np.abs(rec6 - mat_k))) < 0.02
+
+    k_src = tmp_path / "k_quant.gguf"
+    k_dst = tmp_path / "k_quant_orth.gguf"
+    _build_synthetic_gguf(k_src, [
+        ("blk.0.attn_output.weight", [256, 4], 12, q4_bytes),
+        ("blk.1.ffn_down.weight", [256, 4], 14, q6_bytes),
+    ])
+    res_k = orthogonalize_gguf_tensors(str(k_src), str(k_dst), [1.0] + [0.0] * 255, alpha=1.0, preserve_norm=True)
+    assert len(res_k["patched_tensors"]) == 2
+
+    # 3D MoE expert stack (`dims=[in_dim, out_dim, n_experts]`) + hybrid SSM (`ssm_out`) generic matching
+    moe_src = tmp_path / "moe_3d.gguf"
+    moe_dst = tmp_path / "moe_3d_orth.gguf"
+    # 3 experts, each [out_dim=4, in_dim=8]; direction matches out_dim=4 (column projection per expert slice)
+    exps = np.random.default_rng(77).normal(0.0, 1.0, size=(3, 4, 8)).astype("<f4")
+    exps[:, 0, :] += 2.0  # strong bias along axis-0 of out_dim
+    ssm = np.ones((8, 4), dtype="<f4")
+    _build_synthetic_gguf(moe_src, [
+        ("blk.0.ffn_down_exps.weight", [8, 4, 3], 0, exps.tobytes()),
+        ("blk.0.ssm_out.weight", [4, 8], 0, ssm.tobytes()),
+    ])
+    res_moe = orthogonalize_gguf_tensors(str(moe_src), str(moe_dst), [1.0, 0.0, 0.0, 0.0], alpha=1.0, preserve_norm=False)
+    assert sorted(res_moe["patched_tensors"]) == ["blk.0.ffn_down_exps.weight", "blk.0.ssm_out.weight"]
 
 
 def test_damage_map_mcnemar_and_suite():

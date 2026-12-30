@@ -134,6 +134,37 @@ async def weights_probe_edit(
 
 
 @mcp_app.tool()
+async def weights_ablate_direction(
+    hypothesis: str,
+    prediction: str,
+    preset: str = "refusal_direction",
+    alpha: float = 1.0,
+    preserve_norm: bool = True,
+    keep_after_probe: bool = False,
+) -> str:
+    """Hypothesis-gated contrast direction extraction & rank-1 projection pipeline."""
+    if not _edits_allowed():
+        return json.dumps({"success": False, "error": "mcp_server.allow_live_weight_edits is disabled"})
+    if len((hypothesis or "").strip()) < 8 or len((prediction or "").strip()) < 6:
+        return json.dumps({"success": False, "error": "hypothesis and prediction are required before mutating weights"})
+
+    res: dict[str, Any] = {}
+    rolled_back = False
+    try:
+        res = await _lab_req("POST", "/api/lab/weights/ablate-pipeline", body={
+            "preset": preset,
+            "alpha": alpha,
+            "preserve_norm": preserve_norm,
+            "hypothesis": f"{hypothesis} | expected: {prediction}",
+        })
+    finally:
+        if not keep_after_probe:
+            await _lab_req("POST", "/api/lab/weights/restore", body={})
+            rolled_back = True
+    return json.dumps({"hypothesis": hypothesis, "prediction": prediction, "result": res, "rolled_back": rolled_back}, indent=2)
+
+
+@mcp_app.tool()
 async def harness_evolve_inspect(target: str = "") -> str:
     """Read DGM prompt/skill/tool-rule evolution archive tree or list evolved targets."""
     return json.dumps(

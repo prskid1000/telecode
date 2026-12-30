@@ -5029,6 +5029,113 @@ async def handle_health(request: web.Request) -> web.Response:
         return web.json_response({"status": "error", "message": str(exc)}, status=503)
 
 
+@asynccontextmanager
+async def _maybe_lease_model(request: web.Request):
+    """Hold a supervisor `use_model` lease on omni/realtime routes when llama.cpp supervision is active."""
+    if not llama_cfg.enabled():
+        yield
+        return
+    sup = await get_supervisor()
+    target = str(request.query.get("model") or "").strip()
+    if not target:
+        active = sup.active_model() if sup else ""
+        if active and llama_cfg.is_omni_model(active):
+            target = active
+        else:
+            # Prefer a configured omni model when hitting omni/realtime routes without `?model=`
+            omni_models = [k for k in llama_cfg.models() if llama_cfg.is_omni_model(k)]
+            target = active or (omni_models[0] if omni_models else (llama_cfg.default_model() or ""))
+    if sup and target:
+        async with sup.use_model(target):
+            yield
+    else:
+        yield
+
+
+async def _proxy_ws(request: web.Request, upstream_path: str) -> web.StreamResponse:
+    """Bidirectional WebSocket passthrough (OpenAI `/v1/realtime` and OpenBMB omni `/backend`)."""
+    client_ws = web.WebSocketResponse()
+    await client_ws.prepare(request)
+
+    base = llama_cfg.upstream_url()
+    qs = f"?{request.query_string}" if request.query_string else ""
+    ws_url = base.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + upstream_path + qs
+    headers = {}
+    api_key = llama_cfg.api_key()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        async with _maybe_lease_model(request):
+            async with aiohttp.ClientSession() as session:
+                async with session.ws_connect(ws_url, headers=headers) as up_ws:
+                    async def c2u():
+                        async for msg in client_ws:
+                            if msg.type == aiohttp.WSMsgType.TEXT:
+                                await up_ws.send_str(msg.data)
+                            elif msg.type == aiohttp.WSMsgType.BINARY:
+                                await up_ws.send_bytes(msg.data)
+                            elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
+                                await up_ws.close()
+                                break
+
+                    async def u2c():
+                        async for msg in up_ws:
+                            if msg.type == aiohttp.WSMsgType.TEXT:
+                                await client_ws.send_str(msg.data)
+                            elif msg.type == aiohttp.WSMsgType.BINARY:
+                                await client_ws.send_bytes(msg.data)
+                            elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
+                                await client_ws.close()
+                                break
+
+                    t1 = asyncio.create_task(c2u())
+                    t2 = asyncio.create_task(u2c())
+                    done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+                    for t in pending:
+                        t.cancel()
+                    for t in done:
+                        t.exception()
+    except Exception as exc:
+        if not client_ws.closed:
+            await client_ws.close(code=1011, message=str(exc).encode("utf-8", "replace")[:120])
+    return client_ws
+
+
+async def handle_ws_realtime(request: web.Request) -> web.StreamResponse:
+    return await _proxy_ws(request, "/v1/realtime")
+
+
+async def handle_ws_omni_backend(request: web.Request) -> web.StreamResponse:
+    return await _proxy_ws(request, "/backend")
+
+
+async def handle_omni_stream_proxy(request: web.Request) -> web.StreamResponse:
+    """Forward `/v1/stream/{tail}` or `/sessions/{session_id}/close` to `llama-omni-server` (supports SSE)."""
+    upstream = llama_cfg.upstream_url()
+    target = f"{upstream}{request.path_qs}"
+    headers = {}
+    for h in ("content-type", "authorization"):
+        if h in request.headers:
+            headers[h] = request.headers[h]
+    body = await request.read() if request.method in ("POST", "PUT", "PATCH") else None
+
+    timeout = aiohttp.ClientTimeout(total=300)
+    async with _maybe_lease_model(request):
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.request(request.method, target, data=body, headers=headers) as up:
+                ctype = (up.content_type or "").lower()
+                if "text/event-stream" in ctype:
+                    resp = web.StreamResponse(status=up.status, headers={"Content-Type": "text/event-stream"})
+                    await resp.prepare(request)
+                    async for chunk in up.content.iter_any():
+                        await resp.write(chunk)
+                    await resp.write_eof()
+                    return resp
+                out = await up.read()
+                return web.Response(body=out, status=up.status, content_type=up.content_type)
+
+
 async def handle_ui(request: web.Request) -> web.FileResponse:
     """Serve the new Telecode UI."""
     path = Path(__file__).parent / "static" / "telecode.html"
@@ -5170,10 +5277,15 @@ def create_app() -> web.Application:
     app.router.add_post("/v1/models/{model_id}/load", handle_model_load)
     app.router.add_get("/v1/models/{model_id}", handle_model_by_id)
 
-    # Embeddings, props + health
+    # Embeddings, props, health + WebSocket /v1/realtime & omni stream passthrough
     app.router.add_post("/v1/embeddings", handle_embeddings)
     app.router.add_get("/props", handle_props)
     app.router.add_get("/health", handle_health)
+    app.router.add_get("/v1/realtime", handle_ws_realtime)
+    app.router.add_get("/backend", handle_ws_omni_backend)
+    app.router.add_get("/v1/omni/ws", handle_ws_omni_backend)
+    app.router.add_route("*", "/v1/stream/{tail:.+}", handle_omni_stream_proxy)
+    app.router.add_post("/sessions/{session_id}/close", handle_omni_stream_proxy)
     # Clean URLs for the three apps; the old ones redirect so bookmarks keep working.
     app.router.add_get("/team", handle_ui)
     app.router.add_get("/tasks", handle_legacy_ui)
