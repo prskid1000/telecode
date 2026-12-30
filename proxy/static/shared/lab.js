@@ -605,24 +605,6 @@
     $("diff-box").textContent = JSON.stringify(data, null, 2);
   });
 
-  async function refreshKv() {
-    const { ok, data } = await api("GET", "/api/telemetry/kv");
-    if (!ok) return;
-    const kv = data.kv || {};
-    $("kv-metrics").innerHTML = [
-      ["Requests", kv.requests || 0],
-      ["Cache Hit Rate", (kv.cache_hit_rate_pct || 0) + "%"],
-      ["Recompute Share", (kv.recompute_share_pct || 0) + "%"],
-      ["Cold Evictions", kv.cold_eviction_recomputes || 0],
-    ].map(([k, v]) => `<div class="metric"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
-
-    $("kv-buckets").querySelector("tbody").innerHTML = Object.entries(kv.buckets || {}).map(([k, b]) =>
-      `<tr><td>${k}</td><td>${b.count}</td><td>${b.hit_rate_pct}%</td><td>${b.avg_ttft_ms}</td></tr>`
-    ).join("");
-    $("kv-capacity-box").textContent = JSON.stringify({ capacity_estimate: data.capacity_estimate, valkey: data.valkey }, null, 2);
-  }
-  $("btn-refresh-kv").onclick = refreshKv;
-
   $("btn-evolve-load").onclick = async () => {
     const t = ($("ev-target").value || "").trim();
     const url = t ? `/api/lab/evolve/archive?target=${encodeURIComponent(t)}` : "/api/lab/evolve/archive";
@@ -654,5 +636,4 @@
   refreshTensors();
   refreshLoras();
   refreshTimeline();
-  refreshKv();
 })();

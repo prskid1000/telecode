@@ -32,7 +32,7 @@
         <button class="on" data-view="studio">Surgery &amp; LoRAs</button>
         <button data-view="patcher">GGUF Patcher</button>
         <button data-view="damage">Damage Map</button>
-        <button data-view="routing">Routing &amp; KV</button>
+        <button data-view="routing">Routing &amp; Mask</button>
         <button data-view="evolve">Evolve (DGM)</button>
       </div>
 
@@ -204,38 +204,23 @@
           </div>
         </section>
 
-        <!-- View 4: Live MoE / QSA Routing & Valkey KV Telemetry -->
+        <!-- View 4: Live MoE / QSA Routing & Layer Skip Mask -->
         <section class="view-panel" id="view-routing">
-          <div class="grid-even">
-            <div class="board">
-              <div class="board-head">
-                <h2>Live Layer Skip Mask &amp; MoE/QSA Routing</h2>
-                <button class="btn sm" id="btn-refresh-routing">Poll /diag/routing</button>
-              </div>
-              <div class="row" style="margin-bottom:10px">
-                <label class="field" style="width:110px"><span class="field-label">Skip Start</span>
-                  <input class="input" id="mask-start" type="number" value="0" />
-                </label>
-                <label class="field" style="width:110px"><span class="field-label">Skip End (excl)</span>
-                  <input class="input" id="mask-end" type="number" value="0" />
-                </label>
-                <button class="btn primary" id="btn-layer-mask" style="margin-top:16px">Apply Layer Mask</button>
-              </div>
-              <pre class="logbox" id="routing-box"></pre>
+          <div class="board">
+            <div class="board-head">
+              <h2>Live Layer Skip Mask &amp; MoE/QSA Routing</h2>
+              <button class="btn sm" id="btn-refresh-routing">Poll /diag/routing</button>
             </div>
-
-            <div class="board">
-              <div class="board-head">
-                <h2>KV Tiering, Recompute Share &amp; Valkey L3</h2>
-                <button class="btn sm" id="btn-refresh-kv">Refresh</button>
-              </div>
-              <div class="metric-grid" id="kv-metrics" style="margin-bottom:12px"></div>
-              <table class="tbl" id="kv-buckets" style="margin-bottom:12px">
-                <thead><tr><th>Bucket</th><th>Requests</th><th>Hit Rate %</th><th>Avg TTFT (ms)</th></tr></thead>
-                <tbody></tbody>
-              </table>
-              <pre class="logbox" id="kv-capacity-box"></pre>
+            <div class="row" style="margin-bottom:10px">
+              <label class="field" style="width:110px"><span class="field-label">Skip Start</span>
+                <input class="input" id="mask-start" type="number" value="0" />
+              </label>
+              <label class="field" style="width:110px"><span class="field-label">Skip End (excl)</span>
+                <input class="input" id="mask-end" type="number" value="0" />
+              </label>
+              <button class="btn primary" id="btn-layer-mask" style="margin-top:16px">Apply Layer Mask</button>
             </div>
+            <pre class="logbox" id="routing-box"></pre>
           </div>
         </section>
 

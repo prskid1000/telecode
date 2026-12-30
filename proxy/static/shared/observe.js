@@ -143,15 +143,22 @@
   const TOK_SERIES = [{ key: "cache", label: "Cache reads", color: "--viz-3" }, { key: "input", label: "Other input", color: "--viz-1" }, { key: "output", label: "Output", color: "--viz-2" }];
 
   function mountDashboard(host, o = {}) {
-    const st = { range: o.range || "14d", group: o.group || "agent", data: null };
+    const st = { range: o.range || "14d", group: o.group || "agent", data: null, kv: null };
     const root = h("div", { class: "obs" });
     const bar = h("div", { class: "obs-bar" });
     const body = h("div", { class: "obs" }, skeleton(4, "sk-row"));
     mount(host, root);
     root.append(bar, body);
     const load = async () => {
-      try { st.data = await api(`/api/telemetry/summary?group=${st.group}&since=${st.range}`); render(); }
-      catch (e) { mount(body, errorBox(e.message, load)); }
+      try {
+        const [summary, kv] = await Promise.all([
+          api(`/api/telemetry/summary?group=${st.group}&since=${st.range}`),
+          api(`/api/telemetry/kv`).catch(() => null),
+        ]);
+        st.data = summary;
+        st.kv = kv;
+        render();
+      } catch (e) { mount(body, errorBox(e.message, load)); }
     };
     mount(bar, seg(RANGES, st.range, (v) => { st.range = v; load(); }, "Time range"),
       seg(GROUPS, st.group, (v) => { st.group = v; load(); }, "Group by"),
@@ -211,7 +218,17 @@
         h("header", null, h("h4", null, "Per model (from the CLIs' OTLP export)"), h("span", { class: "hint" }, `${fmtNum(otlp.log_events)} events · ${fmtNum(otlp.metric_points)} metric points`)),
         tableView([{ label: "Model", lbl: 1, get: x => x.model || "?" }, { label: "Requests", num: 1, get: x => x.requests }, { label: "Cost", num: 1, get: x => money(x.cost_usd) },
           { label: "Input", num: 1, get: x => fmtTokens(x.input_tokens) }, { label: "Cache reads", num: 1, get: x => fmtTokens(x.cache_read_tokens) }, { label: "Output", num: 1, get: x => fmtTokens(x.output_tokens) }], otlp.cost_by_model)) : null;
-      mount(body, kpis, h("div", { class: "obs-grid" }, costPanel, tokPanel), groupPanel, h("div", { class: "obs-grid" }, toolPanel, outc), otlpPanel);
+      const kv = st.kv && st.kv.kv ? st.kv : null;
+      const kvPanel = kv ? h("section", { class: "obs-panel" },
+        h("header", null, h("h4", null, "KV Cache & Valkey L3"), h("span", { class: "hint" },
+          `hit rate ${pct((kv.kv.cache_hit_rate_pct || 0) / 100)} · recompute ${pct((kv.kv.recompute_share_pct || 0) / 100)} · valkey ${kv.valkey && kv.valkey.enabled ? (kv.valkey.connected ? "connected" : "disconnected") : "off"}`)),
+        Object.keys(kv.kv.buckets || {}).length ? tableView([
+          { label: "Bucket", lbl: 1, get: x => x.bucket },
+          { label: "Requests", num: 1, get: x => x.count },
+          { label: "Hit rate", num: 1, get: x => `${x.hit_rate_pct}%` },
+          { label: "Avg TTFT", num: 1, get: x => `${x.avg_ttft_ms} ms` },
+        ], Object.entries(kv.kv.buckets || {}).map(([bucket, b]) => ({ bucket, ...b }))) : h("div", { class: "obs-empty" }, "No local KV telemetry recorded yet.")) : null;
+      mount(body, kpis, h("div", { class: "obs-grid" }, costPanel, tokPanel), groupPanel, h("div", { class: "obs-grid" }, toolPanel, outc), otlpPanel, kvPanel);
       if (!host._obsRO && window.ResizeObserver) {
         let w = host.clientWidth;
         host._obsRO = new ResizeObserver(() => { if (Math.abs(host.clientWidth - w) > 40) { w = host.clientWidth; costPanel._redraw && render(); } });

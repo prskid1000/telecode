@@ -4141,6 +4141,37 @@ def _proxy(window) -> QWidget:
     layout.addWidget(hb_card)
     yield
 
+    # Valkey L3 KV Cache — proxy.valkey_cache.*
+    vcard, vbody = _card("Valkey L3 KV Cache & Prefix Router",
+                         "proxy.valkey_cache.* — optional RESP2 remote L3 KV store (Valkey 9.2 PHSET/PHGET or Redis fallback) "
+                         "monitored in Observe.")
+    yield
+    vbody.addWidget(_toggle_row("proxy.valkey_cache.enabled", "Enable Valkey L3 KV cache",
+                                "Off by default; restart or reload config after changing URL.", default=False))
+    yield
+    vbody.addWidget(_dependent(
+        _line_row("proxy.valkey_cache.url", "Valkey / Redis URL", "redis://127.0.0.1:6379",
+                  "RESP endpoint (redis://host:port or valkey://host:port)."),
+        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
+    yield
+    vbody.addWidget(_dependent(
+        _number_row("proxy.valkey_cache.ttl_sec", "KV Chunk TTL", 0, 604800, 60, 3600, "s",
+                    "0 = no expiry; prevents stale eviction storms."),
+        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
+    yield
+    vbody.addWidget(_dependent(
+        _number_row("proxy.valkey_cache.chunk_mb", "Max Chunk Size", 1, 32, 1, 16, "MiB",
+                    "Strict <= 32 MiB chunks keep single-threaded Valkey I/O responsive."),
+        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
+    yield
+    vbody.addWidget(_dependent(
+        _number_row("proxy.valkey_cache.max_skew", "Router Queue Skew Cap", 1, 32, 1, 3, "",
+                    "Max active-request skew before CacheAwareRouter spills away from the prefix-hot worker."),
+        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
+    yield
+    layout.addWidget(vcard)
+    yield
+
     # Tailscale Funnel — public HTTPS URL for this machine + copy + live status
     ts_card, ts_refresh = _tailscale_funnel_card()
     yield
@@ -8797,7 +8828,7 @@ def _diagnostics(window) -> QWidget:
 
 
 def _telelab(window) -> QWidget:
-    """TeleLab: live weight surgery, LoRA mixing, zero-GPU GGUF patching, Valkey L3 KV cache & DGM eval."""
+    """TeleLab: live weight surgery, restore, LoRA mixing, zero-GPU GGUF patching, damage maps & DGM eval."""
     import webbrowser
     from PySide6.QtCore import QUrl
     from PySide6.QtGui import QDesktopServices
@@ -8873,37 +8904,6 @@ def _telelab(window) -> QWidget:
                                 default=True))
     yield
     layout.addWidget(mcard)
-    yield
-
-    # ── Valkey L3 KV Cache ───────────────────────────────────────────
-    vcard, vbody = _card("Valkey L3 KV Cache & Prefix Router",
-                         "proxy.valkey_cache.* — optional RESP2 remote L3 KV store (Valkey 9.2 PHSET/PHGET or Redis fallback) "
-                         "monitored in TeleLab → Routing & KV.")
-    yield
-    vbody.addWidget(_toggle_row("proxy.valkey_cache.enabled", "Enable Valkey L3 KV cache",
-                                "Off by default; restart or reload config after changing URL.", default=False))
-    yield
-    vbody.addWidget(_dependent(
-        _line_row("proxy.valkey_cache.url", "Valkey / Redis URL", "redis://127.0.0.1:6379",
-                  "RESP endpoint (redis://host:port or valkey://host:port)."),
-        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
-    yield
-    vbody.addWidget(_dependent(
-        _number_row("proxy.valkey_cache.ttl_sec", "KV Chunk TTL", 0, 604800, 60, 3600, "s",
-                    "0 = no expiry; prevents stale eviction storms."),
-        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
-    yield
-    vbody.addWidget(_dependent(
-        _number_row("proxy.valkey_cache.chunk_mb", "Max Chunk Size", 1, 32, 1, 16, "MiB",
-                    "Strict <= 32 MiB chunks keep single-threaded Valkey I/O responsive."),
-        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
-    yield
-    vbody.addWidget(_dependent(
-        _number_row("proxy.valkey_cache.max_skew", "Router Queue Skew Cap", 1, 32, 1, 3, "",
-                    "Max active-request skew before CacheAwareRouter spills away from the prefix-hot worker."),
-        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
-    yield
-    layout.addWidget(vcard)
     yield
 
     layout.addStretch(1)
