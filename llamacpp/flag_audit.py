@@ -336,11 +336,11 @@ def _spec_for(binary: Optional[str], version_hint: str = "") -> dict[str, Any]:
 
 # ── Emitted-flag extraction ───────────────────────────────────────────────────
 
-def _emitted_flags() -> dict[str, set[str]]:
+def _emitted_flags(models: Optional[list[str]] = None) -> dict[str, set[str]]:
     """Every flag telecode would emit, mapped to the set of values seen for it
-    across all configured models. Flags with no value map to an empty set."""
+    across configured models (optionally filtered). Flags with no value map to an empty set."""
     out: dict[str, set[str]] = {}
-    for name in cfg.models().keys():
+    for name in (models if models is not None else cfg.models().keys()):
         try:
             argv = argv_builder.build_argv(name)
         except Exception:
@@ -359,14 +359,14 @@ def _emitted_flags() -> dict[str, set[str]]:
     return out
 
 
-def cross_check(specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def cross_check(specs: dict[str, dict[str, Any]], *, models: Optional[list[str]] = None) -> dict[str, Any]:
     """Validate telecode's emitted flags against a spec's flag surface."""
     idx = _alias_index(specs)
     unknown: list[dict[str, Any]] = []
     removed_used: list[dict[str, Any]] = []
     deprecated_used: list[dict[str, Any]] = []
     bad_values: list[dict[str, Any]] = []
-    for flag, values in sorted(_emitted_flags().items()):
+    for flag, values in sorted(_emitted_flags(models).items()):
         spec = idx.get(flag)
         if spec is None:
             unknown.append({"flag": flag})
@@ -415,7 +415,10 @@ def audit_config(binary: Optional[str] = None, version_hint: str = "", *,
     `log=False` skips the cli_audit.log entry (the tray's automatic checks would
     otherwise append one per dropdown change / settings edit)."""
     snap = spec if spec is not None else _spec_for(binary, version_hint)
-    cc = cross_check(snap["flags"])
+    target_bin = os.path.basename(str(snap.get("binary") or binary or binary_path())).lower()
+    want_omni = "llama-omni-server" in target_bin
+    models_checked = [n for n in cfg.models().keys() if cfg.is_omni_model(n) == want_omni]
+    cc = cross_check(snap["flags"], models=models_checked)
     report = {
         "kind": "audit",
         "ran_at": _dt.datetime.now().isoformat(timespec="seconds"),
@@ -424,7 +427,7 @@ def audit_config(binary: Optional[str] = None, version_hint: str = "", *,
         "build": snap.get("build", ""),
         "source": snap.get("_source", "live"),
         "flag_count": snap.get("flag_count"),
-        "models_checked": list(cfg.models().keys()),
+        "models_checked": models_checked,
         "cross_check": cc,
         "ok": not (cc["unknown"] or cc["removed_used"] or cc["bad_values"]),
     }
