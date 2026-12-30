@@ -43,6 +43,7 @@
         <span class="pill" id="pill-rt">edits: 0</span>
         <button class="btn sm" id="btn-undo" title="Undo last weight edit">Undo</button>
         <button class="btn sm danger" id="btn-restore" title="Restore all weights back to loaded baseline">Restore All</button>
+        <button class="btn sm" id="btn-export-lora" title="Export dirty edits as tiny SVD .lora.gguf (<1% disk)">Export Tiny LoRA</button>
         <button class="btn sm primary" id="btn-export-gguf" title="Splice edited tensor(s) into a standalone GGUF">Export GGUF</button>
         <button class="btn sm" id="btn-theme" title="Toggle Dark / Light theme">Theme</button>
       </div>
@@ -91,16 +92,18 @@
             <label class="row grow" style="min-width:220px;gap:6px">
               <span class="k-label">GGUF Override</span>
               <input class="input mono grow" id="runtime-custom-gguf" list="gguf-exports-datalist" placeholder="Optional: custom/exported .gguf path…" />
+              <button class="btn sm" type="button" data-browse-for="runtime-custom-gguf">Browse…</button>
               <datalist id="gguf-exports-datalist"></datalist>
             </label>
             <label class="row grow" style="min-width:200px;gap:6px">
-              <span class="k-label">LoRA</span>
-              <input class="input mono grow" id="runtime-lora-path" list="gguf-loras-datalist" placeholder="Optional .lora.gguf path…" />
+              <span class="k-label">LoRA(s)</span>
+              <input class="input mono grow" id="runtime-lora-path" list="gguf-loras-datalist" placeholder="Optional path1.lora.gguf, path2.lora.gguf…" />
+              <button class="btn sm" type="button" data-browse-for="runtime-lora-path" data-browse-append="1">+ Browse…</button>
               <datalist id="gguf-loras-datalist"></datalist>
             </label>
-            <label class="row" style="gap:5px" title="Initial LoRA scale when attaching adapter">
+            <label class="row" style="gap:5px" title="Initial LoRA scale(s): e.g. 1.0 or 0.8, 0.5">
               <span class="k-label">Scale</span>
-              <input class="input mono" id="runtime-lora-scale" type="number" step="0.05" min="0" max="2" value="1.0" style="width:68px" />
+              <input class="input mono" id="runtime-lora-scale" type="text" value="1.0" style="width:76px" />
             </label>
           </div>
           <div class="mem-bar row wrap" id="mem-estimate-bar">
@@ -186,11 +189,22 @@
               </p>
               <div class="col">
                 <label class="field"><span class="field-label">Source Model Key or GGUF Path</span>
-                  <input class="input" id="off-src" placeholder="e.g. qwen4-35b-a3b or D:/models/model.gguf" />
+                  <div class="row">
+                    <input class="input grow" id="off-src" placeholder="e.g. qwen4-35b-a3b or D:/models/model.gguf" />
+                    <button class="btn sm" type="button" data-browse-for="off-src">Browse…</button>
+                  </div>
                 </label>
-                <label class="field"><span class="field-label">Output Patched GGUF Path (blank = auto timestamped)</span>
-                  <input class="input" id="off-dst" placeholder="optional e.g. D:/models/model-abliterated.gguf" />
-                </label>
+                <div class="row wrap">
+                  <label class="field" style="width:200px"><span class="field-label">Output Format</span>
+                    <select class="select" id="off-format">
+                      <option value="lora">Tiny .lora.gguf (&lt;1% Disk)</option>
+                      <option value="gguf">Standalone Full GGUF</option>
+                    </select>
+                  </label>
+                  <label class="field grow"><span class="field-label">Output Path (blank = auto timestamped)</span>
+                    <input class="input" id="off-dst" placeholder="optional e.g. D:/models/abliterated.lora.gguf" />
+                  </label>
+                </div>
                 <label class="field"><span class="field-label">Target Tensor Regex Pattern</span>
                   <input class="input mono" id="off-pat" value="(blk\.\d+\.|layers\.\d+\.)?(attn_output|ffn_down|ffn_down_exps|ffn_down_shexp|ssm_out)" />
                 </label>
@@ -227,14 +241,24 @@
               </div>
               <div class="col">
                 <label class="field"><span class="field-label">Model Key or GGUF Path</span>
-                  <input class="input" id="scan-path" placeholder="model key from settings or D:/path/to/model.gguf" />
+                  <div class="row">
+                    <input class="input grow" id="scan-path" placeholder="model key from settings or D:/path/to/model.gguf" />
+                    <button class="btn sm" type="button" data-browse-for="scan-path">Browse…</button>
+                  </div>
                 </label>
                 <pre class="logbox" id="scan-box"></pre>
                 <div class="divider-v" style="width:100%;height:1px"></div>
-                <div class="row">
-                  <input class="input grow" id="diff-a" placeholder="GGUF A path…" />
-                  <input class="input grow" id="diff-b" placeholder="GGUF B path…" />
+                <div class="row wrap">
+                  <div class="row grow">
+                    <input class="input grow" id="diff-a" placeholder="Base GGUF A…" />
+                    <button class="btn sm" type="button" data-browse-for="diff-a">…</button>
+                  </div>
+                  <div class="row grow">
+                    <input class="input grow" id="diff-b" placeholder="Patched GGUF B…" />
+                    <button class="btn sm" type="button" data-browse-for="diff-b">…</button>
+                  </div>
                   <button class="btn sm" id="btn-diff-gguf">Diff</button>
+                  <button class="btn sm primary" id="btn-extract-lora" title="Factor GGUF A→B deltas via SVD into a tiny .lora.gguf">Extract LoRA (SVD)</button>
                 </div>
                 <pre class="logbox" id="diff-box" style="max-height:140px"></pre>
               </div>
@@ -448,11 +472,21 @@
                 <span class="switch"><input type="checkbox" id="ab-preserve" checked /><span></span></span>
                 <span style="font-size:12px">Preserve Row Norm (norm-preserving projection)</span>
               </label>
+              <label class="row" style="gap:8px">
+                <span class="switch"><input type="checkbox" id="ab-projected" checked /><span></span></span>
+                <span style="font-size:12px">Projected Abliteration (remove neutral baseline component)</span>
+              </label>
+              <label class="row" style="gap:8px">
+                <span class="switch"><input type="checkbox" id="ab-export-lora" /><span></span></span>
+                <span style="font-size:12px">Auto-Export Tiny Rank-1 LoRA (.lora.gguf)</span>
+              </label>
               <div class="row">
                 <button class="btn grow" id="btn-extract-dir">Extract Vector</button>
+                <button class="btn grow" id="btn-layer-profile" title="Score per-layer separation energy &amp; neutral orthogonality">Layer Profile</button>
                 <button class="btn grow" id="btn-ablate-batch">Batch Project</button>
               </div>
               <button class="btn primary" id="btn-ablate-pipeline">One-Click Contrast Ablate Pipeline</button>
+              <pre class="logbox hidden" id="profile-box" style="max-height:160px"></pre>
             </div>
           </div>
 
@@ -472,6 +506,23 @@
           </div>
         </div>
       </aside>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="browse-modal" role="dialog" aria-modal="true" aria-label="GGUF File Browser">
+    <div class="modal-card">
+      <div class="board-head" style="margin-bottom:8px">
+        <div>
+          <h2>Select GGUF / LoRA File</h2>
+          <div class="faint mono" id="browse-cur-path" style="font-size:11px"></div>
+        </div>
+        <div class="row">
+          <button class="btn sm" id="btn-browse-up">↑ Up</button>
+          <button class="btn sm danger" id="btn-browse-close">Close</button>
+        </div>
+      </div>
+      <div class="browse-roots row wrap" id="browse-roots"></div>
+      <div class="browse-list" id="browse-list"></div>
     </div>
   </div>
 

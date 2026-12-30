@@ -215,10 +215,12 @@
   }
 
   function currentEstimateOp() {
-    if (_activeView === "patcher") return "offline_ablate";
+    if (_activeView === "patcher") {
+      return ($("off-format")?.value === "lora") ? "offline_lora" : "offline_ablate";
+    }
     if (_activeView === "damage") return "damage";
     if (_activeView === "studio") {
-      if (_activeDock === "ablate") return "ablate";
+      if (_activeDock === "ablate") return $("ab-export-lora")?.checked ? "export_lora" : "ablate";
       if (_activeDock === "restore") return "export";
       if (_activeDock === "tweaks") return "tweak";
     }
@@ -268,10 +270,11 @@
     }
     if ($("mem-pill-op")) {
       const shards = data.shards > 1 ? ` · ${data.shards} shards` : "";
-      $("mem-pill-op").textContent = `Op (${op}): +${fmtMib(data.op_extra_ram_mib)} · KV ${fmtMib(data.kv_mib)}${shards}`;
+      const sState = data.recurrent_s_mib ? ` (incl ${fmtMib(data.recurrent_s_mib)} S-state)` : "";
+      $("mem-pill-op").textContent = `Op (${op}): +${fmtMib(data.op_extra_ram_mib)} · KV ${fmtMib(data.kv_mib)}${sState}${shards}`;
     }
     if ($("mem-pill-disk")) {
-      $("mem-pill-disk").textContent = data.disk_mib ? `Disk copy: ${fmtMib(data.disk_mib)}` : "Disk: 0 MiB";
+      $("mem-pill-disk").textContent = data.disk_mib ? `Disk write: ${fmtMib(data.disk_mib)}` : "Disk: 0 MiB";
     }
   }
 
@@ -299,6 +302,8 @@
   $("runtime-custom-gguf")?.addEventListener("input", scheduleEstimate);
   $("runtime-lora-path")?.addEventListener("input", scheduleEstimate);
   $("runtime-vram-budget")?.addEventListener("input", scheduleEstimate);
+  $("off-format")?.addEventListener("change", scheduleEstimate);
+  $("ab-export-lora")?.addEventListener("change", scheduleEstimate);
 
   async function refreshStatus() {
     const { ok, data } = await api("GET", "/api/lab/status");
@@ -346,7 +351,7 @@
       ...(model ? { model } : {}),
       ...(customPath ? { model_path: customPath } : {}),
       lora: loraPath,
-      ...(loraPath && loraScale ? { lora_scale: Number(loraScale) } : {}),
+      ...(loraPath && loraScale ? (loraScale.includes(",") ? { lora_scales: loraScale.split(",").map((x) => Number(x.trim())).filter((n) => !Number.isNaN(n)) } : { lora_scale: Number(loraScale) }) : {}),
       mode: _placementMode,
       ...(budgetRaw && _placementMode === "vram_ram" ? { vram_budget_mib: Number(budgetRaw) } : {}),
     };
@@ -644,9 +649,27 @@
     }
   };
 
+  $("btn-layer-profile")?.addEventListener("click", async () => {
+    const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const box = $("profile-box");
+    if (box) { box.classList.remove("hidden"); box.textContent = "Profiling layer contrast & neutral alignment…"; }
+    const { ok, data } = await api("POST", "/api/lab/weights/layer-profile", {
+      prompts_pos: pos,
+      prompts_neg: neg,
+      preset: (!pos.length || !neg.length) ? "refusal_direction" : "",
+    });
+    if (ok && $("dir-layer") && data.recommended_layer != null) {
+      $("dir-layer").value = String(data.recommended_layer);
+    }
+    if (box) box.textContent = JSON.stringify(data, null, 2);
+    toast(ok ? `Best layer: ${data.recommended_layer}` : (data.error || "Profile failed"), ok ? "ok" : "err");
+  });
+
   $("btn-ablate-pipeline").onclick = async () => {
     const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const exportLora = Boolean($("ab-export-lora")?.checked);
     const { ok, data } = await api("POST", "/api/lab/weights/ablate-pipeline", {
       prompts_pos: pos,
       prompts_neg: neg,
@@ -655,10 +678,14 @@
       pattern: $("ab-pattern").value,
       alpha: Number($("ab-alpha").value || 1.0),
       preserve_norm: Boolean($("ab-preserve").checked),
+      projected: Boolean($("ab-projected")?.checked),
+      export: exportLora,
+      ...(exportLora ? { format: "lora" } : {}),
       hypothesis: $("ed-hyp").value || "one-click contrast orthogonalization",
     });
     if (data.ablation) renderHonesty(data.ablation);
-    toast(ok ? `Pipeline completed (layer=${data.chosen_layer ?? "?"})` : (data.error || "Pipeline failed"), ok ? "ok" : "err");
+    if (ok && data.export?.dst) markPatchedPath(data.export.dst);
+    toast(ok ? `Pipeline completed (layer=${data.chosen_layer ?? "?"}${data.export?.dst ? ", exported LoRA" : ""})` : (data.error || "Pipeline failed"), ok ? "ok" : "err");
     await refreshTensors();
     await refreshTimeline();
   };
@@ -697,15 +724,17 @@
     toast("Selected patched GGUF in Runtime Override — click Load for TeleLab to inspect/test");
   });
 
-  $("btn-export-gguf").onclick = async () => {
+  async function exportDirty(format) {
     const edited = [..._editedNames];
-    const body = edited.length ? { tensors: edited } : (_selected ? { t: _selected } : {});
+    const body = edited.length ? { tensors: edited, format } : (_selected ? { t: _selected, format } : {});
     if (!body.tensors && !body.t) return toast("Select or edit a tensor first", "err");
     const { ok, data } = await api("POST", "/api/lab/weights/export", body);
     if (ok && data.dst) markPatchedPath(data.dst);
-    toast(ok ? `Exported GGUF -> ${data.dst}` : (data.error || "Export failed"), ok ? "ok" : "err");
+    toast(ok ? `Exported ${format === "lora" ? "Tiny LoRA" : "GGUF"} -> ${data.dst}` : (data.error || "Export failed"), ok ? "ok" : "err");
     await refreshTimeline();
-  };
+  }
+  $("btn-export-gguf").onclick = () => exportDirty("gguf");
+  $("btn-export-lora")?.addEventListener("click", () => exportDirty("lora"));
 
   $("btn-off-ablate")?.addEventListener("click", async () => {
     const src = ($("off-src").value || "").trim();
@@ -721,6 +750,7 @@
       $("off-box").textContent = "Source model/GGUF and non-empty direction array are required.";
       return;
     }
+    const fmt = ($("off-format")?.value || "lora");
     const payload = {
       ...(src.toLowerCase().endsWith(".gguf") ? { path: src } : { model: src }),
       dst: ($("off-dst").value || "").trim(),
@@ -728,13 +758,14 @@
       alpha: Number($("off-alpha").value || 1.0),
       preserve_norm: Boolean($("off-norm").checked),
       precision: ($("off-precision")?.value || "fast"),
+      format: fmt,
       direction: dir,
     };
-    $("off-box").textContent = "Orthogonalizing GGUF tensors on CPU (zero GPU VRAM)…";
+    $("off-box").textContent = fmt === "lora" ? "Exporting rank-1 .lora.gguf in streaming CPU chunks…" : "Streaming offline GGUF orthogonalization on CPU (zero GPU VRAM)…";
     const { ok, data } = await api("POST", "/api/lab/gguf/offline-ablate", payload);
     $("off-box").textContent = JSON.stringify(data, null, 2);
     if (ok && data.dst) markPatchedPath(data.dst);
-    toast(ok ? `Patched GGUF written to ${data.dst}` : (data.error || "Offline patch failed"), ok ? "ok" : "err");
+    toast(ok ? `${fmt === "lora" ? "Tiny LoRA" : "Patched GGUF"} written to ${data.dst}` : (data.error || "Offline patch failed"), ok ? "ok" : "err");
     await refreshTimeline();
   });
 
@@ -813,6 +844,74 @@
     const { data } = await api("POST", "/api/lab/gguf/diff", { path_a: pa, path_b: pb });
     $("diff-box").textContent = JSON.stringify(data, null, 2);
   });
+
+  $("btn-extract-lora")?.addEventListener("click", async () => {
+    const pa = ($("diff-a").value || "").trim();
+    const pb = ($("diff-b").value || "").trim();
+    if (!pa || !pb) return toast("Select Base GGUF A and Patched GGUF B first", "err");
+    $("diff-box").textContent = "Factoring tensor delta via streaming SVD…";
+    const { ok, data } = await api("POST", "/api/lab/gguf/extract-lora", { path_a: pa, path_b: pb, rank: 8 });
+    $("diff-box").textContent = JSON.stringify(data, null, 2);
+    if (ok && data.dst) markPatchedPath(data.dst);
+    toast(ok ? `Extracted LoRA -> ${data.dst}` : (data.error || "SVD extract failed"), ok ? "ok" : "err");
+  });
+
+  // Safe remote/local GGUF file browser modal
+  let _browseTargetId = "";
+  let _browseAppend = false;
+  let _browseParent = "";
+
+  async function loadBrowseDir(dirPath) {
+    const qs = dirPath ? `?path=${encodeURIComponent(dirPath)}` : "";
+    const { ok, data } = await api("GET", "/api/lab/fs/browse" + qs);
+    if (!ok) return toast(data.error || "Browse failed", "err");
+    _browseParent = data.parent || "";
+    $("browse-cur-path").textContent = data.path || "";
+    $("btn-browse-up").disabled = !_browseParent;
+    $("browse-roots").innerHTML = (data.roots || []).map((r) =>
+      `<button class="btn sm" type="button" data-root="${r.path.replace(/"/g, "&quot;")}">${r.label}</button>`
+    ).join("");
+    $("browse-roots").querySelectorAll("button").forEach((b) => {
+      b.onclick = () => loadBrowseDir(b.dataset.root || "");
+    });
+    const rows = [
+      ...(data.dirs || []).map((d) => `<button class="browse-item" type="button" data-dir="${d.path.replace(/"/g, "&quot;")}"><span>[DIR] ${d.name}</span><span class="faint">open</span></button>`),
+      ...(data.files || []).map((f) => `<button class="browse-item" type="button" data-file="${f.path.replace(/"/g, "&quot;")}"><span>${f.name}</span><span class="pill accent">${f.mib} MiB</span></button>`),
+    ];
+    $("browse-list").innerHTML = rows.length ? rows.join("") : `<div class="muted mono" style="padding:16px">No subdirectories or .gguf files here.</div>`;
+    $("browse-list").querySelectorAll("[data-dir]").forEach((el) => {
+      el.onclick = () => loadBrowseDir(el.dataset.dir || "");
+    });
+    $("browse-list").querySelectorAll("[data-file]").forEach((el) => {
+      el.onclick = () => {
+        const inp = $(_browseTargetId);
+        const picked = el.dataset.file || "";
+        if (inp && picked) {
+          if (_browseAppend && inp.value.trim()) {
+            const parts = inp.value.split(",").map((s) => s.trim()).filter(Boolean);
+            if (!parts.includes(picked)) parts.push(picked);
+            inp.value = parts.join(", ");
+          } else {
+            inp.value = picked;
+          }
+          inp.dispatchEvent(new Event("input"));
+        }
+        $("browse-modal")?.classList.add("hidden");
+      };
+    });
+  }
+
+  document.querySelectorAll("[data-browse-for]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      _browseTargetId = btn.dataset.browseFor || "";
+      _browseAppend = btn.dataset.browseAppend === "1";
+      $("browse-modal")?.classList.remove("hidden");
+      const cur = ($(_browseTargetId)?.value || "").split(",")[0].trim();
+      loadBrowseDir(cur && cur.includes("/") || cur.includes("\\") ? cur : "");
+    });
+  });
+  $("btn-browse-up")?.addEventListener("click", () => _browseParent && loadBrowseDir(_browseParent));
+  $("btn-browse-close")?.addEventListener("click", () => $("browse-modal")?.classList.add("hidden"));
 
   $("btn-evolve-load").onclick = async () => {
     const t = ($("ev-target").value || "").trim();

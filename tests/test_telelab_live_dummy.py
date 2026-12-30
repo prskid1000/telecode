@@ -348,15 +348,30 @@ async def test_telelab_all_features_live_dummy_ram(monkeypatch, tmp_path):
             assert r_ab.status == 200
             assert (await r_ab.json())["tensors_edited"] == 1
 
+            r_prof = await cli.post("/api/lab/weights/layer-profile", json={
+                "prompts_pos": ["hi yes"],
+                "prompts_neg": ["no"],
+            })
+            assert r_prof.status == 200
+            prof_d = await r_prof.json()
+            assert "recommended_layer" in prof_d and len(prof_d["layers"]) == 2
+
             r_pipe = await cli.post("/api/lab/weights/ablate-pipeline", json={
                 "prompts_pos": ["hi yes"],
                 "prompts_neg": ["no"],
                 "alpha": 0.25,
                 "preserve_norm": True,
-                "hypothesis": "live contrast pipeline",
+                "projected": True,
+                "export": True,
+                "format": "lora",
+                "hypothesis": "live projected contrast pipeline + tiny lora",
             })
             assert r_pipe.status == 200
-            assert (await r_pipe.json())["ablation"]["tensors_edited"] >= 1
+            pipe_d = await r_pipe.json()
+            assert pipe_d["ablation"]["tensors_edited"] >= 1
+            assert pipe_d["projected"] is True
+            assert pipe_d["export"]["format"] == "lora_gguf"
+            assert Path(pipe_d["export"]["dst"]).stat().st_size < gguf_path.stat().st_size
 
             r_mask = await cli.post("/api/lab/weights/layer-mask", json={"start": 1, "end": 2})
             assert r_mask.status == 200
@@ -368,12 +383,13 @@ async def test_telelab_all_features_live_dummy_ram(monkeypatch, tmp_path):
             # 6. Damage Map paired probe (runs live completions before + after + auto-restores)
             r_dm = await cli.post("/api/lab/damage-map/run", json={
                 "edit": {"t": "blk.0.ffn_down.weight", "op": "scale", "scope": "row", "row": 0, "value": 0.5},
+                "max_tokens": 16,
                 "probes": [{"id": "smoke", "prompt": "hi", "pattern": r".*"}],
             })
-            assert r_dm.status == 200
+            assert r_dm.status == 200, await r_dm.text()
             assert (await r_dm.json())["summary"]["n"] == 1
 
-            # 7. Export standalone edited GGUF + GGUF scan + GGUF diff + Offline ablate
+            # 7. Export standalone edited GGUF + GGUF scan + GGUF diff + Offline ablate (full GGUF + tiny LoRA) + SVD extract
             # Ensure one edit is active for export
             r_ed2 = await cli.post("/api/lab/weights/edit", json={
                 "t": "blk.1.ffn_down.weight",
@@ -389,6 +405,11 @@ async def test_telelab_all_features_live_dummy_ram(monkeypatch, tmp_path):
             exp_dst = Path((await r_exp.json())["dst"])
             assert exp_dst.exists()
 
+            r_exp_lora = await cli.post("/api/lab/weights/export", json={"tensors": ["blk.1.ffn_down.weight"], "format": "lora", "rank": 2})
+            assert r_exp_lora.status == 200
+            exp_lora_d = await r_exp_lora.json()
+            assert exp_lora_d["format"] == "lora_gguf" and Path(exp_lora_d["dst"]).exists()
+
             r_scan = await cli.post("/api/lab/gguf/scan", json={"path": str(gguf_path)})
             assert r_scan.status == 200
 
@@ -396,6 +417,12 @@ async def test_telelab_all_features_live_dummy_ram(monkeypatch, tmp_path):
             assert r_diff.status == 200
             diff_data = await r_diff.json()
             assert any(c.get("tensor") == "blk.1.ffn_down.weight" for c in diff_data["diff"].get("data_changed", []))
+
+            r_svd = await cli.post("/api/lab/gguf/extract-lora", json={"path_a": str(gguf_path), "path_b": str(exp_dst), "rank": 4})
+            assert r_svd.status == 200
+            svd_d = await r_svd.json()
+            assert Path(svd_d["dst"]).exists()
+            assert svd_d["tensor_stats"]["blk.1.ffn_down.weight"]["energy_captured"] > 0.99
 
             off_dst = tmp_path / "offline_orth.gguf"
             r_off_ab = await cli.post("/api/lab/gguf/offline-ablate", json={
@@ -408,7 +435,23 @@ async def test_telelab_all_features_live_dummy_ram(monkeypatch, tmp_path):
             assert r_off_ab.status == 200
             assert off_dst.exists()
 
-            # 8. Quick probe + Estimate API + Offline GGUF files + Restore + Ad-hoc GGUF & Real LoRA Hot-Scale
+            off_lora_dst = tmp_path / "offline_orth.lora.gguf"
+            r_off_lora = await cli.post("/api/lab/gguf/offline-ablate", json={
+                "path": str(gguf_path),
+                "dst": str(off_lora_dst),
+                "direction": [1.0] + [0.0] * 63,
+                "alpha": 1.0,
+                "format": "lora",
+            })
+            assert r_off_lora.status == 200
+            assert off_lora_dst.exists() and off_lora_dst.stat().st_size < off_dst.stat().st_size
+
+            # 8. Quick probe + Estimate API + File browser + Offline GGUF files + Multi-LoRA Hot-Scale
+            r_browse = await cli.get(f"/api/lab/fs/browse?path={tmp_path}")
+            assert r_browse.status == 200
+            br_d = await r_browse.json()
+            assert any(f["name"] == "offline_orth.lora.gguf" for f in br_d["files"])
+
             r_probe = await cli.post("/api/lab/chat", json={"prompt": "hi", "max_tokens": 8, "temperature": 0.0, "seed": 42})
             assert r_probe.status == 200
             assert (await r_probe.json())["success"] is True
@@ -418,10 +461,10 @@ async def test_telelab_all_features_live_dummy_ram(monkeypatch, tmp_path):
             d_est_ram = await r_est_ram.json()
             assert d_est_ram["vram_mib"] == 0 and d_est_ram["ram_mib"] > 0
 
-            r_est_off = await cli.get("/api/lab/estimate?model=dummy-tiny&mode=ram&op=offline_ablate")
+            r_est_off = await cli.get("/api/lab/estimate?model=dummy-tiny&mode=ram&op=offline_lora")
             assert r_est_off.status == 200
             d_est_off = await r_est_off.json()
-            assert d_est_off["vram_mib"] == 0 and d_est_off["disk_mib"] > 0
+            assert d_est_off["vram_mib"] == 0 and d_est_off["op_extra_ram_mib"] <= 32
 
             r_files = await cli.get("/api/lab/gguf/files")
             assert r_files.status == 200
@@ -430,13 +473,13 @@ async def test_telelab_all_features_live_dummy_ram(monkeypatch, tmp_path):
             r_rst = await cli.post("/api/lab/weights/restore", json={})
             assert r_rst.status == 200
 
-            # Reload ad-hoc offline-ablated GGUF (not in settings.json) + synthetic .lora.gguf strictly in RAM mode!
+            # Reload ad-hoc offline-ablated GGUF + MULTIPLE .lora.gguf adapters strictly in RAM mode!
             lora_path = tmp_path / "dummy.lora.gguf"
             _write_tiny_lora_gguf(lora_path)
             r_adhoc = await cli.post("/api/lab/model/load", json={
                 "model_path": str(off_dst),
-                "lora": str(lora_path),
-                "lora_scale": 0.5,
+                "lora": f"{lora_path}, {off_lora_dst}",
+                "lora_scales": [0.4, 0.8],
                 "mode": "ram",
                 "ctx_size": 256,
             })
@@ -450,11 +493,14 @@ async def test_telelab_all_features_live_dummy_ram(monkeypatch, tmp_path):
             assert r_lora_real.status == 200
             d_lr = await r_lora_real.json()
             assert d_lr["server_alive"] is True
-            assert len(d_lr["adapters"]) == 1
+            assert len(d_lr["adapters"]) == 2
 
-            r_lora_upd = await cli.post("/api/lab/lora", json=[{"id": d_lr["adapters"][0]["id"], "scale": 0.75}])
+            r_lora_upd = await cli.post("/api/lab/lora", json=[
+                {"id": d_lr["adapters"][0]["id"], "scale": 0.75},
+                {"id": d_lr["adapters"][1]["id"], "scale": 0.25},
+            ])
             assert r_lora_upd.status == 200
-            assert (await r_lora_upd.json())["adapters"][0]["scale"] == pytest.approx(0.75)
+            assert (await r_lora_upd.json())["adapters"][1]["scale"] == pytest.approx(0.25)
 
             r_tl = await cli.get("/api/lab/weights/timeline")
             assert r_tl.status == 200

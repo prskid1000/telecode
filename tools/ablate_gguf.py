@@ -77,6 +77,68 @@ def select_best_contrast_layer(layers: dict[str, list[float]], n_layers: int | N
     return best_idx, best_vec
 
 
+def project_out_harmless(direction: list[float], harmless_mean: list[float]) -> list[float]:
+    """Projected Abliteration (Jim Lai / Heretic / AlphaEdit): remove component parallel to neutral baseline."""
+    if not direction or not harmless_mean or len(direction) != len(harmless_mean):
+        return list(direction)
+    n2 = sum(float(h) * float(h) for h in harmless_mean)
+    if n2 <= 1e-18:
+        return list(direction)
+    inv_n = 1.0 / math.sqrt(n2)
+    h_unit = [float(h) * inv_n for h in harmless_mean]
+    dot = sum(float(r) * hu for r, hu in zip(direction, h_unit))
+    proj = [float(r) - dot * hu for r, hu in zip(direction, h_unit)]
+    p2 = sum(x * x for x in proj)
+    if p2 <= 1e-18:
+        return list(direction)
+    inv_p = 1.0 / math.sqrt(p2)
+    return [x * inv_p for x in proj]
+
+
+def compute_layer_profile(
+    contrast_layers: dict[str, list[float]],
+    neutral_layers: dict[str, list[float]] | None = None,
+    n_layers: int | None = None,
+) -> dict[str, Any]:
+    """Score per-layer contrast separation energy and neutral alignment across transformer layers."""
+    if not contrast_layers:
+        raise ValueError("contrast_layers is empty")
+    max_idx = max((int(k) for k in contrast_layers), default=0)
+    total_l = int(n_layers or (max_idx + 1) or 1)
+    lo = int(math.floor(0.25 * total_l))
+    hi = int(math.ceil(0.85 * total_l))
+    rows: list[dict[str, Any]] = []
+    for k in sorted(contrast_layers.keys(), key=lambda s: int(s)):
+        vec = contrast_layers[k] or []
+        if not vec:
+            continue
+        idx = int(k)
+        mean = sum(vec) / len(vec)
+        var = sum((x - mean) ** 2 for x in vec) / len(vec)
+        c_norm = math.sqrt(sum(x * x for x in vec))
+        align = 0.0
+        if neutral_layers and k in neutral_layers and len(neutral_layers[k]) == len(vec):
+            nv = neutral_layers[k]
+            nn = math.sqrt(sum(x * x for x in nv))
+            if nn > 1e-12 and c_norm > 1e-12:
+                align = abs(sum(a * b for a, b in zip(vec, nv)) / (c_norm * nn))
+        orth_score = max(0.0, 1.0 - align)
+        in_band = (lo <= idx <= hi or len(contrast_layers) == 1)
+        score = round((100.0 if in_band else 0.0) + (var * 1000.0) * (0.5 + 0.5 * orth_score), 4)
+        rows.append({
+            "layer": idx,
+            "in_band": in_band,
+            "variance": round(var, 6),
+            "neutral_cosine": round(align, 4),
+            "orthogonality": round(orth_score, 4),
+            "score": score,
+        })
+    rows.sort(key=lambda r: -r["score"])
+    recommended = rows[0]["layer"] if rows else 0
+    rows.sort(key=lambda r: r["layer"])
+    return {"recommended_layer": recommended, "n_layers": total_l, "layers": rows}
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="python -m tools.ablate_gguf", description="Offline or live GGUF rank-1 directional orthogonalization.")
     ap.add_argument("--src", help="source .gguf path (for offline mode)")

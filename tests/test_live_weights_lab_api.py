@@ -441,3 +441,73 @@ def test_q4k_q6k_refined_precision_and_shard_estimate(tmp_path):
     assert list_gguf_shards(str(s1)) == [str(s1), str(s2)]
     assert gguf_total_bytes(str(s1)) == 3072
 
+
+def test_qwen4exp_hybrid_kv_and_projected_lora_math(tmp_path):
+    """Verify hybrid qwen4exp KV+recurrent sizing fix, projected ablation math, and chunked streaming LoRA extraction."""
+    import struct
+    from tools.ablate_gguf import compute_layer_profile, project_out_harmless
+    from tools.gguf_patch_export import extract_lora_from_gguf_diff, orthogonalize_gguf_tensors, write_lora_gguf
+    from llamacpp.gguf_info import read_header
+
+    # 1. Projected ablation removes harmless component orthogonally
+    proj = project_out_harmless([1.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])
+    assert abs(proj[0]) < 1e-6 and abs(proj[1] - 1.0) < 1e-6
+
+    prof = compute_layer_profile(
+        {"0": [0.1, 0.1, 0.1, 0.1], "1": [1.0, -1.0, 0.5, -0.5]},
+        {"0": [0.1, 0.1, 0.1, 0.1], "1": [0.0, 0.0, 0.0, 0.0]},
+        n_layers=2,
+    )
+    assert prof["recommended_layer"] == 1
+
+    # 2. Hybrid qwen4exp KV + DeltaNet S state estimate (previously returned clamped 8 MiB!)
+    def _pstr(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    kvs = [
+        ("general.architecture", 8, _pstr("qwen4exp")),
+        ("qwen4exp.block_count", 4, struct.pack("<I", 41)),
+        ("qwen4exp.full_attention_interval", 4, struct.pack("<I", 4)),
+        ("qwen4exp.attention.head_count_kv", 4, struct.pack("<I", 2)),
+        ("qwen4exp.attention.key_length", 4, struct.pack("<I", 256)),
+        ("qwen4exp.attention.value_length", 4, struct.pack("<I", 256)),
+        ("qwen4exp.ssm.state_size", 4, struct.pack("<I", 128)),
+        ("qwen4exp.ssm.inner_size", 4, struct.pack("<I", 4096)),
+        ("qwen4exp.context_length", 4, struct.pack("<I", 262144)),
+    ]
+    q4_path = tmp_path / "qwen4exp-header.gguf"
+    hdr = bytearray(b"GGUF") + struct.pack("<IQQ", 3, 0, len(kvs))
+    for k, vt, pl in kvs:
+        hdr += _pstr(k) + struct.pack("<I", vt) + pl
+    q4_path.write_bytes(bytes(hdr) + b"\x00" * 64)
+
+    est = api_lab.estimate_memory_for_op(path=str(q4_path), mode="ram", op="offline_lora", ctx_size_override=32768)
+    assert est["recurrent_layers"] == 30
+    assert est["recurrent_s_mib"] == pytest.approx(30.0, abs=0.5)
+    assert est["kv_mib"] > 50.0
+    assert est["op_extra_ram_mib"] == 32
+
+    # 3. Streaming chunk_rows=2 orthogonalization matches math & extracts exact LoRA
+    base_g = tmp_path / "base.gguf"
+    orth_g = tmp_path / "orth.gguf"
+    lora_g = tmp_path / "svd.lora.gguf"
+    rng = np.random.default_rng(99)
+    w = rng.normal(0.0, 0.25, size=(12, 16)).astype("<f4")
+    tkvs = [("general.architecture", 8, _pstr("llama"))]
+    thdr = bytearray(b"GGUF") + struct.pack("<IQQ", 3, 1, len(tkvs))
+    for k, vt, pl in tkvs:
+        thdr += _pstr(k) + struct.pack("<I", vt) + pl
+    thdr += _pstr("blk.0.ffn_down.weight") + struct.pack("<IQQIQ", 2, 16, 12, 0, 0)
+    hpad = (-len(thdr)) % 32
+    base_g.write_bytes(bytes(thdr) + (b"\x00" * hpad) + w.tobytes(order="C"))
+
+    res = orthogonalize_gguf_tensors(str(base_g), str(orth_g), [1.0] + [0.0] * 15, alpha=1.0, chunk_rows=2)
+    assert res["chunk_rows"] == 2
+    svd = extract_lora_from_gguf_diff(str(base_g), str(orth_g), str(lora_g), rank=4, dtype="f32", chunk_rows=2)
+    assert svd["tensor_stats"]["blk.0.ffn_down.weight"]["rank"] == 1
+    assert svd["tensor_stats"]["blk.0.ffn_down.weight"]["energy_captured"] >= 0.999
+    lh = read_header(str(lora_g))
+    assert any(t["name"] == "blk.0.ffn_down.weight.lora_a" for t in lh["tensors"])
+
+

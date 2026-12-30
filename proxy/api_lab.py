@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -298,12 +299,18 @@ def estimate_memory_for_op(
     lora_raw = str(lora if lora is not None else (mcfg.get("lora") or "")).strip()
     lora_mib = 0
     if lora_raw:
-        lp = Path(llama_cfg.resolve_path(lora_raw.split(",")[0].strip().rsplit(":", 1)[0] if ":" in lora_raw and not Path(llama_cfg.resolve_path(lora_raw)).exists() else lora_raw))
-        if lp.exists():
-            lora_mib = max(1, round(lp.stat().st_size / (1024 * 1024)))
+        parts = [p.strip() for p in lora_raw.split(",") if p.strip()]
+        if len(parts) == 1 and ":" in parts[0] and not Path(llama_cfg.resolve_path(parts[0])).exists():
+            parts = [parts[0].rsplit(":", 1)[0]]
+        for part in parts:
+            lp = Path(llama_cfg.resolve_path(part))
+            if lp.exists():
+                lora_mib += max(1, round(lp.stat().st_size / (1024 * 1024)))
 
-    kv_gib = float((summary.get("kv_sizing") or {}).get("kv_gib") or 0.0)
-    kv_mib = max(8, round(kv_gib * 1024 * parallel)) if weights_mib >= 16 else max(2, round(kv_gib * 1024 * parallel))
+    kv_sizing = summary.get("kv_sizing") or {}
+    single_kv_mib = float(kv_sizing.get("single_request_mib") or 0.0)
+    recurrent_s_mib = round(float(kv_sizing.get("recurrent_s_bytes_per_request") or 0.0) * parallel / (1024 * 1024), 2)
+    kv_mib = max(8 if weights_mib >= 16 else 2, round(single_kv_mib * parallel))
     compute_mib = max(64, min(1536, round(weights_mib * 0.08)))
     cuda_overhead_mib = 450 if weights_mib >= 64 else 180
 
@@ -354,11 +361,18 @@ def estimate_memory_for_op(
     elif op_key == "export":
         op_extra_ram = 64
         disk_mib = weights_mib
+    elif op_key in ("export_lora", "offline_lora", "extract_lora"):
+        if op_key in ("offline_lora", "extract_lora"):
+            runtime_needed = False
+            base_ram = 0
+            base_vram = 0
+        op_extra_ram = 32
+        disk_mib = max(1, round(weights_mib * 0.002))
     elif op_key == "offline_ablate":
         runtime_needed = False
         base_ram = 0
         base_vram = 0
-        op_extra_ram = max(64, min(1024, largest_slice_mib * 4))
+        op_extra_ram = max(24, min(128, largest_slice_mib * 2))
         disk_mib = weights_mib
     elif op_key in ("scan", "diff"):
         runtime_needed = False
@@ -382,10 +396,12 @@ def estimate_memory_for_op(
         "runtime_needed": runtime_needed,
         "architecture": summary.get("architecture") or "",
         "n_layers": n_layers,
-        "ctx_size": int((summary.get("kv_sizing") or {}).get("ctx_size") or ctx_cfg or 0),
+        "ctx_size": int(kv_sizing.get("ctx_size") or ctx_cfg or 0),
         "parallel": parallel,
         "weights_mib": weights_mib,
         "kv_mib": kv_mib,
+        "recurrent_s_mib": recurrent_s_mib,
+        "recurrent_layers": int(kv_sizing.get("recurrent_layers") or 0),
         "lora_mib": lora_mib,
         "compute_mib": compute_mib if runtime_needed else 0,
         "op_extra_ram_mib": op_extra_ram,
@@ -461,6 +477,75 @@ async def lab_gguf_files(request: web.Request) -> web.Response:
     return web.json_response({"success": True, "exports": exports, "loras": loras})
 
 
+async def lab_fs_browse(request: web.Request) -> web.Response:
+    """Safe directory and GGUF file browser for TeleLab's local/remote UI picker."""
+    raw_dir = str(request.query.get("path") or "").strip()
+    roots: list[dict[str, str]] = []
+    exp_dir = _export_dir()
+    if exp_dir.exists():
+        roots.append({"label": "Exports", "path": str(exp_dir)})
+    seen_roots: set[str] = {str(exp_dir)} if exp_dir.exists() else set()
+    for mname, mcfg in llama_cfg.models().items():
+        if not isinstance(mcfg, dict) or not mcfg.get("path"):
+            continue
+        p = Path(llama_cfg.resolve_path(str(mcfg["path"]))).parent
+        if p.exists() and str(p) not in seen_roots:
+            seen_roots.add(str(p))
+            roots.append({"label": str(mname), "path": str(p)})
+    proj_dir = Path(__file__).resolve().parents[1]
+    proj = str(proj_dir)
+    if proj not in seen_roots:
+        roots.append({"label": "Telecode", "path": proj})
+        seen_roots.add(proj)
+    if os.name == "nt":
+        for drv in ("C:\\", "D:\\", "E:\\"):
+            if Path(drv).exists() and drv not in seen_roots:
+                roots.append({"label": drv.rstrip("\\"), "path": drv})
+
+    if not raw_dir:
+        target = Path(roots[0]["path"]) if roots else proj_dir
+    else:
+        target = Path(llama_cfg.resolve_path(raw_dir))
+    if target.is_file():
+        target = target.parent
+    if not target.exists():
+        return _err(f"directory not found: {target}", 404)
+
+    dirs: list[dict[str, str]] = []
+    files: list[dict[str, Any]] = []
+    try:
+        entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        for entry in entries:
+            if entry.name.startswith(".") and entry.name not in (".models",):
+                continue
+            try:
+                if entry.is_dir():
+                    dirs.append({"name": entry.name, "path": str(entry)})
+                elif entry.suffix.lower() == ".gguf":
+                    st = entry.stat()
+                    files.append({
+                        "name": entry.name,
+                        "path": str(entry),
+                        "mib": round(st.st_size / (1024 * 1024), 2),
+                    })
+            except OSError:
+                continue
+            if len(dirs) + len(files) >= 200:
+                break
+    except PermissionError as exc:
+        return _err(f"permission denied: {exc}", 403)
+
+    parent = str(target.parent) if target.parent != target else ""
+    return web.json_response({
+        "success": True,
+        "path": str(target),
+        "parent": parent,
+        "roots": roots,
+        "dirs": dirs,
+        "files": files,
+    })
+
+
 async def lab_status(request: web.Request) -> web.Response:
     import process
     sup = getattr(process, "_SUPERVISOR", None)
@@ -530,26 +615,47 @@ async def lab_model_load(request: web.Request) -> web.Response:
         # Clear any stale default settings if using a custom GGUF without a registered profile
         overrides.setdefault("ctx_size", int(body.get("ctx_size") or 4096))
 
-    desired_lora_scale: float | None = None
+    desired_lora_scales: list[tuple[int, float]] = []
     if "lora" in body:
         raw_lora = str(body.get("lora") or "").strip()
         if not raw_lora:
             overrides["lora"] = ""
             overrides["lora_scale"] = ""
         else:
-            resolved_lora = llama_cfg.resolve_path(raw_lora)
-            if not Path(resolved_lora).exists():
-                return _err(f"LoRA GGUF not found: {resolved_lora}", 404)
-            overrides["lora"] = resolved_lora
+            raw_parts = [p.strip() for p in raw_lora.split(",") if p.strip()]
+            resolved_loras: list[str] = []
+            for part in raw_parts:
+                lp = llama_cfg.resolve_path(part)
+                if not Path(lp).exists():
+                    return _err(f"LoRA GGUF not found: {lp}", 404)
+                resolved_loras.append(lp)
+            overrides["lora"] = ",".join(resolved_loras)
             overrides["lora_scale"] = ""  # Avoid llama-server's ':' split breaking Windows drive paths (C:\...)
-            scale_val = body.get("lora_scale")
-            if scale_val not in (None, ""):
-                try:
-                    sc = float(scale_val)
-                except (TypeError, ValueError):
-                    return _err("lora_scale must be a number", 400)
-                if abs(sc - 1.0) > 1e-6:
-                    desired_lora_scale = sc
+
+            scales_raw = body.get("lora_scales")
+            if isinstance(scales_raw, list):
+                for idx, val in enumerate(scales_raw[:len(resolved_loras)]):
+                    try:
+                        sc = float(val)
+                    except (TypeError, ValueError):
+                        return _err("lora_scales must contain numbers", 400)
+                    desired_lora_scales.append((idx, sc))
+            elif body.get("lora_scale") not in (None, ""):
+                s_val = body.get("lora_scale")
+                if isinstance(s_val, str) and "," in s_val:
+                    parts_s = [x.strip() for x in s_val.split(",") if x.strip()]
+                    for idx, val in enumerate(parts_s[:len(resolved_loras)]):
+                        try:
+                            desired_lora_scales.append((idx, float(val)))
+                        except ValueError:
+                            return _err("lora_scale must contain numbers", 400)
+                else:
+                    try:
+                        sc = float(s_val)
+                    except (TypeError, ValueError):
+                        return _err("lora_scale must be a number", 400)
+                    if abs(sc - 1.0) > 1e-6:
+                        desired_lora_scales = [(idx, sc) for idx in range(len(resolved_loras))]
             if "lora_init_without_apply" in body:
                 overrides["lora_init_without_apply"] = bool(body["lora_init_without_apply"])
 
@@ -559,9 +665,14 @@ async def lab_model_load(request: web.Request) -> web.Response:
     except Exception as exc:
         return _err(f"Failed to load '{resolved}' in {norm_mode} mode: {exc}", 502)
 
-    if desired_lora_scale is not None:
+    if desired_lora_scales:
         try:
-            await _proxy_llama("POST", "/lora-adapters", json_body=[{"id": 0, "scale": desired_lora_scale}], timeout=10.0)
+            await _proxy_llama(
+                "POST",
+                "/lora-adapters",
+                json_body=[{"id": idx, "scale": sc} for idx, sc in desired_lora_scales],
+                timeout=10.0,
+            )
         except Exception as exc:
             log.debug("initial LoRA scale apply failed: %s", exc)
     return web.json_response({
@@ -791,7 +902,7 @@ async def lora_update(request: web.Request) -> web.Response:
 
 
 async def gguf_offline_ablate(request: web.Request) -> web.Response:
-    """Offline zero-GPU vectorized rank-1 orthogonalization (`tools/gguf_patch_export.py`)."""
+    """Offline zero-GPU vectorized rank-1 orthogonalization (`gguf` or tiny `.lora.gguf`)."""
     try:
         body = await request.json()
     except Exception:
@@ -804,38 +915,87 @@ async def gguf_offline_ablate(request: web.Request) -> web.Response:
     direction = body.get("direction")
     if not isinstance(direction, list) or not direction:
         return _err("non-empty 'direction' float vector is required")
+    out_format = str(body.get("format") or body.get("output_mode") or "gguf").strip().lower()
+    is_lora = out_format in ("lora", "lora_gguf", "adapter")
     dst_raw = str(body.get("dst") or "").strip()
     if dst_raw:
         dst = llama_cfg.resolve_path(dst_raw)
     else:
         src_p = Path(src)
         out_dir = _export_dir()
-        dst = str(out_dir / f"{src_p.stem}.ablate-{int(time.time())}{src_p.suffix}")
+        ts = int(time.time())
+        dst = str(out_dir / (f"{src_p.stem}.ablate-{ts}.lora.gguf" if is_lora else f"{src_p.stem}.ablate-{ts}{src_p.suffix}"))
 
-    from tools.gguf_patch_export import orthogonalize_gguf_tensors
+    from tools.gguf_patch_export import export_ablation_lora, orthogonalize_gguf_tensors
     try:
-        res = await asyncio.to_thread(
-            orthogonalize_gguf_tensors,
-            src,
-            dst,
-            [float(x) for x in direction],
-            pattern=str(body.get("pattern") or "") or None,
-            alpha=float(body.get("alpha", 1.0)),
-            axis=str(body.get("axis") or "auto"),
-            preserve_norm=bool(body.get("preserve_norm", True)),
-            precision=str(body.get("precision") or "fast").strip().lower(),
-        )
+        if is_lora:
+            res = await asyncio.to_thread(
+                export_ablation_lora,
+                src,
+                dst,
+                [float(x) for x in direction],
+                pattern=str(body.get("pattern") or "") or None,
+                alpha=float(body.get("alpha", 1.0)),
+                axis=str(body.get("axis") or "auto"),
+                dtype=str(body.get("dtype") or "f16"),
+            )
+            patched_count = len(res.get("patched_tensors") or [])
+        else:
+            res = await asyncio.to_thread(
+                orthogonalize_gguf_tensors,
+                src,
+                dst,
+                [float(x) for x in direction],
+                pattern=str(body.get("pattern") or "") or None,
+                alpha=float(body.get("alpha", 1.0)),
+                axis=str(body.get("axis") or "auto"),
+                preserve_norm=bool(body.get("preserve_norm", True)),
+                precision=str(body.get("precision") or "fast").strip().lower(),
+            )
+            patched_count = len(res.get("patched_tensors") or {})
         _append_journal({
             "ts": round(time.time(), 3),
-            "action": "offline_ablate",
+            "action": "offline_ablate_lora" if is_lora else "offline_ablate",
             "src": src,
             "dst": dst,
             "alpha": float(body.get("alpha", 1.0)),
-            "tensors_patched": len(res.get("patched_tensors") or {}),
+            "tensors_patched": patched_count,
         })
         return web.json_response({"success": True, **res})
     except Exception as exc:
         return _err(f"offline ablate failed: {exc}", 500)
+
+
+async def gguf_extract_lora(request: web.Request) -> web.Response:
+    """Factor diff between a base and patched GGUF into a tiny SVD `.lora.gguf` adapter."""
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    base = _resolve_model_or_path({"path": body.get("path_a") or body.get("base") or "", "model": body.get("model") or ""})
+    patched_raw = str(body.get("path_b") or body.get("patched") or "").strip()
+    patched = llama_cfg.resolve_path(patched_raw) if patched_raw else ""
+    if not base or not patched or not Path(patched).exists():
+        return _err("valid base ('path_a'/'model') and patched ('path_b') GGUF paths are required", 404)
+    dst_raw = str(body.get("dst") or "").strip()
+    dst = llama_cfg.resolve_path(dst_raw) if dst_raw else str(_export_dir() / f"{Path(patched).stem}-svd-{int(time.time())}.lora.gguf")
+    rank = max(1, min(64, int(body.get("rank") or 8)))
+    from tools.gguf_patch_export import extract_lora_from_gguf_diff
+    try:
+        res = await asyncio.to_thread(
+            extract_lora_from_gguf_diff,
+            base,
+            patched,
+            dst,
+            rank=rank,
+            pattern=str(body.get("pattern") or "") or None,
+            dtype=str(body.get("dtype") or "f16"),
+        )
+        return web.json_response({"success": True, **res})
+    except Exception as exc:
+        return _err(f"LoRA SVD extraction failed: {exc}", 500)
 
 
 async def weights_layer_mask(request: web.Request) -> web.Response:
@@ -897,8 +1057,45 @@ async def weights_ablate_presets(request: web.Request) -> web.Response:
     return web.json_response({"success": True, "presets": PRESET_CONTRASTS})
 
 
+async def weights_layer_profile(request: web.Request) -> web.Response:
+    """Profile per-layer contrast separation variance and neutral alignment to pick optimal layers."""
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    from tools.ablate_gguf import PRESET_CONTRASTS, compute_layer_profile
+    preset = PRESET_CONTRASTS.get(str(body.get("preset") or "").strip(), {})
+    pos = body.get("prompts_pos") or preset.get("pos") or []
+    neg = body.get("prompts_neg") or preset.get("neg") or []
+    neutral = body.get("prompts_neutral") or neg
+    if not pos or not neg:
+        return _err("provide 'prompts_pos' and 'prompts_neg' (or valid 'preset')")
+    try:
+        st, act = await _proxy_llama("POST", "/weights/activations", json_body={
+            "prompts_pos": pos,
+            "prompts_neg": neg,
+            "layer": -1,
+        }, timeout=90.0)
+        if st != 200 or not isinstance(act, dict) or not act.get("layers"):
+            return web.json_response(act if isinstance(act, dict) else {"error": "activation probe failed"}, status=st)
+        neutral_layers = None
+        if neutral:
+            nst, nact = await _proxy_llama("POST", "/weights/activations", json_body={
+                "prompts_pos": neutral,
+                "layer": -1,
+            }, timeout=90.0)
+            if nst == 200 and isinstance(nact, dict):
+                neutral_layers = nact.get("layers")
+        prof = compute_layer_profile(act["layers"], neutral_layers, act.get("n_layers"))
+        return web.json_response({"success": True, **prof})
+    except Exception as exc:
+        return _err(f"layer profile failed: {exc}", 502)
+
+
 async def weights_ablate_pipeline(request: web.Request) -> web.Response:
-    """One-click directional ablation/debiasing pipeline: activations -> auto layer -> norm-preserving batch project -> optional export."""
+    """One-click directional ablation/debiasing pipeline: activations -> optional projected orthogonalization -> live patch -> optional export (`gguf` or tiny `.lora.gguf`)."""
     try:
         body = await request.json()
     except Exception:
@@ -906,13 +1103,14 @@ async def weights_ablate_pipeline(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         return _err("JSON object required")
 
-    from tools.ablate_gguf import PRESET_CONTRASTS, select_best_contrast_layer
+    from tools.ablate_gguf import PRESET_CONTRASTS, project_out_harmless, select_best_contrast_layer
     preset_key = str(body.get("preset") or "").strip()
     preset = PRESET_CONTRASTS.get(preset_key, {})
     pos = body.get("prompts_pos") or preset.get("pos") or []
     neg = body.get("prompts_neg") or preset.get("neg") or []
     direction = body.get("direction")
     chosen_layer = int(body.get("layer", -1))
+    projected = bool(body.get("projected", False))
 
     if not direction:
         if not pos or not neg:
@@ -925,6 +1123,19 @@ async def weights_ablate_pipeline(request: web.Request) -> web.Response:
         if st != 200 or not isinstance(act, dict) or not act.get("layers"):
             return web.json_response(act if isinstance(act, dict) else {"error": "activation probe failed"}, status=st)
         chosen_layer, direction = select_best_contrast_layer(act["layers"], act.get("n_layers"))
+
+        if projected:
+            neutral_prompts = body.get("prompts_neutral") or neg
+            if neutral_prompts:
+                nst, nact = await _proxy_llama("POST", "/weights/activations", json_body={
+                    "prompts_pos": neutral_prompts,
+                    "layer": chosen_layer,
+                }, timeout=60.0)
+                if nst == 200 and isinstance(nact, dict):
+                    nlayers = nact.get("layers") or {}
+                    nvec = nlayers.get(str(chosen_layer))
+                    if isinstance(nvec, list) and len(nvec) == len(direction):
+                        direction = project_out_harmless(direction, nvec)
 
     ab_req = {
         "pattern": body.get("pattern") or r"blk\.\d+\.(attn_output|ffn_down|ffn_down_exps|ffn_down_shexp|ssm_out)\.weight",
@@ -947,6 +1158,7 @@ async def weights_ablate_pipeline(request: web.Request) -> web.Response:
         "ts": round(time.time(), 3),
         "action": "ablate_pipeline",
         "layer": chosen_layer,
+        "projected": projected,
         "alpha": ab_req["alpha"],
         "preserve_norm": ab_req["preserve_norm"],
         "hypothesis": hypothesis,
@@ -954,6 +1166,7 @@ async def weights_ablate_pipeline(request: web.Request) -> web.Response:
     })
 
     export_res = None
+    export_fmt = str(body.get("format") or "gguf").strip().lower()
     if body.get("export") and isinstance(ab_res, dict) and ab_res.get("edited_tensors"):
         import process
         sup = getattr(process, "_SUPERVISOR", None)
@@ -961,20 +1174,34 @@ async def weights_ablate_pipeline(request: web.Request) -> web.Response:
         src_raw = (llama_cfg.model_cfg(model) or {}).get("path")
         if src_raw:
             src_path = llama_cfg.resolve_path(src_raw)
-            replacements: dict[str, bytes] = {}
-            for tname in ab_res["edited_tensors"]:
-                est, payload = await _proxy_llama("GET", "/weights/export", params={"t": str(tname)}, raw_bytes=True, timeout=60.0)
-                if est == 200:
-                    replacements[str(tname)] = payload
-            if replacements:
-                out_dir = _export_dir()
-                dst_path = str(out_dir / f"{Path(src_path).stem}-orthogonalized-{int(time.time())}.gguf")
-                from tools.gguf_patch_export import export_patched_gguf
-                export_res = await asyncio.to_thread(export_patched_gguf, src_path, dst_path, replacements)
+            out_dir = _export_dir()
+            if export_fmt in ("lora", "lora_gguf", "adapter"):
+                dst_path = str(out_dir / f"{Path(src_path).stem}-ablate-{int(time.time())}.lora.gguf")
+                from tools.gguf_patch_export import export_ablation_lora
+                export_res = await asyncio.to_thread(
+                    export_ablation_lora,
+                    src_path,
+                    dst_path,
+                    [float(x) for x in direction],
+                    tensor_names=[str(t) for t in ab_res["edited_tensors"]],
+                    alpha=ab_req["alpha"],
+                    axis=ab_req["axis"],
+                )
+            else:
+                replacements: dict[str, bytes] = {}
+                for tname in ab_res["edited_tensors"]:
+                    est, payload = await _proxy_llama("GET", "/weights/export", params={"t": str(tname)}, raw_bytes=True, timeout=60.0)
+                    if est == 200:
+                        replacements[str(tname)] = payload
+                if replacements:
+                    dst_path = str(out_dir / f"{Path(src_path).stem}-orthogonalized-{int(time.time())}.gguf")
+                    from tools.gguf_patch_export import export_patched_gguf
+                    export_res = await asyncio.to_thread(export_patched_gguf, src_path, dst_path, replacements)
 
     return web.json_response({
         "success": True,
         "chosen_layer": chosen_layer,
+        "projected": projected,
         "ablation": ab_res,
         "export": export_res,
     })
@@ -1006,6 +1233,23 @@ async def weights_export(request: web.Request) -> web.Response:
 
     out_dir = _export_dir()
     stem = Path(src_path).stem
+    fmt = str(body.get("format") or "gguf").strip().lower()
+    if fmt in ("lora", "lora_gguf", "adapter"):
+        dst_path = str(out_dir / f"{stem}-patched-{int(time.time())}.lora.gguf")
+        from tools.gguf_patch_export import extract_lora_from_replacements
+        try:
+            res = await asyncio.to_thread(
+                extract_lora_from_replacements,
+                src_path,
+                replacements,
+                dst_path,
+                rank=max(1, min(64, int(body.get("rank") or 8))),
+                dtype=str(body.get("dtype") or "f16"),
+            )
+        except Exception as exc:
+            return _err(f"LoRA export failed: {exc}", 500)
+        return web.json_response({"success": True, **res})
+
     dst_path = str(out_dir / f"{stem}-patched-{int(time.time())}.gguf")
 
     from tools.gguf_patch_export import export_patched_gguf
@@ -1075,6 +1319,7 @@ async def damage_map_run(request: web.Request) -> web.Response:
     if not isinstance(edit_spec, dict) or not edit_spec.get("t"):
         return _err("'edit' spec with 't' (tensor name) is required")
     seed = int(body.get("seed") or 42)
+    max_tok = max(8, min(512, int(body.get("max_tokens") or 96)))
     probes = body.get("probes")
 
     from tools.damage_map import DEFAULT_PROBES, run_probe_suite, score_probe_results
@@ -1085,10 +1330,10 @@ async def damage_map_run(request: web.Request) -> web.Response:
             "messages": [{"role": "user", "content": prompt}],
             "temperature": temp,
             "seed": s,
-            "max_tokens": 96,
+            "max_tokens": max_tok,
             "stream": False,
         }
-        st, resp = await _proxy_llama("POST", "/v1/chat/completions", json_body=req, timeout=45.0)
+        st, resp = await _proxy_llama("POST", "/v1/chat/completions", json_body=req, timeout=60.0)
         if st != 200 or not isinstance(resp, dict):
             return ""
         ch = (resp.get("choices") or [{}])[0]
@@ -1236,6 +1481,7 @@ def register_routes(app: web.Application) -> None:
     app.router.add_get("/api/lab/status", lab_status)
     app.router.add_get("/api/lab/estimate", lab_estimate)
     app.router.add_get("/api/lab/gguf/files", lab_gguf_files)
+    app.router.add_get("/api/lab/fs/browse", lab_fs_browse)
     app.router.add_post("/api/lab/model/load", lab_model_load)
     app.router.add_post("/api/lab/model/unload", lab_model_unload)
     app.router.add_post("/api/lab/chat", lab_chat)
@@ -1247,6 +1493,7 @@ def register_routes(app: web.Application) -> None:
     app.router.add_post("/api/lab/weights/undo", weights_undo)
     app.router.add_post("/api/lab/weights/restore", weights_restore)
     app.router.add_post("/api/lab/weights/layer-mask", weights_layer_mask)
+    app.router.add_post("/api/lab/weights/layer-profile", weights_layer_profile)
     app.router.add_post("/api/lab/weights/ablate-batch", weights_ablate_batch)
     app.router.add_post("/api/lab/weights/activations", weights_activations)
     app.router.add_get("/api/lab/weights/ablate-presets", weights_ablate_presets)
@@ -1258,6 +1505,7 @@ def register_routes(app: web.Application) -> None:
     app.router.add_post("/api/lab/gguf/scan", gguf_scan_api)
     app.router.add_post("/api/lab/gguf/diff", gguf_diff_api)
     app.router.add_post("/api/lab/gguf/offline-ablate", gguf_offline_ablate)
+    app.router.add_post("/api/lab/gguf/extract-lora", gguf_extract_lora)
     app.router.add_post("/api/lab/damage-map/run", damage_map_run)
     app.router.add_get("/api/lab/damage-map/status", damage_map_list)
     app.router.add_get("/api/lab/evolve/archive", evolve_archive_get)

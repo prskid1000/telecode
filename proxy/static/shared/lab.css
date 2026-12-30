@@ -548,6 +548,57 @@ table.tbl th { color: var(--muted); font-weight: 600; font-size: 11px; }
   color: var(--muted);
 }
 
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 8, 12, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1100;
+  padding: 18px;
+}
+.modal-backdrop.hidden { display: none; }
+.modal-card {
+  width: min(720px, 96vw);
+  max-height: 82vh;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-pop);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.browse-roots { gap: 6px; }
+.browse-list {
+  flex: 1;
+  min-height: 220px;
+  max-height: 52vh;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+}
+.browse-item {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+.browse-item:hover { background: var(--panel2); }
+
 @media (max-width: 1120px) {
   .workspace { flex-direction: column; overflow: auto; }
   .rail, .dock { width: 100%; height: auto; border: 0; border-bottom: 1px solid var(--border); }
