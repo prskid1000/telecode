@@ -41,6 +41,7 @@ SECTIONS: list[tuple[str, str, str]] = [
     ("proxy",       "Proxy",        "🔀"),
     ("toolservers", "Tool servers", "🧩"),
     ("teledesign",  "TeleDesign",   "🎨"),
+    ("telelab",     "TeleLab",      "🧪"),
     ("docgraph",    "DocGraph",     "🧠"),
     ("tools",       "Tools",        "🧰"),
     ("telegram",    "Telegram",     "💬"),

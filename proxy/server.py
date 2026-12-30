@@ -5290,6 +5290,7 @@ def create_app() -> web.Application:
     app.router.add_get("/team", handle_ui)
     app.router.add_get("/tasks", handle_legacy_ui)
     app.router.add_get("/lab", handle_lab_ui)
+    app.router.add_get("/telelab", handle_lab_ui)
     app.router.add_get("/ui", _redirect_to("/team"))
     app.router.add_get("/shared/{path:.*}", handle_shared_static)
 

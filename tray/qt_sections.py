@@ -3628,8 +3628,8 @@ def _llama(window) -> QWidget:
                              "Optional OpenBMB llama-omni-server executable used when a model has backend='omni' "
                              "(MiniCPM-o 5.5 full-duplex vision + audio + TTS + token2wav)."))
     yield
-    _lab_btn = QPushButton("Open Model Lab (/lab)")
-    _lab_btn.setToolTip("Open the web Model Lab in your browser (Live Weight Editor, Damage Maps, MoE/QSA Heatmaps & KV Telemetry).")
+    _lab_btn = QPushButton("Open TeleLab (/lab)")
+    _lab_btn.setToolTip("Open TeleLab in your browser (Live Weight Editor, LoRA Mixer, GGUF Patcher, Damage Maps & KV Telemetry).")
     def _open_lab() -> None:
         import webbrowser
         port = int(get_path(read_settings(), "proxy.port", 1235) or 1235)
@@ -6873,7 +6873,20 @@ def _models(window) -> QWidget:
         yield
 
         _sl = _sec("Advanced Placement",
-                    "--override-* / --device — tensor and KV placement overrides", adv=True)
+                    "--override-* / --device / backend — tensor placement, KV overrides, and omni server mode", adv=True)
+        yield
+        _sl.addWidget(_enum_row_strs(f"{p}.backend", "Backend Mode",
+                                     [("Auto-detect (default)", ""),
+                                      ("Standard (llama-server)", "standard"),
+                                      ("Omni Full-Duplex (llama-omni-server)", "omni")],
+                                     "Auto-detect selects OpenBMB llama-omni-server when audio/ & tts/ bundles sit next to the GGUF; "
+                                     "explicitly choose standard or omni to override."))
+        yield
+        _sl.addWidget(_enum_row_strs(f"{p}.omni_vision_backend", "Omni Vision Preprocess",
+                                     [("Default (GPU on CUDA)", ""),
+                                      ("GPU", "gpu"),
+                                      ("CPU", "cpu")],
+                                     "--vision-preprocess (llama-omni-server): where vision encoding runs."))
         yield
         _sl.addWidget(_enum_row(f"{p}.split_mode", "Split Mode",
                                 [("Layer (default)", "layer"),
@@ -8783,12 +8796,127 @@ def _diagnostics(window) -> QWidget:
     return host
 
 
+def _telelab(window) -> QWidget:
+    """TeleLab: live weight surgery, LoRA mixing, zero-GPU GGUF patching, Valkey L3 KV cache & DGM eval."""
+    import webbrowser
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QDesktopServices
+
+    scroll, _, layout = _page()
+    yield scroll
+
+    # ── Studio Launcher ──────────────────────────────────────────────
+    card, body = _card("TeleLab Studio",
+                       "Web workspace styled after TeleDesign for weight restore, surgical tweaks, runtime LoRAs, "
+                       "rank-1 abliteration, McNemar damage maps & GGUF inspection.")
+    yield
+
+    btn_row = QWidget()
+    brl = QHBoxLayout(btn_row)
+    brl.setContentsMargins(0, 0, 0, 0)
+    brl.setSpacing(8)
+    open_btn = QPushButton("Open TeleLab (/lab)")
+    open_btn.setProperty("accent", True)
+    exports_btn = QPushButton("Open Patched GGUFs Folder")
+
+    def _open_studio() -> None:
+        s = read_settings()
+        host = get_path(s, "proxy.host", "127.0.0.1")
+        if host == "0.0.0.0":
+            host = "127.0.0.1"
+        port = int(get_path(s, "proxy.port", 1235) or 1235)
+        webbrowser.open(f"http://{host}:{port}/lab")
+
+    def _open_exports() -> None:
+        p = Path(get_path(read_settings(), "llamacpp.live_weights_exports", "./data/live_weights/exports"))
+        if not p.is_absolute():
+            p = Path.cwd() / p
+        p.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+
+    open_btn.clicked.connect(_open_studio)
+    exports_btn.clicked.connect(_open_exports)
+    brl.addWidget(open_btn)
+    brl.addWidget(exports_btn)
+    brl.addStretch(1)
+    body.addWidget(_row(row_label("Studio Web UI", "Also reachable from any app navbar (Team · Tasks · Design · TeleLab).", ""), btn_row))
+    yield
+
+    status_lbl = QLabel()
+    status_lbl.setWordWrap(True)
+    status_lbl.setStyleSheet(f"color: {FG_MUTE}; font-size: 11px;")
+    body.addWidget(status_lbl)
+    layout.addWidget(card)
+    yield
+
+    def _refresh_status(_path: str = "") -> None:
+        s = read_settings()
+        lw = bool(get_path(s, "llamacpp.live_weights", False))
+        rt = bool(get_path(s, "llamacpp.routing_trace", False))
+        try:
+            status_lbl.setText(
+                f"Engine toggles (in llama.cpp → Server):  "
+                f"Live Weight Editor API = {'ON' if lw else 'OFF'}   ·   "
+                f"MoE & QSA Routing Trace = {'ON' if rt else 'OFF'}"
+            )
+        except RuntimeError:
+            pass
+    _refresh_status()
+    settings_bus().settingChanged.connect(_refresh_status)
+
+    # ── MCP Agent Guard ──────────────────────────────────────────────
+    mcard, mbody = _card("Agent Weight Surgery Guard",
+                         "Controls whether MCP tools (weights_probe_edit, weights_ablate_direction) may mutate live weights.")
+    yield
+    mbody.addWidget(_toggle_row("mcp_server.allow_live_weight_edits", "Allow MCP live weight probes",
+                                "Hypothesis + prediction required on every MCP call; automatically restores weights unless keep_after_probe=true.",
+                                default=True))
+    yield
+    layout.addWidget(mcard)
+    yield
+
+    # ── Valkey L3 KV Cache ───────────────────────────────────────────
+    vcard, vbody = _card("Valkey L3 KV Cache & Prefix Router",
+                         "proxy.valkey_cache.* — optional RESP2 remote L3 KV store (Valkey 9.2 PHSET/PHGET or Redis fallback) "
+                         "monitored in TeleLab → Routing & KV.")
+    yield
+    vbody.addWidget(_toggle_row("proxy.valkey_cache.enabled", "Enable Valkey L3 KV cache",
+                                "Off by default; restart or reload config after changing URL.", default=False))
+    yield
+    vbody.addWidget(_dependent(
+        _line_row("proxy.valkey_cache.url", "Valkey / Redis URL", "redis://127.0.0.1:6379",
+                  "RESP endpoint (redis://host:port or valkey://host:port)."),
+        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
+    yield
+    vbody.addWidget(_dependent(
+        _number_row("proxy.valkey_cache.ttl_sec", "KV Chunk TTL", 0, 604800, 60, 3600, "s",
+                    "0 = no expiry; prevents stale eviction storms."),
+        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
+    yield
+    vbody.addWidget(_dependent(
+        _number_row("proxy.valkey_cache.chunk_mb", "Max Chunk Size", 1, 32, 1, 16, "MiB",
+                    "Strict <= 32 MiB chunks keep single-threaded Valkey I/O responsive."),
+        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
+    yield
+    vbody.addWidget(_dependent(
+        _number_row("proxy.valkey_cache.max_skew", "Router Queue Skew Cap", 1, 32, 1, 3, "",
+                    "Max active-request skew before CacheAwareRouter spills away from the prefix-hot worker."),
+        ["proxy.valkey_cache.enabled"], lambda on: bool(on)))
+    yield
+    layout.addWidget(vcard)
+    yield
+
+    layout.addStretch(1)
+    return scroll
+
+
 _BUILDERS: dict[str, Callable[[Any], QWidget]] = {
     "llama":       _llama,
     "models":      _models,
     "proxy":       _proxy,
     "toolservers": _tool_servers,
     "teledesign":  _teledesign,
+    "telelab":     _telelab,
     "docgraph":    _docgraph,
     "tools":       _tools,
     "telegram":    _telegram,

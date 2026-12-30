@@ -255,10 +255,14 @@ def _run_qt(bot_app, bot_loop: asyncio.AbstractEventLoop) -> None:
         port = get_path(settings, "proxy.port", 1235)
         webbrowser.open(f"http://{host}:{port}{path}")
 
-    # One entry, landing on TeleDesign; the shared top bar switches Team · Tasks · Design.
-    open_ui_action = QAction("Open Web UI", menu)
+    # Launchers for TeleDesign and TeleLab (the shared top bar switches Team · Tasks · Design · TeleLab).
+    open_ui_action = QAction("Open Web UI (TeleDesign)", menu)
     open_ui_action.triggered.connect(lambda: _open_proxy_page("/design"))
     menu.addAction(open_ui_action)
+
+    open_lab_action = QAction("Open TeleLab (Weights && LoRAs)", menu)
+    open_lab_action.triggered.connect(lambda: _open_proxy_page("/lab"))
+    menu.addAction(open_lab_action)
 
     def _open_docgraph_ui():
         import webbrowser

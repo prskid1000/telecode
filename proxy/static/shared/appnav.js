@@ -25,7 +25,7 @@
       icon: '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4.5"/>' },
     { id: "design", label: "Design", href: "/design", key: "3", title: "TeleDesign — design with the CLIs",
       icon: '<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.3 0 2-.8 2-1.8 0-1.3-1.2-1.6-1.2-2.8 0-1 .8-1.6 1.8-1.6h2.3a3.6 3.6 0 0 0 3.6-3.6C20.5 6.6 16.7 3.5 12 3.5z"/><circle cx="7.8" cy="11" r="1.1"/><circle cx="10.3" cy="7.3" r="1.1"/><circle cx="15" cy="7.5" r="1.1"/>' },
-    { id: "lab", label: "Model Lab", href: "/lab", key: "4", title: "Live Weights, MoE Routing, Damage Map & KV Telemetry",
+    { id: "lab", label: "TeleLab", href: "/lab", key: "4", title: "TeleLab — Live Weights, LoRAs, GGUF Patcher, Damage Maps & DGM",
       icon: '<path d="M9 3h6M10 3v5.5L5.2 17.6A2 2 0 0 0 7 20.5h10a2 2 0 0 0 1.8-2.9L14 8.5V3"/><path d="M7.5 14.5h9"/>' },
   ];
   const BOLT = '<path d="M13 3L5 13.5h6L10 21l8-10.5h-6z"/>';
