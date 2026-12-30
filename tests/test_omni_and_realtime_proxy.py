@@ -11,7 +11,7 @@ from llamacpp import config as llama_cfg
 from proxy import server as proxy_server
 
 
-def test_omni_model_argv_and_env(monkeypatch):
+def test_omni_model_argv_and_env(monkeypatch, tmp_path):
     fake = {
         "llamacpp": {
             "enabled": True,
@@ -23,7 +23,7 @@ def test_omni_model_argv_and_env(monkeypatch):
             "lmcache": True,
             "models": {
                 "minicpm-o-5_5": {
-                    "path": "D:\\.models\\MiniCPM-o-5_5\\MiniCPM-o-5_5-Q4_K_M.gguf",
+                    "path": str(tmp_path / "LCO-MiniCPM-o-5_5-Q4_K_M.gguf"),
                     "backend": "omni",
                     "ctx_size": 16384,
                     "n_gpu_layers": 99,
@@ -60,6 +60,16 @@ def test_omni_model_argv_and_env(monkeypatch):
     env = llama_cfg.extra_env("minicpm-o-5_5")
     assert env["OMNI_TTS_RETRY_FIRST"] == "1"
     assert env["LLAMA_MOE_LOOKAHEAD_PREFETCH"] == "1"
+
+    # Unpacked GGUF (no `les.moe.layout` KV) auto-suppresses `--moe-slot-bank` to prevent runtime error
+    unpacked_gguf = tmp_path / "unpacked.gguf"
+    unpacked_gguf.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16)
+    fake["llamacpp"]["models"]["minicpm-o-5_5"]["path"] = str(unpacked_gguf)
+    monkeypatch.setattr(llama_argv, "_gguf_has_les_packed", lambda p: False if str(p) == str(unpacked_gguf) else True)
+    args_unpacked = llama_argv.build_argv("minicpm-o-5_5")
+    assert "--moe-slot-bank" not in args_unpacked
+    assert "--moe-decode-window" not in args_unpacked
+    assert "--tts-ctx-size" in args_unpacked
 
 
 def test_generic_omni_bundle_autodetect_and_non_omni_suppression(tmp_path, monkeypatch):

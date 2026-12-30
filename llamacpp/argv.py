@@ -865,8 +865,13 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     if not is_omni:
         # Suppress omni/LES-only flags on standard llama-server unless the model is omni.
         suppressed_model.update({"moe_slot_bank", "moe_decode_window", "moe_prefill_resident", "moe_predictor", "tts_ctx_size"})
-    elif mcfg.get("omni_vision_backend") in ("cpu", "gpu", "device"):
-        argv += ["--vision-preprocess", str(mcfg["omni_vision_backend"])]
+    else:
+        if not _gguf_has_les_packed(cfg.resolve_path(model_path)):
+            # LES 2.0 slot bank requires LCO expert-major packed tensors (`les.moe.layout`);
+            # suppress on standard unpacked GGUFs so `--n-cpu-moe` / `--fit` handles offload safely.
+            suppressed_model.update({"moe_slot_bank", "moe_decode_window", "moe_prefill_resident", "moe_predictor"})
+        if mcfg.get("omni_vision_backend") in ("cpu", "gpu", "device"):
+            argv += ["--vision-preprocess", str(mcfg["omni_vision_backend"])]
     for k, flag, kind in _MODEL_FLAG_SPECS:
         if k in suppressed_model:
             continue
@@ -891,7 +896,6 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
 
 def moe_hybrid_state_path(model_name: str):
     """Where Remember Slots keeps a model's MoE hybrid slot state (patch 0002 --moe-hybrid-state); the folder is created here."""
-    from pathlib import Path
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in model_name)
     d = Path(cfg.resolve_path("./data/moe-hybrid"))
     try:
@@ -899,6 +903,18 @@ def moe_hybrid_state_path(model_name: str):
     except OSError:
         pass
     return d / f"{safe}.state"
+
+
+def _gguf_has_les_packed(resolved_model_path: str) -> bool:
+    """True unless `resolved_model_path` exists on disk without `les.moe.layout` (OpenBMB LCO packed MoE)."""
+    if not Path(resolved_model_path).is_file():
+        return True
+    try:
+        from llamacpp.gguf_info import read_header
+        kv = read_header(resolved_model_path).get("kv") or {}
+        return bool(kv.get("les.moe.layout"))
+    except Exception:
+        return True
 
 
 # flags that only a patched llama.cpp (llamacpp/patcher.py) or a recent build has: a binary that does not list them in --help refuses to start
