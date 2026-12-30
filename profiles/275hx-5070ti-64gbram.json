@@ -36,7 +36,6 @@
   "llamacpp": {
     "enabled": true,
     "binary": "./llama/llama-server.exe",
-    "omni_binary": "./llama-omni/llama-omni-server.exe",
     "host": "127.0.0.1",
     "port": 1234,
     "auto_start": false,
@@ -208,22 +207,6 @@
         "lmcache_no_previous": true,
         "ctx_checkpoint_place": true,
         "prompt_share_min": 4096
-      },
-      "minicpm-o-5_5": {
-        "path": "D:\\.models\\MiniCPM-o-5_5\\MiniCPM-o-5_5-Q4_K_M.gguf",
-        "backend": "omni",
-        "preload": false,
-        "ctx_size": 16384,
-        "fit": "on",
-        "vram_budget_mib": 14000,
-        "batch_size": 2048,
-        "ubatch_size": 512,
-        "parallel": 1,
-        "omni_duplex": true,
-        "omni_tts": true,
-        "omni_fc": true,
-        "omni_media_type": 2,
-        "omni_output_dir": "./data/omni"
       }
     },
     "inference": {

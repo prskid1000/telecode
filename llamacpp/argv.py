@@ -328,28 +328,21 @@ def _apply_table_memory(mcfg: dict) -> dict:
     return {**mcfg, **plan, "override_tensor": ",".join(have)}
 
 
-def _emit_load_mode(argv: list[str], gcfg: dict, mcfg: dict | None = None, *, supports_load_mode: bool = True) -> None:
-    """Emit --load-mode (empty = omit, llama-server's own default), falling back to --mlock/--no-mmap when unsupported.
+def _emit_load_mode(argv: list[str], gcfg: dict, mcfg: dict | None = None) -> None:
+    """Emit --load-mode (empty = omit, llama-server's own default).
 
     Upstream deprecated --mlock / --no-mmap / --direct-io in favour of one
     --load-mode taking a closed set of values (probed against b10733): auto,
-    none, mmap, mlock, mmap+mlock, dio. Older or forked binaries such as
-    llama-omni-server only understand --mlock / --no-mmap.
+    none, mmap, mlock, mmap+mlock, dio. Combinations beyond mmap+mlock are
+    rejected by the parser.
     """
     mode = ""
     if mcfg and mcfg.get("load_mode"):
-        mode = str(mcfg.get("load_mode", "") or "").strip().lower()
+        mode = str(mcfg.get("load_mode", "") or "").strip()
     if not mode:
-        mode = str(gcfg.get("load_mode", "") or "").strip().lower()
-    if not mode:
-        return
-    if supports_load_mode:
+        mode = str(gcfg.get("load_mode", "") or "").strip()
+    if mode:
         argv += ["--load-mode", mode]
-        return
-    if "mlock" in mode:
-        argv.append("--mlock")
-    if mode in ("none", "dio"):
-        argv.append("--no-mmap")
 
 
 def _emit_spec_type(argv: list[str], gcfg: dict) -> None:
@@ -453,12 +446,6 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     # patch 0007: after a prompt every slot may change, not only the colder half of each layer's
     ("moe_hybrid_prompt_all",           "--moe-hybrid-prompt-all",           "flag"),
     ("moe_hybrid_state",                "--moe-hybrid-state",                "path"),
-    # OpenBMB llama.cpp-omni LES 2.0 & TTS knobs
-    ("moe_slot_bank",                   "--moe-slot-bank",                   "value_nz"),
-    ("moe_decode_window",               "--moe-decode-window",               "value_nz"),
-    ("moe_prefill_resident",            "--moe-prefill-resident",            "value_nz"),
-    ("moe_predictor",                   "--moe-predictor",                   "flag"),
-    ("tts_ctx_size",                    "--tts-ctx-size",                    "value_nz"),
     ("head_subset",                     "--head-subset",                     "value_nz"),
     ("head_subset_ids",                 "--head-subset-ids",                 "path"),
     ("spec_draft_head_subset",          "--spec-draft-head-subset",          "value_nz"),
@@ -750,8 +737,7 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         if nk in mcfg:
             gcfg = {**gcfg, nk: mcfg[nk]}
 
-    is_omni = cfg.is_omni_model(resolved)
-    argv: list[str] = [cfg.omni_binary() if is_omni else cfg.binary()]
+    argv: list[str] = [cfg.binary()]
 
     # Server-wide binding
     argv += ["--host", cfg.host()]
@@ -759,14 +745,13 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
 
     # API key (optional)
     key = cfg.api_key()
-    if key and not is_omni:
+    if key:
         argv += ["--api-key", key]
 
     # Disable the built-in web UI — we don't want it exposed on the same
     # port the proxy talks to. v9243 renamed --no-webui to --no-ui (the old
     # name still works with a deprecation warning).
-    if not is_omni:
-        argv.append("--no-ui")
+    argv.append("--no-ui")
 
     # Main model
     argv += ["--model", cfg.resolve_path(model_path)]
@@ -774,9 +759,6 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     # Server-wide flags (top-level llamacpp.*)
     spec_active = bool(_spec_types(gcfg))
     suppressed_global: set[str] = set()
-    if is_omni:
-        # llama-omni-server uses OpenBMB LES 2.0 & auto-discovers vision/audio/tts next to -m.
-        suppressed_global.update({"live_weights", "live_weights_token", "routing_trace", "metrics", "props", "slots", "lmcache", "swa_full"})
     # spec_default and spec_type are mutually exclusive — if spec_type names
     # a real strategy, drop spec_default even if it was left truthy in
     # settings.json (defensive mirror of _mutex_spec_default_vs_type in the
@@ -789,7 +771,7 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     # skips it there (server-context.cpp: slot.ctx_dft == nullptr), which is harmless
     if not gcfg.get("live_weights"):
         suppressed_global.add("live_weights_token")
-    if is_omni or not gcfg.get("lmcache"):
+    if not gcfg.get("lmcache"):
         suppressed_global.update({"lmcache", "lmcache_chunk_size", "lmcache_ram_mb", "lmcache_checkpoints", "lmcache_disk",
                                   "lmcache_disk_dir", "lmcache_disk_max_mb", "lmcache_disk_idle_sec", "lmcache_lazy",
                                   "lmcache_no_previous", "lmcache_min_tokens", "lmcache_disk_min_tokens",
@@ -811,11 +793,7 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
         if k in suppressed_global:
             continue
         _emit_flag(argv, gcfg, k, flag, kind)
-    have_flags = _binary_flags(argv[0]) if is_omni else None
-    supports_lm = True if have_flags is None else ("--load-mode" in have_flags)
-    if is_omni and have_flags is None:
-        supports_lm = False
-    _emit_load_mode(argv, gcfg, mcfg, supports_load_mode=supports_lm)
+    _emit_load_mode(argv, gcfg, mcfg)
     _emit_spec_type(argv, gcfg)
     _emit_spec_ngram(argv, gcfg)
 
@@ -862,16 +840,6 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     # rope_scale and rope_freq_scale are the same lever; the older key wins.
     if cfg.as_float(mcfg.get("rope_freq_scale")) != 0.0:
         suppressed_model.add("rope_scale")
-    if not is_omni:
-        # Suppress omni/LES-only flags on standard llama-server unless the model is omni.
-        suppressed_model.update({"moe_slot_bank", "moe_decode_window", "moe_prefill_resident", "moe_predictor", "tts_ctx_size"})
-    else:
-        if not _gguf_has_les_packed(cfg.resolve_path(model_path)):
-            # LES 2.0 slot bank requires LCO expert-major packed tensors (`les.moe.layout`);
-            # suppress on standard unpacked GGUFs so `--n-cpu-moe` / `--fit` handles offload safely.
-            suppressed_model.update({"moe_slot_bank", "moe_decode_window", "moe_prefill_resident", "moe_predictor"})
-        if mcfg.get("omni_vision_backend") in ("cpu", "gpu", "device"):
-            argv += ["--vision-preprocess", str(mcfg["omni_vision_backend"])]
     for k, flag, kind in _MODEL_FLAG_SPECS:
         if k in suppressed_model:
             continue
@@ -905,25 +873,11 @@ def moe_hybrid_state_path(model_name: str):
     return d / f"{safe}.state"
 
 
-def _gguf_has_les_packed(resolved_model_path: str) -> bool:
-    """True unless `resolved_model_path` exists on disk without `les.moe.layout` (OpenBMB LCO packed MoE)."""
-    if not Path(resolved_model_path).is_file():
-        return True
-    try:
-        from llamacpp.gguf_info import read_header
-        kv = read_header(resolved_model_path).get("kv") or {}
-        return bool(kv.get("les.moe.layout"))
-    except Exception:
-        return True
-
-
-# flags that only a patched llama.cpp (llamacpp/patcher.py) or a recent build has: a binary that does not list them in --help refuses to start
 _PATCHED_PREFIXES = ("--kv-host", "--kv-index-unshared", "--kv-rows-per-token", "--prompt-defer-", "--moe-cache-", "--moe-hybrid-", "--lmcache", "--moe-expert-reduce", "--spec-draft-n-ubatch", "--spec-draft-adaptive", "--head-subset", "--spec-draft-head-subset",
                      "--ctx-checkpoint-tool-call", "--spec-suffix-", "--spec-verify",
                      "--ctx-checkpoint-place", "--prefix-log", "--prompt-share-min", "--spec-dflash-far-pages",
                      "--slot-tool-ttl-sec", "--no-swa-full",
-                     "--live-weights", "--routing-trace",
-                     "--moe-slot-bank", "--moe-decode-window", "--moe-prefill-resident", "--moe-predictor", "--tts-ctx-size")
+                     "--live-weights", "--routing-trace")
 _HELP_FLAGS: dict[tuple, Optional[set]] = {}
 
 

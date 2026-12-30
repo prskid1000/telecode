@@ -3624,12 +3624,8 @@ def _llama(window) -> QWidget:
                   "ephemeral per-spawn token)."),
         ["llamacpp.live_weights"], lambda on: bool(on)))
     yield
-    sdef.addWidget(_line_row("llamacpp.omni_binary", "Omni Server Binary", "./llama-omni/llama-omni-server.exe",
-                             "Optional OpenBMB llama-omni-server executable used when a model has backend='omni' "
-                             "(MiniCPM-o 5.5 full-duplex vision + audio + TTS + token2wav)."))
-    yield
     _lab_btn = QPushButton("Open TeleLab (/lab)")
-    _lab_btn.setToolTip("Open TeleLab in your browser (Live Weight Editor, LoRA Mixer, GGUF Patcher, Damage Maps & KV Telemetry).")
+    _lab_btn.setToolTip("Open TeleLab in your browser (Live Weight Editor, LoRA Mixer, GGUF Patcher, Damage Maps & DGM Eval).")
     def _open_lab() -> None:
         import webbrowser
         port = int(get_path(read_settings(), "proxy.port", 1235) or 1235)
@@ -6904,20 +6900,7 @@ def _models(window) -> QWidget:
         yield
 
         _sl = _sec("Advanced Placement",
-                    "--override-* / --device / backend — tensor placement, KV overrides, and omni server mode", adv=True)
-        yield
-        _sl.addWidget(_enum_row_strs(f"{p}.backend", "Backend Mode",
-                                     [("Auto-detect (default)", ""),
-                                      ("Standard (llama-server)", "standard"),
-                                      ("Omni Full-Duplex (llama-omni-server)", "omni")],
-                                     "Auto-detect selects OpenBMB llama-omni-server when audio/ & tts/ bundles sit next to the GGUF; "
-                                     "explicitly choose standard or omni to override."))
-        yield
-        _sl.addWidget(_enum_row_strs(f"{p}.omni_vision_backend", "Omni Vision Preprocess",
-                                     [("Default (GPU on CUDA)", ""),
-                                      ("GPU", "gpu"),
-                                      ("CPU", "cpu")],
-                                     "--vision-preprocess (llama-omni-server): where vision encoding runs."))
+                    "--override-* / --device — tensor and KV placement overrides", adv=True)
         yield
         _sl.addWidget(_enum_row(f"{p}.split_mode", "Split Mode",
                                 [("Layer (default)", "layer"),
