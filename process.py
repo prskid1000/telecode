@@ -546,7 +546,9 @@ class LlamaSupervisor:
     def __init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None
         self._active_model: str = ""
+        self._active_placement: str = ""
         self._live_weights_token: str = ""
+        self._spawn_overrides: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()  # held by every stop / spawn
         self._log_fp = None  # file object for llama.log
         self._swap_token = 0  # increments on every swap; cancels readers
@@ -651,11 +653,67 @@ class LlamaSupervisor:
     def active_model(self) -> str:
         return self._active_model
 
+    def placement_mode(self) -> str:
+        return self._active_placement if self.alive() else ""
+
     def live_weights_token(self) -> str:
         return self._live_weights_token
 
     def alive(self) -> bool:
         return bool(self._proc and self._proc.poll() is None)
+
+    async def load_with_overrides(
+        self,
+        model_name: str,
+        overrides: Optional[dict[str, Any]] = None,
+        placement: str = "",
+    ) -> str:
+        """Stop any running server and load `model_name` with transient spawn `overrides`."""
+        resolved = cfg.resolve_model(model_name)
+        if not resolved:
+            raise ModelLoadError(f"No llama.cpp model registered for '{model_name}'")
+        async with self._cond:
+            since = time.time()
+            self._exclusive_since.append(since)
+            try:
+                while self._switching or self._saving or self._inflight > 0:
+                    self._raise_if_closed()
+                    await self._wait_locked()
+                self._raise_if_closed()
+                self._switching = True
+            finally:
+                self._exclusive_since.remove(since)
+        try:
+            async with self._lock:
+                self._raise_if_closed()
+                await self._stop_locked(save=True)
+                if overrides:
+                    self._spawn_overrides[resolved] = dict(overrides)
+                else:
+                    self._spawn_overrides.pop(resolved, None)
+                self._active_placement = placement
+                await self._spawn_with_retry(resolved)
+                self._loaded_at = time.time()
+                self._ensure_idle_watcher()
+                self._ensure_watchdog()
+                try:
+                    llama_state.save(resolved)
+                except Exception:
+                    pass
+                return resolved
+        except BaseException as exc:
+            self._active_placement = ""
+            self._spawn_overrides.pop(resolved, None)
+            if isinstance(exc, ModelLoadError):
+                raise
+            err = ModelLoadError(str(exc) or type(exc).__name__)
+            err.__cause__ = exc
+            raise err from exc
+        finally:
+            async with self._cond:
+                self._switching = False
+                self._load_seq += 1
+                self._cond.notify_all()
 
     # ── Switch scheduling ────────────────────────────────────────────
 
@@ -1025,13 +1083,23 @@ class LlamaSupervisor:
 
     # ── Internal spawn / readiness / stop ────────────────────────────
 
+    def _is_cpu_only_spawn(self, model_name: str, extra_ov: Optional[dict[str, Any]] = None) -> bool:
+        ov = extra_ov if extra_ov is not None else self._spawn_overrides.get(model_name)
+        mcfg = {**cfg.model_cfg(model_name), **(ov or {})}
+        dev = str(mcfg.get("device") or "").strip().lower()
+        ngl = cfg.as_int(mcfg.get("n_gpu_layers"), -1) if "n_gpu_layers" in mcfg and mcfg.get("n_gpu_layers") not in (None, "") else -1
+        return dev == "none" or ngl == 0
+
     async def _spawn_with_retry(self, model_name: str) -> None:
         """Spawn; with an automatic MoE cache size, start again with a smaller cache when the server ran out of GPU memory."""
         from llamacpp import auto_cache
         scale = 1.0
+        extra_ov = self._spawn_overrides.get(model_name)
+        cpu_only = self._is_cpu_only_spawn(model_name, extra_ov)
         for attempt in range(4):
             self._raise_if_closed()
-            await self._refuse_if_gpu_held()
+            if not cpu_only:
+                await self._refuse_if_gpu_held()
             self._spawn_logged = False
             self._planned_mib = None
             try:
@@ -1040,7 +1108,7 @@ class LlamaSupervisor:
             except RuntimeError as exc:
                 # a retry only helps when this attempt really started a server with a planned cache that a smaller one would change;
                 # every extra near-OOM load is a risk on a machine that crashes when the GPU memory runs full
-                if (attempt >= 3 or not auto_cache.enabled(model_name) or not self._spawn_logged
+                if (cpu_only or attempt >= 3 or not auto_cache.enabled(model_name) or not self._spawn_logged
                         or not self._planned_mib or not auto_cache.log_says_oom(cfg.log_file())):
                     raise
                 nxt = await asyncio.get_running_loop().run_in_executor(None, auto_cache.plan, model_name, scale*0.8)
@@ -1053,9 +1121,11 @@ class LlamaSupervisor:
                 await self._stop_locked()
 
     async def _spawn_locked(self, model_name: str, cache_scale: float = 1.0) -> None:
-        # Refuse to start into too little VRAM: the driver would spill the model
-        # into shared system memory and run an order of magnitude slower.
-        min_free = cfg.min_free_vram_mib()
+        extra_ov = self._spawn_overrides.get(model_name)
+        cpu_only = self._is_cpu_only_spawn(model_name, extra_ov)
+
+        # Refuse to start into too little VRAM unless running strictly in CPU RAM mode.
+        min_free = 0 if cpu_only else cfg.min_free_vram_mib()
         if min_free > 0:
             short = await asyncio.get_running_loop().run_in_executor(
                 None, _free_vram_short, min_free)
@@ -1066,18 +1136,22 @@ class LlamaSupervisor:
                     f"or lower llamacpp.min_free_vram_mib."
                 )
 
-        overrides = None
+        overrides: Optional[dict[str, Any]] = None
         from llamacpp import auto_cache
-        if auto_cache.enabled(model_name):
+        if not cpu_only and not (extra_ov and extra_ov.get("moe_hybrid") is False) and auto_cache.enabled(model_name):
             overrides = await asyncio.get_running_loop().run_in_executor(None, auto_cache.plan, model_name, cache_scale)
+        if extra_ov:
+            overrides = {**(overrides or {}), **extra_ov}
         key = auto_cache.target_key(model_name)
-        self._planned_mib = int(overrides[key]) if overrides and overrides.get(key) else None
-        if cfg.live_weights_enabled(model_name):
+        self._planned_mib = int(overrides[key]) if (not cpu_only and overrides and overrides.get(key)) else None
+        want_live_weights = bool(overrides and overrides.get("live_weights")) or cfg.live_weights_enabled(model_name)
+        if want_live_weights:
             import secrets
-            tok = cfg.live_weights_token(model_name)
+            overrides = dict(overrides or {})
+            overrides["live_weights"] = True
+            tok = str(overrides.get("live_weights_token") or cfg.live_weights_token(model_name) or "").strip()
             if not tok:
                 tok = secrets.token_hex(24)
-                overrides = dict(overrides or {})
                 overrides["live_weights_token"] = tok
             self._live_weights_token = tok
         else:
@@ -1087,7 +1161,7 @@ class LlamaSupervisor:
         resolved_binary = shutil.which(binary) or binary
         argv[0] = resolved_binary
 
-        ceiling = cfg.vram_ceiling_mib()
+        ceiling = 0 if cpu_only else cfg.vram_ceiling_mib()
         if ceiling > 0 and cfg.preflight_vram():
             from llamacpp import preflight, vram
             loop = asyncio.get_running_loop()
@@ -1166,7 +1240,8 @@ class LlamaSupervisor:
             ) from exc
 
         _apply_win_process_tuning(self._proc.pid)
-        self._ensure_vram_guard()
+        if not cpu_only:
+            self._ensure_vram_guard()
 
         # Bind to the shared kill-on-close Job so the OS kills llama-server
         # if THIS Python process dies unexpectedly. No-op on non-Windows.
@@ -1293,6 +1368,9 @@ class LlamaSupervisor:
         proc = self._proc
         self._proc = None
         self._active_model = ""
+        self._active_placement = ""
+        self._live_weights_token = ""
+        self._spawn_overrides.clear()
         _keep_awake(False)
 
         if proc is None:

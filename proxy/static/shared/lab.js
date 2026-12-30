@@ -10,6 +10,8 @@
   let _lastValues = [];
   let _extractedDir = null;
   let _loraAdapters = [];
+  let _placementMode = "ram";
+  let _serverAlive = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -158,7 +160,10 @@
       return true;
     });
     if (!filtered.length) {
-      list.innerHTML = `<div class="muted mono" style="padding:14px;text-align:center">No matching tensors loaded.<br/>Check --live-weights or switch to GGUF Patcher for zero-GPU edits.</div>`;
+      const msg = !_serverAlive
+        ? "No model loaded yet.<br/>Pick <b>RAM (CPU)</b>, <b>VRAM (GPU)</b>, or <b>VRAM + RAM</b> above and click <b>Load for TeleLab</b>, or use GGUF Patcher."
+        : "No matching tensors loaded.<br/>Check --live-weights or switch to GGUF Patcher for zero-GPU edits.";
+      list.innerHTML = `<div class="muted mono" style="padding:14px;text-align:center;line-height:1.5">${msg}</div>`;
       return;
     }
     for (const t of filtered.slice(0, 450)) {
@@ -185,16 +190,90 @@
     renderTensorList();
   };
 
+  function setPlacementBtn(mode) {
+    _placementMode = mode || "ram";
+    document.querySelectorAll("#placement-seg button").forEach((b) => {
+      b.classList.toggle("on", b.dataset.mode === _placementMode);
+    });
+    $("runtime-vram-budget")?.classList.toggle("hidden", _placementMode !== "vram_ram");
+    if ($("runtime-hint")) {
+      const hints = {
+        ram: "RAM runs strictly in system memory (--device none, -ngl 0, --no-kv-offload: 0 MiB VRAM).",
+        vram: "VRAM offloads all model layers and KV cache to the GPU (-ngl 999).",
+        vram_ram: "VRAM + RAM splits layers between GPU VRAM and system RAM (--fit on or custom MiB cap).",
+      };
+      $("runtime-hint").textContent = hints[_placementMode] || "";
+    }
+  }
+
+  document.querySelectorAll("#placement-seg button").forEach((btn) => {
+    btn.addEventListener("click", () => setPlacementBtn(btn.dataset.mode || "ram"));
+  });
+  setPlacementBtn("ram");
+
   async function refreshStatus() {
     const { ok, data } = await api("GET", "/api/lab/status");
     if (!ok) return;
+    _serverAlive = Boolean(data.server_alive);
     $("pill-model").textContent = "model: " + (data.active_model || "idle");
+    if ($("pill-mode")) {
+      const mLabel = data.placement_mode ? data.placement_mode.replace("_", "+").toUpperCase() : (_serverAlive ? "default" : "idle");
+      $("pill-mode").textContent = "mode: " + mLabel;
+      $("pill-mode").className = "pill " + (_serverAlive ? "accent" : "");
+    }
     $("pill-lw").textContent = "live-weights: " + (data.live_weights_enabled ? "ON" : "OFF");
     $("pill-lw").className = "pill " + (data.live_weights_enabled ? "ok" : "warn");
-    const firstModel = data.active_model || Object.keys(data.models || {})[0] || "";
+    if (data.placement_mode) setPlacementBtn(data.placement_mode);
+    if ($("btn-lab-unload")) $("btn-lab-unload").disabled = !_serverAlive;
+
+    const sel = $("runtime-model");
+    const modelNames = Object.keys(data.models || {});
+    if (sel) {
+      const prev = sel.value;
+      sel.innerHTML = modelNames.length
+        ? modelNames.map((n) => `<option value="${n.replace(/"/g, "&quot;")}">${n}</option>`).join("")
+        : `<option value="">(no models configured)</option>`;
+      if (data.active_model && modelNames.includes(data.active_model)) sel.value = data.active_model;
+      else if (prev && modelNames.includes(prev)) sel.value = prev;
+      else if (data.default_model && modelNames.includes(data.default_model)) sel.value = data.default_model;
+    }
+
+    const firstModel = data.active_model || modelNames[0] || "";
     if (!$("scan-path").value && firstModel) $("scan-path").value = firstModel;
     if (!$("off-src").value && firstModel) $("off-src").value = firstModel;
   }
+
+  $("btn-lab-load")?.addEventListener("click", async () => {
+    const model = ($("runtime-model")?.value || "").trim();
+    if (!model) return toast("No registered model available to load", "err");
+    const btn = $("btn-lab-load");
+    btn.disabled = true;
+    btn.textContent = "Loading…";
+    const budgetRaw = ($("runtime-vram-budget")?.value || "").trim();
+    const payload = {
+      model,
+      mode: _placementMode,
+      ...(budgetRaw && _placementMode === "vram_ram" ? { vram_budget_mib: Number(budgetRaw) } : {}),
+    };
+    const { ok, data } = await api("POST", "/api/lab/model/load", payload);
+    btn.disabled = false;
+    btn.textContent = "Load for TeleLab";
+    toast(ok ? `Loaded ${data.active_model} in ${_placementMode.replace("_", "+").toUpperCase()} mode` : (data.error || "Load failed"), ok ? "ok" : "err");
+    await refreshStatus();
+    await refreshTensors();
+    await refreshLoras();
+  });
+
+  $("btn-lab-unload")?.addEventListener("click", async () => {
+    const btn = $("btn-lab-unload");
+    btn.disabled = true;
+    const { ok, data } = await api("POST", "/api/lab/model/unload", {});
+    toast(ok ? "Unloaded llama-server" : (data.error || "Unload failed"), ok ? "ok" : "err");
+    _selected = null;
+    await refreshStatus();
+    await refreshTensors();
+    await refreshLoras();
+  });
 
   async function refreshTensors() {
     const { ok, data } = await api("GET", "/api/lab/weights/tensors");
@@ -348,9 +427,15 @@
     const box = $("lora-list");
     if (!box) return;
     _loraAdapters = data.adapters || [];
+    const alive = data.server_alive !== false;
+    if ($("btn-apply-loras")) $("btn-apply-loras").disabled = !alive || !_loraAdapters.length;
+    if ($("btn-zero-loras")) $("btn-zero-loras").disabled = !alive || !_loraAdapters.length;
     if (!_loraAdapters.length) {
       const cfgL = data.configured?.lora || "";
-      box.innerHTML = `<div class="muted mono" style="font-size:11px">${data.error || "No runtime LoRA adapters attached."}${cfgL ? `<br/>Configured --lora: ${cfgL}` : ""}</div>`;
+      const hint = !alive
+        ? "No model is loaded yet. Pick RAM (CPU), VRAM (GPU), or VRAM + RAM above and click Load for TeleLab."
+        : (data.error || "No runtime LoRA adapters attached.");
+      box.innerHTML = `<div class="muted mono" style="font-size:11px;line-height:1.5">${hint}${cfgL ? `<br/>Configured --lora: ${cfgL}` : ""}</div>`;
       return;
     }
     box.innerHTML = _loraAdapters.map((a, idx) => {
@@ -632,8 +717,8 @@
     $("evolve-box").textContent = JSON.stringify(data, null, 2);
   };
 
-  refreshStatus();
-  refreshTensors();
-  refreshLoras();
-  refreshTimeline();
+  (async () => {
+    await refreshStatus();
+    await Promise.all([refreshTensors(), refreshLoras(), refreshTimeline()]);
+  })();
 })();

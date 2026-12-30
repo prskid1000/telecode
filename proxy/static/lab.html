@@ -38,6 +38,7 @@
 
       <div class="topbar-right">
         <span class="pill" id="pill-model">model: —</span>
+        <span class="pill" id="pill-mode">mode: —</span>
         <span class="pill" id="pill-lw">live-weights: —</span>
         <span class="pill" id="pill-rt">edits: 0</span>
         <button class="btn sm" id="btn-undo" title="Undo last weight edit">Undo</button>
@@ -69,6 +70,26 @@
 
       <!-- Center Dotted Studio Stage -->
       <main class="stage">
+        <div class="board runtime-bar">
+          <div class="runtime-bar-inner">
+            <div class="row wrap grow">
+              <span class="k-label">Runtime</span>
+              <select class="select" id="runtime-model" style="min-width:190px;max-width:280px"></select>
+              <div class="seg" id="placement-seg" aria-label="Memory Placement Mode">
+                <button class="on" data-mode="ram" title="CPU System RAM only (--device none, -ngl 0, --no-kv-offload)">RAM (CPU)</button>
+                <button data-mode="vram" title="Full GPU VRAM offload (-ngl 999)">VRAM (GPU)</button>
+                <button data-mode="vram_ram" title="Hybrid VRAM + System RAM split (--fit on / ngl)">VRAM + RAM</button>
+              </div>
+              <input class="input mono hidden" id="runtime-vram-budget" type="number" min="0" step="256" placeholder="VRAM cap MiB (auto)" style="width:150px" title="Optional max VRAM MiB in VRAM + RAM mode" />
+            </div>
+            <div class="row">
+              <button class="btn sm primary" id="btn-lab-load">Load for TeleLab</button>
+              <button class="btn sm danger" id="btn-lab-unload" disabled>Unload</button>
+            </div>
+          </div>
+          <div class="faint mono" id="runtime-hint" style="font-size:11px">RAM runs strictly in system memory (0 MiB VRAM). Loading automatically enables --live-weights &amp; --routing-trace.</div>
+        </div>
+
         <!-- View 1: Interactive Tensor Artboard & Layer Map -->
         <section class="view-panel active" id="view-studio">
           <div class="board">

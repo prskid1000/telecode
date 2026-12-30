@@ -136,16 +136,108 @@ async def _proxy_llama(
                 return resp.status, {"raw": text}
 
 
+_PLACEMENT_ALIASES: dict[str, str] = {
+    "ram": "ram",
+    "cpu": "ram",
+    "cpu_only": "ram",
+    "vram": "vram",
+    "gpu": "vram",
+    "gpu_only": "vram",
+    "vram_ram": "vram_ram",
+    "vram+ram": "vram_ram",
+    "hybrid": "vram_ram",
+    "auto": "vram_ram",
+}
+
+
+def normalize_placement_mode(mode: Any) -> str:
+    key = str(mode or "vram_ram").strip().lower().replace("-", "_").replace(" ", "")
+    if key in _PLACEMENT_ALIASES:
+        return _PLACEMENT_ALIASES[key]
+    raise ValueError(f"Unsupported placement mode '{mode}'. Use 'ram', 'vram', or 'vram_ram'.")
+
+
+def build_placement_overrides(mode: Any, body: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+    """Map TeleLab placement mode ('ram', 'vram', 'vram_ram') to LlamaSupervisor spawn overrides."""
+    norm = normalize_placement_mode(mode)
+    data = body if isinstance(body, dict) else {}
+    live_weights = bool(data.get("live_weights", True))
+    routing_trace = bool(data.get("routing_trace", True))
+
+    if norm == "ram":
+        ov: dict[str, Any] = {
+            "device": "none",
+            "n_gpu_layers": 0,
+            "fit": "off",
+            "kv_offload": False,
+            "op_offload": False,
+            "moe_hybrid": False,
+            "moe_cache_mib": 0,
+            "cpu_moe": False,
+            "n_cpu_moe": "",
+            "load_mode": "none" if live_weights else "auto",
+            "live_weights": live_weights,
+            "routing_trace": routing_trace,
+        }
+        return norm, ov
+
+    if norm == "vram":
+        ngl = data.get("n_gpu_layers")
+        ov = {
+            "fit": "off",
+            "n_gpu_layers": int(ngl) if ngl not in (None, "") else 999,
+            "kv_offload": True,
+            "op_offload": True,
+            "moe_hybrid": False,
+            "moe_cache_mib": 0,
+            "cpu_moe": False,
+            "n_cpu_moe": "",
+            "live_weights": live_weights,
+            "routing_trace": routing_trace,
+        }
+        if live_weights:
+            ov["load_mode"] = "none"
+        if str(data.get("device") or "").strip():
+            ov["device"] = str(data["device"]).strip()
+        return norm, ov
+
+    # vram_ram (hybrid): split cleanly across VRAM + system RAM via --fit or explicit ngl/budget
+    ov = {
+        "kv_offload": True,
+        "live_weights": live_weights,
+        "routing_trace": routing_trace,
+    }
+    if live_weights:
+        ov["load_mode"] = "none"
+    if str(data.get("device") or "").strip():
+        ov["device"] = str(data["device"]).strip()
+    ngl = data.get("n_gpu_layers")
+    budget = data.get("vram_budget_mib")
+    if ngl not in (None, ""):
+        ov["n_gpu_layers"] = int(ngl)
+        ov["fit"] = "off"
+    elif budget not in (None, "") and int(budget) > 0:
+        ov["fit"] = "on"
+        ov["vram_budget_mib"] = int(budget)
+    else:
+        ov["fit"] = "on"
+    return norm, ov
+
+
 async def lab_status(request: web.Request) -> web.Response:
     import process
     sup = getattr(process, "_SUPERVISOR", None)
     active = sup.active_model() if sup else ""
     alive = sup.alive() if sup else False
+    placement = sup.placement_mode() if sup else ""
+    lw_on = bool(alive and sup and sup.live_weights_token()) or llama_cfg.live_weights_enabled(active)
     return web.json_response({
         "success": True,
         "active_model": active,
         "server_alive": alive,
-        "live_weights_enabled": llama_cfg.live_weights_enabled(active),
+        "placement_mode": placement,
+        "default_model": llama_cfg.default_model(),
+        "live_weights_enabled": lw_on,
         "routing_trace_enabled": bool(app_config.get_nested("llamacpp.routing_trace", False)),
         "models": {k: {
                        "path": v.get("path", ""),
@@ -158,7 +250,67 @@ async def lab_status(request: web.Request) -> web.Response:
     })
 
 
+async def lab_model_load(request: web.Request) -> web.Response:
+    """Load or reload a registered model specifically for TeleLab in ram / vram / vram_ram mode."""
+    import process
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    model = str(body.get("model") or llama_cfg.default_model() or "").strip()
+    if not model:
+        return _err("No model selected and llamacpp.default_model is empty", 400)
+    resolved = llama_cfg.resolve_model(model)
+    if not resolved:
+        return _err(f"Unknown model '{model}'", 404)
+    try:
+        norm_mode, overrides = build_placement_overrides(body.get("mode", "vram_ram"), body)
+    except (ValueError, TypeError) as exc:
+        return _err(str(exc), 400)
+    try:
+        sup = await process.get_supervisor()
+        loaded = await sup.load_with_overrides(resolved, overrides, placement=norm_mode)
+    except Exception as exc:
+        return _err(f"Failed to load '{resolved}' in {norm_mode} mode: {exc}", 502)
+    return web.json_response({
+        "success": True,
+        "active_model": loaded,
+        "placement_mode": norm_mode,
+        "server_alive": sup.alive(),
+        "live_weights_enabled": bool(overrides.get("live_weights", True)),
+        "overrides": {k: v for k, v in overrides.items() if k != "live_weights_token"},
+    })
+
+
+async def lab_model_unload(request: web.Request) -> web.Response:
+    """Stop the active llama-server and free its RAM/VRAM cleanly."""
+    import process
+    sup = getattr(process, "_SUPERVISOR", None)
+    if sup is not None:
+        try:
+            await sup.stop()
+        except Exception as exc:
+            return _err(f"Unload failed: {exc}", 500)
+    return web.json_response({
+        "success": True,
+        "active_model": "",
+        "placement_mode": "",
+        "server_alive": False,
+    })
+
+
 async def weights_tensors(request: web.Request) -> web.Response:
+    import process
+    sup = getattr(process, "_SUPERVISOR", None)
+    if not sup or not sup.alive():
+        return web.json_response({
+            "success": False,
+            "server_alive": False,
+            "tensors": [],
+            "error": "No model is currently loaded. Select RAM, VRAM, or VRAM + RAM above and click Load for TeleLab.",
+        }, status=503)
     try:
         st, data = await _proxy_llama("GET", "/weights/tensors", timeout=15.0)
         return web.json_response(data if isinstance(data, dict) else {"tensors": data}, status=st)
@@ -269,12 +421,20 @@ async def lora_list(request: web.Request) -> web.Response:
         "lora_scale": mcfg.get("lora_scale", ""),
         "lora_init_without_apply": bool(mcfg.get("lora_init_without_apply", False)),
     }
+    if not sup or not sup.alive():
+        return web.json_response({
+            "success": False,
+            "server_alive": False,
+            "adapters": [],
+            "configured": configured,
+            "error": "No model is currently loaded. Pick RAM, VRAM, or VRAM + RAM above and click Load for TeleLab.",
+        }, status=200)
     try:
         st, data = await _proxy_llama("GET", "/lora-adapters", timeout=10.0)
         adapters = data if isinstance(data, list) else (data.get("adapters") if isinstance(data, dict) else [])
-        return web.json_response({"success": st == 200, "adapters": adapters or [], "configured": configured}, status=st)
+        return web.json_response({"success": st == 200, "server_alive": True, "adapters": adapters or [], "configured": configured}, status=st)
     except Exception as exc:
-        return web.json_response({"success": False, "adapters": [], "configured": configured, "error": f"upstream unavailable: {exc}"}, status=200)
+        return web.json_response({"success": False, "server_alive": True, "adapters": [], "configured": configured, "error": f"upstream unavailable: {exc}"}, status=200)
 
 
 async def lora_update(request: web.Request) -> web.Response:
@@ -604,9 +764,9 @@ async def damage_map_run(request: web.Request) -> web.Response:
         msg = ch.get("message") or {}
         return str(msg.get("content") or "")
 
-    before = await run_probe_suite(infer, suite, seed=seed)
     control_after = None
     try:
+        before = await run_probe_suite(infer, suite, seed=seed)
         st, ed = await _proxy_llama("POST", "/weights/edit", json_body=edit_spec, timeout=30.0)
         if st != 200:
             return web.json_response(ed, status=st)
@@ -743,6 +903,8 @@ def register_routes(app: web.Application) -> None:
     if lab_guard_middleware not in app.middlewares:
         app.middlewares.append(lab_guard_middleware)
     app.router.add_get("/api/lab/status", lab_status)
+    app.router.add_post("/api/lab/model/load", lab_model_load)
+    app.router.add_post("/api/lab/model/unload", lab_model_unload)
     app.router.add_get("/api/lab/weights/tensors", weights_tensors)
     app.router.add_get("/api/lab/weights/read", weights_read)
     app.router.add_get("/api/lab/weights/stats", weights_stats)

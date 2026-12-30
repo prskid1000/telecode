@@ -2241,11 +2241,15 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..f2e6a89623a3802af4560789936aa662
          if (has_spec) {
              // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
              load_progress_callback(0.0f, &load_progress_spec);
-@@ -1727,9 +1757,11 @@ private:
+@@ -1727,9 +1757,14 @@ private:
  
          // wiring up server queues
          queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
-+            std::lock_guard<std::mutex> lw_lk(lw_step_mutex);
++            // lw_step_mutex is already held by on_update_slots() while yielding; re-locking on the worker thread deadlocks yield_to_queue().
++            std::unique_lock<std::mutex> lw_lk(lw_step_mutex, std::defer_lock);
++            if (!is_yielding) {
++                lw_lk.lock();
++            }
              return process_single_task(std::move(task), is_yielding);
          });
          queue_tasks.on_update_slots([this]() {

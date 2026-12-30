@@ -341,6 +341,8 @@ def _emit_load_mode(argv: list[str], gcfg: dict, mcfg: dict | None = None) -> No
         mode = str(mcfg.get("load_mode", "") or "").strip()
     if not mode:
         mode = str(gcfg.get("load_mode", "") or "").strip()
+    if gcfg.get("live_weights") and mode.lower() in ("", "auto", "mmap", "mmap+mlock"):
+        mode = "none"
     if mode:
         argv += ["--load-mode", mode]
 

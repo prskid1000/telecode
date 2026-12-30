@@ -281,3 +281,134 @@ async def test_lab_api_edit_journal_mask_damage_and_export(tmp_path: Path, monke
             entries = [json.loads(ln) for ln in jpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
             assert any(e["action"] == "edit" and e["hypothesis"] == "test scale" for e in entries)
             assert any(e["action"] == "ablate_batch" for e in entries)
+
+
+@pytest.mark.asyncio
+async def test_lab_placement_modes_and_offline_states(monkeypatch, tmp_path):
+    """Verify RAM / VRAM / VRAM+RAM placement overrides, argv emission, /api/lab/model/*, and clean offline states."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    import config as app_config
+    import process
+    from llamacpp import argv as llama_argv
+    from proxy import api_lab
+
+    model_file = tmp_path / "fake.gguf"
+    model_file.write_bytes(b"GGUF\x03\x00\x00\x00")
+
+    monkeypatch.setattr(app_config, "_settings_dir", lambda: tmp_path)
+    monkeypatch.setattr(llama_cfg, "resolve_path", lambda p: str(tmp_path / p.lstrip("./")) if p.startswith("./") else str(p))
+    monkeypatch.setattr(
+        app_config,
+        "get_nested",
+        lambda path, default=None: {
+            "llamacpp.binary": "llama-server.exe",
+            "llamacpp.host": "127.0.0.1",
+            "llamacpp.port": 12999,
+            "llamacpp.default_model": "qwen-test",
+            "llamacpp.models": {
+                "qwen-test": {
+                    "path": str(model_file),
+                    "ctx_size": 4096,
+                    "moe_hybrid": True,
+                    "fit": "on",
+                }
+            },
+        }.get(path, default),
+    )
+
+    _, ov_ram = api_lab.build_placement_overrides("ram")
+    argv_ram = llama_argv.build_argv("qwen-test", ov_ram)
+    assert "--device" in argv_ram and argv_ram[argv_ram.index("--device") + 1] == "none"
+    assert "--n-gpu-layers" in argv_ram and argv_ram[argv_ram.index("--n-gpu-layers") + 1] == "0"
+    assert "--no-kv-offload" in argv_ram
+    assert "--load-mode" in argv_ram and argv_ram[argv_ram.index("--load-mode") + 1] == "none"
+    assert "--fit" in argv_ram and argv_ram[argv_ram.index("--fit") + 1] == "off"
+    assert "--live-weights" in argv_ram
+    assert "--routing-trace" in argv_ram
+
+    _, ov_vram = api_lab.build_placement_overrides("vram")
+    argv_vram = llama_argv.build_argv("qwen-test", ov_vram)
+    assert "--n-gpu-layers" in argv_vram and argv_vram[argv_vram.index("--n-gpu-layers") + 1] == "999"
+    assert "--kv-offload" in argv_vram
+
+    _, ov_hyb = api_lab.build_placement_overrides("vram_ram", {"n_gpu_layers": 14})
+    argv_hyb = llama_argv.build_argv("qwen-test", ov_hyb)
+    assert "--n-gpu-layers" in argv_hyb and argv_hyb[argv_hyb.index("--n-gpu-layers") + 1] == "14"
+    assert "--fit" in argv_hyb and argv_hyb[argv_hyb.index("--fit") + 1] == "off"
+
+    class _FakeSup:
+        def __init__(self):
+            self._alive = False
+            self._active = ""
+            self._placement = ""
+            self._tok = ""
+            self.calls = []
+
+        def active_model(self):
+            return self._active
+
+        def alive(self):
+            return self._alive
+
+        def placement_mode(self):
+            return self._placement if self._alive else ""
+
+        def live_weights_token(self):
+            return self._tok
+
+        async def load_with_overrides(self, model_name, overrides=None, placement=""):
+            self.calls.append((model_name, dict(overrides or {}), placement))
+            self._alive = True
+            self._active = model_name
+            self._placement = placement
+            self._tok = "tok-ephemeral"
+            return model_name
+
+        async def stop(self):
+            self._alive = False
+            self._active = ""
+            self._placement = ""
+            self._tok = ""
+
+    fake_sup = _FakeSup()
+    monkeypatch.setattr(process, "_SUPERVISOR", fake_sup)
+
+    async def _get_sup():
+        return fake_sup
+
+    monkeypatch.setattr(process, "get_supervisor", _get_sup)
+
+    app = web.Application()
+    api_lab.register_routes(app)
+
+    async with TestClient(TestServer(app)) as cli:
+        # Clean offline states when server is stopped (no raw WinError connection refused string)
+        r_lora_off = await cli.get("/api/lab/lora")
+        assert r_lora_off.status == 200
+        d_lora_off = await r_lora_off.json()
+        assert d_lora_off["server_alive"] is False
+        assert "127.0.0.1" not in d_lora_off["error"]
+
+        r_tens_off = await cli.get("/api/lab/weights/tensors")
+        assert r_tens_off.status == 503
+        assert (await r_tens_off.json())["server_alive"] is False
+
+        # Load via TeleLab in RAM mode
+        r_load = await cli.post("/api/lab/model/load", json={"model": "qwen-test", "mode": "ram"})
+        assert r_load.status == 200
+        d_load = await r_load.json()
+        assert d_load["placement_mode"] == "ram"
+        assert d_load["server_alive"] is True
+        assert fake_sup.calls[-1][2] == "ram"
+
+        r_st = await cli.get("/api/lab/status")
+        d_st = await r_st.json()
+        assert d_st["placement_mode"] == "ram"
+        assert d_st["live_weights_enabled"] is True
+
+        # Unload cleanly
+        r_un = await cli.post("/api/lab/model/unload", json={})
+        assert r_un.status == 200
+        assert (await r_un.json())["server_alive"] is False
+
