@@ -235,6 +235,27 @@ def _kv_factor_for_cfg(mcfg: dict[str, Any]) -> float:
     return 1.0
 
 
+_SUMMARY_CACHE: dict[tuple[str, int, int, int, float], dict[str, Any]] = {}
+
+
+def _cached_gguf_summary(resolved_path: str, ctx_cfg: int, kv_factor: float) -> dict[str, Any]:
+    from llamacpp import gguf_info
+    st = Path(resolved_path).stat()
+    key = (resolved_path, st.st_size, st.st_mtime_ns, ctx_cfg, kv_factor)
+    hit = _SUMMARY_CACHE.get(key)
+    if hit is not None:
+        return hit
+    summary = gguf_info.summarize(
+        resolved_path,
+        ctx_size=ctx_cfg if ctx_cfg > 0 else None,
+        kv_factor=kv_factor,
+    )
+    if len(_SUMMARY_CACHE) >= 16:
+        _SUMMARY_CACHE.pop(next(iter(_SUMMARY_CACHE)))
+    _SUMMARY_CACHE[key] = summary
+    return summary
+
+
 def estimate_memory_for_op(
     *,
     model: str = "",
@@ -247,7 +268,7 @@ def estimate_memory_for_op(
 ) -> dict[str, Any]:
     """Estimate RAM, VRAM, and Disk requirements (in MiB) using header-only GGUF inspection."""
     import process
-    from llamacpp import gguf_info, ram, vram
+    from llamacpp import ram, vram
     from tools.gguf_patch_export import gguf_total_bytes, list_gguf_shards
 
     norm_mode = normalize_placement_mode(mode or "ram")
@@ -269,11 +290,7 @@ def estimate_memory_for_op(
     ctx_cfg = int(ctx_size_override or mcfg.get("ctx_size") or 0)
     parallel = max(1, int(mcfg.get("parallel") or 1))
     kv_factor = _kv_factor_for_cfg(mcfg)
-    summary = gguf_info.summarize(
-        resolved_path,
-        ctx_size=ctx_cfg if ctx_cfg > 0 else None,
-        kv_factor=kv_factor,
-    )
+    summary = _cached_gguf_summary(resolved_path, ctx_cfg, kv_factor)
     shard_paths = list_gguf_shards(resolved_path)
     disk_bytes = max(int(summary.get("file_size_bytes") or 0), gguf_total_bytes(resolved_path))
     weights_mib = max(1, round(disk_bytes / (1024 * 1024)))
