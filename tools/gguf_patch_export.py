@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,35 @@ from typing import Any
 import numpy as np
 
 from llamacpp.gguf_info import GGML_TYPES, _tensor_bytes, read_header
+
+
+_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
+
+
+def list_gguf_shards(path: str) -> list[str]:
+    """Return all shard paths belonging to a split GGUF, or `[path]` for single-file models."""
+    p = Path(path)
+    m = _SHARD_RE.match(p.name)
+    if not m:
+        return [str(p)]
+    prefix, _, total_s, ext = m.groups()
+    total = int(total_s)
+    out = []
+    for idx in range(1, total + 1):
+        cand = p.parent / f"{prefix}-{idx:05d}-of-{total:05d}{ext}"
+        if cand.exists():
+            out.append(str(cand))
+    return out or [str(p)]
+
+
+def gguf_total_bytes(path: str) -> int:
+    total = 0
+    for shard in list_gguf_shards(path):
+        try:
+            total += Path(shard).stat().st_size
+        except OSError:
+            pass
+    return total
 
 
 def _dequantize_q4_k(raw: bytes, rows: int, width: int) -> np.ndarray:
@@ -45,12 +75,11 @@ def _dequantize_q4_k(raw: bytes, rows: int, width: int) -> np.ndarray:
     return out.reshape(rows, width)
 
 
-def _quantize_q4_k(mat: np.ndarray) -> bytes:
-    n_blk = mat.size // 256
-    sub = mat.reshape(n_blk, 8, 32).astype(np.float32)
+def _quantize_q4_k_once(sub: np.ndarray, scale_gain: float = 1.0) -> tuple[bytes, np.ndarray]:
+    n_blk = sub.shape[0]
     s_min = np.minimum(0.0, np.min(sub, axis=2))
     s_max = np.max(sub, axis=2)
-    scales = np.maximum(0.0, (s_max - s_min) / 15.0)
+    scales = np.maximum(0.0, (s_max - s_min) / 15.0) * scale_gain
     mins = -s_min
 
     max_s = np.maximum(np.max(scales, axis=1, keepdims=True), 1e-12)
@@ -75,7 +104,26 @@ def _quantize_q4_k(mat: np.ndarray) -> bytes:
     out[:, 12:16] = (ls[:, 4:8] & 0x0F) | ((lm[:, 4:8] & 0x0F) << 4)
     for grp in range(4):
         out[:, 16 + grp * 32:16 + (grp + 1) * 32] = q_nib[:, 2 * grp, :] | (q_nib[:, 2 * grp + 1, :] << 4)
-    return out.tobytes()
+    recon = eff_d[:, :, None] * q_nib.astype(np.float32) - eff_m[:, :, None]
+    return out.tobytes(), recon
+
+
+def _quantize_q4_k(mat: np.ndarray, *, precision: str = "fast") -> bytes:
+    n_blk = mat.size // 256
+    sub = mat.reshape(n_blk, 8, 32).astype(np.float32)
+    raw, recon = _quantize_q4_k_once(sub, 1.0)
+    if precision != "refined":
+        return raw
+    best_arr = np.frombuffer(raw, dtype=np.uint8).reshape(n_blk, 144).copy()
+    best_err = np.mean((sub - recon) ** 2, axis=(1, 2))
+    for gain in (0.94, 0.97, 1.03, 1.06):
+        cand_raw, cand_recon = _quantize_q4_k_once(sub, gain)
+        cand_err = np.mean((sub - cand_recon) ** 2, axis=(1, 2))
+        better = cand_err < best_err
+        if np.any(better):
+            best_arr[better] = np.frombuffer(cand_raw, dtype=np.uint8).reshape(n_blk, 144)[better]
+            best_err[better] = cand_err[better]
+    return best_arr.tobytes()
 
 
 def _dequantize_q6_k(raw: bytes, rows: int, width: int) -> np.ndarray:
@@ -108,18 +156,18 @@ def _dequantize_q6_k(raw: bytes, rows: int, width: int) -> np.ndarray:
     return out.reshape(rows, width)
 
 
-def _quantize_q6_k(mat: np.ndarray) -> bytes:
-    n_blk = mat.size // 256
-    sub = mat.reshape(n_blk, 16, 16).astype(np.float32)
+def _quantize_q6_k_once(sub: np.ndarray, scale_gain: float = 1.0) -> tuple[bytes, np.ndarray]:
+    n_blk = sub.shape[0]
     abs_m = np.max(np.abs(sub), axis=2)
-    raw_sc = abs_m / 31.0
+    raw_sc = (abs_m / 31.0) * scale_gain
     max_sc = np.maximum(np.max(raw_sc, axis=1, keepdims=True), 1e-12)
     d = (max_sc / 127.0).astype("<f2")
     d_f = np.maximum(d.astype(np.float32), 1e-12)
     sc = np.clip(np.round(raw_sc / d_f), -127, 127).astype(np.int8)
     eff_d = d_f * sc.astype(np.float32)
     inv_d = np.where(eff_d != 0, 1.0 / eff_d, 0.0)[:, :, None]
-    q_u = np.clip(np.round(sub * inv_d) + 32, 0, 63).astype(np.uint8).reshape(n_blk, 256)
+    q_s = np.clip(np.round(sub * inv_d), -32, 31).astype(np.int16)
+    q_u = (q_s + 32).astype(np.uint8).reshape(n_blk, 256)
 
     out = np.empty((n_blk, 210), dtype=np.uint8)
     for n_idx in range(2):
@@ -130,10 +178,32 @@ def _quantize_q6_k(mat: np.ndarray) -> bytes:
         out[:, n_idx * 32 + 128:n_idx * 32 + 160] = ((l1 >> 4) & 3) | (((l2 >> 4) & 3) << 2) | (((l3 >> 4) & 3) << 4) | (((l4 >> 4) & 3) << 6)
     out[:, 192:208] = sc.view(np.uint8)
     out[:, 208:210] = d.view(np.uint8)
-    return out.tobytes()
+    recon = eff_d[:, :, None] * q_s.astype(np.float32)
+    return out.tobytes(), recon
+
+
+def _quantize_q6_k(mat: np.ndarray, *, precision: str = "fast") -> bytes:
+    n_blk = mat.size // 256
+    sub = mat.reshape(n_blk, 16, 16).astype(np.float32)
+    raw, recon = _quantize_q6_k_once(sub, 1.0)
+    if precision != "refined":
+        return raw
+    best_arr = np.frombuffer(raw, dtype=np.uint8).reshape(n_blk, 210).copy()
+    best_err = np.mean((sub - recon) ** 2, axis=(1, 2))
+    for gain in (0.94, 0.97, 1.03, 1.06):
+        cand_raw, cand_recon = _quantize_q6_k_once(sub, gain)
+        cand_err = np.mean((sub - cand_recon) ** 2, axis=(1, 2))
+        better = cand_err < best_err
+        if np.any(better):
+            best_arr[better] = np.frombuffer(cand_raw, dtype=np.uint8).reshape(n_blk, 210)[better]
+            best_err[better] = cand_err[better]
+    return best_arr.tobytes()
 
 
 DEFAULT_ABLATE_PATTERN = r"(blk\.\d+\.|layers\.\d+\.)?(attn_output|ffn_down|ffn_down_exps|ffn_down_shexp|ssm_out|o_proj|down_proj|out_proj)"
+
+
+import re
 
 
 def orthogonalize_gguf_tensors(
@@ -146,12 +216,14 @@ def orthogonalize_gguf_tensors(
     alpha: float = 1.0,
     axis: str = "auto",
     preserve_norm: bool = False,
+    precision: str = "fast",
 ) -> dict[str, Any]:
     """Offline fast vectorized rank-1 orthogonalization (`W' = W - alpha * (W r) r^T`) on
     F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q6_K GGUF tensors (2D dense and 3D MoE `*_exps` stacks),
     surgically exported without touching untouched weights.
+
+    `precision`: `'fast'` (single-pass direct quantize) or `'refined'` (multi-gain block MSE refinement for Q4_K/Q6_K).
     """
-    import re
 
     r_vec = np.asarray(direction, dtype=np.float32).reshape(-1)
     r_norm = float(np.linalg.norm(r_vec))
@@ -263,13 +335,15 @@ def orthogonalize_gguf_tensors(
                 out_buf[:, 2:] = packed
                 replacements[name] = out_buf.tobytes()
             elif ttype == 12:
-                replacements[name] = _quantize_q4_k(mat)
+                replacements[name] = _quantize_q4_k(mat, precision=precision)
             else:
-                replacements[name] = _quantize_q6_k(mat)
+                replacements[name] = _quantize_q6_k(mat, precision=precision)
 
     if not replacements:
         raise ValueError("no matching F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q6_K tensors matched direction shape")
-    return export_patched_gguf(src_path, dst_path, replacements)
+    res = export_patched_gguf(src_path, dst_path, replacements)
+    res["precision"] = precision
+    return res
 
 
 def export_patched_gguf(

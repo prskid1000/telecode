@@ -87,7 +87,29 @@
               <button class="btn sm danger" id="btn-lab-unload" disabled>Unload</button>
             </div>
           </div>
-          <div class="faint mono" id="runtime-hint" style="font-size:11px">RAM runs strictly in system memory (0 MiB VRAM). Loading automatically enables --live-weights &amp; --routing-trace.</div>
+          <div class="runtime-bar-sub row wrap">
+            <label class="row grow" style="min-width:220px;gap:6px">
+              <span class="k-label">GGUF Override</span>
+              <input class="input mono grow" id="runtime-custom-gguf" list="gguf-exports-datalist" placeholder="Optional: custom/exported .gguf path…" />
+              <datalist id="gguf-exports-datalist"></datalist>
+            </label>
+            <label class="row grow" style="min-width:200px;gap:6px">
+              <span class="k-label">LoRA</span>
+              <input class="input mono grow" id="runtime-lora-path" list="gguf-loras-datalist" placeholder="Optional .lora.gguf path…" />
+              <datalist id="gguf-loras-datalist"></datalist>
+            </label>
+            <label class="row" style="gap:5px" title="Initial LoRA scale when attaching adapter">
+              <span class="k-label">Scale</span>
+              <input class="input mono" id="runtime-lora-scale" type="number" step="0.05" min="0" max="2" value="1.0" style="width:68px" />
+            </label>
+          </div>
+          <div class="mem-bar row wrap" id="mem-estimate-bar">
+            <span class="pill" id="mem-pill-ram">RAM est: —</span>
+            <span class="pill" id="mem-pill-vram">VRAM est: —</span>
+            <span class="pill" id="mem-pill-op">Op: load (+0 MiB)</span>
+            <span class="pill" id="mem-pill-disk">Disk: 0 MiB</span>
+            <span class="faint mono" id="runtime-hint" style="font-size:11px;margin-left:auto">RAM runs strictly in system memory (0 MiB VRAM). Loading enables --live-weights &amp; --routing-trace.</span>
+          </div>
         </div>
 
         <!-- View 1: Interactive Tensor Artboard & Layer Map -->
@@ -135,6 +157,20 @@
             </div>
             <div class="metric-grid" id="honesty-metrics"></div>
           </div>
+
+          <div class="board">
+            <div class="board-head">
+              <div>
+                <h2>Deterministic Quick Probe (temp=0, seed=42)</h2>
+                <span class="faint mono" style="font-size:11px">Test prompt behavior immediately before/after surgical edits or LoRA scale changes</span>
+              </div>
+              <button class="btn sm primary" id="btn-quick-probe">Run Probe</button>
+            </div>
+            <div class="row" style="margin-bottom:8px">
+              <input class="input grow" id="probe-prompt" placeholder="Enter test prompt (e.g. Return valid JSON {&quot;ok&quot;:true})…" />
+            </div>
+            <pre class="logbox" id="probe-box" style="max-height:140px"></pre>
+          </div>
         </section>
 
         <!-- View 2: Offline Zero-GPU GGUF Patcher, Ablation & Super-Weight Scanner -->
@@ -150,7 +186,7 @@
               </p>
               <div class="col">
                 <label class="field"><span class="field-label">Source Model Key or GGUF Path</span>
-                  <input class="input" id="off-src" placeholder="e.g. minicpm-o-5_5 or D:/models/model.gguf" />
+                  <input class="input" id="off-src" placeholder="e.g. qwen4-35b-a3b or D:/models/model.gguf" />
                 </label>
                 <label class="field"><span class="field-label">Output Patched GGUF Path (blank = auto timestamped)</span>
                   <input class="input" id="off-dst" placeholder="optional e.g. D:/models/model-abliterated.gguf" />
@@ -158,9 +194,15 @@
                 <label class="field"><span class="field-label">Target Tensor Regex Pattern</span>
                   <input class="input mono" id="off-pat" value="(blk\.\d+\.|layers\.\d+\.)?(attn_output|ffn_down|ffn_down_exps|ffn_down_shexp|ssm_out)" />
                 </label>
-                <div class="row">
+                <div class="row wrap">
                   <label class="field grow"><span class="field-label">Alpha Strength <span id="off-alpha-val">1.00</span></span>
                     <input class="tweak-slider" id="off-alpha" type="range" min="0" max="1.5" step="0.05" value="1.0" />
+                  </label>
+                  <label class="field" style="width:170px"><span class="field-label">Q4_K / Q6_K Precision</span>
+                    <select class="select" id="off-precision">
+                      <option value="fast">Fast (Direct)</option>
+                      <option value="refined">Refined MSE Search</option>
+                    </select>
                   </label>
                   <label class="row" style="gap:6px;margin-top:12px">
                     <span class="switch"><input type="checkbox" id="off-norm" checked /><span></span></span>
@@ -172,6 +214,7 @@
                 </label>
                 <div class="row">
                   <button class="btn primary grow" id="btn-off-ablate">Patch Standalone GGUF Offline</button>
+                  <button class="btn hidden" id="btn-load-last-patched" title="Fill Runtime GGUF Override with last exported/ablated file">Use In Runtime</button>
                 </div>
                 <pre class="logbox" id="off-box"></pre>
               </div>

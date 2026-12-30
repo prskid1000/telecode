@@ -224,16 +224,239 @@ def build_placement_overrides(mode: Any, body: dict[str, Any] | None = None) -> 
     return norm, ov
 
 
+def _kv_factor_for_cfg(mcfg: dict[str, Any]) -> float:
+    kt = str(mcfg.get("cache_type_k") or app_config.get_nested("llamacpp.cache_type_k", "") or "").lower()
+    if "q8" in kt:
+        return 0.53
+    if "q4" in kt or "iq4" in kt:
+        return 0.28
+    if "q5" in kt:
+        return 0.38
+    return 1.0
+
+
+def estimate_memory_for_op(
+    *,
+    model: str = "",
+    path: str = "",
+    mode: str = "ram",
+    op: str = "load",
+    lora: str | None = None,
+    vram_budget_mib: int = 0,
+    ctx_size_override: int = 0,
+) -> dict[str, Any]:
+    """Estimate RAM, VRAM, and Disk requirements (in MiB) using header-only GGUF inspection."""
+    import process
+    from llamacpp import gguf_info, ram, vram
+    from tools.gguf_patch_export import gguf_total_bytes, list_gguf_shards
+
+    norm_mode = normalize_placement_mode(mode or "ram")
+    op_key = str(op or "load").strip().lower()
+    sup = getattr(process, "_SUPERVISOR", None)
+
+    resolved_model = llama_cfg.resolve_model(model) if model else ""
+    mcfg = dict(llama_cfg.model_cfg(resolved_model or model))
+    if sup and sup.alive() and sup.active_model() == (resolved_model or model):
+        mcfg.update(sup.active_overrides())
+
+    raw_path = str(path or mcfg.get("path") or "").strip()
+    if not raw_path:
+        raise FileNotFoundError("Select a model or GGUF path to estimate memory.")
+    resolved_path = llama_cfg.resolve_path(raw_path)
+    if not Path(resolved_path).exists():
+        raise FileNotFoundError(f"GGUF not found: {resolved_path}")
+
+    ctx_cfg = int(ctx_size_override or mcfg.get("ctx_size") or 0)
+    parallel = max(1, int(mcfg.get("parallel") or 1))
+    kv_factor = _kv_factor_for_cfg(mcfg)
+    summary = gguf_info.summarize(
+        resolved_path,
+        ctx_size=ctx_cfg if ctx_cfg > 0 else None,
+        kv_factor=kv_factor,
+    )
+    shard_paths = list_gguf_shards(resolved_path)
+    disk_bytes = max(int(summary.get("file_size_bytes") or 0), gguf_total_bytes(resolved_path))
+    weights_mib = max(1, round(disk_bytes / (1024 * 1024)))
+
+    lora_raw = str(lora if lora is not None else (mcfg.get("lora") or "")).strip()
+    lora_mib = 0
+    if lora_raw:
+        lp = Path(llama_cfg.resolve_path(lora_raw.split(",")[0].strip().rsplit(":", 1)[0] if ":" in lora_raw and not Path(llama_cfg.resolve_path(lora_raw)).exists() else lora_raw))
+        if lp.exists():
+            lora_mib = max(1, round(lp.stat().st_size / (1024 * 1024)))
+
+    kv_gib = float((summary.get("kv_sizing") or {}).get("kv_gib") or 0.0)
+    kv_mib = max(8, round(kv_gib * 1024 * parallel)) if weights_mib >= 16 else max(2, round(kv_gib * 1024 * parallel))
+    compute_mib = max(64, min(1536, round(weights_mib * 0.08)))
+    cuda_overhead_mib = 450 if weights_mib >= 64 else 180
+
+    free_ram_mib = ram.available_mib()
+    free_vram_mib = vram.free_vram_mib()
+    total_vram_mib = vram.total_vram_mib()
+
+    if norm_mode == "ram":
+        base_ram = weights_mib + kv_mib + lora_mib + compute_mib + 96
+        base_vram = 0
+    elif norm_mode == "vram":
+        base_vram = weights_mib + kv_mib + lora_mib + compute_mib + cuda_overhead_mib
+        base_ram = max(128, round(weights_mib * 0.05) + 64)
+    else:
+        budget = int(vram_budget_mib or mcfg.get("vram_budget_mib") or 0)
+        if budget <= 0 and free_vram_mib is not None:
+            budget = max(512, int(free_vram_mib * 0.85))
+        elif budget <= 0 and total_vram_mib is not None:
+            budget = max(512, int(total_vram_mib * 0.75))
+        need_gpu = weights_mib + kv_mib + lora_mib + compute_mib + cuda_overhead_mib
+        if budget > 0:
+            base_vram = min(need_gpu, budget)
+            spill = max(0, need_gpu - base_vram)
+        else:
+            base_vram = round(need_gpu * 0.6)
+            spill = need_gpu - base_vram
+        base_ram = spill + max(128, round(weights_mib * 0.05) + 64)
+
+    n_layers = max(1, int(summary.get("n_layers") or 1))
+    dense_mib = max(1, round(int(summary.get("dense_bytes") or 0) / (1024 * 1024)))
+    exp_mib = round(int(summary.get("expert_bytes_total") or 0) / (1024 * 1024))
+    largest_slice_mib = max(4, round(max(dense_mib, exp_mib) / max(1, n_layers * 2)))
+
+    op_extra_ram = 0
+    op_extra_vram = 0
+    disk_mib = 0
+    runtime_needed = True
+
+    if op_key == "load":
+        pass
+    elif op_key == "tweak":
+        op_extra_ram = max(8, min(256, largest_slice_mib * 2))
+    elif op_key in ("ablate", "ablate_pipeline", "ablate_batch"):
+        target_mib = round((dense_mib * 0.35) + (exp_mib * 0.33))
+        op_extra_ram = max(24, min(4096, round(target_mib * 1.15) + 32))
+    elif op_key == "damage":
+        op_extra_ram = max(16, min(256, largest_slice_mib * 2))
+    elif op_key == "export":
+        op_extra_ram = 64
+        disk_mib = weights_mib
+    elif op_key == "offline_ablate":
+        runtime_needed = False
+        base_ram = 0
+        base_vram = 0
+        op_extra_ram = max(64, min(1024, largest_slice_mib * 4))
+        disk_mib = weights_mib
+    elif op_key in ("scan", "diff"):
+        runtime_needed = False
+        base_ram = 0
+        base_vram = 0
+        op_extra_ram = 64 if op_key == "scan" else 96
+        disk_mib = 0
+
+    total_ram = base_ram + op_extra_ram
+    total_vram = base_vram + op_extra_vram
+    fits_ram = True if free_ram_mib is None else (total_ram <= free_ram_mib)
+    fits_vram = True if (total_vram == 0 or free_vram_mib is None) else (total_vram <= free_vram_mib)
+
+    return {
+        "success": True,
+        "model": resolved_model or model or Path(resolved_path).stem,
+        "path": resolved_path,
+        "shards": len(shard_paths),
+        "mode": norm_mode,
+        "op": op_key,
+        "runtime_needed": runtime_needed,
+        "architecture": summary.get("architecture") or "",
+        "n_layers": n_layers,
+        "ctx_size": int((summary.get("kv_sizing") or {}).get("ctx_size") or ctx_cfg or 0),
+        "parallel": parallel,
+        "weights_mib": weights_mib,
+        "kv_mib": kv_mib,
+        "lora_mib": lora_mib,
+        "compute_mib": compute_mib if runtime_needed else 0,
+        "op_extra_ram_mib": op_extra_ram,
+        "ram_mib": total_ram,
+        "vram_mib": total_vram,
+        "disk_mib": disk_mib,
+        "free_ram_mib": free_ram_mib,
+        "free_vram_mib": free_vram_mib,
+        "total_vram_mib": total_vram_mib,
+        "fits_ram": fits_ram,
+        "fits_vram": fits_vram,
+    }
+
+
+async def lab_estimate(request: web.Request) -> web.Response:
+    """Header-only memory estimator for the selected model, placement mode, and operation."""
+    q = request.query
+    try:
+        vram_b = int(q.get("vram_budget_mib") or 0)
+    except ValueError:
+        vram_b = 0
+    try:
+        ctx_ov = int(q.get("ctx_size") or 0)
+    except ValueError:
+        ctx_ov = 0
+    try:
+        est = await asyncio.to_thread(
+            estimate_memory_for_op,
+            model=str(q.get("model") or llama_cfg.default_model() or "").strip(),
+            path=str(q.get("path") or "").strip(),
+            mode=str(q.get("mode") or "ram").strip(),
+            op=str(q.get("op") or "load").strip(),
+            lora=str(q["lora"]).strip() if "lora" in q else None,
+            vram_budget_mib=vram_b,
+            ctx_size_override=ctx_ov,
+        )
+        return web.json_response(est)
+    except FileNotFoundError as exc:
+        return _err(str(exc), 404)
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    except Exception as exc:
+        return _err(f"memory estimate failed: {exc}", 500)
+
+
+async def lab_gguf_files(request: web.Request) -> web.Response:
+    """Discover exported/ablated GGUFs and configured LoRAs for TeleLab runtime/patcher quick selection."""
+    exports: list[dict[str, Any]] = []
+    exp_dir = _export_dir()
+    if exp_dir.exists():
+        files = sorted(exp_dir.glob("*.gguf"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in files[:30]:
+            st = p.stat()
+            exports.append({"name": p.name, "path": str(p), "mib": round(st.st_size / (1024 * 1024), 1), "mtime": round(st.st_mtime, 1)})
+    loras: list[dict[str, Any]] = []
+    seen_dirs: set[Path] = set()
+    for _, mcfg in llama_cfg.models().items():
+        if not isinstance(mcfg, dict):
+            continue
+        if mcfg.get("lora"):
+            lp = Path(llama_cfg.resolve_path(str(mcfg["lora"])))
+            if lp.exists():
+                loras.append({"name": lp.name, "path": str(lp), "mib": round(lp.stat().st_size / (1024 * 1024), 1)})
+        if mcfg.get("path"):
+            mp = Path(llama_cfg.resolve_path(str(mcfg["path"]))).parent
+            if mp.exists():
+                seen_dirs.add(mp)
+    seen_dirs.add(exp_dir)
+    for d in list(seen_dirs)[:8]:
+        for lp in sorted(d.glob("*lora*.gguf"))[:10]:
+            if not any(x["path"] == str(lp) for x in loras):
+                loras.append({"name": lp.name, "path": str(lp), "mib": round(lp.stat().st_size / (1024 * 1024), 1)})
+    return web.json_response({"success": True, "exports": exports, "loras": loras})
+
+
 async def lab_status(request: web.Request) -> web.Response:
     import process
     sup = getattr(process, "_SUPERVISOR", None)
     active = sup.active_model() if sup else ""
     alive = sup.alive() if sup else False
     placement = sup.placement_mode() if sup else ""
+    act_ov = sup.active_overrides() if (sup and hasattr(sup, "active_overrides")) else {}
     lw_on = bool(alive and sup and sup.live_weights_token()) or llama_cfg.live_weights_enabled(active)
     return web.json_response({
         "success": True,
         "active_model": active,
+        "active_model_path": str(act_ov.get("path") or (llama_cfg.model_cfg(active) or {}).get("path") or ""),
+        "active_lora": str(act_ov.get("lora") or act_ov.get("lora_scale") or (llama_cfg.model_cfg(active) or {}).get("lora") or ""),
         "server_alive": alive,
         "placement_mode": placement,
         "default_model": llama_cfg.default_model(),
@@ -251,7 +474,7 @@ async def lab_status(request: web.Request) -> web.Response:
 
 
 async def lab_model_load(request: web.Request) -> web.Response:
-    """Load or reload a registered model specifically for TeleLab in ram / vram / vram_ram mode."""
+    """Load or reload a registered model OR ad-hoc GGUF path with optional LoRA in ram / vram / vram_ram mode."""
     import process
     try:
         body = await request.json()
@@ -259,29 +482,119 @@ async def lab_model_load(request: web.Request) -> web.Response:
         body = {}
     if not isinstance(body, dict):
         return _err("JSON object required")
-    model = str(body.get("model") or llama_cfg.default_model() or "").strip()
-    if not model:
-        return _err("No model selected and llamacpp.default_model is empty", 400)
-    resolved = llama_cfg.resolve_model(model)
-    if not resolved:
-        return _err(f"Unknown model '{model}'", 404)
+
+    raw_model = str(body.get("model") or "").strip()
+    raw_model_path = str(body.get("model_path") or "").strip()
+    if not raw_model_path and raw_model.lower().endswith(".gguf"):
+        raw_model_path = raw_model
+        raw_model = ""
+
+    resolved = llama_cfg.resolve_model(raw_model) if raw_model else None
+    if not raw_model_path and not resolved:
+        fallback = str(raw_model or llama_cfg.default_model() or "").strip()
+        if not fallback:
+            return _err("Select a model or provide a GGUF file path.", 400)
+        resolved = llama_cfg.resolve_model(fallback)
+        if not resolved:
+            return _err(f"Unknown model '{fallback}'", 404)
+
     try:
         norm_mode, overrides = build_placement_overrides(body.get("mode", "vram_ram"), body)
     except (ValueError, TypeError) as exc:
         return _err(str(exc), 400)
+
+    if raw_model_path:
+        resolved_gguf = llama_cfg.resolve_path(raw_model_path)
+        if not Path(resolved_gguf).exists():
+            return _err(f"Model GGUF not found: {resolved_gguf}", 404)
+        overrides["path"] = resolved_gguf
+        if not resolved:
+            resolved = raw_model or f"custom:{Path(resolved_gguf).stem}"
+        # Clear any stale default settings if using a custom GGUF without a registered profile
+        overrides.setdefault("ctx_size", int(body.get("ctx_size") or 4096))
+
+    desired_lora_scale: float | None = None
+    if "lora" in body:
+        raw_lora = str(body.get("lora") or "").strip()
+        if not raw_lora:
+            overrides["lora"] = ""
+            overrides["lora_scale"] = ""
+        else:
+            resolved_lora = llama_cfg.resolve_path(raw_lora)
+            if not Path(resolved_lora).exists():
+                return _err(f"LoRA GGUF not found: {resolved_lora}", 404)
+            overrides["lora"] = resolved_lora
+            overrides["lora_scale"] = ""  # Avoid llama-server's ':' split breaking Windows drive paths (C:\...)
+            scale_val = body.get("lora_scale")
+            if scale_val not in (None, ""):
+                try:
+                    sc = float(scale_val)
+                except (TypeError, ValueError):
+                    return _err("lora_scale must be a number", 400)
+                if abs(sc - 1.0) > 1e-6:
+                    desired_lora_scale = sc
+            if "lora_init_without_apply" in body:
+                overrides["lora_init_without_apply"] = bool(body["lora_init_without_apply"])
+
     try:
         sup = await process.get_supervisor()
         loaded = await sup.load_with_overrides(resolved, overrides, placement=norm_mode)
     except Exception as exc:
         return _err(f"Failed to load '{resolved}' in {norm_mode} mode: {exc}", 502)
+
+    if desired_lora_scale is not None:
+        try:
+            await _proxy_llama("POST", "/lora-adapters", json_body=[{"id": 0, "scale": desired_lora_scale}], timeout=10.0)
+        except Exception as exc:
+            log.debug("initial LoRA scale apply failed: %s", exc)
     return web.json_response({
         "success": True,
         "active_model": loaded,
+        "active_model_path": str(overrides.get("path") or (llama_cfg.model_cfg(loaded) or {}).get("path") or ""),
+        "active_lora": str(overrides.get("lora") or overrides.get("lora_scale") or ""),
         "placement_mode": norm_mode,
         "server_alive": sup.alive(),
         "live_weights_enabled": bool(overrides.get("live_weights", True)),
         "overrides": {k: v for k, v in overrides.items() if k != "live_weights_token"},
     })
+
+
+async def lab_chat(request: web.Request) -> web.Response:
+    """Quick deterministic verification prompt directly against the active TeleLab llama-server."""
+    import process
+    sup = getattr(process, "_SUPERVISOR", None)
+    if not sup or not sup.alive():
+        return _err("No model is currently loaded in TeleLab.", 503)
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    prompt = str(body.get("prompt") or "").strip()
+    messages = body.get("messages")
+    if not prompt and not isinstance(messages, list):
+        return _err("'prompt' or 'messages' is required")
+    req = {
+        "messages": messages if isinstance(messages, list) and messages else [{"role": "user", "content": prompt}],
+        "temperature": float(body.get("temperature", 0.0)),
+        "seed": int(body.get("seed", 42)),
+        "max_tokens": max(1, min(512, int(body.get("max_tokens", 128)))),
+        "stream": False,
+    }
+    try:
+        st, data = await _proxy_llama("POST", "/v1/chat/completions", json_body=req, timeout=45.0)
+        if st != 200 or not isinstance(data, dict):
+            return web.json_response(data if isinstance(data, dict) else {"error": str(data)}, status=st)
+        ch = (data.get("choices") or [{}])[0]
+        msg = ch.get("message") or {}
+        return web.json_response({
+            "success": True,
+            "output": str(msg.get("content") or ""),
+            "finish_reason": ch.get("finish_reason", ""),
+            "usage": data.get("usage") or {},
+            "timings": data.get("timings") or {},
+        })
+    except Exception as exc:
+        return _err(f"quick probe failed: {exc}", 502)
 
 
 async def lab_model_unload(request: web.Request) -> web.Response:
@@ -493,6 +806,7 @@ async def gguf_offline_ablate(request: web.Request) -> web.Response:
             alpha=float(body.get("alpha", 1.0)),
             axis=str(body.get("axis") or "auto"),
             preserve_norm=bool(body.get("preserve_norm", True)),
+            precision=str(body.get("precision") or "fast").strip().lower(),
         )
         _append_journal({
             "ts": round(time.time(), 3),
@@ -903,8 +1217,11 @@ def register_routes(app: web.Application) -> None:
     if lab_guard_middleware not in app.middlewares:
         app.middlewares.append(lab_guard_middleware)
     app.router.add_get("/api/lab/status", lab_status)
+    app.router.add_get("/api/lab/estimate", lab_estimate)
+    app.router.add_get("/api/lab/gguf/files", lab_gguf_files)
     app.router.add_post("/api/lab/model/load", lab_model_load)
     app.router.add_post("/api/lab/model/unload", lab_model_unload)
+    app.router.add_post("/api/lab/chat", lab_chat)
     app.router.add_get("/api/lab/weights/tensors", weights_tensors)
     app.router.add_get("/api/lab/weights/read", weights_read)
     app.router.add_get("/api/lab/weights/stats", weights_stats)

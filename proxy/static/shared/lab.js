@@ -12,6 +12,10 @@
   let _loraAdapters = [];
   let _placementMode = "ram";
   let _serverAlive = false;
+  let _activeView = "studio";
+  let _activeDock = "tweaks";
+  let _lastPatchedPath = "";
+  let _estTimer = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -57,7 +61,9 @@
       document.querySelectorAll("#stage-mode-seg button").forEach((b) => b.classList.remove("on"));
       document.querySelectorAll(".view-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("on");
-      $("view-" + btn.dataset.view)?.classList.add("active");
+      _activeView = btn.dataset.view || "studio";
+      $("view-" + _activeView)?.classList.add("active");
+      scheduleEstimate();
     });
   });
 
@@ -67,7 +73,9 @@
       document.querySelectorAll("#dock-tab-seg button").forEach((b) => b.classList.remove("on"));
       document.querySelectorAll(".dock-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("on");
-      $("dock-" + btn.dataset.dock)?.classList.add("active");
+      _activeDock = btn.dataset.dock || "tweaks";
+      $("dock-" + _activeDock)?.classList.add("active");
+      scheduleEstimate();
     });
   });
 
@@ -206,10 +214,91 @@
     }
   }
 
+  function currentEstimateOp() {
+    if (_activeView === "patcher") return "offline_ablate";
+    if (_activeView === "damage") return "damage";
+    if (_activeView === "studio") {
+      if (_activeDock === "ablate") return "ablate";
+      if (_activeDock === "restore") return "export";
+      if (_activeDock === "tweaks") return "tweak";
+    }
+    return "load";
+  }
+
+  function fmtMib(mib) {
+    const n = Number(mib || 0);
+    if (n >= 1024) return (n / 1024).toFixed(1) + " GiB";
+    return Math.round(n) + " MiB";
+  }
+
+  function scheduleEstimate() {
+    clearTimeout(_estTimer);
+    _estTimer = setTimeout(refreshEstimate, 120);
+  }
+
+  async function refreshEstimate() {
+    const model = ($("runtime-model")?.value || "").trim();
+    const customPath = ($("runtime-custom-gguf")?.value || "").trim();
+    const loraPath = ($("runtime-lora-path")?.value || "").trim();
+    const budget = ($("runtime-vram-budget")?.value || "").trim();
+    if (!model && !customPath) return;
+    const op = currentEstimateOp();
+    const qs = new URLSearchParams({
+      mode: _placementMode,
+      op,
+      ...(model ? { model } : {}),
+      ...(customPath ? { path: customPath } : {}),
+      lora: loraPath,
+      ...(budget && _placementMode === "vram_ram" ? { vram_budget_mib: budget } : {}),
+    });
+    const { ok, data } = await api("GET", "/api/lab/estimate?" + qs.toString());
+    if (!ok || !data.success) {
+      if ($("mem-pill-ram")) $("mem-pill-ram").textContent = "RAM est: " + (data.error || "n/a");
+      return;
+    }
+    const freeRam = data.free_ram_mib != null ? ` / Free ${fmtMib(data.free_ram_mib)}` : "";
+    const freeVram = data.free_vram_mib != null ? ` / Free ${fmtMib(data.free_vram_mib)}` : "";
+    if ($("mem-pill-ram")) {
+      $("mem-pill-ram").textContent = `RAM: ${fmtMib(data.ram_mib)}${freeRam}`;
+      $("mem-pill-ram").className = "pill " + (data.fits_ram ? "ok" : "err");
+    }
+    if ($("mem-pill-vram")) {
+      $("mem-pill-vram").textContent = `VRAM: ${fmtMib(data.vram_mib)}${data.vram_mib ? freeVram : " (GPU untouched)"}`;
+      $("mem-pill-vram").className = "pill " + (data.fits_vram ? (data.vram_mib === 0 ? "accent" : "ok") : "err");
+    }
+    if ($("mem-pill-op")) {
+      const shards = data.shards > 1 ? ` · ${data.shards} shards` : "";
+      $("mem-pill-op").textContent = `Op (${op}): +${fmtMib(data.op_extra_ram_mib)} · KV ${fmtMib(data.kv_mib)}${shards}`;
+    }
+    if ($("mem-pill-disk")) {
+      $("mem-pill-disk").textContent = data.disk_mib ? `Disk copy: ${fmtMib(data.disk_mib)}` : "Disk: 0 MiB";
+    }
+  }
+
+  async function refreshGgufLists() {
+    const { ok, data } = await api("GET", "/api/lab/gguf/files");
+    if (!ok) return;
+    const edl = $("gguf-exports-datalist");
+    if (edl) {
+      edl.innerHTML = (data.exports || []).map((f) => `<option value="${f.path.replace(/"/g, "&quot;")}">${f.name} (${f.mib} MiB)</option>`).join("");
+    }
+    const ldl = $("gguf-loras-datalist");
+    if (ldl) {
+      ldl.innerHTML = (data.loras || []).map((f) => `<option value="${f.path.replace(/"/g, "&quot;")}">${f.name} (${f.mib} MiB)</option>`).join("");
+    }
+  }
+
   document.querySelectorAll("#placement-seg button").forEach((btn) => {
-    btn.addEventListener("click", () => setPlacementBtn(btn.dataset.mode || "ram"));
+    btn.addEventListener("click", () => {
+      setPlacementBtn(btn.dataset.mode || "ram");
+      scheduleEstimate();
+    });
   });
   setPlacementBtn("ram");
+  $("runtime-model")?.addEventListener("change", scheduleEstimate);
+  $("runtime-custom-gguf")?.addEventListener("input", scheduleEstimate);
+  $("runtime-lora-path")?.addEventListener("input", scheduleEstimate);
+  $("runtime-vram-budget")?.addEventListener("input", scheduleEstimate);
 
   async function refreshStatus() {
     const { ok, data } = await api("GET", "/api/lab/status");
@@ -245,13 +334,19 @@
 
   $("btn-lab-load")?.addEventListener("click", async () => {
     const model = ($("runtime-model")?.value || "").trim();
-    if (!model) return toast("No registered model available to load", "err");
+    const customPath = ($("runtime-custom-gguf")?.value || "").trim();
+    const loraPath = ($("runtime-lora-path")?.value || "").trim();
+    const loraScale = ($("runtime-lora-scale")?.value || "").trim();
+    if (!model && !customPath) return toast("Select a model or provide a custom .gguf path", "err");
     const btn = $("btn-lab-load");
     btn.disabled = true;
     btn.textContent = "Loading…";
     const budgetRaw = ($("runtime-vram-budget")?.value || "").trim();
     const payload = {
-      model,
+      ...(model ? { model } : {}),
+      ...(customPath ? { model_path: customPath } : {}),
+      lora: loraPath,
+      ...(loraPath && loraScale ? { lora_scale: Number(loraScale) } : {}),
       mode: _placementMode,
       ...(budgetRaw && _placementMode === "vram_ram" ? { vram_budget_mib: Number(budgetRaw) } : {}),
     };
@@ -260,8 +355,7 @@
     btn.textContent = "Load for TeleLab";
     toast(ok ? `Loaded ${data.active_model} in ${_placementMode.replace("_", "+").toUpperCase()} mode` : (data.error || "Load failed"), ok ? "ok" : "err");
     await refreshStatus();
-    await refreshTensors();
-    await refreshLoras();
+    await Promise.all([refreshTensors(), refreshLoras(), refreshEstimate()]);
   });
 
   $("btn-lab-unload")?.addEventListener("click", async () => {
@@ -589,11 +683,26 @@
   $("btn-restore-dock").onclick = () => doRestore("");
   $("btn-restore-one").onclick = () => _selected && doRestore(_selected);
 
+  function markPatchedPath(dst) {
+    if (!dst) return;
+    _lastPatchedPath = dst;
+    $("btn-load-last-patched")?.classList.remove("hidden");
+    refreshGgufLists();
+  }
+
+  $("btn-load-last-patched")?.addEventListener("click", () => {
+    if (!_lastPatchedPath || !$("runtime-custom-gguf")) return;
+    $("runtime-custom-gguf").value = _lastPatchedPath;
+    scheduleEstimate();
+    toast("Selected patched GGUF in Runtime Override — click Load for TeleLab to inspect/test");
+  });
+
   $("btn-export-gguf").onclick = async () => {
     const edited = [..._editedNames];
     const body = edited.length ? { tensors: edited } : (_selected ? { t: _selected } : {});
     if (!body.tensors && !body.t) return toast("Select or edit a tensor first", "err");
     const { ok, data } = await api("POST", "/api/lab/weights/export", body);
+    if (ok && data.dst) markPatchedPath(data.dst);
     toast(ok ? `Exported GGUF -> ${data.dst}` : (data.error || "Export failed"), ok ? "ok" : "err");
     await refreshTimeline();
   };
@@ -618,13 +727,28 @@
       pattern: ($("off-pat").value || "").trim(),
       alpha: Number($("off-alpha").value || 1.0),
       preserve_norm: Boolean($("off-norm").checked),
+      precision: ($("off-precision")?.value || "fast"),
       direction: dir,
     };
     $("off-box").textContent = "Orthogonalizing GGUF tensors on CPU (zero GPU VRAM)…";
     const { ok, data } = await api("POST", "/api/lab/gguf/offline-ablate", payload);
     $("off-box").textContent = JSON.stringify(data, null, 2);
+    if (ok && data.dst) markPatchedPath(data.dst);
     toast(ok ? `Patched GGUF written to ${data.dst}` : (data.error || "Offline patch failed"), ok ? "ok" : "err");
     await refreshTimeline();
+  });
+
+  $("btn-quick-probe")?.addEventListener("click", async () => {
+    const prompt = ($("probe-prompt")?.value || "").trim();
+    if (!prompt) return toast("Enter a prompt first", "err");
+    $("probe-box").textContent = "Running temp=0 probe…";
+    const { ok, data } = await api("POST", "/api/lab/chat", { prompt, temperature: 0.0, seed: 42, max_tokens: 128 });
+    if (!ok) {
+      $("probe-box").textContent = data.error || "Probe failed";
+      return;
+    }
+    const tps = data.timings?.predicted_per_second ? ` · ${Number(data.timings.predicted_per_second).toFixed(1)} tok/s` : "";
+    $("probe-box").textContent = `${data.output}\n\n[finish=${data.finish_reason || "stop"}${tps}]`;
   });
 
   $("btn-run-damage").onclick = async () => {
@@ -719,6 +843,6 @@
 
   (async () => {
     await refreshStatus();
-    await Promise.all([refreshTensors(), refreshLoras(), refreshTimeline()]);
+    await Promise.all([refreshTensors(), refreshLoras(), refreshTimeline(), refreshGgufLists(), refreshEstimate()]);
   })();
 })();

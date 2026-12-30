@@ -412,3 +412,32 @@ async def test_lab_placement_modes_and_offline_states(monkeypatch, tmp_path):
         assert r_un.status == 200
         assert (await r_un.json())["server_alive"] is False
 
+
+def test_q4k_q6k_refined_precision_and_shard_estimate(tmp_path):
+    """Verify Q4_K/Q6_K refined MSE export preserves exact byte size & quality and list_gguf_shards detects multi-part files."""
+    from tools.gguf_patch_export import _dequantize_q4_k, _quantize_q4_k, _dequantize_q6_k, _quantize_q6_k, list_gguf_shards, gguf_total_bytes
+
+    rng = np.random.default_rng(19)
+    mat = rng.normal(0.0, 0.35, size=(8, 256)).astype(np.float32)
+
+    q4_fast = _quantize_q4_k(mat, precision="fast")
+    q4_ref = _quantize_q4_k(mat, precision="refined")
+    assert len(q4_fast) == len(q4_ref) == 8 * 144
+    mse4_fast = float(np.mean((_dequantize_q4_k(q4_fast, 8, 256) - mat) ** 2))
+    mse4_ref = float(np.mean((_dequantize_q4_k(q4_ref, 8, 256) - mat) ** 2))
+    assert mse4_ref <= mse4_fast + 1e-12
+
+    q6_fast = _quantize_q6_k(mat, precision="fast")
+    q6_ref = _quantize_q6_k(mat, precision="refined")
+    assert len(q6_fast) == len(q6_ref) == 8 * 210
+    mse6_fast = float(np.mean((_dequantize_q6_k(q6_fast, 8, 256) - mat) ** 2))
+    mse6_ref = float(np.mean((_dequantize_q6_k(q6_ref, 8, 256) - mat) ** 2))
+    assert mse6_ref <= mse6_fast + 1e-12
+
+    s1 = tmp_path / "model-00001-of-00002.gguf"
+    s2 = tmp_path / "model-00002-of-00002.gguf"
+    s1.write_bytes(b"A" * 1024)
+    s2.write_bytes(b"B" * 2048)
+    assert list_gguf_shards(str(s1)) == [str(s1), str(s2)]
+    assert gguf_total_bytes(str(s1)) == 3072
+

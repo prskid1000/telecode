@@ -526,6 +526,20 @@ table.tbl th { color: var(--muted); font-weight: 600; font-size: 11px; }
   gap: 10px;
   flex-wrap: wrap;
 }
+.runtime-bar-sub {
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  gap: 10px;
+}
+.mem-bar {
+  gap: 6px;
+  align-items: center;
+}
+.pill.err {
+  border-color: var(--err);
+  color: var(--err);
+  background: var(--err-soft);
+}
 .k-label {
   font-size: 11px;
   font-weight: 600;

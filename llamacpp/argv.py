@@ -697,7 +697,10 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     """
     resolved = cfg.resolve_model(model_name)
     if not resolved:
-        raise KeyError(f"No model registered that matches '{model_name}'")
+        if overrides and overrides.get("path"):
+            resolved = model_name
+        else:
+            raise KeyError(f"No model registered that matches '{model_name}'")
 
     mcfg = cfg.model_cfg(resolved)
     if overrides:

@@ -656,6 +656,11 @@ class LlamaSupervisor:
     def placement_mode(self) -> str:
         return self._active_placement if self.alive() else ""
 
+    def active_overrides(self) -> dict[str, Any]:
+        if not self.alive() or not self._active_model:
+            return {}
+        return dict(self._spawn_overrides.get(self._active_model) or {})
+
     def live_weights_token(self) -> str:
         return self._live_weights_token
 
@@ -668,10 +673,13 @@ class LlamaSupervisor:
         overrides: Optional[dict[str, Any]] = None,
         placement: str = "",
     ) -> str:
-        """Stop any running server and load `model_name` with transient spawn `overrides`."""
+        """Stop any running server and load `model_name` (or an ad-hoc `overrides['path']` GGUF) with transient spawn `overrides`."""
         resolved = cfg.resolve_model(model_name)
         if not resolved:
-            raise ModelLoadError(f"No llama.cpp model registered for '{model_name}'")
+            if overrides and overrides.get("path"):
+                resolved = model_name
+            else:
+                raise ModelLoadError(f"No llama.cpp model registered for '{model_name}'")
         async with self._cond:
             since = time.time()
             self._exclusive_since.append(since)

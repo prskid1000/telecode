@@ -146,6 +146,55 @@ def _write_tiny_llama_gguf(path: Path) -> None:
     path.write_bytes(bytes(hdr) + (b"\x00" * hdr_pad) + b"".join(data_chunks))
 
 
+def _write_tiny_lora_gguf(path: Path) -> None:
+    """Create a valid tiny LLaMA LoRA adapter GGUF matching `_write_tiny_llama_gguf` (rank=4 on blk.0.ffn_down)."""
+    rng = np.random.default_rng(13)
+    align = 32
+
+    def _pstr(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    kv_items: list[tuple[str, int, bytes]] = [
+        ("general.architecture", 8, _pstr("llama")),
+        ("general.type", 8, _pstr("adapter")),
+        ("general.alignment", 4, struct.pack("<I", align)),
+        ("adapter.type", 8, _pstr("lora")),
+        ("adapter.lora.alpha", 6, struct.pack("<f", 8.0)),
+    ]
+
+    lora_a = rng.normal(0.0, 0.05, size=(4, 128)).astype("<f4")
+    lora_b = rng.normal(0.0, 0.05, size=(64, 4)).astype("<f4")
+    tensors = [
+        ("blk.0.ffn_down.weight.lora_a", (128, 4), lora_a),
+        ("blk.0.ffn_down.weight.lora_b", (4, 64), lora_b),
+    ]
+
+    hdr = bytearray(b"GGUF")
+    hdr += struct.pack("<I", 3)
+    hdr += struct.pack("<Q", len(tensors))
+    hdr += struct.pack("<Q", len(kv_items))
+    for k, vtype, payload in kv_items:
+        hdr += _pstr(k) + struct.pack("<I", vtype) + payload
+
+    rel_offset = 0
+    data_chunks: list[bytes] = []
+    for name, ne, arr in tensors:
+        hdr += _pstr(name)
+        hdr += struct.pack("<I", len(ne))
+        for d in ne:
+            hdr += struct.pack("<Q", d)
+        hdr += struct.pack("<I", 0)
+        hdr += struct.pack("<Q", rel_offset)
+        raw = arr.tobytes(order="C")
+        pad = (-len(raw)) % align
+        data_chunks.append(raw + b"\x00" * pad)
+        rel_offset += len(raw) + pad
+
+    hdr_pad = (-len(hdr)) % align
+    path.write_bytes(bytes(hdr) + (b"\x00" * hdr_pad) + b"".join(data_chunks))
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(not _LLAMA_BIN.exists(), reason="llama/llama-server.exe not installed")
 async def test_telelab_all_features_live_dummy_ram(monkeypatch, tmp_path):
@@ -359,17 +408,57 @@ async def test_telelab_all_features_live_dummy_ram(monkeypatch, tmp_path):
             assert r_off_ab.status == 200
             assert off_dst.exists()
 
-            # 8. LoRA list + Restore All + Timeline + Unload
-            r_lora = await cli.get("/api/lab/lora")
-            assert r_lora.status == 200
-            assert (await r_lora.json())["server_alive"] is True
+            # 8. Quick probe + Estimate API + Offline GGUF files + Restore + Ad-hoc GGUF & Real LoRA Hot-Scale
+            r_probe = await cli.post("/api/lab/chat", json={"prompt": "hi", "max_tokens": 8, "temperature": 0.0, "seed": 42})
+            assert r_probe.status == 200
+            assert (await r_probe.json())["success"] is True
+
+            r_est_ram = await cli.get("/api/lab/estimate?model=dummy-tiny&mode=ram&op=tweak")
+            assert r_est_ram.status == 200
+            d_est_ram = await r_est_ram.json()
+            assert d_est_ram["vram_mib"] == 0 and d_est_ram["ram_mib"] > 0
+
+            r_est_off = await cli.get("/api/lab/estimate?model=dummy-tiny&mode=ram&op=offline_ablate")
+            assert r_est_off.status == 200
+            d_est_off = await r_est_off.json()
+            assert d_est_off["vram_mib"] == 0 and d_est_off["disk_mib"] > 0
+
+            r_files = await cli.get("/api/lab/gguf/files")
+            assert r_files.status == 200
+            assert any(str(exp_dst) == x["path"] for x in (await r_files.json())["exports"])
 
             r_rst = await cli.post("/api/lab/weights/restore", json={})
             assert r_rst.status == 200
 
+            # Reload ad-hoc offline-ablated GGUF (not in settings.json) + synthetic .lora.gguf strictly in RAM mode!
+            lora_path = tmp_path / "dummy.lora.gguf"
+            _write_tiny_lora_gguf(lora_path)
+            r_adhoc = await cli.post("/api/lab/model/load", json={
+                "model_path": str(off_dst),
+                "lora": str(lora_path),
+                "lora_scale": 0.5,
+                "mode": "ram",
+                "ctx_size": 256,
+            })
+            assert r_adhoc.status == 200, await r_adhoc.text()
+            d_adhoc = await r_adhoc.json()
+            assert d_adhoc["active_model_path"] == str(off_dst)
+            assert d_adhoc["placement_mode"] == "ram"
+            assert vram.pid_vram_mib(sup._proc.pid) in (None, 0)
+
+            r_lora_real = await cli.get("/api/lab/lora")
+            assert r_lora_real.status == 200
+            d_lr = await r_lora_real.json()
+            assert d_lr["server_alive"] is True
+            assert len(d_lr["adapters"]) == 1
+
+            r_lora_upd = await cli.post("/api/lab/lora", json=[{"id": d_lr["adapters"][0]["id"], "scale": 0.75}])
+            assert r_lora_upd.status == 200
+            assert (await r_lora_upd.json())["adapters"][0]["scale"] == pytest.approx(0.75)
+
             r_tl = await cli.get("/api/lab/weights/timeline")
             assert r_tl.status == 200
-            assert len((await r_tl.json())["journal"]) >= 4
+            assert len((await r_tl.json())["journal"]) >= 5
 
             r_un = await cli.post("/api/lab/model/unload", json={})
             assert r_un.status == 200
