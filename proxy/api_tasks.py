@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from aiohttp import web
 
@@ -41,7 +42,7 @@ async def list_all(request: web.Request) -> web.Response:
     rid = _log_req(request)
     queue = get_task_queue()
     grouped: dict = {"pending": [], "running": [], "completed": [], "failed": [], "cancelled": []}
-    for d in queue.list_task_records():
+    for d in await asyncio.to_thread(queue.list_task_records):
         grouped.setdefault(d["status"], []).append(d)
     request_log.set_response_preview(rid, grouped)
     request_log.finish(rid, 200)
@@ -83,7 +84,7 @@ async def submit_task(request: web.Request) -> web.Response:
 async def get_task_status(request: web.Request) -> web.Response:
     rid = _log_req(request)
     task_id = request.match_info["task_id"]
-    rec = get_task_queue().get_task_record(task_id) if _valid_task_id(task_id) else None
+    rec = (await asyncio.to_thread(get_task_queue().get_task_record, task_id)) if _valid_task_id(task_id) else None
     if not rec:
         request_log.finish(rid, 404, "Task not found")
         return web.json_response({"success": False, "error": "Task not found"}, status=404)

@@ -30,25 +30,30 @@ def manifest_path() -> Path:
     return export_dir() / "manifest.json"
 
 
+_CLASSIFY_CACHE: dict[tuple[str, int, int], str] = {}
+
+
 def classify_gguf(p: Path) -> str:
-    """Return `'lora'`, `'cvec'`, or `'gguf'` by filename + GGUF metadata inspection."""
+    """Return `'lora'`, `'cvec'`, or `'gguf'` by filename + fast cached GGUF header inspection."""
     name = p.name.lower()
     if name.endswith(".lora.gguf"):
         return "lora"
     if name.endswith(".cvec.gguf") or "cvec" in name or "controlvector" in name or "control_vector" in name:
         return "cvec"
     try:
-        from llamacpp.gguf_info import read_header
-        hdr = read_header(str(p))
-        kv = hdr.get("kv") or {}
-        arch = str(kv.get("general.architecture") or "").lower()
-        gtype = str(kv.get("general.type") or "").lower()
-        if gtype == "adapter" or kv.get("adapter.type") == "lora":
-            return "lora"
-        if arch == "controlvector" or gtype == "controlvector" or any(
-            str(t.get("name") or "").startswith("direction.") for t in (hdr.get("tensors") or [])[:4]
-        ):
-            return "cvec"
+        st = p.stat()
+        ck = (str(p), st.st_size, st.st_mtime_ns)
+        hit = _CLASSIFY_CACHE.get(ck)
+        if hit is not None:
+            return hit
+        from llamacpp.gguf_info import gguf_kind_quick
+        res = gguf_kind_quick(str(p))
+        if res == "gguf" and "lora" in name:
+            res = "lora"
+        if len(_CLASSIFY_CACHE) >= 256:
+            _CLASSIFY_CACHE.clear()
+        _CLASSIFY_CACHE[ck] = res
+        return res
     except Exception:
         pass
     if "lora" in name:

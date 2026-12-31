@@ -58,12 +58,14 @@ def submit_warmup() -> None:
 
     def _warm() -> None:
         import importlib
-        for name in ("proxy.managed_tools", "proxy.runtime_state", "docgraph.process",
-                     "llamacpp.updater", "llamacpp.patcher", "llamacpp.flag_audit",
-                     "llamacpp.gguf_info", "llamacpp.load_bench", "llamacpp.benchmark",
-                     "mcp_server.tools", "services.design.mcp_registration"):
+        for name in ("proxy.managed_tools", "proxy.runtime_state", "tray.qt_proxy_matrix",
+                     "docgraph.process", "llamacpp.updater", "llamacpp.patcher",
+                     "llamacpp.flag_audit", "llamacpp.gguf_info", "llamacpp.load_bench",
+                     "llamacpp.benchmark", "mcp_server.tools", "services.design.mcp_registration"):
             try:
-                importlib.import_module(name)
+                mod = importlib.import_module(name)
+                if name == "tray.qt_proxy_matrix" and hasattr(mod, "_managed_registry"):
+                    mod._managed_registry()
             except Exception as exc:
                 log.debug("warm-up import %s failed: %s", name, exc)
     submit(_warm)
@@ -162,7 +164,7 @@ class SettingsWindow(QMainWindow):
         # from the event loop, once this one-time build (first font load) is done
         QTimer.singleShot(0, qt_stall.install)
         # after the window has settled: imports hold the GIL while they compile
-        QTimer.singleShot(8000, submit_warmup)
+        QTimer.singleShot(1200, submit_warmup)
         # Live status pills (llama / proxy / MCP / sessions / DocGraph / Telegram).
         self._status_strip = sections.build_status_strip()
         root_layout.addWidget(self._status_strip)

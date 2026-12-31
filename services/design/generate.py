@@ -980,24 +980,67 @@ async def _auto_title(turn: Dict[str, Any], ctx: Dict[str, Any]) -> None:
 
 # ── Engines probe (GET /api/design/engines) ──────────────────────────────
 
+_ENGINES_TTL_SEC = 600.0
 _engines_cache: Dict[str, Any] = {"at": 0.0, "data": None}
+_engines_refresh_task: Optional[asyncio.Task] = None
+
+
+def _engines_cache_file() -> Path:
+    try:
+        base = config._settings_dir()
+    except Exception:
+        base = Path.cwd()
+    return base / "data" / "design_engines_cache.json"
+
+
+def _load_disk_engines_cache() -> Optional[Dict[str, Any]]:
+    try:
+        p = _engines_cache_file()
+        if p.exists():
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and isinstance(obj.get("engines"), list):
+                return obj
+    except Exception:
+        pass
+    return None
+
+
+def _save_disk_engines_cache(data: Dict[str, Any]) -> None:
+    try:
+        p = _engines_cache_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        pass
+
+
+def _run_cli_capture(binary: str, args: List[str], timeout: float) -> str:
+    try:
+        use_shell = binary.lower().endswith((".cmd", ".bat"))
+        cmd: Any = f'"{binary}" {" ".join(args)}' if use_shell else [binary, *args]
+        out = subprocess.run(
+            cmd, shell=use_shell, capture_output=True, text=True, timeout=timeout,
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return (out.stdout or out.stderr or "").strip()
+    except Exception:
+        return ""
 
 
 def _version_of(binary: str) -> Optional[str]:
-    try:
-        out = subprocess.run(f'"{binary}" --version', shell=True, capture_output=True, text=True, timeout=8,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        line = (out.stdout or out.stderr or "").strip().splitlines()
-        return line[0][:120] if line else None
-    except Exception:
-        return None
+    txt = _run_cli_capture(binary, ["--version"], timeout=4.0)
+    lines = txt.splitlines()
+    return lines[0][:120] if lines else None
 
 
 CLAUDE_MODELS = [("fable", "Fable (latest)"), ("opus", "Opus (latest)"),
                  ("sonnet", "Sonnet (latest)"), ("haiku", "Haiku (latest)")]
 
 
-def _run_quiet(cmd: str, timeout: float = 20) -> str:
+def _run_quiet(cmd: str, timeout: float = 8.0) -> str:
     try:
         out = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout,
                              encoding="utf-8", errors="replace",
@@ -1014,7 +1057,7 @@ def _models_for(eid: str, binary: str) -> List[Dict[str, str]]:
         return [{"id": m, "label": l} for m, l in CLAUDE_MODELS]
     if eid == "codex":
         try:
-            data = json.loads(_run_quiet(f'"{binary}" debug models') or "{}")
+            data = json.loads(_run_cli_capture(binary, ["debug", "models"], timeout=6.0) or "{}")
         except json.JSONDecodeError:
             return []
         items = data.get("models", data) if isinstance(data, dict) else data
@@ -1022,7 +1065,7 @@ def _models_for(eid: str, binary: str) -> List[Dict[str, str]]:
                 for m in items or [] if isinstance(m, dict) and m.get("slug") and m.get("visibility") == "list"]
     if eid == "antigravity":
         out = []
-        for line in _run_quiet(f'"{binary}" models').splitlines():
+        for line in _run_cli_capture(binary, ["models"], timeout=8.0).splitlines():
             parts = line.strip().split("\t")
             if len(parts) >= 2 and parts[0] and " " not in parts[0]:
                 out.append({"id": parts[0], "label": parts[1].strip()})
@@ -1030,34 +1073,99 @@ def _models_for(eid: str, binary: str) -> List[Dict[str, str]]:
     return []
 
 
-def _probe_engines() -> Dict[str, Any]:
-    engines = []
-    for eid, binname in BINARIES.items():
-        path = shutil.which(binname)
-        rec: Dict[str, Any] = {"id": eid, "available": bool(path),
-                               "default_model": dchats.default_model(eid, False)}
-        if path:
-            v = _version_of(path)
-            if v:
-                rec["version"] = v
-            rec["models"] = _models_for(eid, path)
-        engines.append(rec)
-    local: Dict[str, Any] = {"available": bool(config.get_nested("proxy.enabled", False)
-                                               and config.get_nested("llamacpp.enabled", False)),
-                             "models": [{"id": m, "label": m} for m in (config.get_nested("llamacpp.models", {}) or {})],
-                             "default_model": dchats.default_model("", True)}
+def _probe_one_engine(eid: str, binname: str) -> Dict[str, Any]:
+    path = shutil.which(binname)
+    rec: Dict[str, Any] = {
+        "id": eid, "available": bool(path),
+        "default_model": dchats.default_model(eid, False),
+    }
+    if path:
+        v = _version_of(path)
+        if v:
+            rec["version"] = v
+        rec["models"] = _models_for(eid, path)
+    return rec
+
+
+def _local_engines_block() -> Dict[str, Any]:
+    local: Dict[str, Any] = {
+        "available": bool(config.get_nested("proxy.enabled", False)
+                          and config.get_nested("llamacpp.enabled", False)),
+        "models": [{"id": m, "label": m} for m in (config.get_nested("llamacpp.models", {}) or {})],
+        "default_model": dchats.default_model("", True),
+    }
     if local["available"]:
         try:
             import llamacpp.state as llama_state
             local["model"] = llama_state.last_active_model() or config.get_nested("llamacpp.default_model")
         except Exception:
             pass
-    return {"engines": engines, "local": local, "default_engine": dchats.default_engine(),
-            "default_is_local": bool(config.get_nested("design.default_is_local", False))}
+    return local
 
 
-async def engines_status() -> Dict[str, Any]:
-    if _engines_cache["data"] is None or time.monotonic() - _engines_cache["at"] > 30:
-        _engines_cache["data"] = await asyncio.to_thread(_probe_engines)
-        _engines_cache["at"] = time.monotonic()
-    return _engines_cache["data"]
+def _quick_engines_skeleton() -> Dict[str, Any]:
+    """Sub-millisecond fallback snapshot when cold cache has not finished probing."""
+    engines = []
+    for eid, binname in BINARIES.items():
+        path = shutil.which(binname)
+        engines.append({
+            "id": eid,
+            "available": bool(path),
+            "default_model": dchats.default_model(eid, False),
+            "models": _models_for("claude_code", "") if eid == "claude_code" and path else [],
+        })
+    return {
+        "engines": engines,
+        "local": _local_engines_block(),
+        "default_engine": dchats.default_engine(),
+        "default_is_local": bool(config.get_nested("design.default_is_local", False)),
+    }
+
+
+def _probe_engines() -> Dict[str, Any]:
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, len(BINARIES))) as pool:
+        futs = [pool.submit(_probe_one_engine, eid, b) for eid, b in BINARIES.items()]
+        engines = [f.result() for f in futs]
+    res = {
+        "engines": engines,
+        "local": _local_engines_block(),
+        "default_engine": dchats.default_engine(),
+        "default_is_local": bool(config.get_nested("design.default_is_local", False)),
+    }
+    _save_disk_engines_cache(res)
+    return res
+
+
+async def _refresh_engines_bg() -> Dict[str, Any]:
+    data = await asyncio.to_thread(_probe_engines)
+    _engines_cache["data"] = data
+    _engines_cache["at"] = time.monotonic()
+    return data
+
+
+async def engines_status(wait: bool = False) -> Dict[str, Any]:
+    global _engines_refresh_task
+    now = time.monotonic()
+    if _engines_cache["data"] is None:
+        disk = _load_disk_engines_cache()
+        if disk is not None:
+            # Refresh local model list freshly against current settings while using cached CLI probes
+            disk["local"] = _local_engines_block()
+            disk["default_engine"] = dchats.default_engine()
+            disk["default_is_local"] = bool(config.get_nested("design.default_is_local", False))
+            _engines_cache["data"] = disk
+            _engines_cache["at"] = 0.0  # trigger background refresh once
+
+    stale = _engines_cache["data"] is None or (now - _engines_cache["at"] > _ENGINES_TTL_SEC)
+    if stale and (_engines_refresh_task is None or _engines_refresh_task.done()):
+        _engines_refresh_task = asyncio.create_task(_refresh_engines_bg())
+
+    if wait and _engines_refresh_task is not None and not _engines_refresh_task.done():
+        return await _engines_refresh_task
+
+    if _engines_cache["data"] is not None:
+        data = dict(_engines_cache["data"])
+        data["local"] = _local_engines_block()
+        return data
+    return _quick_engines_skeleton()

@@ -20,6 +20,7 @@ Endpoints (all under ``/api/skills``):
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from aiohttp import web
 
@@ -41,7 +42,7 @@ def _err(rid, message: str, status: int) -> web.Response:
 async def list_skills(request: web.Request) -> web.Response:
     rid = _log_req(request)
     try:
-        out = {"skills": skill_store.list_skills()}
+        out = {"skills": await asyncio.to_thread(skill_store.list_skills)}
     except Exception as e:
         return _err(rid, str(e), 500)
     request_log.set_response_preview(rid, out)
@@ -52,7 +53,7 @@ async def list_skills(request: web.Request) -> web.Response:
 async def list_roots(request: web.Request) -> web.Response:
     rid = _log_req(request)
     try:
-        out = {"roots": skill_store.roots_info()}
+        out = {"roots": await asyncio.to_thread(skill_store.roots_info)}
     except Exception as e:
         return _err(rid, str(e), 500)
     request_log.set_response_preview(rid, out)
@@ -64,7 +65,7 @@ async def get_skill(request: web.Request) -> web.Response:
     rid = _log_req(request)
     name = request.match_info["name"]
     try:
-        skill = skill_store.get_skill(name)
+        skill = await asyncio.to_thread(skill_store.get_skill, name)
     except ValueError as e:
         return _err(rid, str(e), 400)
     if not skill:

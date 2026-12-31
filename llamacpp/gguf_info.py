@@ -88,6 +88,47 @@ class _Reader:
         return s if len(s) <= KEEP_STRING else s[:KEEP_STRING] + "…"
 
 
+def _skip_string_array(r: _Reader, n: int) -> None:
+    """Fast-skip `n` GGUF length-prefixed strings without per-element tell()/seek() syscalls."""
+    f = r.f
+    remaining_file = r.size - f.tell()
+    if n * 8 > remaining_file:
+        raise ValueError("GGUF string array exceeds file size")
+    buf = bytearray()
+    pos = 0
+    done = 0
+    chunk_sz = 4 << 20
+    while done < n:
+        if len(buf) - pos < 8:
+            tail = buf[pos:]
+            buf = bytearray(tail)
+            pos = 0
+            need = min(chunk_sz, r.size - f.tell())
+            if need <= 0:
+                raise ValueError("GGUF truncated in string array")
+            buf.extend(f.read(need))
+            if len(buf) < 8:
+                raise ValueError("GGUF truncated in string array")
+        slen = struct.unpack_from("<Q", buf, pos)[0]
+        if slen > MAX_STRING:
+            raise ValueError(f"string of {slen} bytes exceeds the {MAX_STRING} cap")
+        total = 8 + slen
+        avail = len(buf) - pos
+        if total <= avail:
+            pos += total
+        else:
+            over = total - avail
+            if f.tell() + over > r.size:
+                raise ValueError("GGUF truncated in string array")
+            f.seek(over, 1)
+            buf.clear()
+            pos = 0
+        done += 1
+    unread = len(buf) - pos
+    if unread > 0:
+        f.seek(-unread, 1)
+
+
 def _read_value(r: _Reader, t: int, depth: int = 0) -> Any:
     if t in _SCALARS:
         fmt = _SCALARS[t]
@@ -106,13 +147,9 @@ def _read_value(r: _Reader, t: int, depth: int = 0) -> Any:
                 return [_read_value(r, et, depth + 1) for _ in range(n)]
             r.skip(n * struct.calcsize(_SCALARS[et]))
         elif et == _T_STRING:
-            out = []
-            for _ in range(n):
-                s = r.string(keep)
-                if keep:
-                    out.append(s)
             if keep:
-                return out
+                return [r.string(True) for _ in range(n)]
+            _skip_string_array(r, n)
         elif et == _T_ARRAY:
             for _ in range(n):
                 _read_value(r, et, depth + 1)
@@ -186,6 +223,34 @@ def attention_index_quick(path: str) -> bool:
             if key.endswith(".block_count"):
                 seen_arch = True
     return False
+
+
+def gguf_kind_quick(path: str) -> str:
+    """Fast header-only classification (`'lora'`, `'cvec'`, or `'gguf'`) stopping before tokenizer arrays."""
+    size = os.path.getsize(path)
+    if size < 24:
+        return "gguf"
+    with open(path, "rb", buffering=1 << 16) as f:
+        r = _Reader(f, size)
+        if r.read(4) != _MAGIC or r.u32() not in (2, 3):
+            return "gguf"
+        n_tensors, n_kv = r.u64(), r.u64()
+        if n_kv > MAX_KV or n_tensors > MAX_TENSORS:
+            return "gguf"
+        for _ in range(min(n_kv, 64)):
+            key = r.string() or ""
+            if key.startswith("tokenizer."):
+                break
+            val = _read_value(r, r.u32())
+            if key == "general.type" and str(val).lower() == "adapter":
+                return "lora"
+            if key == "adapter.type" and str(val).lower() == "lora":
+                return "lora"
+            if key == "general.architecture" and str(val).lower() == "controlvector":
+                return "cvec"
+            if key == "general.type" and str(val).lower() == "controlvector":
+                return "cvec"
+    return "gguf"
 
 
 # Lookup tables read by row (Qwen4's per-layer n-gram embedding, DeepSeek V4.1's Engram, Gemma 4's per-layer embedding, ...).

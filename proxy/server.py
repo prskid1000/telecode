@@ -5164,10 +5164,13 @@ _REDACT_HEADERS = {"authorization", "x-api-key"}
 
 @web.middleware
 async def header_log_middleware(request: web.Request, handler):
-    """Diagnostic: append every request's method/path/headers as one JSON line
-    to data/logs/request_headers.log. Captures the full `anthropic-beta` set
-    (and the `?beta=true` query) that the body dumps in request_log don't show.
-    Secrets are redacted. Best-effort — never blocks the request on failure."""
+    """Diagnostic: append API/proxy request method/path/headers to data/logs/request_headers.log."""
+    p = request.path
+    if request.method == "GET" and (
+        p.startswith(("/shared/", "/design/app/", "/design/editor/", "/static/"))
+        or p in ("/team", "/tasks", "/lab", "/telelab", "/design", "/ui", "/ui/legacy", "/favicon.ico")
+    ):
+        return await handler(request)
     try:
         hdrs = {}
         for k, v in request.headers.items():
@@ -5320,6 +5323,12 @@ async def start_proxy_background() -> web.AppRunner | None:
         await design_preview.start_background()
     except Exception:
         log.exception("design preview: failed to start")
+
+    try:
+        from services.design import generate as design_generate
+        asyncio.create_task(design_generate.engines_status(wait=True))
+    except Exception:
+        log.debug("design engines prewarm failed", exc_info=True)
 
     return runner
 
