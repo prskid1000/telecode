@@ -226,6 +226,7 @@ def build_placement_overrides(mode: Any, body: dict[str, Any] | None = None) -> 
         ov.update({
             "ctx_size": int(data.get("ctx_size") or 65536),
             "parallel": int(data.get("parallel") or 1),
+            "cache_prompt": False,
             "lmcache": False,
             "lmcache_ram_mb": 0,
             "lmcache_disk": False,
@@ -772,10 +773,11 @@ async def lab_chat(request: web.Request) -> web.Response:
         "temperature": float(body.get("temperature", 0.0)),
         "seed": int(body.get("seed", 42)),
         "max_tokens": max(1, min(512, int(body.get("max_tokens", 128)))),
+        "cache_prompt": False,
         "stream": False,
     }
     try:
-        st, data = await _proxy_llama("POST", "/v1/chat/completions", json_body=req, timeout=45.0)
+        st, data = await _proxy_llama("POST", "/v1/chat/completions", json_body=req, timeout=180.0)
         if st != 200 or not isinstance(data, dict):
             return web.json_response(data if isinstance(data, dict) else {"error": str(data)}, status=st)
         ch = (data.get("choices") or [{}])[0]
@@ -1397,6 +1399,7 @@ async def damage_map_run(request: web.Request) -> web.Response:
             "temperature": temp,
             "seed": s,
             "max_tokens": max_tok,
+            "cache_prompt": False,
             "stream": False,
         }
         st, resp = await _proxy_llama("POST", "/v1/chat/completions", json_body=req, timeout=60.0)
