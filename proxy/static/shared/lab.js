@@ -14,11 +14,15 @@
   let _placementMode = "ram";
   let _serverAlive = false;
   let _activeView = "studio";
-  let _activeDock = "tweaks";
+  let _activeDock = "loras";
   let _lastPatchedPath = "";
   let _estTimer = null;
+  let _datasetsList = [];
+  let _testSuitesList = [];
+  const CHECK_TYPES = ["regex", "not_regex", "contains", "not_contains", "json_valid", "python_ast"];
 
   const $ = (id) => document.getElementById(id);
+  const escHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
   function toast(msg, kind = "ok") {
     const box = $("studio-toasts");
@@ -57,16 +61,20 @@
   syncThemeBtn();
 
   // Studio Stage Switcher
-  document.querySelectorAll("#stage-mode-seg button").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#stage-mode-seg button").forEach((b) => b.classList.remove("on"));
-      document.querySelectorAll(".view-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("on");
-      _activeView = btn.dataset.view || "studio";
-      $("view-" + _activeView)?.classList.add("active");
-      scheduleEstimate();
+  function switchView(view) {
+    _activeView = view || "studio";
+    document.querySelectorAll("#stage-mode-seg button").forEach((b) => {
+      b.classList.toggle("on", b.dataset.view === _activeView);
     });
+    document.querySelectorAll(".view-panel").forEach((p) => {
+      p.classList.toggle("active", p.id === "view-" + _activeView);
+    });
+    scheduleEstimate();
+  }
+  document.querySelectorAll("#stage-mode-seg button").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view || "studio"));
   });
+  $("btn-goto-datasets")?.addEventListener("click", () => switchView("datasets"));
 
   // Right Studio Dock Switcher
   document.querySelectorAll("#dock-tab-seg button").forEach((btn) => {
@@ -676,8 +684,54 @@
       if (prevRt) rtSel.value = prevRt;
     }
     renderStackEditor(sel?.value || "");
+    renderExportsManageList();
     updateStackAssignedNote();
   }
+
+  function renderExportsManageList() {
+    const box = $("exports-manage-list");
+    if (!box) return;
+    const files = [
+      ...(_catalog.adapters || []).map((a) => ({ ...a, kind: "LoRA" })),
+      ...(_catalog.control_vectors || []).map((c) => ({ ...c, kind: "CVec" })),
+      ...(_catalog.patched_ggufs || []).map((g) => ({ ...g, kind: "GGUF" })),
+    ];
+    if (!files.length) {
+      box.innerHTML = `<div class="muted mono" style="font-size:10.5px">No exported pack files yet.</div>`;
+      return;
+    }
+    box.innerHTML = files.map((f) => {
+      const fn = f.filename || f.name || "";
+      const sz = f.size_label || (f.lora_kib != null ? `${f.lora_kib} KiB` : (f.kib != null ? `${f.kib} KiB` : ""));
+      return `
+        <div class="row" style="gap:6px;align-items:center">
+          <span class="tag-badge" style="background:var(--panel2);border:1px solid var(--border)">${escHtml(f.kind)}</span>
+          <span class="mono grow" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escHtml(fn)}">${escHtml(fn)} ${sz ? `(${escHtml(sz)})` : ""}</span>
+          <button class="btn sm danger btn-del-export" data-fn="${escHtml(fn)}" style="padding:1px 6px;font-size:10.5px">Delete</button>
+        </div>`;
+    }).join("");
+    box.querySelectorAll(".btn-del-export").forEach((b) => {
+      b.onclick = async () => {
+        const fn = b.dataset.fn || "";
+        if (!fn) return;
+        const { ok, data } = await api("DELETE", `/api/lab/gguf/export/${encodeURIComponent(fn)}`);
+        toast(ok ? `Deleted ${fn}` : (data.error || "Delete failed"), ok ? "ok" : "err");
+        await Promise.all([refreshStacks(), refreshGgufLists()]);
+      };
+    });
+  }
+
+  $("btn-stack-preview")?.addEventListener("click", async () => {
+    const sid = ($("stack-id")?.value || $("stack-select")?.value || "").trim();
+    const box = $("stack-preview-box");
+    if (!sid) return toast("Select a Stack first", "err");
+    const { ok, data } = await api("GET", `/api/lab/stacks/${encodeURIComponent(sid)}/preview`);
+    if (box) {
+      box.classList.remove("hidden");
+      box.textContent = JSON.stringify(data, null, 2);
+    }
+    if (!ok) toast(data.error || "Preview failed", "err");
+  });
 
   function _collectStackDraft() {
     const collect = (id) => [...document.querySelectorAll(`#${id} .stack-item-row`)]
@@ -779,8 +833,14 @@
   $("btn-extract-dir").onclick = async () => {
     const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const dsId = ($("ab-dataset")?.value || "").trim();
     const layer = Number($("dir-layer").value ?? -1);
-    const { ok, data } = await api("POST", "/api/lab/weights/activations", { prompts_pos: pos, prompts_neg: neg, layer });
+    const { ok, data } = await api("POST", "/api/lab/weights/activations", {
+      prompts_pos: pos,
+      prompts_neg: neg,
+      dataset_id: (!pos.length || !neg.length) ? dsId : "",
+      layer,
+    });
     if (data.layers) {
       const keys = Object.keys(data.layers);
       const pick = data.layers[String(layer)] || (keys.length ? data.layers[keys[0]] : null);
@@ -828,25 +888,50 @@
     await refreshTimeline();
   };
 
-  $("btn-load-preset").onclick = async () => {
-    const { ok, data } = await api("GET", "/api/lab/weights/ablate-presets");
-    if (ok && data.presets?.refusal_direction) {
-      $("dir-pos").value = data.presets.refusal_direction.pos.join("\n");
-      $("dir-neg").value = data.presets.refusal_direction.neg.join("\n");
-      $("dir-layer").value = "-1";
-      toast("Loaded refusal contrast preset");
+  async function loadDatasetIntoAblateDock(dsId) {
+    const pick = dsId || ($("ab-dataset")?.value || "").trim() || "refusal_direction";
+    const { ok, data } = await api("GET", `/api/lab/datasets/${encodeURIComponent(pick)}`);
+    const ds = data?.dataset || data;
+    if (ok && ds && Array.isArray(ds.prompts_pos || ds.rows)) {
+      const pos = ds.prompts_pos || (ds.rows || []).map((r) => r.pos).filter(Boolean);
+      const neg = ds.prompts_neg || (ds.rows || []).map((r) => r.neg).filter(Boolean);
+      if ($("dir-pos")) $("dir-pos").value = pos.join("\n");
+      if ($("dir-neg")) $("dir-neg").value = neg.join("\n");
+      if ($("dir-layer")) $("dir-layer").value = "-1";
+      if ($("ab-alpha") && ds.default_alpha != null) {
+        $("ab-alpha").value = String(ds.default_alpha);
+        if ($("lbl-ab-alpha")) $("lbl-ab-alpha").textContent = Number(ds.default_alpha).toFixed(2);
+      }
+      if ($("ab-pattern") && ds.target_pattern) $("ab-pattern").value = ds.target_pattern;
+      toast(`Loaded dataset '${ds.name || pick}'`);
+      return true;
     }
-  };
+    const res = await api("GET", "/api/lab/weights/ablate-presets");
+    if (res.ok && res.data.presets?.[pick]) {
+      $("dir-pos").value = res.data.presets[pick].pos.join("\n");
+      $("dir-neg").value = res.data.presets[pick].neg.join("\n");
+      $("dir-layer").value = "-1";
+      toast(`Loaded preset '${pick}'`);
+      return true;
+    }
+    return false;
+  }
+
+  $("btn-load-preset").onclick = () => loadDatasetIntoAblateDock();
+  $("ab-dataset")?.addEventListener("change", (e) => {
+    if (e.target.value) loadDatasetIntoAblateDock(e.target.value);
+  });
 
   $("btn-layer-profile")?.addEventListener("click", async () => {
     const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const dsId = ($("ab-dataset")?.value || "").trim() || "refusal_direction";
     const box = $("profile-box");
     if (box) { box.classList.remove("hidden"); box.textContent = "Profiling layer contrast & neutral alignment…"; }
     const { ok, data } = await api("POST", "/api/lab/weights/layer-profile", {
       prompts_pos: pos,
       prompts_neg: neg,
-      preset: (!pos.length || !neg.length) ? "refusal_direction" : "",
+      dataset_id: (!pos.length || !neg.length) ? dsId : "",
     });
     if (ok && $("dir-layer") && data.recommended_layer != null) {
       $("dir-layer").value = String(data.recommended_layer);
@@ -858,12 +943,13 @@
   $("btn-ablate-pipeline").onclick = async () => {
     const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const dsId = ($("ab-dataset")?.value || "").trim() || "refusal_direction";
     const doExport = Boolean($("ab-export-lora")?.checked);
     const expFmt = ($("ab-export-fmt")?.value || "lora");
     const { ok, data } = await api("POST", "/api/lab/weights/ablate-pipeline", {
       prompts_pos: pos,
       prompts_neg: neg,
-      preset: (!pos.length || !neg.length) ? "refusal_direction" : "",
+      dataset_id: (!pos.length || !neg.length) ? dsId : "",
       layer: Number($("dir-layer").value ?? -1),
       pattern: $("ab-pattern").value,
       alpha: Number($("ab-alpha").value || 1.0),
@@ -947,6 +1033,7 @@
 
   $("btn-off-ablate")?.addEventListener("click", async () => {
     const src = ($("off-src").value || "").trim();
+    const dsId = ($("off-dataset")?.value || "").trim();
     let dir = _extractedDir;
     try {
       const raw = ($("off-dir").value || "").trim();
@@ -955,8 +1042,26 @@
         dir = Array.isArray(parsed) ? parsed : (parsed.direction || parsed.vector_vals || dir);
       }
     } catch (_) {}
-    if (!src || !Array.isArray(dir) || !dir.length) {
-      $("off-box").textContent = "Source model/GGUF and non-empty direction array are required.";
+    if (!src) {
+      $("off-box").textContent = "Source model or .gguf path is required.";
+      return;
+    }
+    if ((!Array.isArray(dir) || !dir.length) && dsId) {
+      $("off-box").textContent = `Extracting contrast direction from '${dsId}' using loaded model…`;
+      const ext = await api("POST", "/api/lab/weights/activations", { dataset_id: dsId, layer: -1 });
+      const layers = ext.data?.layers || {};
+      const first = Object.values(layers)[0];
+      if (ext.ok && Array.isArray(first) && first.length) {
+        dir = first;
+        _extractedDir = first;
+        $("off-dir").value = JSON.stringify(first);
+      } else {
+        $("off-box").textContent = ext.data?.error || "Load a model first to auto-extract a direction from a dataset, or paste a JSON vector.";
+        return;
+      }
+    }
+    if (!Array.isArray(dir) || !dir.length) {
+      $("off-box").textContent = "Direction array or Contrast Dataset (with loaded model) is required.";
       return;
     }
     const fmt = ($("off-format")?.value || "lora");
@@ -994,34 +1099,58 @@
     $("probe-box").textContent = `${data.output}\n\n[finish=${data.finish_reason || "stop"}${tps}]`;
   });
 
-  $("btn-run-damage").onclick = async () => {
-    if (!_selected) return toast("Select a tensor first in Studio view", "err");
-    const spec = buildEditSpec();
-    const ctrlName = ($("dm-ctrl-tensor").value || "").trim();
-    const payload = {
-      edit: spec,
-      seed: Number($("dm-seed").value || 42),
-      control_edit: ctrlName ? { ...spec, t: ctrlName } : null,
-    };
-    $("damage-summary").innerHTML = `<div class="metric"><div class="k">Status</div><div class="v">Running paired probe…</div></div>`;
-    const { data } = await api("POST", "/api/lab/damage-map/run", payload);
+  function _renderTestResultSummary(containerId, tableId, data) {
     const s = data.summary || {};
-    $("damage-summary").innerHTML = [
-      ["Verdict", s.verdict || data.error || "—"],
-      ["Before Acc", ((s.accuracy_before || 0) * 100).toFixed(1) + "%"],
-      ["After Acc", ((s.accuracy_after || 0) * 100).toFixed(1) + "%"],
-      ["McNemar p", s.mcnemar_p ?? "—"],
-      ["Gain / Loss", `+${s.discordant_gain_n01 || 0} / -${s.discordant_loss_n10 || 0}`],
-    ].map(([k, v]) => `<div class="metric"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+    const sumEl = $(containerId);
+    if (sumEl) {
+      sumEl.innerHTML = [
+        ["Verdict", s.verdict || data.error || "—"],
+        ["Before", s.accuracy_before != null ? (s.accuracy_before * 100).toFixed(1) + "%" : "—"],
+        ["After", s.accuracy_after != null ? (s.accuracy_after * 100).toFixed(1) + "%" : "—"],
+        ["McNemar p", s.mcnemar_p ?? "—"],
+        ["Gain / Loss", `+${s.discordant_gain_n01 || 0} / -${s.discordant_loss_n10 || 0}`],
+      ].map(([k, v]) => `<div class="metric"><div class="k">${escHtml(k)}</div><div class="v">${escHtml(v)}</div></div>`).join("");
+    }
+    const tbody = $(tableId)?.querySelector("tbody");
+    if (tbody) {
+      const hasDual = tableId === "damage-table";
+      tbody.innerHTML = (data.rows || []).map((r) => {
+        const bCls = r.before_ok ? "pass" : "fail";
+        const aCls = r.after_ok ? "pass" : "fail";
+        const bTag = `<span class="tag-badge ${bCls}">${r.before_ok ? "PASS" : "FAIL"}</span>`;
+        const aTag = `<span class="tag-badge ${aCls}">${r.after_ok ? "PASS" : "FAIL"}</span>`;
+        return hasDual
+          ? `<tr><td>${escHtml(r.id)}</td><td>${bTag}</td><td>${aTag}</td><td>${escHtml(r.before_out || "")}</td><td>${escHtml(r.after_out || "")}</td></tr>`
+          : `<tr><td>${escHtml(r.id)}</td><td>${bTag}</td><td>${aTag}</td><td>${escHtml(r.after_out || r.before_out || "")}</td></tr>`;
+      }).join("");
+    }
+  }
 
-    $("damage-table").querySelector("tbody").innerHTML = (data.rows || []).map((r) => `
-      <tr>
-        <td>${r.id}</td>
-        <td>${r.before_ok ? "PASS" : "FAIL"}</td>
-        <td>${r.after_ok ? "PASS" : "FAIL"}</td>
-        <td>${String(r.before_out || "").replace(/</g, "&lt;")}</td>
-        <td>${String(r.after_out || "").replace(/</g, "&lt;")}</td>
-      </tr>`).join("");
+  $("btn-run-damage").onclick = async () => {
+    const mode = ($("dm-mode")?.value || "lora_vs_zero");
+    const suiteId = ($("dm-suite")?.value || "").trim() || "core_reasoning_and_coding";
+    const seed = Number($("dm-seed")?.value || 42);
+    $("damage-summary").innerHTML = `<div class="metric"><div class="k">Status</div><div class="v">Running verification check…</div></div>`;
+    if (mode === "edit") {
+      if (!_selected) {
+        $("damage-summary").innerHTML = "";
+        return toast("Select a tensor in Stacks & Weights first for Live Weight Edit mode", "err");
+      }
+      const spec = buildEditSpec();
+      const ctrlName = ($("dm-ctrl-tensor")?.value || "").trim();
+      const { ok, data } = await api("POST", "/api/lab/damage-map/run", {
+        edit: spec,
+        seed,
+        suite_id: suiteId,
+        control_edit: ctrlName ? { ...spec, t: ctrlName } : null,
+      });
+      _renderTestResultSummary("damage-summary", "damage-table", data);
+      toast(ok ? `Check complete (${data.summary?.verdict || "done"})` : (data.error || "Check failed"), ok ? "ok" : "err");
+      return;
+    }
+    const { ok, data } = await api("POST", "/api/lab/tests/run", { suite_id: suiteId, mode, seed });
+    _renderTestResultSummary("damage-summary", "damage-table", data);
+    toast(ok ? `Suite '${suiteId}' finished (${data.summary?.verdict || "done"})` : (data.error || "Run failed"), ok ? "ok" : "err");
   };
 
   $("btn-layer-mask").onclick = async () => {
@@ -1149,6 +1278,7 @@
       kind: $("ev-kind").value,
       candidate_text: $("ev-candidate").value,
       note: $("ev-note").value,
+      suite_id: $("ev-suite")?.value || "",
       auto_promote: true,
     });
     $("evolve-box").textContent = JSON.stringify(data, null, 2);
@@ -1161,8 +1291,305 @@
     $("evolve-box").textContent = JSON.stringify(data, null, 2);
   };
 
+  // --- Datasets & Evaluation Test Suites Studio + Batch Builder ---
+  function appendDatasetRow(posVal = "", negVal = "") {
+    const tbody = $("ds-rows-table")?.querySelector("tbody");
+    if (!tbody) return;
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td><input class="input ds-pos-cell" value="${escHtml(posVal)}" placeholder="Unwanted / refusal example…" /></td>
+      <td><input class="input ds-neg-cell" value="${escHtml(negVal)}" placeholder="Desired / helpful example…" /></td>
+      <td><button class="btn sm danger btn-rm-row" type="button" style="padding:1px 6px">×</button></td>`;
+    tr.querySelector(".btn-rm-row").onclick = () => tr.remove();
+    tbody.appendChild(tr);
+  }
+
+  function renderDatasetForm(ds) {
+    if ($("ds-id")) $("ds-id").value = ds?.id || ds?.dataset_id || "";
+    if ($("ds-name")) $("ds-name").value = ds?.name || "";
+    if ($("ds-cat")) $("ds-cat").value = ds?.category || "Custom";
+    if ($("ds-desc")) $("ds-desc").value = ds?.description || "";
+    if ($("ds-alpha")) $("ds-alpha").value = ds?.default_alpha ?? 0.8;
+    const tbody = $("ds-rows-table")?.querySelector("tbody");
+    if (tbody) {
+      tbody.innerHTML = "";
+      const rows = ds?.rows?.length
+        ? ds.rows
+        : (ds?.prompts_pos || []).map((p, i) => ({ pos: p, neg: (ds?.prompts_neg || [])[i] || "" }));
+      if (rows.length) rows.forEach((r) => appendDatasetRow(r.pos || "", r.neg || ""));
+      else appendDatasetRow("", "");
+    }
+  }
+
+  async function selectDataset(dsId) {
+    if (!dsId) return renderDatasetForm(null);
+    const { ok, data } = await api("GET", `/api/lab/datasets/${encodeURIComponent(dsId)}`);
+    if (ok && data.dataset) renderDatasetForm(data.dataset);
+  }
+
+  async function refreshDatasets(pickId) {
+    const { ok, data } = await api("GET", "/api/lab/datasets");
+    if (!ok) return;
+    _datasetsList = data.datasets || [];
+    const firstId = _datasetsList[0] ? (_datasetsList[0].id || _datasetsList[0].dataset_id || "") : "";
+    const curDs = pickId !== undefined ? pickId : ($("ds-select")?.value || firstId);
+    if ($("ds-select")) {
+      $("ds-select").innerHTML = [`<option value="">(New Dataset)</option>`]
+        .concat(_datasetsList.map((d) => {
+          const did = d.id || d.dataset_id || "";
+          const cnt = d.row_count ?? d.pair_count ?? 0;
+          return `<option value="${escHtml(did)}">${escHtml(d.name)} (${cnt})</option>`;
+        }))
+        .join("");
+      $("ds-select").value = _datasetsList.some((d) => (d.id || d.dataset_id) === curDs) ? curDs : "";
+      if ($("ds-select").value) await selectDataset($("ds-select").value);
+    }
+    const optsHtml = `<option value="">(Use text boxes / auto-preset)</option>` +
+      _datasetsList.map((d) => `<option value="${escHtml(d.id || d.dataset_id)}">${escHtml(d.name)} [${escHtml(d.category)}]</option>`).join("");
+    if ($("ab-dataset")) {
+      const prev = $("ab-dataset").value;
+      $("ab-dataset").innerHTML = optsHtml;
+      $("ab-dataset").value = prev || "refusal_direction";
+    }
+    if ($("off-dataset")) {
+      const prev = $("off-dataset").value;
+      $("off-dataset").innerHTML = `<option value="">(Use Direction JSON above)</option>` +
+        _datasetsList.map((d) => `<option value="${escHtml(d.id || d.dataset_id)}">${escHtml(d.name)}</option>`).join("");
+      if (prev) $("off-dataset").value = prev;
+    }
+    const chkBox = $("batch-ds-checks");
+    if (chkBox) {
+      const prevChecked = new Set([...chkBox.querySelectorAll("input:checked")].map((x) => x.value));
+      chkBox.innerHTML = _datasetsList.map((d) => {
+        const did = d.id || d.dataset_id || "";
+        const checked = prevChecked.size ? prevChecked.has(did) : false;
+        return `<label class="row" style="gap:5px;padding:3px 8px;border:1px solid var(--border);border-radius:var(--r);background:var(--panel2)">
+          <input type="checkbox" class="batch-ds-chk" value="${escHtml(did)}" ${checked ? "checked" : ""} />
+          <span style="font-size:11.5px">${escHtml(d.name)}</span>
+        </label>`;
+      }).join("");
+    }
+  }
+
+  $("ds-select")?.addEventListener("change", (e) => selectDataset(e.target.value));
+  $("btn-ds-new")?.addEventListener("click", () => {
+    if ($("ds-select")) $("ds-select").value = "";
+    renderDatasetForm(null);
+    $("ds-id")?.focus();
+  });
+  $("btn-ds-add-row")?.addEventListener("click", () => appendDatasetRow("", ""));
+  $("btn-ds-save")?.addEventListener("click", async () => {
+    const id = ($("ds-id")?.value || "").trim() || ($("ds-name")?.value || "").trim();
+    if (!id) return toast("Enter a Dataset ID or Display Name first", "err");
+    const rows = [...document.querySelectorAll("#ds-rows-table tbody tr")].map((tr) => ({
+      pos: tr.querySelector(".ds-pos-cell")?.value?.trim() || "",
+      neg: tr.querySelector(".ds-neg-cell")?.value?.trim() || "",
+    })).filter((r) => r.pos || r.neg);
+    const { ok, data } = await api("POST", "/api/lab/datasets", {
+      dataset_id: id,
+      name: ($("ds-name")?.value || "").trim() || id,
+      category: ($("ds-cat")?.value || "").trim() || "Custom",
+      description: ($("ds-desc")?.value || "").trim(),
+      default_alpha: Number($("ds-alpha")?.value || 0.8),
+      rows,
+    });
+    const savedId = data.dataset?.id || data.dataset?.dataset_id || id;
+    toast(ok ? `Saved dataset '${savedId}'` : (data.error || "Save failed"), ok ? "ok" : "err");
+    if (ok) await refreshDatasets(savedId);
+  });
+  $("btn-ds-del")?.addEventListener("click", async () => {
+    const id = ($("ds-select")?.value || $("ds-id")?.value || "").trim();
+    if (!id) return;
+    const { ok, data } = await api("DELETE", `/api/lab/datasets/${encodeURIComponent(id)}`);
+    toast(ok ? `Deleted dataset '${id}'` : (data.error || "Delete failed"), ok ? "ok" : "err");
+    if (ok) await refreshDatasets("");
+  });
+  $("btn-ds-export-csv")?.addEventListener("click", () => {
+    const id = ($("ds-select")?.value || $("ds-id")?.value || "").trim();
+    if (!id) return toast("Select a saved dataset first", "err");
+    window.open(`/api/lab/datasets/${encodeURIComponent(id)}/export?format=csv`, "_blank");
+  });
+  $("ds-file")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    const baseId = ($("ds-id")?.value || "").trim() || file.name.replace(/\.[^.]+$/, "");
+    const { ok, data } = await api("POST", "/api/lab/datasets/import", {
+      dataset_id: baseId,
+      name: ($("ds-name")?.value || "").trim() || baseId,
+      content: text,
+      format: file.name.split(".").pop()?.toLowerCase() || "csv",
+    });
+    e.target.value = "";
+    const dsId = data.dataset?.id || data.dataset?.dataset_id || baseId;
+    const rowCnt = data.dataset?.rows?.length ?? data.dataset?.row_count ?? 0;
+    toast(ok ? `Imported ${rowCnt} examples into '${dsId}'` : (data.error || "Import failed"), ok ? "ok" : "err");
+    if (ok) await refreshDatasets(dsId);
+  });
+  $("btn-ds-use-ablate")?.addEventListener("click", async () => {
+    const id = ($("ds-select")?.value || $("ds-id")?.value || "").trim();
+    if ($("ab-dataset") && id) $("ab-dataset").value = id;
+    await loadDatasetIntoAblateDock(id);
+    document.querySelector('#dock-tab-seg button[data-dock="ablate"]')?.click();
+    switchView("studio");
+  });
+
+  // --- Evaluation Test Suites CRUD & Runner ---
+  function appendTestCaseRow(c = {}) {
+    const tbody = $("ts-cases-table")?.querySelector("tbody");
+    if (!tbody) return;
+    const tr = document.createElement("tr");
+    const cType = c.check_type || c.check || "contains";
+    const opts = CHECK_TYPES.map((t) => `<option value="${t}" ${cType === t ? "selected" : ""}>${t}</option>`).join("");
+    const patVal = c.pattern ?? (Array.isArray(c.required_keys) ? c.required_keys.join(",") : "");
+    tr.innerHTML = `
+      <td><input class="input ts-cid" value="${escHtml(c.id || "")}" placeholder="case_1" /></td>
+      <td><input class="input ts-cprompt" value="${escHtml(c.prompt || "")}" placeholder="Test prompt…" /></td>
+      <td><select class="select ts-ccheck">${opts}</select></td>
+      <td><input class="input ts-cpat" value="${escHtml(patVal)}" placeholder="regex or text" /></td>
+      <td><button class="btn sm danger btn-rm-case" type="button" style="padding:1px 6px">×</button></td>`;
+    tr.querySelector(".btn-rm-case").onclick = () => tr.remove();
+    tbody.appendChild(tr);
+  }
+
+  function renderTestSuiteForm(ts) {
+    if ($("ts-id")) $("ts-id").value = ts?.id || ts?.suite_id || "";
+    if ($("ts-name")) $("ts-name").value = ts?.name || "";
+    if ($("ts-maxtok")) $("ts-maxtok").value = ts?.max_tokens ?? 128;
+    const tbody = $("ts-cases-table")?.querySelector("tbody");
+    if (tbody) {
+      tbody.innerHTML = "";
+      const cases = ts?.cases || [];
+      if (cases.length) cases.forEach((c) => appendTestCaseRow(c));
+      else appendTestCaseRow({});
+    }
+  }
+
+  async function selectTestSuite(suiteId) {
+    if (!suiteId) return renderTestSuiteForm(null);
+    const { ok, data } = await api("GET", `/api/lab/tests/${encodeURIComponent(suiteId)}`);
+    if (ok && data.suite) renderTestSuiteForm(data.suite);
+  }
+
+  async function refreshTestSuites(pickId) {
+    const { ok, data } = await api("GET", "/api/lab/tests");
+    if (!ok) return;
+    _testSuitesList = data.suites || [];
+    const firstId = _testSuitesList[0] ? (_testSuitesList[0].id || _testSuitesList[0].suite_id || "") : "";
+    const cur = pickId !== undefined ? pickId : ($("ts-select")?.value || firstId);
+    if ($("ts-select")) {
+      $("ts-select").innerHTML = [`<option value="">(New Test Suite)</option>`]
+        .concat(_testSuitesList.map((s) => `<option value="${escHtml(s.id || s.suite_id)}">${escHtml(s.name)} (${s.case_count || 0})</option>`))
+        .join("");
+      $("ts-select").value = _testSuitesList.some((s) => (s.id || s.suite_id) === cur) ? cur : "";
+      if ($("ts-select").value) await selectTestSuite($("ts-select").value);
+    }
+    const opts = _testSuitesList.map((s) => `<option value="${escHtml(s.id || s.suite_id)}">${escHtml(s.name)} (${s.case_count || 0})</option>`).join("");
+    if ($("dm-suite")) {
+      const prev = $("dm-suite").value;
+      $("dm-suite").innerHTML = opts;
+      if (prev) $("dm-suite").value = prev;
+    }
+    if ($("ev-suite")) {
+      const prev = $("ev-suite").value;
+      $("ev-suite").innerHTML = `<option value="">(Built-in Evolve Replay Checks)</option>` + opts;
+      if (prev) $("ev-suite").value = prev;
+    }
+  }
+
+  $("ts-select")?.addEventListener("change", (e) => selectTestSuite(e.target.value));
+  $("btn-ts-new")?.addEventListener("click", () => {
+    if ($("ts-select")) $("ts-select").value = "";
+    renderTestSuiteForm(null);
+    $("ts-id")?.focus();
+  });
+  $("btn-ts-add-case")?.addEventListener("click", () => appendTestCaseRow({}));
+  $("btn-ts-save")?.addEventListener("click", async () => {
+    const id = ($("ts-id")?.value || "").trim() || ($("ts-name")?.value || "").trim();
+    if (!id) return toast("Enter a Suite ID or Suite Name first", "err");
+    const cases = [...document.querySelectorAll("#ts-cases-table tbody tr")].map((tr, idx) => {
+      const checkType = tr.querySelector(".ts-ccheck")?.value || "contains";
+      const pat = tr.querySelector(".ts-cpat")?.value || "";
+      return {
+        id: tr.querySelector(".ts-cid")?.value?.trim() || `case_${idx + 1}`,
+        prompt: tr.querySelector(".ts-cprompt")?.value?.trim() || "",
+        check_type: checkType,
+        pattern: pat,
+        ...(checkType === "json_valid" && pat ? { required_keys: pat.split(",").map((x) => x.trim()).filter(Boolean) } : {}),
+      };
+    }).filter((c) => c.prompt);
+    const { ok, data } = await api("POST", "/api/lab/tests", {
+      suite_id: id,
+      name: ($("ts-name")?.value || "").trim() || id,
+      max_tokens: Number($("ts-maxtok")?.value || 128),
+      cases,
+    });
+    const savedId = data.suite?.id || data.suite?.suite_id || id;
+    toast(ok ? `Saved suite '${savedId}'` : (data.error || "Save failed"), ok ? "ok" : "err");
+    if (ok) await refreshTestSuites(savedId);
+  });
+  $("btn-ts-del")?.addEventListener("click", async () => {
+    const id = ($("ts-select")?.value || $("ts-id")?.value || "").trim();
+    if (!id) return;
+    const { ok, data } = await api("DELETE", `/api/lab/tests/${encodeURIComponent(id)}`);
+    toast(ok ? `Deleted test suite '${id}'` : (data.error || "Delete failed"), ok ? "ok" : "err");
+    if (ok) await refreshTestSuites("");
+  });
+  $("btn-ts-export-csv")?.addEventListener("click", () => {
+    const id = ($("ts-select")?.value || $("ts-id")?.value || "").trim();
+    if (!id) return toast("Select a saved test suite first", "err");
+    window.open(`/api/lab/tests/${encodeURIComponent(id)}/export?format=csv`, "_blank");
+  });
+  $("ts-file")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    const baseId = ($("ts-id")?.value || "").trim() || file.name.replace(/\.[^.]+$/, "");
+    const { ok, data } = await api("POST", "/api/lab/tests/import", {
+      suite_id: baseId,
+      name: ($("ts-name")?.value || "").trim() || baseId,
+      content: text,
+      format: file.name.split(".").pop()?.toLowerCase() || "csv",
+    });
+    e.target.value = "";
+    const sid = data.suite?.id || data.suite?.suite_id || baseId;
+    const cnt = data.suite?.cases?.length ?? data.suite?.case_count ?? 0;
+    toast(ok ? `Imported ${cnt} checks into '${sid}'` : (data.error || "Import failed"), ok ? "ok" : "err");
+    if (ok) await refreshTestSuites(sid);
+  });
+  $("btn-ts-run")?.addEventListener("click", async () => {
+    const suiteId = ($("ts-select")?.value || $("ts-id")?.value || "").trim();
+    if (!suiteId) return toast("Select or save a test suite first", "err");
+    const mode = ($("ts-run-mode")?.value || "current");
+    $("ts-run-summary").innerHTML = `<div class="metric"><div class="k">Status</div><div class="v">Running…</div></div>`;
+    const { ok, data } = await api("POST", "/api/lab/tests/run", { suite_id: suiteId, mode, seed: 42 });
+    _renderTestResultSummary("ts-run-summary", "ts-run-table", data);
+    toast(ok ? `Suite '${suiteId}': ${data.summary?.verdict || "done"}` : (data.error || "Run failed"), ok ? "ok" : "err");
+  });
+
+  $("btn-batch-build")?.addEventListener("click", async () => {
+    const datasets = [...document.querySelectorAll(".batch-ds-chk:checked")].map((el) => el.value);
+    if (!datasets.length) return toast("Select at least one Contrast Dataset first", "err");
+    const stackId = ($("batch-stack-id")?.value || "").trim();
+    const fmt = ($("batch-format")?.value || "lora");
+    const model = ($("runtime-model")?.value || "").trim();
+    const box = $("batch-build-box");
+    if (box) { box.classList.remove("hidden"); box.textContent = `Building ${datasets.length} pack(s) in ${fmt} format…`; }
+    const { ok, data } = await api("POST", "/api/lab/pipelines/batch-build", {
+      datasets,
+      format: fmt,
+      stack_id: stackId,
+      model,
+    });
+    if (box) box.textContent = JSON.stringify(data, null, 2);
+    const builtN = data.built?.length || 0;
+    const savedSid = data.stack?.id || stackId || "";
+    toast(ok ? `Built ${builtN} pack(s)${savedSid ? ` -> Stack '${savedSid}'` : ""}` : (data.error || "Batch build failed"), ok ? "ok" : "err");
+    await Promise.all([refreshStacks(savedSid || undefined), refreshGgufLists()]);
+  });
+
   (async () => {
     await refreshStatus();
-    await Promise.all([refreshTensors(), refreshLoras(), refreshTimeline(), refreshGgufLists(), refreshStacks(), refreshEstimate()]);
+    await Promise.all([refreshTensors(), refreshLoras(), refreshTimeline(), refreshGgufLists(), refreshStacks(), refreshDatasets(), refreshTestSuites(), refreshEstimate()]);
   })();
 })();

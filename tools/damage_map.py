@@ -119,13 +119,13 @@ async def run_probe_suite(
     seed: int = 42,
 ) -> list[ProbeEvalResult]:
     """Execute deterministic `temp=0.0, seed=seed` evaluation over `probes`."""
+    from services.lab_datasets import evaluate_probe_case
     suite = probes or DEFAULT_PROBES
     results: list[ProbeEvalResult] = []
     for item in suite:
         pid = str(item.get("id") or "probe")
         prompt = str(item.get("prompt") or "")
-        pat = str(item.get("pattern") or "")
         txt = await infer_fn(prompt, seed, 0.0)
-        ok = check_probe_match(txt, pat) if pat else bool(txt.strip())
+        ok = evaluate_probe_case(item, txt)
         results.append(ProbeEvalResult(probe_id=pid, passed=ok, output=txt))
     return results

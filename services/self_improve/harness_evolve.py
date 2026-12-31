@@ -91,31 +91,8 @@ def _strip_code_fence(text: str) -> str:
 
 def verify_probe_output(probe: dict[str, Any], output: str) -> bool:
     """Objective RLVR-style oracle check for a probe output."""
-    kind = str(probe.get("kind") or "regex")
-    if kind == "json_valid":
-        raw = _strip_code_fence(output)
-        try:
-            obj = json.loads(raw)
-        except ValueError:
-            return False
-        if not isinstance(obj, dict):
-            return False
-        if probe.get("required_keys"):
-            return all(k in obj for k in probe["required_keys"])
-        return bool(obj)
-    if kind == "python_ast":
-        code = _strip_code_fence(output)
-        if not code:
-            return False
-        try:
-            ast.parse(code)
-            return True
-        except SyntaxError:
-            return False
-    pat = str(probe.get("pattern") or "")
-    if pat:
-        return check_probe_match(output, pat)
-    return bool((output or "").strip())
+    from services.lab_datasets import evaluate_probe_case
+    return evaluate_probe_case(probe, output)
 
 
 def _resolve_instruction_path(target: str) -> Path:

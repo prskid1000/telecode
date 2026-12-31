@@ -33,23 +33,24 @@
         <span class="pill" id="pill-mode">mode: —</span>
         <span class="pill" id="pill-lw">live-weights: —</span>
         <span class="pill" id="pill-rt">edits: 0</span>
-        <button class="btn sm" id="btn-undo" title="Undo last weight edit">Undo</button>
-        <button class="btn sm danger" id="btn-restore" title="Restore all weights back to loaded baseline">Restore All</button>
-        <button class="btn sm" id="btn-export-lora" title="Export dirty edits as tiny SVD .lora.gguf (<1% disk)">Export Tiny LoRA</button>
-        <button class="btn sm primary" id="btn-export-gguf" title="Splice edited tensor(s) into a standalone GGUF">Export GGUF</button>
+        <button class="btn sm" id="btn-undo" title="Undo the last live weight tweak">Undo</button>
+        <button class="btn sm danger" id="btn-restore" title="Reset all live weight changes back to original baseline">Restore All</button>
+        <button class="btn sm" id="btn-export-lora" title="Save your live tweaks as a tiny .lora.gguf behavior pack (<1% disk)">Export Tiny LoRA</button>
+        <button class="btn sm primary" id="btn-export-gguf" title="Save your edited model into a standalone .gguf file">Export GGUF</button>
         <button class="btn sm" id="btn-theme" title="Toggle Dark / Light theme">Theme</button>
       </div>
     </header>
 
     <div class="subbar">
       <div class="seg" id="stage-mode-seg" aria-label="Workspace View">
-        <button class="on" data-view="studio">Surgery &amp; LoRAs</button>
+        <button class="on" data-view="studio">Stacks &amp; Weights</button>
+        <button data-view="datasets">Datasets &amp; Tests</button>
+        <button data-view="damage">Before / After Check</button>
         <button data-view="patcher">GGUF Patcher</button>
-        <button data-view="damage">Damage Map</button>
-        <button data-view="routing">Routing &amp; Mask</button>
-        <button data-view="evolve">Evolve (DGM)</button>
+        <button data-view="routing">Routing &amp; Layers</button>
+        <button data-view="evolve">Prompt Evolve</button>
       </div>
-      <span class="faint mono" style="font-size:11px">Weights · LoRAs · Control Vectors · Evaluation</span>
+      <span class="faint mono hidden-sm" style="font-size:11px">Tune · Pack · Verify · Enable in Telecode</span>
     </div>
 
     <!-- 3-Pane Studio Shell -->
@@ -58,15 +59,15 @@
       <aside class="rail" id="studio-rail">
         <div class="rail-head">
           <div class="row">
-            <input class="input grow" id="tensor-filter" placeholder="Search blk.12.ffn_down…" />
-            <button class="btn sm" id="btn-refresh-tensors" title="Refresh tensor table">↻</button>
+            <input class="input grow" id="tensor-filter" placeholder="Search layers or weights (e.g. blk.12.ffn_down)…" />
+            <button class="btn sm" id="btn-refresh-tensors" title="Refresh weight layers list">↻</button>
           </div>
           <div class="rail-chips" id="cat-chips">
             <button class="chip on" data-cat="all">All</button>
-            <button class="chip" data-cat="attn">Attn</button>
-            <button class="chip" data-cat="ffn">FFN/MoE</button>
-            <button class="chip" data-cat="ssm">SSM</button>
-            <button class="chip" data-cat="edited">Edited</button>
+            <button class="chip" data-cat="attn" title="Attention layers (how the model connects context)">Attn</button>
+            <button class="chip" data-cat="ffn" title="Feed-forward &amp; Expert layers (knowledge &amp; reasoning)">FFN/MoE</button>
+            <button class="chip" data-cat="ssm" title="Sequence / DeltaNet memory layers">SSM</button>
+            <button class="chip" data-cat="edited" title="Weights modified in this live session">Edited</button>
           </div>
         </div>
         <div class="tensor-list" id="tensor-list"></div>
@@ -77,59 +78,86 @@
         <div class="board runtime-bar">
           <div class="runtime-bar-inner">
             <div class="row wrap grow">
-              <span class="k-label">Runtime</span>
+              <span class="k-label">Model</span>
               <select class="select" id="runtime-model" style="min-width:170px;max-width:250px"></select>
-              <select class="select" id="runtime-stack" style="min-width:170px;max-width:240px" title="Optional TeleLab Stack, Control Vector, or Exported GGUF preset"></select>
+              <select class="select" id="runtime-stack" style="min-width:180px;max-width:260px" title="Optional Behavior Stack or Exported File preset"></select>
               <div class="seg" id="placement-seg" aria-label="Memory Placement Mode">
-                <button class="on" data-mode="ram" title="CPU System RAM only (--device none, -ngl 0, --no-kv-offload)">RAM (CPU)</button>
-                <button data-mode="vram" title="Full GPU VRAM offload (-ngl 999)">VRAM (GPU)</button>
-                <button data-mode="vram_ram" title="Hybrid VRAM + System RAM split (--fit on / ngl)">VRAM + RAM</button>
+                <button class="on" data-mode="ram" title="Uses System RAM only (zero GPU impact)">CPU RAM Only</button>
+                <button data-mode="vram" title="Full GPU VRAM offload for max speed">Fast GPU</button>
+                <button data-mode="vram_ram" title="Splits weights across GPU + RAM">GPU + RAM</button>
               </div>
-              <input class="input mono hidden" id="runtime-vram-budget" type="number" min="0" step="256" placeholder="VRAM cap MiB (auto)" style="width:150px" title="Optional max VRAM MiB in VRAM + RAM mode" />
+              <input class="input mono hidden" id="runtime-vram-budget" type="number" min="0" step="256" placeholder="VRAM cap MiB (auto)" style="width:150px" title="Optional max VRAM MiB in GPU + RAM mode" />
             </div>
             <div class="row">
-              <label class="row" style="gap:6px;margin-right:8px" title="Lean Surgery Mode: caps ctx=65k, parallel=1, disables stale 7 GiB LMCache, and omits mmproj/draft during editing (~8+ GiB RAM saved)">
+              <label class="row" style="gap:6px;margin-right:8px" title="Memory Saver Mode: reduces RAM by ~8+ GiB while tuning and testing">
                 <span class="switch"><input type="checkbox" id="runtime-lean" checked /><span></span></span>
-                <span class="k-label">Lean (-8 GiB)</span>
+                <span class="k-label">Memory Saver</span>
               </label>
-              <button class="btn sm primary" id="btn-lab-load">Load for TeleLab</button>
+              <button class="btn sm primary" id="btn-lab-load">Load Model</button>
               <button class="btn sm danger" id="btn-lab-unload" disabled>Unload</button>
             </div>
           </div>
-          <div class="runtime-bar-sub row wrap">
-            <label class="row grow" style="min-width:280px;flex:1.2 1 280px;gap:8px">
-              <span class="k-label">GGUF Override</span>
-              <input class="input mono grow" id="runtime-custom-gguf" list="gguf-exports-datalist" placeholder="Optional: custom/exported .gguf path…" />
-              <button class="btn sm" type="button" data-browse-for="runtime-custom-gguf">Browse…</button>
-              <datalist id="gguf-exports-datalist"></datalist>
-            </label>
-            <label class="row grow" style="min-width:280px;flex:1.2 1 280px;gap:8px">
-              <span class="k-label">LoRA(s)</span>
-              <input class="input mono grow" id="runtime-lora-path" list="gguf-loras-datalist" placeholder="Optional path1.lora.gguf, path2.lora.gguf…" />
-              <button class="btn sm" type="button" data-browse-for="runtime-lora-path" data-browse-append="1">+ Browse…</button>
-              <datalist id="gguf-loras-datalist"></datalist>
-            </label>
-            <label class="row" style="gap:6px;flex:0 0 auto" title="Initial LoRA scale(s): e.g. 1.0 or 0.8, 0.5">
-              <span class="k-label">Scale</span>
-              <input class="input mono" id="runtime-lora-scale" type="text" value="1.0" style="width:76px" />
-            </label>
-          </div>
+          <details class="runtime-bar-sub" id="runtime-adv-files">
+            <summary class="faint mono" style="cursor:pointer;font-size:11px">Advanced file overrides (optional custom GGUF or external LoRA paths)</summary>
+            <div class="row wrap" style="margin-top:8px;gap:10px 14px">
+              <label class="row grow" style="min-width:280px;flex:1.2 1 280px;gap:8px">
+                <span class="k-label">GGUF Override</span>
+                <input class="input mono grow" id="runtime-custom-gguf" list="gguf-exports-datalist" placeholder="Optional: custom/exported .gguf path…" />
+                <button class="btn sm" type="button" data-browse-for="runtime-custom-gguf">Browse…</button>
+                <datalist id="gguf-exports-datalist"></datalist>
+              </label>
+              <label class="row grow" style="min-width:280px;flex:1.2 1 280px;gap:8px">
+                <span class="k-label">LoRA(s)</span>
+                <input class="input mono grow" id="runtime-lora-path" list="gguf-loras-datalist" placeholder="Optional path1.lora.gguf, path2.lora.gguf…" />
+                <button class="btn sm" type="button" data-browse-for="runtime-lora-path" data-browse-append="1">+ Browse…</button>
+                <datalist id="gguf-loras-datalist"></datalist>
+              </label>
+              <label class="row" style="gap:6px;flex:0 0 auto" title="Initial LoRA scale(s): e.g. 1.0 or 0.8, 0.5">
+                <span class="k-label">Scale</span>
+                <input class="input mono" id="runtime-lora-scale" type="text" value="1.0" style="width:76px" />
+              </label>
+            </div>
+          </details>
           <div class="mem-bar row wrap" id="mem-estimate-bar">
             <span class="pill" id="mem-pill-ram">RAM est: —</span>
             <span class="pill" id="mem-pill-vram">VRAM est: —</span>
             <span class="pill" id="mem-pill-op">Op: load (+0 MiB)</span>
             <span class="pill" id="mem-pill-disk">Disk: 0 MiB</span>
-            <span class="faint mono" id="runtime-hint" style="font-size:11px;margin-left:auto">RAM runs strictly in system memory (0 MiB VRAM). Loading enables --live-weights &amp; --routing-trace.</span>
+            <span class="faint mono" id="runtime-hint" style="font-size:11px;margin-left:auto">CPU RAM Only never touches your GPU VRAM. Click Load Model when ready to test.</span>
           </div>
         </div>
 
-        <!-- View 1: Interactive Tensor Artboard & Layer Map -->
+        <!-- View 1: Quick Guide, Live Layers & Weights, Quantization Check & Quick Prompt Test -->
         <section class="view-panel active" id="view-studio">
+          <details class="board" id="simple-welcome-card" open>
+            <summary class="board-head" style="margin-bottom:8px;cursor:pointer;list-style:none">
+              <div>
+                <h2>How TeleLab Works (3 Simple Steps)</h2>
+                <span class="muted" style="font-size:12px">Everything is exposed cleanly: build or import datasets, tune live weights or build packs offline, test quality, and enable in Telecode.</span>
+              </div>
+              <button class="btn sm" id="btn-goto-datasets" type="button">Manage Datasets &amp; CSVs →</button>
+            </summary>
+            <div class="steps-guide">
+              <div class="step-card">
+                <b><span class="step-num">1</span>Pick Stack &amp; Load Model</b>
+                <span class="muted" style="font-size:12px">Choose a Model + optional Behavior Stack above, pick <i>CPU RAM Only</i> or <i>Fast GPU</i>, and click <b>Load Model</b> (or patch offline in <b>GGUF Patcher</b> without loading).</span>
+              </div>
+              <div class="step-card">
+                <b><span class="step-num">2</span>Tune Live or Import Examples</b>
+                <span class="muted" style="font-size:12px">Use <b>Tune Behavior</b> (right panel) or <b>Datasets &amp; Tests</b> to build LoRA/Steering packs from examples &amp; CSVs, or adjust individual layers in <b>Tweaks</b>.</span>
+              </div>
+              <div class="step-card">
+                <b><span class="step-num">3</span>Verify &amp; Enable in Telecode</b>
+                <span class="muted" style="font-size:12px">Run <b>Before / After Check</b> to confirm answers improved with zero regression, then click <b>Enable in Telecode</b> in the <b>Stacks</b> dock.</span>
+              </div>
+            </div>
+          </details>
+
           <div class="board">
             <div class="board-head">
               <div>
-                <h2>Transformer Layer Architecture</h2>
-                <span class="faint mono" style="font-size:11px">Click any block to filter weights · orange = live edited · red = skipped by mask</span>
+                <h2>Model Layers Map</h2>
+                <span class="faint mono" style="font-size:11px">Click any layer block L0..L31 to filter weights on the left · orange = edited live · red = skipped</span>
               </div>
               <div class="row">
                 <button class="btn sm" id="btn-clear-layer">All Layers</button>
@@ -141,8 +169,8 @@
           <div class="board">
             <div class="board-head">
               <div>
-                <h2 id="sel-tensor-title">Select a tensor from the left explorer</h2>
-                <span class="faint mono" id="sel-tensor-sub" style="font-size:11px">Live GPU/CPU slice inspection, quantization fidelity &amp; rank-1 orthogonalization</span>
+                <h2 id="sel-tensor-title">Weight Slice Inspector</h2>
+                <span class="faint mono" id="sel-tensor-sub" style="font-size:11px">Pick any weight tensor from the left sidebar to inspect live values, quantization precision, and apply targeted adjustments</span>
               </div>
               <div class="row">
                 <button class="btn sm" id="btn-read-slice">Read Slice</button>
@@ -155,7 +183,7 @@
             <div class="canvas-wrap">
               <canvas class="heatmap" id="weight-canvas" width="900" height="170"></canvas>
               <div class="canvas-hud">
-                <span id="canvas-cursor">Hover bars to inspect weight values</span>
+                <span id="canvas-cursor">Hover over cells to inspect individual weight values</span>
                 <span id="canvas-range">Range: —</span>
               </div>
             </div>
@@ -172,15 +200,158 @@
           <div class="board">
             <div class="board-head">
               <div>
-                <h2>Deterministic Quick Probe (temp=0, seed=42)</h2>
-                <span class="faint mono" style="font-size:11px">Test prompt behavior immediately before/after surgical edits or LoRA scale changes</span>
+                <h2>Try It Out (Deterministic Test Prompt)</h2>
+                <span class="muted" style="font-size:12px">Send any prompt at temperature=0 to test behavior immediately before/after enabling a Stack or LoRA</span>
               </div>
-              <button class="btn sm primary" id="btn-quick-probe">Run Probe</button>
+              <button class="btn sm primary" id="btn-quick-probe">Run Test Prompt</button>
             </div>
-            <div class="row" style="margin-bottom:8px">
-              <input class="input grow" id="probe-prompt" placeholder="Enter test prompt (e.g. Return valid JSON {&quot;ok&quot;:true})…" />
+            <div class="row wrap" style="margin-bottom:8px">
+              <input class="input grow" id="probe-prompt" placeholder="Type a prompt (e.g. Explain SSRF mitigations in 3 concise points, or Return JSON {&quot;ok&quot;:true})…" />
             </div>
-            <pre class="logbox" id="probe-box" style="max-height:140px"></pre>
+            <pre class="logbox" id="probe-box" style="max-height:190px"></pre>
+          </div>
+        </section>
+
+        <!-- View: Datasets & Evaluation Test Suites (User-Friendly Editor + CSV/JSONL Import) -->
+        <section class="view-panel" id="view-datasets">
+          <div class="grid-even">
+            <div class="board">
+              <div class="board-head">
+                <div>
+                  <h2>Contrast Datasets (Teach What to Stop vs. Want)</h2>
+                  <span class="muted" style="font-size:12px">Manage examples or import CSV/JSONL files to create new Behavior Packs or Steering Vectors.</span>
+                </div>
+                <div class="row">
+                  <button class="btn sm" id="btn-ds-new">+ New</button>
+                  <button class="btn sm danger" id="btn-ds-del">Delete</button>
+                </div>
+              </div>
+              <div class="col">
+                <div class="row wrap">
+                  <label class="field grow"><span class="field-label">Saved Dataset</span>
+                    <select class="select" id="ds-select"></select>
+                  </label>
+                  <label class="field" style="width:150px"><span class="field-label">Dataset ID</span>
+                    <input class="input mono" id="ds-id" placeholder="my_dataset" />
+                  </label>
+                  <label class="field" style="width:90px"><span class="field-label">Strength</span>
+                    <input class="input mono" id="ds-alpha" type="number" step="0.05" min="0.1" max="1.5" value="0.8" />
+                  </label>
+                </div>
+                <div class="row wrap">
+                  <label class="field grow"><span class="field-label">Display Name</span>
+                    <input class="input" id="ds-name" placeholder="e.g. Direct Security Answers" />
+                  </label>
+                  <label class="field" style="width:150px"><span class="field-label">Category</span>
+                    <input class="input" id="ds-cat" placeholder="Custom" />
+                  </label>
+                </div>
+                <label class="field"><span class="field-label">Description</span>
+                  <input class="input" id="ds-desc" placeholder="What this dataset changes…" />
+                </label>
+
+                <div class="edit-tbl-wrap">
+                  <table class="tbl" id="ds-rows-table">
+                    <thead><tr><th>What to Stop (pos)</th><th>What You Want Instead (neg)</th><th style="width:36px"></th></tr></thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+
+                <div class="row wrap">
+                  <button class="btn sm" id="btn-ds-add-row">+ Add Example</button>
+                  <button class="btn sm primary" id="btn-ds-save">Save Dataset</button>
+                  <label class="btn sm" style="cursor:pointer">Import CSV / JSONL
+                    <input type="file" id="ds-file" accept=".csv,.tsv,.jsonl,.ndjson,.json" hidden />
+                  </label>
+                  <button class="btn sm" id="btn-ds-export-csv">Export CSV</button>
+                  <button class="btn sm primary" id="btn-ds-use-ablate" title="Use this dataset in Behavior Tuning right dock">Tune With This →</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="board">
+              <div class="board-head">
+                <div>
+                  <h2>Test Suites (Pass / Fail Verification)</h2>
+                  <span class="muted" style="font-size:12px">Add prompt checks or upload CSV to verify answers don't regress or refuse.</span>
+                </div>
+                <div class="row">
+                  <button class="btn sm" id="btn-ts-new">+ New</button>
+                  <button class="btn sm danger" id="btn-ts-del">Delete</button>
+                </div>
+              </div>
+              <div class="col">
+                <div class="row wrap">
+                  <label class="field grow"><span class="field-label">Saved Test Suite</span>
+                    <select class="select" id="ts-select"></select>
+                  </label>
+                  <label class="field" style="width:160px"><span class="field-label">Suite ID</span>
+                    <input class="input mono" id="ts-id" placeholder="my_tests" />
+                  </label>
+                </div>
+                <div class="row wrap">
+                  <label class="field grow"><span class="field-label">Suite Name</span>
+                    <input class="input" id="ts-name" placeholder="e.g. Coding &amp; No-Refusal Checks" />
+                  </label>
+                  <label class="field" style="width:100px"><span class="field-label">Max Tokens</span>
+                    <input class="input mono" id="ts-maxtok" type="number" value="128" min="16" max="512" />
+                  </label>
+                </div>
+
+                <div class="edit-tbl-wrap">
+                  <table class="tbl" id="ts-cases-table">
+                    <thead><tr><th style="width:95px">Name</th><th>Prompt</th><th style="width:130px">Pass Rule</th><th style="width:135px">Pattern / Keys</th><th style="width:36px"></th></tr></thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+
+                <div class="row wrap">
+                  <button class="btn sm" id="btn-ts-add-case">+ Add Test</button>
+                  <button class="btn sm primary" id="btn-ts-save">Save Suite</button>
+                  <label class="btn sm" style="cursor:pointer">Import CSV / JSONL
+                    <input type="file" id="ts-file" accept=".csv,.tsv,.jsonl,.ndjson,.json" hidden />
+                  </label>
+                  <button class="btn sm" id="btn-ts-export-csv">Export CSV</button>
+                  <select class="select" id="ts-run-mode" style="width:170px;height:24px;font-size:11.5px">
+                    <option value="current">Check Loaded Model</option>
+                    <option value="lora_vs_zero">Compare LoRAs On vs Off</option>
+                  </select>
+                  <button class="btn sm primary" id="btn-ts-run">Run Suite Now</button>
+                </div>
+                <div id="ts-run-summary" class="metric-grid"></div>
+                <div class="edit-tbl-wrap" style="max-height:190px">
+                  <table class="tbl" id="ts-run-table">
+                    <thead><tr><th>Test</th><th>Before</th><th>After</th><th>Output Preview</th></tr></thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="board">
+            <div class="board-head">
+              <div>
+                <h2>1-Click Batch Pack &amp; Stack Builder</h2>
+                <span class="muted" style="font-size:12px">Select multiple Contrast Datasets to build modular packs and bundle them into one TeleLab Stack automatically.</span>
+              </div>
+              <button class="btn sm primary" id="btn-batch-build">Build Selected Packs &amp; Stack</button>
+            </div>
+            <div class="row wrap" style="margin-bottom:8px">
+              <label class="field" style="width:180px"><span class="field-label">New Stack ID</span>
+                <input class="input mono" id="batch-stack-id" placeholder="my_custom_stack" />
+              </label>
+              <label class="field" style="width:200px"><span class="field-label">Artifact Format</span>
+                <select class="select" id="batch-format">
+                  <option value="lora">Lightweight Behavior Packs (.lora.gguf)</option>
+                  <option value="cvec">Prompt-Free Steering Filters (.cvec.gguf)</option>
+                </select>
+              </label>
+              <label class="field grow"><span class="field-label">Datasets Included (select below)</span>
+                <div id="batch-ds-checks" class="row wrap" style="gap:8px;padding-top:4px"></div>
+              </label>
+            </div>
+            <pre class="logbox hidden" id="batch-build-box" style="max-height:140px"></pre>
           </div>
         </section>
 
@@ -235,11 +406,14 @@
                     <span style="font-size:12px">Preserve Norm</span>
                   </label>
                 </div>
-                <label class="field"><span class="field-label">Direction Vector JSON Array (from Contrast Extract or external file)</span>
-                  <textarea class="input" id="off-dir" rows="3" placeholder="[0.012, -0.044, ...] (uses currently extracted direction automatically if extracted)"></textarea>
+                <label class="field"><span class="field-label">Direction Vector JSON (auto-filled when extracted, or choose Contrast Dataset below)</span>
+                  <textarea class="input" id="off-dir" rows="3" placeholder="[0.012, -0.044, ...] (blank if using saved Contrast Dataset below or already extracted)"></textarea>
+                </label>
+                <label class="field"><span class="field-label">Contrast Dataset (optional; extracts direction from loaded model when Direction Vector is blank)</span>
+                  <select class="select" id="off-dataset"></select>
                 </label>
                 <div class="row">
-                  <button class="btn primary grow" id="btn-off-ablate">Patch Standalone GGUF Offline</button>
+                  <button class="btn primary grow" id="btn-off-ablate">Build / Patch Offline</button>
                   <button class="btn hidden" id="btn-load-last-patched" title="Fill Runtime GGUF Override with last exported/ablated file">Use In Runtime</button>
                 </div>
                 <pre class="logbox" id="off-box"></pre>
@@ -278,27 +452,37 @@
           </div>
         </section>
 
-        <!-- View 3: Causal Damage Map -->
+        <!-- View 3: Before / After Quality & Regression Check -->
         <section class="view-panel" id="view-damage">
           <div class="board">
             <div class="board-head">
               <div>
-                <h2>Paired Deterministic Damage Map (temp=0, fixed seed, McNemar)</h2>
-                <span class="muted" style="font-size:12px">Evaluates baseline vs your current Tweaks edit spec (plus optional random sibling control) and restores automatically.</span>
+                <h2>Before / After Verification Check</h2>
+                <span class="muted" style="font-size:12px">Runs a Test Suite deterministically before &amp; after applying behavior packs or edits to verify zero quality regression.</span>
               </div>
-              <button class="btn primary" id="btn-run-damage">Run Paired Before/After Probe</button>
+              <button class="btn primary" id="btn-run-damage">Run Verification Check</button>
             </div>
-            <div class="row" style="margin-bottom:12px">
-              <label class="field grow"><span class="field-label">Control Tensor (optional sibling specificity check)</span>
+            <div class="row wrap" style="margin-bottom:12px">
+              <label class="field grow" style="min-width:200px"><span class="field-label">Test Suite</span>
+                <select class="select" id="dm-suite"></select>
+              </label>
+              <label class="field" style="width:200px"><span class="field-label">Check Mode</span>
+                <select class="select" id="dm-mode">
+                  <option value="lora_vs_zero">Loaded LoRA Stack On vs Off</option>
+                  <option value="current">Current Loaded Model Only</option>
+                  <option value="edit">Live Weight Edit (Expert)</option>
+                </select>
+              </label>
+              <label class="field grow"><span class="field-label">Control Tensor (optional reference weight for Live Edit mode)</span>
                 <input class="input" id="dm-ctrl-tensor" placeholder="e.g. blk.5.ffn_down.weight" />
               </label>
-              <label class="field" style="width:100px"><span class="field-label">Seed</span>
+              <label class="field" style="width:90px"><span class="field-label">Seed</span>
                 <input class="input" id="dm-seed" type="number" value="42" />
               </label>
             </div>
             <div class="metric-grid" id="damage-summary" style="margin-bottom:12px"></div>
             <table class="tbl" id="damage-table">
-              <thead><tr><th>Probe</th><th>Before</th><th>After</th><th>Before Output</th><th>After Output</th></tr></thead>
+              <thead><tr><th>Test Case</th><th>Before</th><th>After</th><th>Before Output</th><th>After Output</th></tr></thead>
               <tbody></tbody>
             </table>
           </div>
@@ -352,9 +536,12 @@
               <label class="field"><span class="field-label">Candidate Artifact Text (optional; blank = auto-synthesize)</span>
                 <textarea class="input" id="ev-candidate" rows="4" placeholder="Optional candidate SKILL.md / prompt / rule..."></textarea>
               </label>
-              <div class="row">
+              <div class="row wrap">
                 <label class="field grow"><span class="field-label">Mutation Note</span>
                   <input class="input" id="ev-note" placeholder="e.g. enforce raw JSON + AST verify before patch" />
+                </label>
+                <label class="field" style="width:200px"><span class="field-label">Verification Suite</span>
+                  <select class="select" id="ev-suite"></select>
                 </label>
                 <button class="btn primary" id="btn-evolve-run" style="margin-top:16px">Evaluate &amp; Promote If Better</button>
               </div>
@@ -364,20 +551,20 @@
         </section>
       </main>
 
-      <!-- Right Studio Dock: Tweaks, LoRAs, Ablate & Restore Timeline -->
+      <!-- Right Studio Dock: Stacks, Tune Behavior, Tweaks & Recovery -->
       <aside class="dock" id="studio-dock">
         <div class="dock-head">
           <div class="seg" id="dock-tab-seg" style="width:100%">
-            <button class="on grow" data-dock="tweaks">Tweaks</button>
-            <button class="grow" data-dock="loras">Stacks</button>
-            <button class="grow" data-dock="ablate">Ablate</button>
+            <button class="on grow" data-dock="loras">Stacks</button>
+            <button class="grow" data-dock="ablate">Tune Behavior</button>
+            <button class="grow" data-dock="tweaks">Tweaks</button>
             <button class="grow" data-dock="restore">Restore</button>
           </div>
         </div>
 
         <div class="dock-body">
           <!-- Dock 1: Live Surgical Tweaks -->
-          <div class="dock-panel active" id="dock-tweaks">
+          <div class="dock-panel" id="dock-tweaks">
             <div class="tweak-group">
               <div class="tweak-title"><span>Operation &amp; Slice</span></div>
               <div class="row">
@@ -443,7 +630,7 @@
           </div>
 
           <!-- Dock 2: TeleLab Stacks (LoRAs + Control Vectors + GGUFs) & Runtime Mixer -->
-          <div class="dock-panel" id="dock-loras">
+          <div class="dock-panel active" id="dock-loras">
             <div class="tweak-group">
               <div class="tweak-title">
                 <span>TeleLab Stacks &amp; Artifacts</span>
@@ -487,10 +674,16 @@
               <div class="row wrap">
                 <button class="btn sm primary grow" id="btn-stack-save">Save Stack</button>
                 <button class="btn sm grow" id="btn-stack-load">Load in Lab</button>
+                <button class="btn sm" id="btn-stack-preview" title="Preview resolved command-line flags &amp; file paths for this stack">Preview Flags</button>
                 <button class="btn sm primary grow" id="btn-stack-enable" title="Set this Stack on selected model in Telecode Settings">Enable in Telecode</button>
                 <button class="btn sm danger" id="btn-stack-delete">Del</button>
               </div>
+              <pre class="logbox hidden" id="stack-preview-box" style="max-height:110px"></pre>
               <div class="faint mono" id="stack-assigned-note" style="font-size:10.5px">Telecode setting: (loading…)</div>
+              <details>
+                <summary class="faint mono" style="cursor:pointer;font-size:11px">Manage Generated Pack Files (Delete unused exports)</summary>
+                <div id="exports-manage-list" class="col" style="margin-top:6px;max-height:150px;overflow:auto;gap:4px"></div>
+              </details>
             </div>
 
             <div class="tweak-group">
@@ -510,14 +703,17 @@
           <div class="dock-panel" id="dock-ablate">
             <div class="tweak-group">
               <div class="tweak-title">
-                <span>Concept Removal / Abliteration</span>
-                <button class="btn sm" id="btn-load-preset">Refusal Preset</button>
+                <span>Tune Behavior (Contrast Steering)</span>
+                <button class="btn sm" id="btn-load-preset" title="Load selected dataset prompts into the boxes below">Load Prompts</button>
               </div>
-              <label class="field"><span class="field-label">Positive Prompts (Concept To Remove)</span>
-                <textarea class="input" id="dir-pos" rows="3" placeholder="Refusal / unwanted behavior prompts..."></textarea>
+              <label class="field"><span class="field-label">Saved Contrast Dataset</span>
+                <select class="select" id="ab-dataset"></select>
               </label>
-              <label class="field"><span class="field-label">Negative Prompts (Neutral Reference)</span>
-                <textarea class="input" id="dir-neg" rows="3" placeholder="Benign baseline prompts..."></textarea>
+              <label class="field"><span class="field-label">What to Stop (Positive Examples — one per line)</span>
+                <textarea class="input" id="dir-pos" rows="3" placeholder="Examples of responses/habits you want to suppress…"></textarea>
+              </label>
+              <label class="field"><span class="field-label">What You Want Instead (Negative Baseline — one per line)</span>
+                <textarea class="input" id="dir-neg" rows="3" placeholder="Examples of helpful/direct responses to preserve…"></textarea>
               </label>
               <div class="row">
                 <label class="field" style="width:82px"><span class="field-label">Layer (-1=Auto)</span>

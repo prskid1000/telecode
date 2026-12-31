@@ -199,3 +199,92 @@ async def harness_evolve_rollback(target: str, node_id: str) -> str:
         await _lab_req("POST", "/api/lab/evolve/rollback", body={"target": target, "node_id": node_id}),
         indent=2,
     )
+
+
+@mcp_app.tool()
+async def lab_datasets_manage(
+    action: str = "list",
+    dataset_id: str = "",
+    content: str = "",
+    fmt: str = "csv",
+    name: str = "",
+) -> str:
+    """Manage TeleLab contrast datasets (`list`, `get`, `import`, `export`, `delete`)."""
+    act = (action or "list").strip().lower()
+    if act == "list":
+        return json.dumps(await _lab_req("GET", "/api/lab/datasets"), indent=2)
+    if act == "get":
+        return json.dumps(await _lab_req("GET", f"/api/lab/datasets/{dataset_id}"), indent=2)
+    if act == "import":
+        return json.dumps(
+            await _lab_req("POST", "/api/lab/datasets/import", body={"dataset_id": dataset_id, "content": content, "format": fmt, "name": name}),
+            indent=2,
+        )
+    if act == "export":
+        return json.dumps(await _lab_req("GET", f"/api/lab/datasets/{dataset_id}/export", params={"format": fmt}), indent=2)
+    if act == "delete":
+        return json.dumps(await _lab_req("DELETE", f"/api/lab/datasets/{dataset_id}"), indent=2)
+    return json.dumps({"success": False, "error": f"Unknown dataset action: {action}"})
+
+
+@mcp_app.tool()
+async def lab_test_suite_run(
+    action: str = "run",
+    suite_id: str = "",
+    mode: str = "current",
+    content: str = "",
+    fmt: str = "csv",
+) -> str:
+    """Manage or run TeleLab verification test suites (`list`, `get`, `import`, `run`, `delete`)."""
+    act = (action or "run").strip().lower()
+    if act == "list":
+        return json.dumps(await _lab_req("GET", "/api/lab/tests"), indent=2)
+    if act == "get":
+        return json.dumps(await _lab_req("GET", f"/api/lab/tests/{suite_id}"), indent=2)
+    if act == "import":
+        return json.dumps(
+            await _lab_req("POST", "/api/lab/tests/import", body={"suite_id": suite_id, "content": content, "format": fmt}),
+            indent=2,
+        )
+    if act == "run":
+        return json.dumps(await _lab_req("POST", "/api/lab/tests/run", body={"suite_id": suite_id, "mode": mode}), indent=2)
+    if act == "delete":
+        return json.dumps(await _lab_req("DELETE", f"/api/lab/tests/{suite_id}"), indent=2)
+    return json.dumps({"success": False, "error": f"Unknown test suite action: {action}"})
+
+
+@mcp_app.tool()
+async def lab_stack_manage(
+    action: str = "list",
+    stack_id: str = "",
+    model: str = "",
+    adapters: Optional[list[Any]] = None,
+    control_vectors: Optional[list[Any]] = None,
+    path_override: str = "",
+    layer_drop_range: str = "",
+    description: str = "",
+) -> str:
+    """List, preview, save, delete, or enable TeleLab Stacks (`adapters`, `control_vectors`, `path_override`, `layer_drop_range`)."""
+    act = (action or "list").strip().lower()
+    if act == "list":
+        return json.dumps(await _lab_req("GET", "/api/lab/stacks"), indent=2)
+    if act == "preview":
+        return json.dumps(await _lab_req("GET", f"/api/lab/stacks/{stack_id}/preview", params={"model": model} if model else None), indent=2)
+    if act == "save":
+        return json.dumps(
+            await _lab_req("POST", "/api/lab/stacks", body={
+                "stack_id": stack_id,
+                "model": model,
+                "adapters": adapters or [],
+                "control_vectors": control_vectors or [],
+                "path_override": path_override,
+                "layer_drop_range": layer_drop_range,
+                "description": description,
+            }),
+            indent=2,
+        )
+    if act == "assign":
+        return json.dumps(await _lab_req("POST", "/api/lab/stacks/assign", body={"model": model, "telelab_stack": stack_id}), indent=2)
+    if act == "delete":
+        return json.dumps(await _lab_req("DELETE", f"/api/lab/stacks/{stack_id}"), indent=2)
+    return json.dumps({"success": False, "error": f"Unknown stack action: {action}"})

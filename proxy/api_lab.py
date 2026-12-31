@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -1175,6 +1176,15 @@ async def weights_activations(request: web.Request) -> web.Response:
         return _err("invalid JSON body")
     if not isinstance(body, dict):
         return _err("JSON object required")
+    ds_id = str(body.pop("dataset_id", "") or "").strip()
+    if ds_id and not (body.get("prompts_pos") and body.get("prompts_neg")):
+        from services.lab_datasets import dataset_prompts
+        try:
+            pos, neg, _ = dataset_prompts(ds_id)
+            body.setdefault("prompts_pos", pos)
+            body.setdefault("prompts_neg", neg)
+        except (FileNotFoundError, ValueError) as exc:
+            return _err(str(exc), 404)
     try:
         st, data = await _proxy_llama("POST", "/weights/activations", json_body=body, timeout=60.0)
         return web.json_response(data, status=st)
@@ -1184,7 +1194,8 @@ async def weights_activations(request: web.Request) -> web.Response:
 
 async def weights_ablate_presets(request: web.Request) -> web.Response:
     from tools.ablate_gguf import PRESET_CONTRASTS
-    return web.json_response({"success": True, "presets": PRESET_CONTRASTS})
+    from services.lab_datasets import list_datasets
+    return web.json_response({"success": True, "presets": PRESET_CONTRASTS, "datasets": list_datasets()})
 
 
 async def weights_layer_profile(request: web.Request) -> web.Response:
@@ -1196,12 +1207,20 @@ async def weights_layer_profile(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         return _err("JSON object required")
     from tools.ablate_gguf import PRESET_CONTRASTS, compute_layer_profile
+    from services.lab_datasets import dataset_prompts
+    ds_id = str(body.get("dataset_id") or "").strip()
+    ds_pos, ds_neg, ds_neu = ([], [], [])
+    if ds_id:
+        try:
+            ds_pos, ds_neg, ds_neu = dataset_prompts(ds_id)
+        except (FileNotFoundError, ValueError) as exc:
+            return _err(str(exc), 404)
     preset = PRESET_CONTRASTS.get(str(body.get("preset") or "").strip(), {})
-    pos = body.get("prompts_pos") or preset.get("pos") or []
-    neg = body.get("prompts_neg") or preset.get("neg") or []
-    neutral = body.get("prompts_neutral") or neg
+    pos = body.get("prompts_pos") or ds_pos or preset.get("pos") or []
+    neg = body.get("prompts_neg") or ds_neg or preset.get("neg") or []
+    neutral = body.get("prompts_neutral") or ds_neu or neg
     if not pos or not neg:
-        return _err("provide 'prompts_pos' and 'prompts_neg' (or valid 'preset')")
+        return _err("provide 'prompts_pos' and 'prompts_neg' (or valid 'dataset_id'/'preset')")
     try:
         st, act = await _proxy_llama("POST", "/weights/activations", json_body={
             "prompts_pos": pos,
@@ -1234,17 +1253,25 @@ async def weights_ablate_pipeline(request: web.Request) -> web.Response:
         return _err("JSON object required")
 
     from tools.ablate_gguf import PRESET_CONTRASTS, project_out_harmless, select_best_contrast_layer
-    preset_key = str(body.get("preset") or "").strip()
+    from services.lab_datasets import dataset_prompts
+    ds_id = str(body.get("dataset_id") or "").strip()
+    ds_pos, ds_neg, ds_neu = ([], [], [])
+    if ds_id:
+        try:
+            ds_pos, ds_neg, ds_neu = dataset_prompts(ds_id)
+        except (FileNotFoundError, ValueError) as exc:
+            return _err(str(exc), 404)
+    preset_key = str(body.get("preset") or ds_id or "").strip()
     preset = PRESET_CONTRASTS.get(preset_key, {})
-    pos = body.get("prompts_pos") or preset.get("pos") or []
-    neg = body.get("prompts_neg") or preset.get("neg") or []
+    pos = body.get("prompts_pos") or ds_pos or preset.get("pos") or []
+    neg = body.get("prompts_neg") or ds_neg or preset.get("neg") or []
     direction = body.get("direction")
     chosen_layer = int(body.get("layer", -1))
     projected = bool(body.get("projected", False))
 
     if not direction:
         if not pos or not neg:
-            return _err("provide 'direction' or both 'prompts_pos' and 'prompts_neg' (or valid 'preset')")
+            return _err("provide 'direction', 'dataset_id', or both 'prompts_pos' and 'prompts_neg' (or valid 'preset')")
         st, act = await _proxy_llama("POST", "/weights/activations", json_body={
             "prompts_pos": pos,
             "prompts_neg": neg,
@@ -1255,7 +1282,7 @@ async def weights_ablate_pipeline(request: web.Request) -> web.Response:
         chosen_layer, direction = select_best_contrast_layer(act["layers"], act.get("n_layers"))
 
         if projected:
-            neutral_prompts = body.get("prompts_neutral") or neg
+            neutral_prompts = body.get("prompts_neutral") or ds_neu or neg
             if neutral_prompts:
                 nst, nact = await _proxy_llama("POST", "/weights/activations", json_body={
                     "prompts_pos": neutral_prompts,
@@ -1461,6 +1488,15 @@ async def damage_map_run(request: web.Request) -> web.Response:
     seed = int(body.get("seed") or 42)
     max_tok = max(8, min(512, int(body.get("max_tokens") or 96)))
     probes = body.get("probes")
+    suite_id = str(body.get("suite_id") or "").strip()
+    if not (isinstance(probes, list) and probes) and suite_id:
+        from services.lab_datasets import get_test_suite
+        ts_obj = get_test_suite(suite_id)
+        if not ts_obj:
+            return _err(f"Test suite '{suite_id}' not found", 404)
+        probes = ts_obj.get("cases") or []
+        seed = int(body.get("seed") or ts_obj.get("seed") or 42)
+        max_tok = max(8, min(512, int(body.get("max_tokens") or ts_obj.get("max_tokens") or max_tok)))
 
     from tools.damage_map import DEFAULT_PROBES, run_probe_suite, score_probe_results
     suite = probes if isinstance(probes, list) and probes else DEFAULT_PROBES
@@ -1511,6 +1547,7 @@ async def damage_map_run(request: web.Request) -> web.Response:
     job_id = f"dm-{int(time.time())}"
     payload = {
         "job_id": job_id,
+        "suite_id": suite_id,
         "summary": summary,
         "rows": [
             {
@@ -1572,6 +1609,14 @@ async def evolve_propose(request: web.Request) -> web.Response:
         ch = (resp.get("choices") or [{}])[0]
         return str((ch.get("message") or {}).get("content") or "")
 
+    probes = body.get("probes")
+    suite_id = str(body.get("suite_id") or "").strip()
+    if not (isinstance(probes, list) and probes) and suite_id:
+        from services.lab_datasets import get_test_suite
+        ts_obj = get_test_suite(suite_id)
+        if not ts_obj:
+            return _err(f"Test suite '{suite_id}' not found", 404)
+        probes = ts_obj.get("cases") or []
     try:
         res = await harness_evolve.evaluate_and_archive(
             target,
@@ -1580,7 +1625,7 @@ async def evolve_propose(request: web.Request) -> web.Response:
             infer_with_artifact,
             note=str(body.get("note") or ""),
             parent_id=body.get("parent_id"),
-            probes=body.get("probes"),
+            probes=probes,
             seed=int(body.get("seed") or 42),
             auto_promote=bool(body.get("auto_promote", True)),
         )
@@ -1751,6 +1796,462 @@ async def lab_stacks_assign(request: web.Request) -> web.Response:
     })
 
 
+async def _read_import_body(request: web.Request, id_field: str) -> dict[str, Any]:
+    """Parse either JSON body or multipart/form-data file upload for CSV/JSONL/JSON imports."""
+    if request.content_type.startswith("multipart/"):
+        reader = await request.multipart()
+        out: dict[str, Any] = {}
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            name = str(part.name or "")
+            raw = await part.read(decode=False)
+            txt = raw.decode("utf-8", errors="replace")
+            if name in ("file", "content"):
+                out["content"] = txt
+                if part.filename and "." in part.filename and not out.get("format"):
+                    out["format"] = part.filename.rsplit(".", 1)[-1].lower()
+                if part.filename and not out.get(id_field):
+                    out[id_field] = Path(part.filename).stem
+            else:
+                out[name] = txt.strip()
+        return out
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("JSON object required")
+    return body
+
+
+async def lab_datasets_list(request: web.Request) -> web.Response:
+    from services.lab_datasets import list_datasets
+    return web.json_response({"success": True, "datasets": list_datasets()})
+
+
+async def lab_datasets_get(request: web.Request) -> web.Response:
+    from services.lab_datasets import get_dataset
+    did = str(request.match_info.get("dataset_id") or "").strip()
+    try:
+        ds = get_dataset(did)
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    if not ds:
+        return _err(f"Dataset '{did}' not found", 404)
+    return web.json_response({"success": True, "dataset": ds})
+
+
+async def lab_datasets_save(request: web.Request) -> web.Response:
+    from services.lab_datasets import list_datasets, save_dataset
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    did = str(body.get("id") or body.get("dataset_id") or "").strip()
+    try:
+        ds = save_dataset(
+            did,
+            name=str(body.get("name") or ""),
+            category=str(body.get("category") or "Custom"),
+            description=str(body.get("description") or ""),
+            rows=body.get("rows"),
+            prompts_pos=body.get("prompts_pos"),
+            prompts_neg=body.get("prompts_neg"),
+            prompts_neutral=body.get("prompts_neutral"),
+            default_alpha=float(body.get("default_alpha", 0.8)),
+            target_pattern=str(body.get("target_pattern") or ""),
+        )
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    return web.json_response({"success": True, "dataset": ds, "datasets": list_datasets()})
+
+
+async def lab_datasets_import(request: web.Request) -> web.Response:
+    from services.lab_datasets import import_dataset_text, list_datasets
+    try:
+        body = await _read_import_body(request, "dataset_id")
+    except Exception as exc:
+        return _err(f"invalid import payload: {exc}", 400)
+    did = str(body.get("dataset_id") or body.get("id") or "").strip()
+    content = str(body.get("content") or "")
+    try:
+        ds = import_dataset_text(
+            did,
+            content,
+            fmt=str(body.get("format") or ""),
+            name=str(body.get("name") or ""),
+            category=str(body.get("category") or "Imported"),
+            description=str(body.get("description") or ""),
+            default_alpha=float(body.get("default_alpha") or 0.8),
+        )
+    except Exception as exc:
+        return _err(f"dataset import failed: {exc}", 400)
+    return web.json_response({"success": True, "dataset": ds, "datasets": list_datasets()})
+
+
+async def lab_datasets_export(request: web.Request) -> web.Response:
+    from services.lab_datasets import export_dataset_text
+    did = str(request.match_info.get("dataset_id") or "").strip()
+    fmt = str(request.query.get("format") or "csv").strip().lower()
+    try:
+        payload, ctype = export_dataset_text(did, fmt=fmt)
+    except FileNotFoundError as exc:
+        return _err(str(exc), 404)
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    ext = "jsonl" if fmt == "jsonl" else ("json" if fmt == "json" else "csv")
+    return web.Response(
+        text=payload,
+        content_type=ctype,
+        headers={"Content-Disposition": f'attachment; filename="{did}.{ext}"'},
+    )
+
+
+async def lab_datasets_delete(request: web.Request) -> web.Response:
+    from services.lab_datasets import delete_dataset, list_datasets
+    did = str(request.match_info.get("dataset_id") or "").strip()
+    try:
+        ok = delete_dataset(did)
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    if not ok:
+        return _err(f"Dataset '{did}' not found", 404)
+    return web.json_response({"success": True, "deleted": did, "datasets": list_datasets()})
+
+
+async def lab_tests_list(request: web.Request) -> web.Response:
+    from services.lab_datasets import list_test_suites
+    return web.json_response({"success": True, "suites": list_test_suites()})
+
+
+async def lab_tests_get(request: web.Request) -> web.Response:
+    from services.lab_datasets import get_test_suite
+    sid = str(request.match_info.get("suite_id") or "").strip()
+    try:
+        ts = get_test_suite(sid)
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    if not ts:
+        return _err(f"Test suite '{sid}' not found", 404)
+    return web.json_response({"success": True, "suite": ts})
+
+
+async def lab_tests_save(request: web.Request) -> web.Response:
+    from services.lab_datasets import list_test_suites, save_test_suite
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    sid = str(body.get("id") or body.get("suite_id") or "").strip()
+    try:
+        ts = save_test_suite(
+            sid,
+            name=str(body.get("name") or ""),
+            description=str(body.get("description") or ""),
+            cases=body.get("cases") or body.get("probes"),
+            seed=int(body.get("seed") or 42),
+            max_tokens=int(body.get("max_tokens") or 128),
+        )
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    return web.json_response({"success": True, "suite": ts, "suites": list_test_suites()})
+
+
+async def lab_tests_import(request: web.Request) -> web.Response:
+    from services.lab_datasets import import_test_suite_text, list_test_suites
+    try:
+        body = await _read_import_body(request, "suite_id")
+    except Exception as exc:
+        return _err(f"invalid import payload: {exc}", 400)
+    sid = str(body.get("suite_id") or body.get("id") or "").strip()
+    content = str(body.get("content") or "")
+    try:
+        ts = import_test_suite_text(
+            sid,
+            content,
+            fmt=str(body.get("format") or ""),
+            name=str(body.get("name") or ""),
+            description=str(body.get("description") or ""),
+            seed=int(body.get("seed") or 42),
+            max_tokens=int(body.get("max_tokens") or 128),
+        )
+    except Exception as exc:
+        return _err(f"test suite import failed: {exc}", 400)
+    return web.json_response({"success": True, "suite": ts, "suites": list_test_suites()})
+
+
+async def lab_tests_export(request: web.Request) -> web.Response:
+    from services.lab_datasets import export_test_suite_text
+    sid = str(request.match_info.get("suite_id") or "").strip()
+    fmt = str(request.query.get("format") or "csv").strip().lower()
+    try:
+        payload, ctype = export_test_suite_text(sid, fmt=fmt)
+    except FileNotFoundError as exc:
+        return _err(str(exc), 404)
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    ext = "jsonl" if fmt == "jsonl" else ("json" if fmt == "json" else "csv")
+    return web.Response(
+        text=payload,
+        content_type=ctype,
+        headers={"Content-Disposition": f'attachment; filename="{sid}.{ext}"'},
+    )
+
+
+async def lab_tests_delete(request: web.Request) -> web.Response:
+    from services.lab_datasets import delete_test_suite, list_test_suites
+    sid = str(request.match_info.get("suite_id") or "").strip()
+    try:
+        ok = delete_test_suite(sid)
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    if not ok:
+        return _err(f"Test suite '{sid}' not found", 404)
+    return web.json_response({"success": True, "deleted": sid, "suites": list_test_suites()})
+
+
+async def lab_tests_run(request: web.Request) -> web.Response:
+    """Run any test suite in `current`, `lora_vs_zero` (A/B hot-toggle), or `edit` mode."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    from services.lab_datasets import get_test_suite
+    from tools.damage_map import DEFAULT_PROBES, run_probe_suite, score_probe_results
+
+    suite_id = str(body.get("suite_id") or "").strip()
+    ts_obj = get_test_suite(suite_id) if suite_id else None
+    if suite_id and not ts_obj:
+        return _err(f"Test suite '{suite_id}' not found", 404)
+    cases = body.get("cases") or (ts_obj.get("cases") if ts_obj else None) or DEFAULT_PROBES
+    seed = int(body.get("seed") or (ts_obj.get("seed") if ts_obj else 42) or 42)
+    max_tok = max(8, min(512, int(body.get("max_tokens") or (ts_obj.get("max_tokens") if ts_obj else 128) or 128)))
+    mode = str(body.get("mode") or "current").strip().lower()
+
+    if mode == "edit":
+        return await damage_map_run(request)
+
+    async def infer(prompt: str, s: int, temp: float) -> str:
+        req = {
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temp,
+            "seed": s,
+            "max_tokens": max_tok,
+            "cache_prompt": False,
+            "stream": False,
+        }
+        st, resp = await _proxy_llama("POST", "/v1/chat/completions", json_body=req, timeout=60.0)
+        if st != 200 or not isinstance(resp, dict):
+            return ""
+        ch = (resp.get("choices") or [{}])[0]
+        return str(((ch.get("message") or {}).get("content")) or "")
+
+    if mode == "lora_vs_zero":
+        st_l, data_l = await _proxy_llama("GET", "/lora-adapters", timeout=10.0)
+        adapters = data_l if isinstance(data_l, list) else (data_l.get("adapters") if isinstance(data_l, dict) else [])
+        if st_l != 200 or not adapters:
+            return _err("No runtime LoRA adapters loaded to compare on vs off (0.0)", 400)
+        orig_scales = [{"id": a["id"], "scale": float(a.get("scale", 1.0))} for a in adapters]
+        zero_scales = [{"id": a["id"], "scale": 0.0} for a in adapters]
+        try:
+            await _proxy_llama("POST", "/lora-adapters", json_body=zero_scales, timeout=15.0)
+            before = await run_probe_suite(infer, cases, seed=seed)
+            await _proxy_llama("POST", "/lora-adapters", json_body=orig_scales, timeout=15.0)
+            after = await run_probe_suite(infer, cases, seed=seed)
+        except Exception as exc:
+            try:
+                await _proxy_llama("POST", "/lora-adapters", json_body=orig_scales, timeout=10.0)
+            except Exception:
+                pass
+            return _err(f"LoRA comparison failed: {exc}", 502)
+
+        summary = score_probe_results([r.passed for r in before], [r.passed for r in after])
+        rows = [
+            {
+                "id": b.probe_id,
+                "before_ok": b.passed,
+                "after_ok": a.passed,
+                "before_out": b.output[:240],
+                "after_out": a.output[:240],
+            }
+            for b, a in zip(before, after)
+        ]
+        job_id = f"tr-{int(time.time())}"
+        payload = {"job_id": job_id, "mode": mode, "suite_id": suite_id, "summary": summary, "rows": rows}
+        _DAMAGE_JOBS[job_id] = payload
+        return web.json_response({"success": True, **payload})
+
+    # mode == "current": evaluate currently loaded model once
+    try:
+        res = await run_probe_suite(infer, cases, seed=seed)
+    except Exception as exc:
+        return _err(f"Suite evaluation failed: {exc}", 502)
+    outcomes = [r.passed for r in res]
+    summary = {
+        "n": len(res),
+        "pass_before": sum(outcomes),
+        "pass_after": sum(outcomes),
+        "accuracy_before": round(sum(outcomes) / max(1, len(res)), 4),
+        "accuracy_after": round(sum(outcomes) / max(1, len(res)), 4),
+        "accuracy_delta": 0.0,
+        "discordant_gain_n01": 0,
+        "discordant_loss_n10": 0,
+        "mcnemar_p": 1.0,
+        "verdict": "ALL_PASS" if all(outcomes) else f"{sum(outcomes)}/{len(res)} PASSED",
+    }
+    rows = [
+        {
+            "id": r.probe_id,
+            "before_ok": r.passed,
+            "after_ok": r.passed,
+            "before_out": r.output[:240],
+            "after_out": r.output[:240],
+        }
+        for r in res
+    ]
+    return web.json_response({"success": True, "mode": "current", "suite_id": suite_id, "summary": summary, "rows": rows})
+
+
+async def lab_gguf_export_delete(request: web.Request) -> web.Response:
+    """Safely delete a generated `.lora.gguf`, `.cvec.gguf`, or exported `.gguf` inside `_export_dir()`."""
+    fn = str(request.match_info.get("filename") or "").strip()
+    if not fn or Path(fn).name != fn or not fn.lower().endswith(".gguf"):
+        return _err("invalid export filename (must end with .gguf)", 400)
+    exp = _export_dir().resolve()
+    target = (exp / fn).resolve()
+    if target.parent != exp or not target.exists():
+        return _err(f"Export file '{fn}' not found", 404)
+    target.unlink()
+    from llamacpp import telelab_catalog
+    return web.json_response({"success": True, "deleted": fn, "catalog": telelab_catalog.load_catalog()})
+
+
+async def lab_stack_preview(request: web.Request) -> web.Response:
+    """Preview resolved argv flags, env vars, and estimated memory for a Stack."""
+    from llamacpp import argv as llama_argv, telelab_catalog
+    sid = str(request.match_info.get("stack_id") or "").strip()
+    model = str(request.query.get("model") or llama_cfg.default_model() or "").strip()
+    mode = str(request.query.get("mode") or "vram_ram").strip()
+    ov, scales = telelab_catalog.resolve_stack_overrides({"telelab_stack": sid})
+    preview: dict[str, Any] = {
+        "success": True,
+        "stack_id": sid,
+        "description": telelab_catalog.describe_selection(sid),
+        "overrides": ov,
+        "lora_scales": scales,
+    }
+    if model:
+        try:
+            preview["argv"] = llama_argv.build_argv(model, {"telelab_stack": sid})
+        except Exception as exc:
+            preview["argv_error"] = str(exc)
+        try:
+            preview["estimate"] = estimate_memory_for_op(model=model, mode=mode, telelab_stack=sid)
+        except Exception as exc:
+            preview["estimate_error"] = str(exc)
+    return web.json_response(preview)
+
+
+async def lab_batch_build(request: web.Request) -> web.Response:
+    """Build multiple behavior `.lora.gguf`/`.cvec.gguf` packs from dataset IDs, bundle into a Stack, and optionally run a test suite."""
+    from llamacpp import telelab_catalog
+    from services.lab_datasets import dataset_prompts, get_dataset
+    from tools.ablate_gguf import project_out_harmless, select_best_contrast_layer
+    from tools.gguf_patch_export import export_ablation_lora, export_control_vector
+
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    items = body.get("datasets") or []
+    if not isinstance(items, list) or not items:
+        return _err("'datasets' non-empty list is required")
+
+    src = _resolve_model_or_path(body)
+    if not src:
+        import process
+        sup = getattr(process, "_SUPERVISOR", None)
+        model = str(body.get("model") or (sup.active_model() if sup else "") or llama_cfg.default_model() or "")
+        src = _resolve_model_or_path({"model": model})
+    else:
+        model = str(body.get("model") or llama_cfg.default_model() or "")
+    if not src:
+        return _err("source model GGUF not found", 404)
+
+    out_dir = _export_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fmt = str(body.get("format") or "lora").strip().lower()
+    is_cvec = fmt in ("cvec", "cvec_gguf", "controlvector")
+    projected = bool(body.get("projected", True))
+    built_adapters: list[list[Any]] = []
+    built_cvecs: list[list[Any]] = []
+    built_results: list[dict[str, Any]] = []
+
+    for entry in items:
+        if isinstance(entry, str):
+            ds_id, alpha_ov = entry, None
+        elif isinstance(entry, dict):
+            ds_id, alpha_ov = str(entry.get("dataset_id") or entry.get("id") or ""), entry.get("alpha")
+        else:
+            continue
+        ds = get_dataset(ds_id)
+        if not ds:
+            return _err(f"Dataset '{ds_id}' not found", 404)
+        pos, neg, neu = dataset_prompts(ds_id)
+        alpha = float(alpha_ov if alpha_ov is not None else ds.get("default_alpha", 0.8))
+
+        st, act = await _proxy_llama("POST", "/weights/activations", json_body={"prompts_pos": pos, "prompts_neg": neg, "layer": -1}, timeout=90.0)
+        if st != 200 or not isinstance(act, dict) or not act.get("layers"):
+            return _err(f"activation extraction failed for '{ds_id}' (load a model in TeleLab first)", 502)
+        layer, direction = select_best_contrast_layer(act["layers"], act.get("n_layers"))
+        if projected:
+            nst, nact = await _proxy_llama("POST", "/weights/activations", json_body={"prompts_pos": neu or neg, "layer": layer}, timeout=60.0)
+            if nst == 200 and isinstance(nact, dict):
+                nvec = (nact.get("layers") or {}).get(str(layer))
+                if isinstance(nvec, list) and len(nvec) == len(direction):
+                    direction = project_out_harmless(direction, nvec)
+
+        safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", ds_id).strip("-")
+        try:
+            if is_cvec:
+                dst = str(out_dir / f"{Path(src).stem}-{safe_slug}.cvec.gguf")
+                res = await asyncio.to_thread(export_control_vector, src, dst, direction, alpha=alpha)
+                built_cvecs.append([Path(dst).name, alpha])
+            else:
+                dst = str(out_dir / f"{Path(src).stem}-{safe_slug}.lora.gguf")
+                pat = str(body.get("pattern") or ds.get("target_pattern") or "").strip() or None
+                res = await asyncio.to_thread(export_ablation_lora, src, dst, direction, alpha=alpha, pattern=pat)
+                built_adapters.append([Path(dst).name, alpha])
+        except (ValueError, FileNotFoundError) as exc:
+            return _err(f"pack build failed for '{ds_id}': {exc}", 400)
+        built_results.append({"dataset_id": ds_id, "layer": layer, "alpha": alpha, "dst": dst, **res})
+
+    stack = None
+    stack_id = str(body.get("stack_id") or "").strip()
+    if stack_id:
+        stack = telelab_catalog.save_stack(
+            stack_id,
+            description=str(body.get("description") or f"Built from {', '.join(r['dataset_id'] for r in built_results)}"),
+            adapters=built_adapters,
+            control_vectors=built_cvecs,
+            model=model,
+        )
+
+    return web.json_response({
+        "success": True,
+        "built": built_results,
+        "stack": stack,
+        "catalog": telelab_catalog.load_catalog(),
+    })
+
+
 def register_routes(app: web.Application) -> None:
     if lab_guard_middleware not in app.middlewares:
         app.middlewares.append(lab_guard_middleware)
@@ -1759,8 +2260,23 @@ def register_routes(app: web.Application) -> None:
     app.router.add_get("/api/lab/gguf/files", lab_gguf_files)
     app.router.add_get("/api/lab/stacks", lab_stacks_get)
     app.router.add_post("/api/lab/stacks", lab_stacks_save)
+    app.router.add_get("/api/lab/stacks/{stack_id}/preview", lab_stack_preview)
     app.router.add_post("/api/lab/stacks/assign", lab_stacks_assign)
     app.router.add_delete("/api/lab/stacks/{stack_id}", lab_stacks_delete)
+    app.router.add_get("/api/lab/datasets", lab_datasets_list)
+    app.router.add_post("/api/lab/datasets", lab_datasets_save)
+    app.router.add_post("/api/lab/datasets/import", lab_datasets_import)
+    app.router.add_get("/api/lab/datasets/{dataset_id}", lab_datasets_get)
+    app.router.add_get("/api/lab/datasets/{dataset_id}/export", lab_datasets_export)
+    app.router.add_delete("/api/lab/datasets/{dataset_id}", lab_datasets_delete)
+    app.router.add_get("/api/lab/tests", lab_tests_list)
+    app.router.add_post("/api/lab/tests", lab_tests_save)
+    app.router.add_post("/api/lab/tests/import", lab_tests_import)
+    app.router.add_post("/api/lab/tests/run", lab_tests_run)
+    app.router.add_get("/api/lab/tests/{suite_id}", lab_tests_get)
+    app.router.add_get("/api/lab/tests/{suite_id}/export", lab_tests_export)
+    app.router.add_delete("/api/lab/tests/{suite_id}", lab_tests_delete)
+    app.router.add_post("/api/lab/pipelines/batch-build", lab_batch_build)
     app.router.add_get("/api/lab/fs/browse", lab_fs_browse)
     app.router.add_post("/api/lab/model/load", lab_model_load)
     app.router.add_post("/api/lab/model/unload", lab_model_unload)
@@ -1787,6 +2303,7 @@ def register_routes(app: web.Application) -> None:
     app.router.add_post("/api/lab/gguf/offline-ablate", gguf_offline_ablate)
     app.router.add_post("/api/lab/gguf/extract-lora", gguf_extract_lora)
     app.router.add_post("/api/lab/gguf/export-cvec", gguf_export_cvec)
+    app.router.add_delete("/api/lab/gguf/export/{filename}", lab_gguf_export_delete)
     app.router.add_post("/api/lab/damage-map/run", damage_map_run)
     app.router.add_get("/api/lab/damage-map/status", damage_map_list)
     app.router.add_get("/api/lab/evolve/archive", evolve_archive_get)
