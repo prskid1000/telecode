@@ -641,7 +641,7 @@ def export_ablation_lora(
     u = r_vec / r_norm
 
     h = read_header(src_path)
-    arch = str(h.get("architecture") or h.get("metadata", {}).get("general.architecture") or "llama")
+    arch = str((h.get("kv") or {}).get("general.architecture") or h.get("architecture") or "llama")
     tensors = h["tensors"]
     sizes = _tensor_bytes(tensors, h["file_size"], h["data_start"])
     by_name = {t["name"]: (t, n) for t, n in zip(tensors, sizes)}
@@ -734,7 +734,7 @@ def extract_lora_from_gguf_diff(
     r_req = max(1, int(rank))
     hb = read_header(base_path)
     hp = read_header(patched_path)
-    arch = str(hb.get("architecture") or hb.get("metadata", {}).get("general.architecture") or "llama")
+    arch = str((hb.get("kv") or {}).get("general.architecture") or hb.get("architecture") or "llama")
     tb = {t["name"]: (t, s) for t, s in zip(hb["tensors"], _tensor_bytes(hb["tensors"], hb["file_size"], hb["data_start"]))}
     tp = {t["name"]: (t, s) for t, s in zip(hp["tensors"], _tensor_bytes(hp["tensors"], hp["file_size"], hp["data_start"]))}
     pat = re.compile(pattern) if pattern else None
@@ -850,7 +850,7 @@ def extract_lora_from_replacements(
     """Factor modified raw tensor byte payloads against `src_path` into a compact `.lora.gguf` (zero full GGUF write)."""
     r_req = max(1, int(rank))
     hb = read_header(src_path)
-    arch = str(hb.get("architecture") or hb.get("metadata", {}).get("general.architecture") or "llama")
+    arch = str((hb.get("kv") or {}).get("general.architecture") or hb.get("architecture") or "llama")
     tb = {t["name"]: (t, s) for t, s in zip(hb["tensors"], _tensor_bytes(hb["tensors"], hb["file_size"], hb["data_start"]))}
     pairs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     tensor_stats: dict[str, dict[str, Any]] = {}

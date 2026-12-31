@@ -524,6 +524,22 @@ def test_qwen4exp_hybrid_kv_and_projected_lora_math(tmp_path):
     assert svd["tensor_stats"]["blk.0.ffn_down.weight"]["rank"] == 1
     assert svd["tensor_stats"]["blk.0.ffn_down.weight"]["energy_captured"] >= 0.999
     lh = read_header(str(lora_g))
+    assert lh["kv"].get("general.architecture") == "llama"
     assert any(t["name"] == "blk.0.ffn_down.weight.lora_a" for t in lh["tensors"])
+
+    # Verify non-llama architecture (qwen4exp) propagates into extracted .lora.gguf
+    q4_b = tmp_path / "q4_b.gguf"
+    q4_p = tmp_path / "q4_p.gguf"
+    q4_l = tmp_path / "q4.lora.gguf"
+    q4_kvs = [("general.architecture", 8, _pstr("qwen4exp"))]
+    q4_hdr = bytearray(b"GGUF") + struct.pack("<IQQ", 3, 1, len(q4_kvs))
+    for k, vt, pl in q4_kvs:
+        q4_hdr += _pstr(k) + struct.pack("<I", vt) + pl
+    q4_hdr += _pstr("blk.0.attn_output.weight") + struct.pack("<IQQIQ", 2, 16, 12, 0, 0)
+    q4_hdr += b"\x00" * ((-len(q4_hdr)) % 32)
+    q4_b.write_bytes(bytes(q4_hdr) + w.tobytes(order="C"))
+    orthogonalize_gguf_tensors(str(q4_b), str(q4_p), [1.0] + [0.0] * 15, alpha=1.0, chunk_rows=4)
+    extract_lora_from_gguf_diff(str(q4_b), str(q4_p), str(q4_l), rank=2, dtype="f16")
+    assert read_header(str(q4_l))["kv"].get("general.architecture") == "qwen4exp"
 
 
