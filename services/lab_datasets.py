@@ -440,45 +440,9 @@ _SEED_SUITES: list[dict[str, Any]] = [
 
 
 def ensure_seeded() -> None:
-    ds_dir = datasets_dir()
-    ds_dir.mkdir(parents=True, exist_ok=True)
-    _old_pat = r"blk\.\d+\.(attn_output|ffn_down_shexp|ssm_out)\.weight"
-    _new_pat = r"blk\.\d+\.(attn_output|ffn_down|ffn_down_shexp|ssm_out)\.weight"
-    ds_marker = ds_dir / ".seeded_v2"
-    if not ds_marker.exists():
-        now = round(time.time(), 3)
-        for item in _SEED_DATASETS:
-            p = ds_dir / f"{item['id']}.json"
-            if not p.exists():
-                _atomic_write_json(p, {
-                    "kind": "contrast",
-                    "tags": ["builtin"],
-                    "neutral_prompts": [],
-                    "target_pattern": _new_pat,
-                    "created_at": now,
-                    "updated_at": now,
-                    **item,
-                })
-            else:
-                try:
-                    cur = json.loads(p.read_text(encoding="utf-8"))
-                    if cur.get("target_pattern") == _old_pat:
-                        cur["target_pattern"] = _new_pat
-                        _atomic_write_json(p, cur)
-                except Exception:
-                    pass
-        ds_marker.write_text("1\n", encoding="utf-8")
-
-    ts_dir = test_suites_dir()
-    ts_dir.mkdir(parents=True, exist_ok=True)
-    ts_marker = ts_dir / ".seeded_v1"
-    if not ts_marker.exists():
-        now = round(time.time(), 3)
-        for suite in _SEED_SUITES:
-            p = ts_dir / f"{suite['id']}.json"
-            if not p.exists():
-                _atomic_write_json(p, {"created_at": now, "updated_at": now, **suite})
-        ts_marker.write_text("1\n", encoding="utf-8")
+    """Ensure dataset/suite storage directories exist without pre-seeding stock items."""
+    datasets_dir().mkdir(parents=True, exist_ok=True)
+    test_suites_dir().mkdir(parents=True, exist_ok=True)
 
 
 # ── Contrast Datasets CRUD & CSV/JSONL Import/Export ──

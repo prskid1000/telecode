@@ -1349,25 +1349,13 @@
     if ($("ab-dataset")) {
       const prev = $("ab-dataset").value;
       $("ab-dataset").innerHTML = optsHtml;
-      $("ab-dataset").value = prev || "refusal_direction";
+      $("ab-dataset").value = _datasetsList.some((d) => (d.id || d.dataset_id) === prev) ? prev : "";
     }
     if ($("off-dataset")) {
       const prev = $("off-dataset").value;
       $("off-dataset").innerHTML = `<option value="">(Use Direction JSON above)</option>` +
         _datasetsList.map((d) => `<option value="${escHtml(d.id || d.dataset_id)}">${escHtml(d.name)}</option>`).join("");
       if (prev) $("off-dataset").value = prev;
-    }
-    const chkBox = $("batch-ds-checks");
-    if (chkBox) {
-      const prevChecked = new Set([...chkBox.querySelectorAll("input:checked")].map((x) => x.value));
-      chkBox.innerHTML = _datasetsList.map((d) => {
-        const did = d.id || d.dataset_id || "";
-        const checked = prevChecked.size ? prevChecked.has(did) : false;
-        return `<label class="row" style="gap:5px;padding:3px 8px;border:1px solid var(--border);border-radius:var(--r);background:var(--panel2)">
-          <input type="checkbox" class="batch-ds-chk" value="${escHtml(did)}" ${checked ? "checked" : ""} />
-          <span style="font-size:11.5px">${escHtml(d.name)}</span>
-        </label>`;
-      }).join("");
     }
   }
 
@@ -1565,27 +1553,6 @@
     const { ok, data } = await api("POST", "/api/lab/tests/run", { suite_id: suiteId, mode, seed: 42 });
     _renderTestResultSummary("ts-run-summary", "ts-run-table", data);
     toast(ok ? `Suite '${suiteId}': ${data.summary?.verdict || "done"}` : (data.error || "Run failed"), ok ? "ok" : "err");
-  });
-
-  $("btn-batch-build")?.addEventListener("click", async () => {
-    const datasets = [...document.querySelectorAll(".batch-ds-chk:checked")].map((el) => el.value);
-    if (!datasets.length) return toast("Select at least one Contrast Dataset first", "err");
-    const stackId = ($("batch-stack-id")?.value || "").trim();
-    const fmt = ($("batch-format")?.value || "lora");
-    const model = ($("runtime-model")?.value || "").trim();
-    const box = $("batch-build-box");
-    if (box) { box.classList.remove("hidden"); box.textContent = `Building ${datasets.length} pack(s) in ${fmt} format…`; }
-    const { ok, data } = await api("POST", "/api/lab/pipelines/batch-build", {
-      datasets,
-      format: fmt,
-      stack_id: stackId,
-      model,
-    });
-    if (box) box.textContent = JSON.stringify(data, null, 2);
-    const builtN = data.built?.length || 0;
-    const savedSid = data.stack?.id || stackId || "";
-    toast(ok ? `Built ${builtN} pack(s)${savedSid ? ` -> Stack '${savedSid}'` : ""}` : (data.error || "Batch build failed"), ok ? "ok" : "err");
-    await Promise.all([refreshStacks(savedSid || undefined), refreshGgufLists()]);
   });
 
   (async () => {

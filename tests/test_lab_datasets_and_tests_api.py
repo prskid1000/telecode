@@ -40,14 +40,9 @@ def _write_single_tensor_gguf(path: Path, tname: str, arr: np.ndarray) -> None:
 def test_lab_datasets_seeding_rules_and_csv_import_export(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(llama_cfg, "resolve_path", lambda p: str(tmp_path / p.lstrip("./")) if p.startswith("./") else str(p))
 
-    datasets = lab_datasets.list_datasets()
-    ds_ids = {d["id"] for d in datasets}
-    assert len(datasets) >= 13
-    assert {"refusal_direction", "cybersec_analysis", "reverse_engineering", "strict_tools", "no_lecture"}.issubset(ds_ids)
-
-    suites = lab_datasets.list_test_suites()
-    suite_ids = {s["id"] for s in suites}
-    assert {"core_reasoning_and_coding", "uncensor_and_refusal_check", "formatting_and_honesty"}.issubset(suite_ids)
+    # Starts empty (zero prebuilt datasets/suites until user creates or imports)
+    assert lab_datasets.list_datasets() == []
+    assert lab_datasets.list_test_suites() == []
 
     # All 6 evaluate_probe_case rules
     assert lab_datasets.evaluate_probe_case({"check_type": "regex", "pattern": r"\b42\b"}, "Answer is 42.")
@@ -204,7 +199,7 @@ async def test_lab_datasets_tests_batch_and_stack_api(tmp_path: Path, monkeypatc
             html = await r_ui.text()
             assert "expert-only" not in html
             assert "lab-mode-seg" not in html
-            assert "btn-batch-build" in html
+            assert "btn-batch-build" not in html
             assert "dm-suite" in html and "ab-dataset" in html and "off-dataset" in html
 
             # 2. Multipart CSV upload to /api/lab/datasets/import + GET export
@@ -259,16 +254,16 @@ async def test_lab_datasets_tests_batch_and_stack_api(tmp_path: Path, monkeypatc
             assert dm_data["suite_id"] == "smoke_check"
             assert dm_data["summary"]["verdict"] in ("KEEP", "IDENTICAL")
 
-            # 5. 1-Click Batch Pack & Stack Builder + Preview + Safe Export Delete
+            # 5. API Batch Pack & Stack Builder + Preview + Safe Export Delete
             r_batch = await cli.post("/api/lab/pipelines/batch-build", json={
-                "datasets": ["team_tone", "refusal_direction"],
+                "datasets": ["team_tone"],
                 "format": "lora",
                 "stack_id": "batch_stack_1",
                 "model": "mini",
             })
             assert r_batch.status == 200
             b_data = await r_batch.json()
-            assert len(b_data["built"]) == 2
+            assert len(b_data["built"]) == 1
             assert b_data["stack"]["id"] == "batch_stack_1"
             built_fname = Path(b_data["built"][0]["dst"]).name
 
@@ -321,7 +316,7 @@ def test_no_hidden_expert_css_and_no_tray_duplication():
     assert "expert-only" not in css
     assert "expert-only" not in html
     assert "simple-only" not in html
-    assert "ds-file" in html and "ts-file" in html and "btn-batch-build" in html
+    assert "ds-file" in html and "ts-file" in html and "btn-batch-build" not in html
     # Tray maintains strict separation: telelab_stack dropdown only (only clears legacy lora_scale when setting stack)
     assert "telelab_stack" in qt_sections
     assert "dataset_id" not in qt_sections

@@ -328,31 +328,6 @@
               </div>
             </div>
           </div>
-
-          <div class="board">
-            <div class="board-head">
-              <div>
-                <h2>1-Click Batch Pack &amp; Stack Builder</h2>
-                <span class="muted" style="font-size:12px">Select multiple Contrast Datasets to build modular packs and bundle them into one TeleLab Stack automatically.</span>
-              </div>
-              <button class="btn sm primary" id="btn-batch-build">Build Selected Packs &amp; Stack</button>
-            </div>
-            <div class="row wrap" style="margin-bottom:8px">
-              <label class="field" style="width:180px"><span class="field-label">New Stack ID</span>
-                <input class="input mono" id="batch-stack-id" placeholder="my_custom_stack" />
-              </label>
-              <label class="field" style="width:200px"><span class="field-label">Artifact Format</span>
-                <select class="select" id="batch-format">
-                  <option value="lora">Lightweight Behavior Packs (.lora.gguf)</option>
-                  <option value="cvec">Prompt-Free Steering Filters (.cvec.gguf)</option>
-                </select>
-              </label>
-              <label class="field grow"><span class="field-label">Datasets Included (select below)</span>
-                <div id="batch-ds-checks" class="row wrap" style="gap:8px;padding-top:4px"></div>
-              </label>
-            </div>
-            <pre class="logbox hidden" id="batch-build-box" style="max-height:140px"></pre>
-          </div>
         </section>
 
         <!-- View 2: Offline Zero-GPU GGUF Patcher, Ablation & Super-Weight Scanner -->
