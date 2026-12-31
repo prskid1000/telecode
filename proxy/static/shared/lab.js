@@ -309,9 +309,21 @@
   });
   setPlacementBtn("ram");
   $("runtime-model")?.addEventListener("change", () => { updateStackAssignedNote(); scheduleEstimate(); });
-  $("runtime-stack")?.addEventListener("change", scheduleEstimate);
-  $("runtime-custom-gguf")?.addEventListener("input", scheduleEstimate);
-  $("runtime-lora-path")?.addEventListener("input", scheduleEstimate);
+  $("runtime-stack")?.addEventListener("change", () => {
+    if ($("runtime-stack")?.value) {
+      if ($("runtime-custom-gguf")) $("runtime-custom-gguf").value = "";
+      if ($("runtime-lora-path")) $("runtime-lora-path").value = "";
+    }
+    scheduleEstimate();
+  });
+  $("runtime-custom-gguf")?.addEventListener("input", () => {
+    if ($("runtime-custom-gguf")?.value && $("runtime-stack")) $("runtime-stack").value = "";
+    scheduleEstimate();
+  });
+  $("runtime-lora-path")?.addEventListener("input", () => {
+    if ($("runtime-lora-path")?.value && $("runtime-stack")) $("runtime-stack").value = "";
+    scheduleEstimate();
+  });
   $("runtime-vram-budget")?.addEventListener("input", scheduleEstimate);
   $("runtime-lean")?.addEventListener("change", scheduleEstimate);
   $("off-format")?.addEventListener("change", scheduleEstimate);
@@ -622,6 +634,7 @@
     if ($("stack-id")) $("stack-id").value = sid || "";
     if ($("stack-desc")) $("stack-desc").value = s ? (s.description || "") : "";
     if ($("stack-cv-range")) $("stack-cv-range").value = s ? (s.control_vector_layer_range || "") : "";
+    if ($("stack-layer-drop")) $("stack-layer-drop").value = s ? (s.layer_drop_range || "") : "";
     if ($("stack-init-unapplied")) $("stack-init-unapplied").checked = Boolean(s && s.lora_init_without_apply);
 
     const ggufSel = $("stack-gguf");
@@ -677,6 +690,7 @@
       adapters: collect("stack-adapters"),
       control_vectors: collect("stack-cvecs"),
       control_vector_layer_range: ($("stack-cv-range")?.value || "").trim(),
+      layer_drop_range: ($("stack-layer-drop")?.value || "").trim(),
       lora_init_without_apply: Boolean($("stack-init-unapplied")?.checked),
       model: ($("runtime-model")?.value || "").trim(),
     };
@@ -777,6 +791,22 @@
     await refreshTimeline();
   };
 
+  $("btn-export-cvec-dir")?.addEventListener("click", async () => {
+    const dir = _extractedDir || (() => {
+      try { return JSON.parse($("ed-nullspace")?.value || "{}").vector_vals || null; } catch (_) { return null; }
+    })();
+    if (!Array.isArray(dir) || !dir.length) return toast("Extract or paste direction vector first", "err");
+    const model = ($("runtime-model")?.value || "").trim();
+    const { ok, data } = await api("POST", "/api/lab/gguf/export-cvec", {
+      ...(model ? { model } : {}),
+      direction: dir,
+      alpha: Number($("ab-alpha")?.value || 1.0),
+    });
+    if (ok && data.dst) markPatchedPath(data.dst);
+    toast(ok ? `Exported Control Vector -> ${data.dst}` : (data.error || "Control vector export failed"), ok ? "ok" : "err");
+    await Promise.all([refreshStacks(), refreshGgufLists()]);
+  });
+
   $("btn-ablate-batch").onclick = async () => {
     const dir = _extractedDir || (() => {
       try { return JSON.parse($("ed-nullspace").value || "{}").vector_vals || null; } catch (_) { return null; }
@@ -873,11 +903,30 @@
     refreshGgufLists();
   }
 
-  $("btn-load-last-patched")?.addEventListener("click", () => {
-    if (!_lastPatchedPath || !$("runtime-custom-gguf")) return;
-    $("runtime-custom-gguf").value = _lastPatchedPath;
-    scheduleEstimate();
-    toast("Selected patched GGUF in Runtime Override — click Load for TeleLab to inspect/test");
+  $("btn-load-last-patched")?.addEventListener("click", async () => {
+    if (!_lastPatchedPath) return;
+    const low = _lastPatchedPath.toLowerCase();
+    if (low.endsWith(".lora.gguf")) {
+      if ($("runtime-stack")) $("runtime-stack").value = "";
+      if ($("runtime-lora-path")) $("runtime-lora-path").value = _lastPatchedPath;
+      scheduleEstimate();
+      toast("Selected LoRA in Runtime Loader — click Load for TeleLab");
+    } else if (low.includes(".cvec.") || low.includes("cvec")) {
+      await refreshStacks();
+      const baseName = _lastPatchedPath.split(/[\\/]/).pop();
+      if ($("runtime-stack")) {
+        $("runtime-stack").value = "export:" + baseName;
+        if ($("runtime-custom-gguf")) $("runtime-custom-gguf").value = "";
+        if ($("runtime-lora-path")) $("runtime-lora-path").value = "";
+      }
+      scheduleEstimate();
+      toast("Selected Control Vector in TeleLab Stack — click Load for TeleLab");
+    } else if ($("runtime-custom-gguf")) {
+      if ($("runtime-stack")) $("runtime-stack").value = "";
+      $("runtime-custom-gguf").value = _lastPatchedPath;
+      scheduleEstimate();
+      toast("Selected patched GGUF in Runtime Override — click Load for TeleLab");
+    }
   });
 
   async function exportDirty(format) {
@@ -914,6 +963,7 @@
       alpha: Number($("off-alpha").value || 1.0),
       preserve_norm: Boolean($("off-norm").checked),
       precision: ($("off-precision")?.value || "fast"),
+      layer_range: ($("off-layer-range")?.value || "").trim(),
       format: fmt,
       direction: dir,
     };
@@ -981,6 +1031,15 @@
     $("routing-box").textContent = JSON.stringify(data, null, 2);
     toast(ok ? `Applied layer mask [${start}, ${end})` : (data.error || "Layer mask failed"), ok ? "ok" : "err");
   };
+
+  $("btn-mask-to-stack")?.addEventListener("click", () => {
+    const start = Number($("mask-start")?.value || 0);
+    const end = Number($("mask-end")?.value || 0);
+    if (end <= start) return toast("Set Skip End > Skip Start first", "err");
+    const rng = `${start}-${end - 1}`;
+    if ($("stack-layer-drop")) $("stack-layer-drop").value = rng;
+    toast(`Copied skip layers '${rng}' to Stack Builder (Stacks dock -> Save Stack)`);
+  });
 
   $("btn-refresh-routing").onclick = async () => {
     const { data } = await api("GET", "/api/lab/routing");

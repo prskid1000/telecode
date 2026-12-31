@@ -671,6 +671,10 @@ async def lab_model_load(request: web.Request) -> web.Response:
         resolved_gguf = llama_cfg.resolve_path(raw_model_path)
         if not Path(resolved_gguf).exists():
             return _err(f"Model GGUF not found: {resolved_gguf}", 404)
+        from llamacpp import telelab_catalog
+        kind_g = telelab_catalog.classify_gguf(Path(resolved_gguf))
+        if kind_g in ("lora", "cvec"):
+            return _err(f"'{Path(resolved_gguf).name}' is a {kind_g.upper()} artifact, not a base GGUF model — pick it under TeleLab Stack or LoRA(s).", 400)
         overrides["path"] = resolved_gguf
         if not resolved:
             resolved = raw_model or f"custom:{Path(resolved_gguf).stem}"
@@ -1680,6 +1684,7 @@ async def lab_stacks_save(request: web.Request) -> web.Response:
             adapters=body.get("adapters") or [],
             control_vectors=body.get("control_vectors") or [],
             control_vector_layer_range=str(body.get("control_vector_layer_range") or ""),
+            layer_drop_range=str(body.get("layer_drop_range") or ""),
             path_override=str(body.get("path_override") or ""),
             lora_init_without_apply=bool(body.get("lora_init_without_apply", False)),
             model=str(body.get("model") or ""),

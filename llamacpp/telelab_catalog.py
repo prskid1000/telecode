@@ -160,6 +160,7 @@ def load_catalog() -> dict[str, Any]:
                 "adapters": _normalize_scaled_pairs(sdata.get("adapters")),
                 "control_vectors": _normalize_scaled_pairs(sdata.get("control_vectors")),
                 "control_vector_layer_range": str(sdata.get("control_vector_layer_range") or ""),
+                "layer_drop_range": str(sdata.get("layer_drop_range") or ""),
             }
 
     return {
@@ -187,11 +188,12 @@ def save_stack(
     adapters: list[Any] | None = None,
     control_vectors: list[Any] | None = None,
     control_vector_layer_range: str = "",
+    layer_drop_range: str = "",
     path_override: str = "",
     lora_init_without_apply: bool = False,
     model: str = "",
 ) -> dict[str, Any]:
-    """Create or update a named TeleLab Stack (`adapters`, `control_vectors`, `path_override`)."""
+    """Create or update a named TeleLab Stack (`adapters`, `control_vectors`, `layer_drop_range`, `path_override`)."""
     sid = str(stack_id or "").strip()
     if not _STACK_ID_RE.match(sid):
         raise ValueError("stack_id must match [A-Za-z0-9][A-Za-z0-9_.-]{0,47}")
@@ -199,8 +201,9 @@ def save_stack(
     norm_adapters = _normalize_scaled_pairs(adapters)
     norm_cvecs = _normalize_scaled_pairs(control_vectors)
     po = str(path_override or "").strip()
-    if not norm_adapters and not norm_cvecs and not po:
-        raise ValueError("Stack must include at least one LoRA, Control Vector, or GGUF override")
+    ldr = str(layer_drop_range or "").strip().replace("..", "-")
+    if not norm_adapters and not norm_cvecs and not po and not ldr:
+        raise ValueError("Stack must include at least one LoRA, Control Vector, Skip-Layer Range, or GGUF override")
 
     mpath = manifest_path()
     raw: dict[str, Any] = {}
@@ -224,6 +227,7 @@ def save_stack(
         "adapters": norm_adapters,
         "control_vectors": norm_cvecs,
         "control_vector_layer_range": str(control_vector_layer_range or "").strip(),
+        "layer_drop_range": ldr,
     }
     _write_manifest(raw)
     return {"id": sid, **stacks[sid]}
@@ -266,6 +270,8 @@ def list_tray_choices() -> list[tuple[str, str]]:
             tags.append(f"{n_ad} LoRA{'s' if n_ad != 1 else ''}")
         if n_cv:
             tags.append(f"{n_cv} CVec{'s' if n_cv != 1 else ''}")
+        if sdata.get("layer_drop_range"):
+            tags.append(f"Skip {sdata['layer_drop_range']}")
         if has_gguf:
             tags.append("GGUF")
         suffix = f" ({', '.join(tags)})" if tags else ""
@@ -320,6 +326,8 @@ def describe_selection(selection: str) -> str:
         rng = str(sdata.get("control_vector_layer_range") or "").strip()
         parts.append(f"{len(cvs)} ControlVectors ({preview}{f', layers {rng}' if rng else ''})")
     desc = str(sdata.get("description") or "").strip()
+    if sdata.get("layer_drop_range"):
+        parts.append(f"Skip layers: {sdata['layer_drop_range']}")
     if desc:
         parts.append(desc)
     return " · ".join(parts) if parts else sel
@@ -377,6 +385,8 @@ def resolve_stack_overrides(mcfg: dict[str, Any]) -> tuple[dict[str, Any], list[
                 ov["control_vector_scaled"] = ",".join(cv_pairs)
             if sdata.get("control_vector_layer_range"):
                 ov["control_vector_layer_range"] = str(sdata["control_vector_layer_range"]).strip()
+            if sdata.get("layer_drop_range"):
+                ov["layer_drop_range"] = str(sdata["layer_drop_range"]).strip()
             if sdata.get("lora_init_without_apply"):
                 ov["lora_init_without_apply"] = True
             return ov, scales

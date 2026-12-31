@@ -224,6 +224,9 @@
                       <option value="refined">Refined MSE Search</option>
                     </select>
                   </label>
+                  <label class="field" style="width:160px"><span class="field-label">CVec Layers (optional)</span>
+                    <input class="input mono" id="off-layer-range" placeholder="START END e.g. 10 24" />
+                  </label>
                   <label class="row" style="gap:6px;margin-top:12px">
                     <span class="switch"><input type="checkbox" id="off-norm" checked /><span></span></span>
                     <span style="font-size:12px">Preserve Norm</span>
@@ -313,6 +316,7 @@
                 <input class="input" id="mask-end" type="number" value="0" />
               </label>
               <button class="btn primary" id="btn-layer-mask" style="margin-top:16px">Apply Layer Mask</button>
+              <button class="btn" id="btn-mask-to-stack" style="margin-top:16px" title="Copy [start, end) into Stack Builder Skip Layers">Copy Mask → Stack</button>
             </div>
             <pre class="logbox" id="routing-box"></pre>
           </div>
@@ -465,9 +469,12 @@
                 <span class="field-label">Control Vectors &amp; Scales</span>
                 <div id="stack-cvecs" class="col" style="max-height:110px;overflow:auto;gap:4px"></div>
               </div>
-              <div class="row">
+              <div class="row wrap">
                 <label class="field grow"><span class="field-label">Control Vector Layer Range</span>
                   <input class="input mono" id="stack-cv-range" placeholder="optional START END e.g. 10 20" />
+                </label>
+                <label class="field" style="width:128px"><span class="field-label">Skip Layers</span>
+                  <input class="input mono" id="stack-layer-drop" placeholder="e.g. 16-23" />
                 </label>
                 <label class="row" style="gap:6px;margin-top:14px" title="--lora-init-without-apply">
                   <span class="switch"><input type="checkbox" id="stack-init-unapplied" /><span></span></span>
@@ -541,6 +548,7 @@
               </div>
               <div class="row">
                 <button class="btn grow" id="btn-extract-dir">Extract Vector</button>
+                <button class="btn grow" id="btn-export-cvec-dir" title="Save extracted contrast vector as standalone .cvec.gguf">Export .cvec.gguf</button>
                 <button class="btn grow" id="btn-layer-profile" title="Score per-layer separation energy &amp; neutral orthogonality">Layer Profile</button>
                 <button class="btn grow" id="btn-ablate-batch">Batch Project</button>
               </div>

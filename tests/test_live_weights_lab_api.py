@@ -623,7 +623,7 @@ async def test_telelab_stacks_multi_format_and_tray_dedup(tmp_path, monkeypatch)
     monkeypatch.setattr(llama_cfg, "resolve_path", lambda p: str(Path(p)) if Path(p).is_absolute() else str(tmp_path / p))
     app_config.reload()
 
-    # Save mixed stack (Patched GGUF + 2 scaled LoRAs + scaled ControlVector + layer range)
+    # Save mixed stack (Patched GGUF + 2 scaled LoRAs + scaled ControlVector + Skip-Layer range)
     saved = telelab_catalog.save_stack(
         "stack_a",
         description="Uncensored + steering",
@@ -631,12 +631,14 @@ async def test_telelab_stacks_multi_format_and_tray_dedup(tmp_path, monkeypatch)
         adapters=[["steer1.lora.gguf", 0.75], ["steer2.lora.gguf", 0.4]],
         control_vectors=[["refusal.cvec.gguf", 1.25]],
         control_vector_layer_range="1 2",
+        layer_drop_range="1..2",
         model="qtest",
     )
     assert saved["id"] == "stack_a"
+    assert saved["layer_drop_range"] == "1-2"
 
     choices = dict(telelab_catalog.list_tray_choices())
-    assert "Stack: stack_a (2 LoRAs, 1 CVec, GGUF)" in choices
+    assert "Stack: stack_a (2 LoRAs, 1 CVec, Skip 1-2, GGUF)" in choices
     assert "export:refusal.cvec.gguf" in choices.values()
     assert "export:steer1.lora.gguf" in choices.values()
     assert "export:base-tuned.gguf" in choices.values()
@@ -652,6 +654,11 @@ async def test_telelab_stacks_multi_format_and_tray_dedup(tmp_path, monkeypatch)
         d_list = await r_list.json()
         assert "stack_a" in d_list["stacks"]
 
+        # Reject passing a LoRA or ControlVector GGUF as a standalone base model
+        r_bad = await cli.post("/api/lab/model/load", json={"model_path": str(cvec1), "mode": "ram"})
+        assert r_bad.status == 400
+        assert "CVEC" in (await r_bad.json())["error"]
+
         r_cvec = await cli.post("/api/lab/gguf/export-cvec", json={
             "model": "qtest",
             "direction": dvec,
@@ -665,6 +672,9 @@ async def test_telelab_stacks_multi_format_and_tray_dedup(tmp_path, monkeypatch)
         r_assign = await cli.post("/api/lab/stacks/assign", json={"model": "qtest", "telelab_stack": "stack_a"})
         assert r_assign.status == 200
         assert (await r_assign.json())["telelab_stack"] == "stack_a"
+
+    spawn_env = llama_cfg.spawn_env("qtest")
+    assert spawn_env is not None and spawn_env.get("LLAMA_PRUNE_LAYERS") == "1-2"
 
     built_argv = llama_argv.build_argv("qtest")
     assert "--model" in built_argv and built_argv[built_argv.index("--model") + 1] == str(patched_g)

@@ -657,6 +657,10 @@ def extra_env(model_name: str = "") -> dict[str, str]:
                 pass
 
         m_prune = m_cfg.get("layer_drop_range") or m_cfg.get("prune_layers")
+        if not m_prune and m_cfg.get("telelab_stack"):
+            from . import telelab_catalog
+            stack_ov, _ = telelab_catalog.resolve_stack_overrides(m_cfg)
+            m_prune = stack_ov.get("layer_drop_range")
         if m_prune and "LLAMA_PRUNE_LAYERS" not in (m_cfg.get("env") or {}):
             env["LLAMA_PRUNE_LAYERS"] = str(m_prune).strip()
 

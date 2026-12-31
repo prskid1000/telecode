@@ -6258,8 +6258,8 @@ def _models(window) -> QWidget:
                                      "1.00 = keep all layers (off).", default=1.00))
         yield
         _sl_ds.addWidget(_line_row(f"{p}.layer_drop_range", "Custom Drop Layer Range",
-                                   "e.g. 16..23",
-                                   "Optional explicit middle layer range to drop (e.g. '16..23' or '14,15,16,17'). Empty = use Keep Ratio."))
+                                   "e.g. 16-23",
+                                   "Optional explicit inclusive layer range to skip (format START-END, e.g. '16-23'). Empty = use Keep Ratio."))
         yield
 
         _sl = _sec("Chat Template", "--jinja / --chat-template-file / --chat-template — how the conversation is turned into a prompt")
