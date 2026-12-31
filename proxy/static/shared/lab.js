@@ -375,7 +375,7 @@
     const budgetRaw = ($("runtime-vram-budget")?.value || "").trim();
     const payload = {
       ...(model ? { model } : {}),
-      ...(stackId && !loraPath ? { telelab_stack: stackId } : {}),
+      ...(!loraPath && !customPath ? { telelab_stack: stackId } : {}),
       ...(customPath ? { model_path: customPath } : {}),
       lean: Boolean($("runtime-lean")?.checked),
       ...(loraPath ? { lora: loraPath } : {}),
@@ -715,7 +715,10 @@
   $("btn-stack-load")?.addEventListener("click", async () => {
     const sid = ($("stack-id")?.value || $("stack-select")?.value || "").trim();
     if (!sid) return toast("Save or select a Stack first", "err");
-    if ($("runtime-stack")) $("runtime-stack").value = sid;
+    if ($("runtime-stack")) {
+      $("runtime-stack").value = sid;
+      $("runtime-stack").dispatchEvent(new Event("change"));
+    }
     $("btn-lab-load")?.click();
   });
 
@@ -901,6 +904,7 @@
     _lastPatchedPath = dst;
     $("btn-load-last-patched")?.classList.remove("hidden");
     refreshGgufLists();
+    refreshStacks();
   }
 
   $("btn-load-last-patched")?.addEventListener("click", async () => {

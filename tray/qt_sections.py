@@ -5471,6 +5471,15 @@ _ENV_SUGGEST: dict[str, str] = {
     "LLAMA_ATTN_ROT_DISABLE": "1: disable automatic rotation of a quantized KV cache",
     "GGML_CUDA_DISABLE_GRAPHS": "1: no CUDA graphs (debugging, or when graphs misbehave)",
     "GGML_CUDA_GRAPH_OPT": "1: multi-stream CUDA graph optimization (off by default)",
+    "GGML_CUDA_GRAPH_VARIANTS": "8: max cached CUDA graph shape variants before eviction",
+    "GGML_CUDA_GRAPH_WHOLE_MAX_TOKENS": "32: max tokens captured as one unchunked whole CUDA graph (default 32)",
+    "GGML_CUDA_KV_HOST_COPY_WARP": "1: warp-cooperative host KV gather copy kernel (1=on default, 0=legacy)",
+    "GGML_CUDA_LI_SMALL_TILE": "1: small-tile QSA lightning-indexer kernel (1=on default, 0=off)",
+    "LLAMA_MOE_LEND_ASYNC_MB": "512: async expert pre-upload MiB/step during small batches (patch 0002, default 512)",
+    "LLAMA_PP_BURST_ACTIVE_CAP": "2048: prompt-processing burst token cap while decode slots are active (default 2048)",
+    "LLAMA_PROMPT_DEFER_SHARE": "0.45: fraction (0.0-0.85) of prompt deferral share window (default 0.45)",
+    "LLAMA_PROMPT_SMALL_PP_MAX": "512: max tokens treated as a small prompt bypassing deferral (>=256, default 512)",
+    "LLAMA_SERVER_TURBOSPEC": "1: enable server-side TurboSpec speculative batch scheduling (1=on default, 0=off)",
     "CUDA_MODULE_LOADING": "EAGER: load all kernels at start (no mid-prompt VRAM allocation failures)",
 }
 _ENV_HELP = "One variable per row. Type a name for suggestions; hover the list for what the common ones do."
@@ -5819,6 +5828,12 @@ def _models(window) -> QWidget:
             "0005-"))
         yield
         _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.ws_trim", "Windows: Working-Set Standby Trim",
+                        "LLAMA_WS_TRIM (patch 0005): periodically trims cold server working-set pages above threshold "
+                        "(on by default; uncheck only to compare).", default=True),
+            "0005-"))
+        yield
+        _sl.addWidget(_patch_dep(
             _toggle_row(f"{p}.fattn_vec_pack", "Pack Heads in Decode Attention",
                         "GGML_CUDA_FATTN_VEC_PACK (patch 0004): single-token flash attention runs the query heads that share a "
                         "K/V head in one block, so a quantized cache row is dequantized once instead of once per head. On by "
@@ -5871,9 +5886,34 @@ def _models(window) -> QWidget:
             "0003-"))
         yield
         _sl.addWidget(_patch_dep(
-            _number_row(f"{p}.kv_prune_budget", "KV Prune Token Budget", 0, 1000000, 4096, 0, "tok",
-                        "LLAMA_KV_PRUNE_BUDGET (patch 0003): retained KV token budget per sequence when KV Prune is enabled.",
-                        default=32768),
+            _dependent(
+                _number_row(f"{p}.kv_prune_budget", "KV Prune Token Budget", 0, 1000000, 4096, 0, "tok",
+                            "LLAMA_KV_PRUNE_BUDGET (patch 0003): retained KV token budget per sequence when KV Prune is enabled.",
+                            default=32768),
+                [f"{p}.kv_prune"], lambda pol: bool(str(pol or "").strip())),
+            "0003-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _dependent(
+                _number_row(f"{p}.kv_prune_sink", "KV Prune Sink Tokens", 0, 8192, 64, 0, "tok",
+                            "LLAMA_KV_PRUNE_SINK (patch 0003): initial attention-sink tokens pinned during Tier 3 KV pruning.",
+                            default=128),
+                [f"{p}.kv_prune"], lambda pol: bool(str(pol or "").strip())),
+            "0003-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _dependent(
+                _number_row(f"{p}.kv_prune_window", "KV Prune Recent Window", 0, 32768, 256, 0, "tok",
+                            "LLAMA_KV_PRUNE_WINDOW (patch 0003): trailing recent tokens preserved intact during Tier 3 KV pruning.",
+                            default=512),
+                [f"{p}.kv_prune"], lambda pol: bool(str(pol or "").strip())),
+            "0003-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _dependent(
+                _line_row(f"{p}.shadowkv_dir", "ShadowKV Cold Spill Folder", "./data/shadowkv",
+                          "LLAMA_SHADOWKV_DIR (patch 0003): folder for cold SVD/landmark KV spill when KV Prune Policy is ShadowKV."),
+                [f"{p}.kv_prune"], lambda pol: str(pol or "").strip().lower() == "shadowkv"),
             "0003-"))
         yield
         _sl.addWidget(_patch_dep(
@@ -5885,11 +5925,30 @@ def _models(window) -> QWidget:
             "0003-"))
         yield
         _sl.addWidget(_patch_dep(
+            _dependent(
+                _line_row(f"{p}.kv_think_keep", "ThinK Key Channel Keep Ratio", "0.85",
+                          "LLAMA_KV_THINK_KEEP (patch 0003): retained Key-channel fraction (e.g. 0.85) when Host KV Subspace is ThinK."),
+                [f"{p}.kv_host_lowbit"], lambda lb: str(lb or "").strip().lower() == "think"),
+            "0003-"))
+        yield
+        _sl.addWidget(_patch_dep(
             _enum_row_strs(f"{p}.rs_ckpt_quant", "Recurrent Checkpoint Quant (HybridQuant)",
                            [("BF16 (exact exponent, default)", "bf16"), ("Q8_0 (raw 8-bit)", "q8_0"),
                             ("HybridQuant Q8 (FWHT + Q8_0)", "hybrid_q8"), ("HybridQuant Q4 (FWHT + Q4_0)", "hybrid_q4")],
                            "LLAMA_RS_CKPT_QUANT (patch 0005): recurrent DeltaNet checkpoint precision with orthonormal 32-pt "
                            "Walsh-Hadamard pre-rotation (hybrid_q8 saves ~47% checkpoint RAM with lower MSE than raw q8_0)."),
+            "0005-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.lmcache_dedup", "LMCache Cross-Slot Chunk Dedup",
+                        "LLAMA_LMCACHE_DEDUP (patch 0005): deduplicates shared KV prefix chunks across parallel slots (on by default).",
+                        default=True),
+            "0005-"))
+        yield
+        _sl.addWidget(_patch_dep(
+            _toggle_row(f"{p}.ckpt_compress", "RAM Checkpoint LZ Compression",
+                        "LLAMA_CKPT_COMPRESS (patch 0005): lossless fast LZ compression on history checkpoints in host RAM (on by default).",
+                        default=True),
             "0005-"))
         yield
         _sl.addWidget(_patch_dep(

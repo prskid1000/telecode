@@ -66,8 +66,10 @@ _TELELAB_DELEGATED_KEYS = {
     "control_vector_layer_range",
 }
 
-tray = open(os.path.join(ROOT, "tray", "qt_sections.py"), encoding="utf-8").read()
-has_telelab_selector = "telelab_stack" in tray
+tray_sections = open(os.path.join(ROOT, "tray", "qt_sections.py"), encoding="utf-8").read()
+tray_matrix = open(os.path.join(ROOT, "tray", "qt_sampling_matrix.py"), encoding="utf-8").read()
+tray = tray_sections + "\n" + tray_matrix
+has_telelab_selector = "telelab_stack" in tray_sections
 no_row = [
     key for key, _flag, _kind in tables
     if not (key in _TELELAB_DELEGATED_KEYS and has_telelab_selector)
