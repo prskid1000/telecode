@@ -337,6 +337,10 @@ async def test_lab_placement_modes_and_offline_states(monkeypatch, tmp_path):
     assert "--n-gpu-layers" in argv_hyb and argv_hyb[argv_hyb.index("--n-gpu-layers") + 1] == "14"
     assert "--fit" in argv_hyb and argv_hyb[argv_hyb.index("--fit") + 1] == "off"
 
+    # LoRA auto-suppresses --moe-hybrid-dedup so llama-graph.cpp never hits compacted-expert assert
+    argv_dedup = llama_argv.build_argv("qwen-test", {"moe_hybrid": True, "moe_hybrid_dedup": True, "lora": str(model_file)})
+    assert "--moe-hybrid-dedup" not in argv_dedup
+
     class _FakeSup:
         def __init__(self):
             self._alive = False

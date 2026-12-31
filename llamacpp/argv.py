@@ -710,6 +710,9 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     hybrid = bool(mcfg.get("moe_hybrid"))
     if hybrid:
         mcfg = {**mcfg, "cpu_moe": True}
+        # llama-graph.cpp asserts !moe_hybrid->compacted(w) whenever any LoRA adapter is attached
+        if mcfg.get("moe_hybrid_dedup") and (mcfg.get("lora") or mcfg.get("lora_scale")):
+            mcfg = {**mcfg, "moe_hybrid_dedup": False}
         # Remember Slots: the slot contents survive restarts in data/moe-hybrid/<model>.state (an explicit moe_hybrid_state path wins)
         if mcfg.get("moe_hybrid_remember") and not mcfg.get("moe_hybrid_state"):
             mcfg = {**mcfg, "moe_hybrid_state": str(moe_hybrid_state_path(resolved))}

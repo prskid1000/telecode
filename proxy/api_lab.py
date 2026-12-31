@@ -375,7 +375,7 @@ def estimate_memory_for_op(
             tot_dense_mib = max(1, weights_mib - tot_exp_mib)
             gpu_exp = min(tot_exp_mib, slots_cap)
             gpu_weights = min(weights_mib, tot_dense_mib + gpu_exp)
-            host_weights = max(0, weights_mib - gpu_weights) if bool(mcfg.get("moe_hybrid_dedup", True)) else tot_exp_mib
+            host_weights = max(0, weights_mib - gpu_weights) if (bool(mcfg.get("moe_hybrid_dedup", True)) and not lora_raw) else tot_exp_mib
             need_gpu = gpu_weights + (0 if is_kv_host else kv_mib) + lora_mib + compute_mib + cuda_overhead_mib
             base_vram = min(need_gpu, budget) if budget > 0 else need_gpu
             spill = max(0, need_gpu - base_vram)
@@ -698,6 +698,7 @@ async def lab_model_load(request: web.Request) -> web.Response:
                 resolved_loras.append(lp)
             overrides["lora"] = ",".join(resolved_loras)
             overrides["lora_scale"] = ""  # Avoid llama-server's ':' split breaking Windows drive paths (C:\...)
+            overrides["moe_hybrid_dedup"] = False  # llama-graph.cpp forbids compacted expert pools with --lora
 
             scales_raw = body.get("lora_scales")
             if isinstance(scales_raw, list):
