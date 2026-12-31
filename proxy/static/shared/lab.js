@@ -243,11 +243,13 @@
     const customPath = ($("runtime-custom-gguf")?.value || "").trim();
     const loraPath = ($("runtime-lora-path")?.value || "").trim();
     const budget = ($("runtime-vram-budget")?.value || "").trim();
+    const lean = Boolean($("runtime-lean")?.checked);
     if (!model && !customPath) return;
     const op = currentEstimateOp();
     const qs = new URLSearchParams({
       mode: _placementMode,
       op,
+      lean: lean ? "1" : "0",
       ...(model ? { model } : {}),
       ...(customPath ? { path: customPath } : {}),
       lora: loraPath,
@@ -302,6 +304,7 @@
   $("runtime-custom-gguf")?.addEventListener("input", scheduleEstimate);
   $("runtime-lora-path")?.addEventListener("input", scheduleEstimate);
   $("runtime-vram-budget")?.addEventListener("input", scheduleEstimate);
+  $("runtime-lean")?.addEventListener("change", scheduleEstimate);
   $("off-format")?.addEventListener("change", scheduleEstimate);
   $("ab-export-lora")?.addEventListener("change", scheduleEstimate);
 
@@ -350,6 +353,7 @@
     const payload = {
       ...(model ? { model } : {}),
       ...(customPath ? { model_path: customPath } : {}),
+      lean: Boolean($("runtime-lean")?.checked),
       lora: loraPath,
       ...(loraPath && loraScale ? (loraScale.includes(",") ? { lora_scales: loraScale.split(",").map((x) => Number(x.trim())).filter((n) => !Number.isNaN(n)) } : { lora_scale: Number(loraScale) }) : {}),
       mode: _placementMode,

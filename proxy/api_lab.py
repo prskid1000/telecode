@@ -173,6 +173,7 @@ def build_placement_overrides(mode: Any, body: dict[str, Any] | None = None) -> 
             "kv_offload": False,
             "op_offload": False,
             "moe_hybrid": False,
+            "moe_hybrid_mib": 0,
             "moe_cache_mib": 0,
             "cpu_moe": False,
             "n_cpu_moe": "",
@@ -180,9 +181,7 @@ def build_placement_overrides(mode: Any, body: dict[str, Any] | None = None) -> 
             "live_weights": live_weights,
             "routing_trace": routing_trace,
         }
-        return norm, ov
-
-    if norm == "vram":
+    elif norm == "vram":
         ngl = data.get("n_gpu_layers")
         ov = {
             "fit": "off",
@@ -190,6 +189,7 @@ def build_placement_overrides(mode: Any, body: dict[str, Any] | None = None) -> 
             "kv_offload": True,
             "op_offload": True,
             "moe_hybrid": False,
+            "moe_hybrid_mib": 0,
             "moe_cache_mib": 0,
             "cpu_moe": False,
             "n_cpu_moe": "",
@@ -200,33 +200,51 @@ def build_placement_overrides(mode: Any, body: dict[str, Any] | None = None) -> 
             ov["load_mode"] = "none"
         if str(data.get("device") or "").strip():
             ov["device"] = str(data["device"]).strip()
-        return norm, ov
-
-    # vram_ram (hybrid): split cleanly across VRAM + system RAM via --fit or explicit ngl/budget
-    ov = {
-        "kv_offload": True,
-        "live_weights": live_weights,
-        "routing_trace": routing_trace,
-    }
-    if live_weights:
-        ov["load_mode"] = "none"
-    if str(data.get("device") or "").strip():
-        ov["device"] = str(data["device"]).strip()
-    ngl = data.get("n_gpu_layers")
-    budget = data.get("vram_budget_mib")
-    if ngl not in (None, ""):
-        ov["n_gpu_layers"] = int(ngl)
-        ov["fit"] = "off"
-    elif budget not in (None, "") and int(budget) > 0:
-        ov["fit"] = "on"
-        ov["vram_budget_mib"] = int(budget)
     else:
-        ov["fit"] = "on"
+        # vram_ram (hybrid): split cleanly across VRAM + system RAM via --fit or explicit ngl/budget
+        ov = {
+            "kv_offload": True,
+            "live_weights": live_weights,
+            "routing_trace": routing_trace,
+        }
+        if live_weights:
+            ov["load_mode"] = "none"
+        if str(data.get("device") or "").strip():
+            ov["device"] = str(data["device"]).strip()
+        ngl = data.get("n_gpu_layers")
+        budget = data.get("vram_budget_mib")
+        if ngl not in (None, ""):
+            ov["n_gpu_layers"] = int(ngl)
+            ov["fit"] = "off"
+        elif budget not in (None, "") and int(budget) > 0:
+            ov["fit"] = "on"
+            ov["vram_budget_mib"] = int(budget)
+        else:
+            ov["fit"] = "on"
+
+    if bool(data.get("lean", False)):
+        ov.update({
+            "ctx_size": int(data.get("ctx_size") or 65536),
+            "parallel": int(data.get("parallel") or 1),
+            "lmcache": False,
+            "lmcache_ram_mb": 0,
+            "lmcache_disk": False,
+            "ctx_checkpoints": 0,
+            "cache_ram": 0,
+            "mmproj": "",
+            "mmproj_offload": False,
+            "draft_model": "",
+            "spec_type": "",
+            "shard": "",
+        })
     return norm, ov
 
 
 def _kv_factor_for_cfg(mcfg: dict[str, Any]) -> float:
-    kt = str(mcfg.get("cache_type_k") or app_config.get_nested("llamacpp.cache_type_k", "") or "").lower()
+    raw_kt = mcfg.get("cache_type_k") or app_config.get_nested("llamacpp.cache_type_k", "") or ""
+    kt = str(raw_kt).lower()
+    if not kt:
+        return 0.3125  # TeleLab defaults unconfigured/custom models to q4_0 int4 KV
     if "q8" in kt:
         return 0.53
     if "q4" in kt or "iq4" in kt:
@@ -266,6 +284,7 @@ def estimate_memory_for_op(
     lora: str | None = None,
     vram_budget_mib: int = 0,
     ctx_size_override: int = 0,
+    lean: bool = False,
 ) -> dict[str, Any]:
     """Estimate RAM, VRAM, and Disk requirements (in MiB) using header-only GGUF inspection."""
     import process
@@ -288,8 +307,11 @@ def estimate_memory_for_op(
     if not Path(resolved_path).exists():
         raise FileNotFoundError(f"GGUF not found: {resolved_path}")
 
-    ctx_cfg = int(ctx_size_override or mcfg.get("ctx_size") or 0)
-    parallel = max(1, int(mcfg.get("parallel") or 1))
+    raw_ctx = int(ctx_size_override or mcfg.get("ctx_size") or 0)
+    raw_par = max(1, int(mcfg.get("parallel") or 1))
+    ctx_cfg = min(raw_ctx, 65536) if (lean and raw_ctx > 0) else raw_ctx
+    parallel = 1 if lean else raw_par
+    lmc_mib = 0 if lean else (int(mcfg.get("lmcache_ram_mb") or app_config.get_nested("llamacpp.lmcache_ram_mb", 0) or 0) if mcfg.get("lmcache") else 0)
     kv_factor = _kv_factor_for_cfg(mcfg)
     summary = _cached_gguf_summary(resolved_path, ctx_cfg, kv_factor)
     shard_paths = list_gguf_shards(resolved_path)
@@ -309,8 +331,15 @@ def estimate_memory_for_op(
 
     kv_sizing = summary.get("kv_sizing") or {}
     single_kv_mib = float(kv_sizing.get("single_request_mib") or 0.0)
-    recurrent_s_mib = round(float(kv_sizing.get("recurrent_s_bytes_per_request") or 0.0) * parallel / (1024 * 1024), 2)
-    kv_mib = max(8 if weights_mib >= 16 else 2, round(single_kv_mib * parallel))
+    kv_only_bytes = int(kv_sizing.get("kv_bytes_per_request") or 0)
+    rec_bytes = int(kv_sizing.get("recurrent_s_bytes_per_request") or 0)
+    kv_unified = bool(mcfg.get("kv_unified")) if ("kv_unified" in mcfg) else bool(app_config.get_nested("llamacpp.kv_unified", True) if not mcfg else False)
+    recurrent_s_mib = round(rec_bytes * parallel / (1024 * 1024), 2)
+    if kv_only_bytes > 0 or rec_bytes > 0:
+        kv_bytes_tot = (kv_only_bytes if kv_unified else kv_only_bytes * parallel) + (rec_bytes * parallel)
+        kv_mib = max(8 if weights_mib >= 16 else 2, round(kv_bytes_tot / (1024 * 1024)))
+    else:
+        kv_mib = max(8 if weights_mib >= 16 else 2, round(single_kv_mib * (1 if kv_unified else parallel)))
     compute_mib = max(64, min(1536, round(weights_mib * 0.08)))
     cuda_overhead_mib = 450 if weights_mib >= 64 else 180
 
@@ -318,30 +347,48 @@ def estimate_memory_for_op(
     free_vram_mib = vram.free_vram_mib()
     total_vram_mib = vram.total_vram_mib()
 
+    n_layers = max(1, int(summary.get("n_layers") or 1))
+    dense_mib = max(1, round(int(summary.get("dense_bytes") or 0) / (1024 * 1024)))
+    exp_mib = round(int(summary.get("expert_bytes_total") or 0) / (1024 * 1024))
+
     if norm_mode == "ram":
-        base_ram = weights_mib + kv_mib + lora_mib + compute_mib + 96
+        base_ram = weights_mib + kv_mib + lmc_mib + lora_mib + compute_mib + 96
         base_vram = 0
     elif norm_mode == "vram":
         base_vram = weights_mib + kv_mib + lora_mib + compute_mib + cuda_overhead_mib
-        base_ram = max(128, round(weights_mib * 0.05) + 64)
+        base_ram = max(128, round(weights_mib * 0.05) + 64) + lmc_mib
     else:
         budget = int(vram_budget_mib or mcfg.get("vram_budget_mib") or 0)
         if budget <= 0 and free_vram_mib is not None:
             budget = max(512, int(free_vram_mib * 0.85))
         elif budget <= 0 and total_vram_mib is not None:
             budget = max(512, int(total_vram_mib * 0.75))
-        need_gpu = weights_mib + kv_mib + lora_mib + compute_mib + cuda_overhead_mib
-        if budget > 0:
-            base_vram = min(need_gpu, budget)
+        is_moe_hybrid = bool(mcfg.get("moe_hybrid")) and exp_mib > 0
+        is_kv_host = bool(mcfg.get("kv_host"))
+        if is_moe_hybrid:
+            slots_cap = max(0, int(mcfg.get("moe_hybrid_mib") or 6144))
+            # For multi-shard GGUFs, summarize() inspects shard 1; scale expert/dense ratio across total disk bytes.
+            s1_mib = max(1, round(int(summary.get("file_size_bytes") or 1) / (1024 * 1024)))
+            scale_shards = max(1.0, weights_mib / s1_mib)
+            tot_exp_mib = min(weights_mib, round(exp_mib * scale_shards))
+            tot_dense_mib = max(1, weights_mib - tot_exp_mib)
+            gpu_exp = min(tot_exp_mib, slots_cap)
+            gpu_weights = min(weights_mib, tot_dense_mib + gpu_exp)
+            host_weights = max(0, weights_mib - gpu_weights) if bool(mcfg.get("moe_hybrid_dedup", True)) else tot_exp_mib
+            need_gpu = gpu_weights + (0 if is_kv_host else kv_mib) + lora_mib + compute_mib + cuda_overhead_mib
+            base_vram = min(need_gpu, budget) if budget > 0 else need_gpu
             spill = max(0, need_gpu - base_vram)
+            base_ram = host_weights + (kv_mib if is_kv_host else 0) + lmc_mib + spill + max(128, round(weights_mib * 0.05) + 64)
         else:
-            base_vram = round(need_gpu * 0.6)
-            spill = need_gpu - base_vram
-        base_ram = spill + max(128, round(weights_mib * 0.05) + 64)
+            need_gpu = weights_mib + (0 if is_kv_host else kv_mib) + lora_mib + compute_mib + cuda_overhead_mib
+            if budget > 0:
+                base_vram = min(need_gpu, budget)
+                spill = max(0, need_gpu - base_vram)
+            else:
+                base_vram = round(need_gpu * 0.6)
+                spill = need_gpu - base_vram
+            base_ram = spill + (kv_mib if is_kv_host else 0) + lmc_mib + max(128, round(weights_mib * 0.05) + 64)
 
-    n_layers = max(1, int(summary.get("n_layers") or 1))
-    dense_mib = max(1, round(int(summary.get("dense_bytes") or 0) / (1024 * 1024)))
-    exp_mib = round(int(summary.get("expert_bytes_total") or 0) / (1024 * 1024))
     largest_slice_mib = max(4, round(max(dense_mib, exp_mib) / max(1, n_layers * 2)))
 
     op_extra_ram = 0
@@ -437,6 +484,7 @@ async def lab_estimate(request: web.Request) -> web.Response:
             lora=str(q["lora"]).strip() if "lora" in q else None,
             vram_budget_mib=vram_b,
             ctx_size_override=ctx_ov,
+            lean=str(q.get("lean") or "").lower() in ("1", "true", "yes"),
         )
         return web.json_response(est)
     except FileNotFoundError as exc:
@@ -612,8 +660,26 @@ async def lab_model_load(request: web.Request) -> web.Response:
         overrides["path"] = resolved_gguf
         if not resolved:
             resolved = raw_model or f"custom:{Path(resolved_gguf).stem}"
-        # Clear any stale default settings if using a custom GGUF without a registered profile
-        overrides.setdefault("ctx_size", int(body.get("ctx_size") or 4096))
+        # Ensure standalone/unregistered GGUFs default safely to q4_0 int4 KV (when head_dim % 32 == 0) + unified cache instead of FP16
+        overrides.setdefault("ctx_size", int(body.get("ctx_size") or 65536))
+        overrides.setdefault("kv_unified", True)
+        if not resolved or not llama_cfg.model_cfg(resolved):
+            try:
+                from llamacpp.gguf_info import read_header
+                hdr = read_header(resolved_gguf)
+                kv_m = hdr.get("kv") or {}
+                arch = str(kv_m.get("general.architecture") or "llama")
+                klen = kv_m.get(f"{arch}.attention.key_length")
+                if not klen:
+                    hc = kv_m.get(f"{arch}.attention.head_count")
+                    emb = kv_m.get(f"{arch}.embedding_length")
+                    klen = (int(emb) // int(hc)) if (hc and emb) else 0
+                if int(klen or 0) >= 32 and int(klen) % 32 == 0:
+                    overrides.setdefault("flash_attn", "on")
+                    overrides.setdefault("cache_type_k", "q4_0")
+                    overrides.setdefault("cache_type_v", "q4_0")
+            except Exception:
+                pass
 
     desired_lora_scales: list[tuple[int, float]] = []
     if "lora" in body:

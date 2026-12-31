@@ -84,6 +84,10 @@
               <input class="input mono hidden" id="runtime-vram-budget" type="number" min="0" step="256" placeholder="VRAM cap MiB (auto)" style="width:150px" title="Optional max VRAM MiB in VRAM + RAM mode" />
             </div>
             <div class="row">
+              <label class="row" style="gap:6px;margin-right:8px" title="Lean Surgery Mode: caps ctx=65k, parallel=1, disables stale 7 GiB LMCache, and omits mmproj/draft during editing (~8+ GiB RAM saved)">
+                <span class="switch"><input type="checkbox" id="runtime-lean" checked /><span></span></span>
+                <span class="k-label">Lean (-8 GiB)</span>
+              </label>
               <button class="btn sm primary" id="btn-lab-load">Load for TeleLab</button>
               <button class="btn sm danger" id="btn-lab-unload" disabled>Unload</button>
             </div>

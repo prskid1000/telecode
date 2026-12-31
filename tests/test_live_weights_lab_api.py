@@ -488,6 +488,16 @@ def test_qwen4exp_hybrid_kv_and_projected_lora_math(tmp_path):
     assert est["kv_mib"] > 50.0
     assert est["op_extra_ram_mib"] == 32
 
+    # Lean TeleLab overrides + standalone custom GGUF q4_0 defaults
+    _, ov_lean = api_lab.build_placement_overrides("vram_ram", {"lean": True})
+    assert ov_lean["ctx_size"] == 65536 and ov_lean["parallel"] == 1
+    assert ov_lean["lmcache"] is False and ov_lean["mmproj"] == "" and ov_lean["draft_model"] == ""
+
+    est_lean = api_lab.estimate_memory_for_op(path=str(q4_path), mode="ram", op="load", ctx_size_override=262144, lean=True)
+    est_full = api_lab.estimate_memory_for_op(path=str(q4_path), mode="ram", op="load", ctx_size_override=262144, lean=False)
+    assert est_lean["ctx_size"] == 65536 and est_lean["parallel"] == 1
+    assert est_lean["ram_mib"] < est_full["ram_mib"]
+
     # 3. Streaming chunk_rows=2 orthogonalization matches math & extracts exact LoRA
     base_g = tmp_path / "base.gguf"
     orth_g = tmp_path / "orth.gguf"
