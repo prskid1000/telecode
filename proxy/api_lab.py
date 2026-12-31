@@ -283,13 +283,14 @@ def estimate_memory_for_op(
     mode: str = "ram",
     op: str = "load",
     lora: str | None = None,
+    telelab_stack: str = "",
     vram_budget_mib: int = 0,
     ctx_size_override: int = 0,
     lean: bool = False,
 ) -> dict[str, Any]:
     """Estimate RAM, VRAM, and Disk requirements (in MiB) using header-only GGUF inspection."""
     import process
-    from llamacpp import ram, vram
+    from llamacpp import ram, telelab_catalog, vram
     from tools.gguf_patch_export import gguf_total_bytes, list_gguf_shards
 
     norm_mode = normalize_placement_mode(mode or "ram")
@@ -300,6 +301,12 @@ def estimate_memory_for_op(
     mcfg = dict(llama_cfg.model_cfg(resolved_model or model))
     if sup and sup.alive() and sup.active_model() == (resolved_model or model):
         mcfg.update(sup.active_overrides())
+    if telelab_stack:
+        mcfg["telelab_stack"] = telelab_stack
+    if (telelab_stack or mcfg.get("telelab_stack")) and not lora:
+        stack_ov, _ = telelab_catalog.resolve_stack_overrides(mcfg)
+        if stack_ov:
+            mcfg.update(stack_ov)
 
     raw_path = str(path or mcfg.get("path") or "").strip()
     if not raw_path:
@@ -409,13 +416,13 @@ def estimate_memory_for_op(
     elif op_key == "export":
         op_extra_ram = 64
         disk_mib = weights_mib
-    elif op_key in ("export_lora", "offline_lora", "extract_lora"):
-        if op_key in ("offline_lora", "extract_lora"):
+    elif op_key in ("export_lora", "offline_lora", "extract_lora", "export_cvec", "offline_cvec"):
+        if op_key in ("offline_lora", "extract_lora", "offline_cvec"):
             runtime_needed = False
             base_ram = 0
             base_vram = 0
         op_extra_ram = 32
-        disk_mib = max(1, round(weights_mib * 0.002))
+        disk_mib = max(1, round(weights_mib * (0.001 if "cvec" in op_key else 0.002)))
     elif op_key == "offline_ablate":
         runtime_needed = False
         base_ram = 0
@@ -483,6 +490,7 @@ async def lab_estimate(request: web.Request) -> web.Response:
             mode=str(q.get("mode") or "ram").strip(),
             op=str(q.get("op") or "load").strip(),
             lora=str(q["lora"]).strip() if "lora" in q else None,
+            telelab_stack=str(q.get("telelab_stack") or "").strip(),
             vram_budget_mib=vram_b,
             ctx_size_override=ctx_ov,
             lean=str(q.get("lean") or "").lower() in ("1", "true", "yes"),
@@ -497,33 +505,36 @@ async def lab_estimate(request: web.Request) -> web.Response:
 
 
 async def lab_gguf_files(request: web.Request) -> web.Response:
-    """Discover exported/ablated GGUFs and configured LoRAs for TeleLab runtime/patcher quick selection."""
+    """Discover exported/ablated GGUFs, LoRAs, and Control Vectors for TeleLab runtime/patcher quick selection."""
+    from llamacpp import telelab_catalog
+    cat = telelab_catalog.load_catalog()
     exports: list[dict[str, Any]] = []
+    loras: list[dict[str, Any]] = []
+    control_vectors: list[dict[str, Any]] = []
     exp_dir = _export_dir()
     if exp_dir.exists():
-        files = sorted(exp_dir.glob("*.gguf"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for p in files[:30]:
+        for p in sorted(exp_dir.glob("*.gguf"), key=lambda fp: fp.stat().st_mtime, reverse=True)[:40]:
             st = p.stat()
-            exports.append({"name": p.name, "path": str(p), "mib": round(st.st_size / (1024 * 1024), 1), "mtime": round(st.st_mtime, 1)})
-    loras: list[dict[str, Any]] = []
-    seen_dirs: set[Path] = set()
+            item = {"name": p.name, "path": str(p), "mib": round(st.st_size / (1024 * 1024), 2), "kib": round(st.st_size / 1024, 1), "mtime": round(st.st_mtime, 1)}
+            kind = telelab_catalog.classify_gguf(p)
+            if kind == "lora":
+                loras.append(item)
+            elif kind == "cvec":
+                control_vectors.append(item)
+            else:
+                exports.append(item)
     for _, mcfg in llama_cfg.models().items():
         if not isinstance(mcfg, dict):
             continue
-        if mcfg.get("lora"):
-            lp = Path(llama_cfg.resolve_path(str(mcfg["lora"])))
-            if lp.exists():
-                loras.append({"name": lp.name, "path": str(lp), "mib": round(lp.stat().st_size / (1024 * 1024), 1)})
-        if mcfg.get("path"):
-            mp = Path(llama_cfg.resolve_path(str(mcfg["path"]))).parent
-            if mp.exists():
-                seen_dirs.add(mp)
-    seen_dirs.add(exp_dir)
-    for d in list(seen_dirs)[:8]:
-        for lp in sorted(d.glob("*lora*.gguf"))[:10]:
-            if not any(x["path"] == str(lp) for x in loras):
-                loras.append({"name": lp.name, "path": str(lp), "mib": round(lp.stat().st_size / (1024 * 1024), 1)})
-    return web.json_response({"success": True, "exports": exports, "loras": loras})
+        for raw in str(mcfg.get("lora") or "").split(","):
+            raw = raw.strip()
+            if not raw:
+                continue
+            lp = Path(llama_cfg.resolve_path(raw))
+            if lp.exists() and not any(x["path"] == str(lp) for x in loras):
+                st = lp.stat()
+                loras.append({"name": lp.name, "path": str(lp), "mib": round(st.st_size / (1024 * 1024), 2), "kib": round(st.st_size / 1024, 1)})
+    return web.json_response({"success": True, "exports": exports, "loras": loras, "control_vectors": control_vectors, "stacks": cat.get("stacks") or {}})
 
 
 async def lab_fs_browse(request: web.Request) -> web.Response:
@@ -608,6 +619,7 @@ async def lab_status(request: web.Request) -> web.Response:
         "active_model": active,
         "active_model_path": str(act_ov.get("path") or (llama_cfg.model_cfg(active) or {}).get("path") or ""),
         "active_lora": str(act_ov.get("lora") or act_ov.get("lora_scale") or (llama_cfg.model_cfg(active) or {}).get("lora") or ""),
+        "active_telelab_stack": str(act_ov.get("telelab_stack") or (llama_cfg.model_cfg(active) or {}).get("telelab_stack") or ""),
         "server_alive": alive,
         "placement_mode": placement,
         "default_model": llama_cfg.default_model(),
@@ -619,6 +631,7 @@ async def lab_status(request: web.Request) -> web.Response:
                        "backend": v.get("backend", ""),
                        "lora": v.get("lora", ""),
                        "lora_scale": v.get("lora_scale", ""),
+                       "telelab_stack": v.get("telelab_stack", ""),
                    }
                    for k, v in llama_cfg.models().items() if isinstance(v, dict)},
     })
@@ -683,6 +696,29 @@ async def lab_model_load(request: web.Request) -> web.Response:
                 pass
 
     desired_lora_scales: list[tuple[int, float]] = []
+    if "telelab_stack" in body and not str(body.get("lora") or "").strip():
+        from llamacpp import telelab_catalog
+        stack_id = str(body.get("telelab_stack") or "").strip()
+        overrides["telelab_stack"] = stack_id
+        if stack_id:
+            stack_ov, desired_lora_scales = telelab_catalog.resolve_stack_overrides({"telelab_stack": stack_id})
+            for k, v in stack_ov.items():
+                if k == "path" and raw_model_path:
+                    continue
+                overrides[k] = v
+        else:
+            overrides["lora"] = ""
+            overrides["lora_scale"] = ""
+            overrides["control_vector"] = ""
+            overrides["control_vector_scaled"] = ""
+
+    if "control_vector_scaled" in body:
+        overrides["control_vector_scaled"] = str(body.get("control_vector_scaled") or "").strip()
+        if overrides["control_vector_scaled"]:
+            overrides["control_vector"] = ""
+    if "control_vector_layer_range" in body:
+        overrides["control_vector_layer_range"] = str(body.get("control_vector_layer_range") or "").strip()
+
     if "lora" in body:
         raw_lora = str(body.get("lora") or "").strip()
         if not raw_lora:
@@ -930,6 +966,9 @@ async def lora_list(request: web.Request) -> web.Response:
         "lora": mcfg.get("lora", ""),
         "lora_scale": mcfg.get("lora_scale", ""),
         "lora_init_without_apply": bool(mcfg.get("lora_init_without_apply", False)),
+        "telelab_stack": mcfg.get("telelab_stack", ""),
+        "control_vector_scaled": mcfg.get("control_vector_scaled", ""),
+        "control_vector_layer_range": mcfg.get("control_vector_layer_range", ""),
     }
     if not sup or not sup.alive():
         return web.json_response({
@@ -986,6 +1025,7 @@ async def gguf_offline_ablate(request: web.Request) -> web.Response:
         return _err("non-empty 'direction' float vector is required")
     out_format = str(body.get("format") or body.get("output_mode") or "gguf").strip().lower()
     is_lora = out_format in ("lora", "lora_gguf", "adapter")
+    is_cvec = out_format in ("cvec", "cvec_gguf", "controlvector", "control_vector")
     dst_raw = str(body.get("dst") or "").strip()
     if dst_raw:
         dst = llama_cfg.resolve_path(dst_raw)
@@ -993,11 +1033,28 @@ async def gguf_offline_ablate(request: web.Request) -> web.Response:
         src_p = Path(src)
         out_dir = _export_dir()
         ts = int(time.time())
-        dst = str(out_dir / (f"{src_p.stem}.ablate-{ts}.lora.gguf" if is_lora else f"{src_p.stem}.ablate-{ts}{src_p.suffix}"))
+        suffix = f".ablate-{ts}.lora.gguf" if is_lora else (f".steer-{ts}.cvec.gguf" if is_cvec else f".ablate-{ts}{src_p.suffix}")
+        dst = str(out_dir / f"{src_p.stem}{suffix}")
 
-    from tools.gguf_patch_export import export_ablation_lora, orthogonalize_gguf_tensors
+    from tools.gguf_patch_export import export_ablation_lora, export_control_vector, orthogonalize_gguf_tensors
     try:
-        if is_lora:
+        if is_cvec:
+            rng_raw = str(body.get("layer_range") or "").strip()
+            layer_range = None
+            if rng_raw:
+                pts = [int(x) for x in rng_raw.replace(",", " ").split() if x.lstrip("-").isdigit()]
+                if len(pts) == 2:
+                    layer_range = (pts[0], pts[1])
+            res = await asyncio.to_thread(
+                export_control_vector,
+                src,
+                dst,
+                [float(x) for x in direction],
+                layer_range=layer_range,
+                alpha=float(body.get("alpha", 1.0)),
+            )
+            patched_count = len(res.get("layers") or [])
+        elif is_lora:
             res = await asyncio.to_thread(
                 export_ablation_lora,
                 src,
@@ -1024,7 +1081,7 @@ async def gguf_offline_ablate(request: web.Request) -> web.Response:
             patched_count = len(res.get("patched_tensors") or {})
         _append_journal({
             "ts": round(time.time(), 3),
-            "action": "offline_ablate_lora" if is_lora else "offline_ablate",
+            "action": "offline_ablate_cvec" if is_cvec else ("offline_ablate_lora" if is_lora else "offline_ablate"),
             "src": src,
             "dst": dst,
             "alpha": float(body.get("alpha", 1.0)),
@@ -1244,7 +1301,17 @@ async def weights_ablate_pipeline(request: web.Request) -> web.Response:
         if src_raw:
             src_path = llama_cfg.resolve_path(src_raw)
             out_dir = _export_dir()
-            if export_fmt in ("lora", "lora_gguf", "adapter"):
+            if export_fmt in ("cvec", "cvec_gguf", "controlvector", "control_vector"):
+                dst_path = str(out_dir / f"{Path(src_path).stem}-steer-{int(time.time())}.cvec.gguf")
+                from tools.gguf_patch_export import export_control_vector
+                export_res = await asyncio.to_thread(
+                    export_control_vector,
+                    src_path,
+                    dst_path,
+                    [float(x) for x in direction],
+                    alpha=ab_req["alpha"],
+                )
+            elif export_fmt in ("lora", "lora_gguf", "adapter"):
                 dst_path = str(out_dir / f"{Path(src_path).stem}-ablate-{int(time.time())}.lora.gguf")
                 from tools.gguf_patch_export import export_ablation_lora
                 export_res = await asyncio.to_thread(
@@ -1545,12 +1612,150 @@ def _resolve_model_or_path(body: dict[str, Any]) -> str:
     return p if Path(p).exists() else ""
 
 
+async def gguf_export_cvec(request: web.Request) -> web.Response:
+    """Export an extracted activation contrast vector as a llama.cpp Control Vector `.cvec.gguf`."""
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    src = _resolve_model_or_path(body)
+    if not src:
+        return _err("source model or path not found", 404)
+    direction = body.get("direction")
+    if not isinstance(direction, (list, dict)) or not direction:
+        return _err("'direction' vector (array or {layer: vector}) is required")
+    dst_raw = str(body.get("dst") or "").strip()
+    dst = llama_cfg.resolve_path(dst_raw) if dst_raw else str(_export_dir() / f"{Path(src).stem}-steer-{int(time.time())}.cvec.gguf")
+    rng_raw = str(body.get("layer_range") or "").strip()
+    layer_range = None
+    if rng_raw:
+        pts = [int(x) for x in rng_raw.replace(",", " ").split() if x.lstrip("-").isdigit()]
+        if len(pts) == 2:
+            layer_range = (pts[0], pts[1])
+    from tools.gguf_patch_export import export_control_vector
+    try:
+        res = await asyncio.to_thread(
+            export_control_vector,
+            src,
+            dst,
+            direction,
+            layer_range=layer_range,
+            alpha=float(body.get("alpha", 1.0)),
+        )
+        return web.json_response({"success": True, **res})
+    except Exception as exc:
+        return _err(f"Control vector export failed: {exc}", 500)
+
+
+async def lab_stacks_get(request: web.Request) -> web.Response:
+    """Return full TeleLab Stack & Export catalog (LoRAs, Control Vectors, Patched GGUFs, Named Stacks)."""
+    from llamacpp import telelab_catalog
+    cat = telelab_catalog.load_catalog()
+    models = {
+        k: {
+            "telelab_stack": str(v.get("telelab_stack") or ""),
+            "lora_init_without_apply": bool(v.get("lora_init_without_apply", False)),
+        }
+        for k, v in llama_cfg.models().items() if isinstance(v, dict)
+    }
+    return web.json_response({"success": True, **cat, "models": models})
+
+
+async def lab_stacks_save(request: web.Request) -> web.Response:
+    """Create or update a named TeleLab Stack in `manifest.json`."""
+    from llamacpp import telelab_catalog
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    stack_id = str(body.get("stack_id") or body.get("id") or "").strip()
+    try:
+        stack = telelab_catalog.save_stack(
+            stack_id,
+            description=str(body.get("description") or ""),
+            adapters=body.get("adapters") or [],
+            control_vectors=body.get("control_vectors") or [],
+            control_vector_layer_range=str(body.get("control_vector_layer_range") or ""),
+            path_override=str(body.get("path_override") or ""),
+            lora_init_without_apply=bool(body.get("lora_init_without_apply", False)),
+            model=str(body.get("model") or ""),
+        )
+    except ValueError as exc:
+        return _err(str(exc), 400)
+    return web.json_response({"success": True, "stack": stack, "catalog": telelab_catalog.load_catalog()})
+
+
+async def lab_stacks_delete(request: web.Request) -> web.Response:
+    from llamacpp import telelab_catalog
+    sid = str(request.match_info.get("stack_id") or "").strip()
+    if not telelab_catalog.delete_stack(sid):
+        return _err(f"Stack '{sid}' not found", 404)
+    return web.json_response({"success": True, "deleted": sid, "catalog": telelab_catalog.load_catalog()})
+
+
+async def lab_stacks_assign(request: web.Request) -> web.Response:
+    """Enable/assign a TeleLab Stack or single exported artifact as a model's `telelab_stack` in `settings.json`."""
+    from llamacpp import telelab_catalog
+    try:
+        body = await request.json()
+    except Exception:
+        return _err("invalid JSON body")
+    if not isinstance(body, dict):
+        return _err("JSON object required")
+    raw_model = str(body.get("model") or llama_cfg.default_model() or "").strip()
+    resolved = llama_cfg.resolve_model(raw_model)
+    if not resolved:
+        return _err(f"Unknown model '{raw_model}'", 404)
+    stack_id = str(body.get("telelab_stack") if "telelab_stack" in body else (body.get("stack_id") or "")).strip()
+
+    # Clear legacy manual override keys on that model when switching to unified TeleLab stack
+    # so there are never conflicting settings in two places.
+    written = False
+    try:
+        from PySide6.QtWidgets import QApplication
+        if QApplication.instance() is not None:
+            from tray.qt_helpers import patch_settings, remove_path
+            patch_settings(f"llamacpp.models.{resolved}.telelab_stack", stack_id)
+            for legacy_k in ("lora", "lora_scale", "control_vector", "control_vector_scaled", "control_vector_layer_range"):
+                remove_path(f"llamacpp.models.{resolved}.{legacy_k}")
+            written = True
+    except Exception:
+        written = False
+
+    if not written:
+        cur = app_config._load()
+        m_node = cur.setdefault("llamacpp", {}).setdefault("models", {}).setdefault(resolved, {})
+        if stack_id:
+            m_node["telelab_stack"] = stack_id
+        else:
+            m_node.pop("telelab_stack", None)
+        for legacy_k in ("lora", "lora_scale", "control_vector", "control_vector_scaled", "control_vector_layer_range"):
+            m_node.pop(legacy_k, None)
+        app_config._save(cur)
+        app_config.reload()
+
+    return web.json_response({
+        "success": True,
+        "model": resolved,
+        "telelab_stack": stack_id,
+        "summary": telelab_catalog.describe_selection(stack_id),
+    })
+
+
 def register_routes(app: web.Application) -> None:
     if lab_guard_middleware not in app.middlewares:
         app.middlewares.append(lab_guard_middleware)
     app.router.add_get("/api/lab/status", lab_status)
     app.router.add_get("/api/lab/estimate", lab_estimate)
     app.router.add_get("/api/lab/gguf/files", lab_gguf_files)
+    app.router.add_get("/api/lab/stacks", lab_stacks_get)
+    app.router.add_post("/api/lab/stacks", lab_stacks_save)
+    app.router.add_post("/api/lab/stacks/assign", lab_stacks_assign)
+    app.router.add_delete("/api/lab/stacks/{stack_id}", lab_stacks_delete)
     app.router.add_get("/api/lab/fs/browse", lab_fs_browse)
     app.router.add_post("/api/lab/model/load", lab_model_load)
     app.router.add_post("/api/lab/model/unload", lab_model_unload)
@@ -1576,6 +1781,7 @@ def register_routes(app: web.Application) -> None:
     app.router.add_post("/api/lab/gguf/diff", gguf_diff_api)
     app.router.add_post("/api/lab/gguf/offline-ablate", gguf_offline_ablate)
     app.router.add_post("/api/lab/gguf/extract-lora", gguf_extract_lora)
+    app.router.add_post("/api/lab/gguf/export-cvec", gguf_export_cvec)
     app.router.add_post("/api/lab/damage-map/run", damage_map_run)
     app.router.add_get("/api/lab/damage-map/status", damage_map_list)
     app.router.add_get("/api/lab/evolve/archive", evolve_archive_get)

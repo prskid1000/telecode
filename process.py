@@ -1264,6 +1264,7 @@ class LlamaSupervisor:
             await self._stop_locked()
             raise
 
+        await self._apply_lora_scales_post_ready(model_name, overrides)
         self._record_load(model_name, log_pos, time.monotonic() - t_spawn)
 
         # A fresh process may be a different binary — a patched build installed
@@ -1280,6 +1281,30 @@ class LlamaSupervisor:
 
         _LLAMA_LOG.info("llama.cpp: '%s' ready (pid %d)", model_name, self._proc.pid)
         self._ensure_ram_floor()
+
+    async def _apply_lora_scales_post_ready(self, model_name: str, overrides: dict | None) -> None:
+        from llamacpp import telelab_catalog
+        mcfg = dict(cfg.model_cfg(model_name))
+        if overrides:
+            mcfg.update(overrides)
+            if ("lora" in overrides or "path" in overrides) and "telelab_stack" not in overrides:
+                mcfg.pop("telelab_stack", None)
+        stack_ov, scales = telelab_catalog.resolve_stack_overrides(mcfg)
+        if stack_ov:
+            mcfg.update(stack_ov)
+        if mcfg.get("lora_init_without_apply") or not scales:
+            return
+        if all(abs(sc - 1.0) <= 1e-6 for _, sc in scales):
+            return
+        payload = [{"id": idx, "scale": sc} for idx, sc in scales]
+        url = f"{cfg.upstream_url()}/lora-adapters"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    if r.status >= 400:
+                        _LLAMA_LOG.debug("llama.cpp: POST /lora-adapters returned HTTP %d", r.status)
+        except Exception as exc:
+            _LLAMA_LOG.debug("llama.cpp: initial LoRA scale apply failed: %s", exc)
 
     def _record_load(self, model_name: str, log_pos: int, ready_s: float) -> None:
         """Keep what this load achieved (data/load-bench.json, shown on the tray's model page) and log it."""

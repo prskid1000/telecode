@@ -10,6 +10,7 @@
   let _lastValues = [];
   let _extractedDir = null;
   let _loraAdapters = [];
+  let _catalog = { adapters: [], control_vectors: [], patched_ggufs: [], stacks: {}, models: {} };
   let _placementMode = "ram";
   let _serverAlive = false;
   let _activeView = "studio";
@@ -216,11 +217,16 @@
 
   function currentEstimateOp() {
     if (_activeView === "patcher") {
-      return ($("off-format")?.value === "lora") ? "offline_lora" : "offline_ablate";
+      const f = $("off-format")?.value;
+      return f === "lora" ? "offline_lora" : (f === "cvec" ? "offline_cvec" : "offline_ablate");
     }
     if (_activeView === "damage") return "damage";
     if (_activeView === "studio") {
-      if (_activeDock === "ablate") return $("ab-export-lora")?.checked ? "export_lora" : "ablate";
+      if (_activeDock === "ablate") {
+        if (!$("ab-export-lora")?.checked) return "ablate";
+        const f = $("ab-export-fmt")?.value || "lora";
+        return f === "cvec" ? "export_cvec" : (f === "lora" ? "export_lora" : "export");
+      }
       if (_activeDock === "restore") return "export";
       if (_activeDock === "tweaks") return "tweak";
     }
@@ -240,6 +246,7 @@
 
   async function refreshEstimate() {
     const model = ($("runtime-model")?.value || "").trim();
+    const stackId = ($("runtime-stack")?.value || "").trim();
     const customPath = ($("runtime-custom-gguf")?.value || "").trim();
     const loraPath = ($("runtime-lora-path")?.value || "").trim();
     const budget = ($("runtime-vram-budget")?.value || "").trim();
@@ -251,6 +258,7 @@
       op,
       lean: lean ? "1" : "0",
       ...(model ? { model } : {}),
+      ...(stackId ? { telelab_stack: stackId } : {}),
       ...(customPath ? { path: customPath } : {}),
       lora: loraPath,
       ...(budget && _placementMode === "vram_ram" ? { vram_budget_mib: budget } : {}),
@@ -300,13 +308,15 @@
     });
   });
   setPlacementBtn("ram");
-  $("runtime-model")?.addEventListener("change", scheduleEstimate);
+  $("runtime-model")?.addEventListener("change", () => { updateStackAssignedNote(); scheduleEstimate(); });
+  $("runtime-stack")?.addEventListener("change", scheduleEstimate);
   $("runtime-custom-gguf")?.addEventListener("input", scheduleEstimate);
   $("runtime-lora-path")?.addEventListener("input", scheduleEstimate);
   $("runtime-vram-budget")?.addEventListener("input", scheduleEstimate);
   $("runtime-lean")?.addEventListener("change", scheduleEstimate);
   $("off-format")?.addEventListener("change", scheduleEstimate);
   $("ab-export-lora")?.addEventListener("change", scheduleEstimate);
+  $("ab-export-fmt")?.addEventListener("change", scheduleEstimate);
 
   async function refreshStatus() {
     const { ok, data } = await api("GET", "/api/lab/status");
@@ -342,6 +352,7 @@
 
   $("btn-lab-load")?.addEventListener("click", async () => {
     const model = ($("runtime-model")?.value || "").trim();
+    const stackId = ($("runtime-stack")?.value || "").trim();
     const customPath = ($("runtime-custom-gguf")?.value || "").trim();
     const loraPath = ($("runtime-lora-path")?.value || "").trim();
     const loraScale = ($("runtime-lora-scale")?.value || "").trim();
@@ -352,9 +363,10 @@
     const budgetRaw = ($("runtime-vram-budget")?.value || "").trim();
     const payload = {
       ...(model ? { model } : {}),
+      ...(stackId && !loraPath ? { telelab_stack: stackId } : {}),
       ...(customPath ? { model_path: customPath } : {}),
       lean: Boolean($("runtime-lean")?.checked),
-      lora: loraPath,
+      ...(loraPath ? { lora: loraPath } : {}),
       ...(loraPath && loraScale ? (loraScale.includes(",") ? { lora_scales: loraScale.split(",").map((x) => Number(x.trim())).filter((n) => !Number.isNaN(n)) } : { lora_scale: Number(loraScale) }) : {}),
       mode: _placementMode,
       ...(budgetRaw && _placementMode === "vram_ram" ? { vram_budget_mib: Number(budgetRaw) } : {}),
@@ -570,6 +582,146 @@
     });
   }
 
+  function updateStackAssignedNote() {
+    const note = $("stack-assigned-note");
+    const m = ($("runtime-model")?.value || "").trim();
+    if (!note) return;
+    const assigned = (_catalog.models && _catalog.models[m] && _catalog.models[m].telelab_stack) || "";
+    note.textContent = m
+      ? `Telecode setting (${m}.telelab_stack): ${assigned || "(Base Model Only)"}`
+      : "Telecode setting: select a model above";
+  }
+
+  function _renderScaledPicker(containerId, items, existingPairs, sizeKey, fallbackUnit) {
+    const box = $(containerId);
+    if (!box) return;
+    const map = new Map((existingPairs || []).map((x) => [String(x[0]), Number(x[1])]));
+    if (!items.length) {
+      box.innerHTML = `<div class="muted mono" style="font-size:10.5px">No files exported yet in data/live_weights/exports/</div>`;
+      return;
+    }
+    box.innerHTML = items.map((it) => {
+      const fn = it.filename || it.name || it.path;
+      const checked = map.has(fn) || map.has(it.path);
+      const sc = checked ? (map.get(fn) ?? map.get(it.path) ?? 1.0) : 1.0;
+      const sz = it[sizeKey] != null ? `${it[sizeKey]} ${fallbackUnit}` : "";
+      return `
+        <div class="row stack-item-row" data-ref="${String(fn).replace(/"/g, "&quot;")}" style="gap:6px;align-items:center">
+          <input type="checkbox" class="stk-chk" ${checked ? "checked" : ""} />
+          <span class="mono grow" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${String(it.description || fn).replace(/"/g, "&quot;")}">${fn}${sz ? ` (${sz})` : ""}</span>
+          <input type="number" class="input mono stk-scale" step="0.05" min="-4" max="4" value="${sc}" style="width:64px;padding:2px 5px" />
+        </div>`;
+    }).join("");
+  }
+
+  function renderStackEditor(pickId) {
+    const sel = $("stack-select");
+    const stacks = _catalog.stacks || {};
+    const sid = pickId !== undefined ? pickId : (sel?.value || "");
+    const s = stacks[sid] || null;
+    if ($("stack-id")) $("stack-id").value = sid || "";
+    if ($("stack-desc")) $("stack-desc").value = s ? (s.description || "") : "";
+    if ($("stack-cv-range")) $("stack-cv-range").value = s ? (s.control_vector_layer_range || "") : "";
+    if ($("stack-init-unapplied")) $("stack-init-unapplied").checked = Boolean(s && s.lora_init_without_apply);
+
+    const ggufSel = $("stack-gguf");
+    if (ggufSel) {
+      const opts = [`<option value="">(Base Model GGUF — None)</option>`];
+      for (const g of (_catalog.patched_ggufs || [])) {
+        opts.push(`<option value="${String(g.filename).replace(/"/g, "&quot;")}">${g.filename} (${g.size_label})</option>`);
+      }
+      ggufSel.innerHTML = opts.join("");
+      ggufSel.value = s ? (s.path_override || "") : "";
+    }
+    _renderScaledPicker("stack-adapters", _catalog.adapters || [], s ? s.adapters : [], "lora_kib", "KiB");
+    _renderScaledPicker("stack-cvecs", _catalog.control_vectors || [], s ? s.control_vectors : [], "kib", "KiB");
+  }
+
+  async function refreshStacks(selectId) {
+    const { ok, data } = await api("GET", "/api/lab/stacks");
+    if (!ok) return;
+    _catalog = data;
+    const stacks = data.stacks || {};
+    const stackIds = Object.keys(stacks).sort();
+    const sel = $("stack-select");
+    const rtSel = $("runtime-stack");
+    const curSel = selectId !== undefined ? selectId : (sel?.value || stackIds[0] || "");
+    if (sel) {
+      sel.innerHTML = [`<option value="">(New / Custom Stack)</option>`]
+        .concat(stackIds.map((id) => `<option value="${id.replace(/"/g, "&quot;")}">Stack: ${id}</option>`))
+        .join("");
+      sel.value = stackIds.includes(curSel) ? curSel : "";
+    }
+    if (rtSel) {
+      const prevRt = rtSel.value;
+      const rtOpts = [`<option value="">(Stack: Base Only)</option>`];
+      for (const id of stackIds) rtOpts.push(`<option value="${id.replace(/"/g, "&quot;")}">Stack: ${id}</option>`);
+      for (const g of (data.patched_ggufs || [])) rtOpts.push(`<option value="export:${g.filename.replace(/"/g, "&quot;")}">GGUF: ${g.filename}</option>`);
+      for (const a of (data.adapters || [])) rtOpts.push(`<option value="export:${a.filename.replace(/"/g, "&quot;")}">LoRA: ${a.filename}</option>`);
+      for (const c of (data.control_vectors || [])) rtOpts.push(`<option value="export:${c.filename.replace(/"/g, "&quot;")}">CVec: ${c.filename}</option>`);
+      rtSel.innerHTML = rtOpts.join("");
+      if (prevRt) rtSel.value = prevRt;
+    }
+    renderStackEditor(sel?.value || "");
+    updateStackAssignedNote();
+  }
+
+  function _collectStackDraft() {
+    const collect = (id) => [...document.querySelectorAll(`#${id} .stack-item-row`)]
+      .filter((r) => r.querySelector(".stk-chk")?.checked)
+      .map((r) => [r.dataset.ref, Number(r.querySelector(".stk-scale")?.value || 1.0)]);
+    return {
+      stack_id: ($("stack-id")?.value || "").trim(),
+      description: ($("stack-desc")?.value || "").trim(),
+      path_override: ($("stack-gguf")?.value || "").trim(),
+      adapters: collect("stack-adapters"),
+      control_vectors: collect("stack-cvecs"),
+      control_vector_layer_range: ($("stack-cv-range")?.value || "").trim(),
+      lora_init_without_apply: Boolean($("stack-init-unapplied")?.checked),
+      model: ($("runtime-model")?.value || "").trim(),
+    };
+  }
+
+  $("stack-select")?.addEventListener("change", (e) => renderStackEditor(e.target.value));
+  $("btn-refresh-stacks")?.addEventListener("click", () => refreshStacks());
+  $("btn-stack-new")?.addEventListener("click", () => {
+    if ($("stack-select")) $("stack-select").value = "";
+    renderStackEditor("");
+    $("stack-id")?.focus();
+  });
+
+  $("btn-stack-save")?.addEventListener("click", async () => {
+    const body = _collectStackDraft();
+    if (!body.stack_id) return toast("Enter a Stack ID first (e.g. stack_a)", "err");
+    const { ok, data } = await api("POST", "/api/lab/stacks", body);
+    toast(ok ? `Saved stack '${body.stack_id}'` : (data.error || "Save stack failed"), ok ? "ok" : "err");
+    if (ok) await refreshStacks(body.stack_id);
+  });
+
+  $("btn-stack-load")?.addEventListener("click", async () => {
+    const sid = ($("stack-id")?.value || $("stack-select")?.value || "").trim();
+    if (!sid) return toast("Save or select a Stack first", "err");
+    if ($("runtime-stack")) $("runtime-stack").value = sid;
+    $("btn-lab-load")?.click();
+  });
+
+  $("btn-stack-enable")?.addEventListener("click", async () => {
+    const sid = ($("stack-id")?.value || $("stack-select")?.value || "").trim();
+    const model = ($("runtime-model")?.value || "").trim();
+    if (!model) return toast("Select target model above first", "err");
+    const { ok, data } = await api("POST", "/api/lab/stacks/assign", { model, telelab_stack: sid });
+    toast(ok ? `Enabled '${sid || "Base"}' on ${model}` : (data.error || "Assign failed"), ok ? "ok" : "err");
+    if (ok) await refreshStacks(sid);
+  });
+
+  $("btn-stack-delete")?.addEventListener("click", async () => {
+    const sid = ($("stack-select")?.value || $("stack-id")?.value || "").trim();
+    if (!sid) return;
+    const { ok, data } = await api("DELETE", `/api/lab/stacks/${encodeURIComponent(sid)}`);
+    toast(ok ? `Deleted stack '${sid}'` : (data.error || "Delete failed"), ok ? "ok" : "err");
+    if (ok) await refreshStacks("");
+  });
+
   $("btn-apply-loras")?.addEventListener("click", async () => {
     const cards = [...document.querySelectorAll("#lora-list .lora-card")];
     if (!cards.length) return toast("No LoRA adapters loaded", "err");
@@ -673,7 +825,8 @@
   $("btn-ablate-pipeline").onclick = async () => {
     const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    const exportLora = Boolean($("ab-export-lora")?.checked);
+    const doExport = Boolean($("ab-export-lora")?.checked);
+    const expFmt = ($("ab-export-fmt")?.value || "lora");
     const { ok, data } = await api("POST", "/api/lab/weights/ablate-pipeline", {
       prompts_pos: pos,
       prompts_neg: neg,
@@ -683,15 +836,14 @@
       alpha: Number($("ab-alpha").value || 1.0),
       preserve_norm: Boolean($("ab-preserve").checked),
       projected: Boolean($("ab-projected")?.checked),
-      export: exportLora,
-      ...(exportLora ? { format: "lora" } : {}),
+      export: doExport,
+      ...(doExport ? { format: expFmt } : {}),
       hypothesis: $("ed-hyp").value || "one-click contrast orthogonalization",
     });
     if (data.ablation) renderHonesty(data.ablation);
     if (ok && data.export?.dst) markPatchedPath(data.export.dst);
-    toast(ok ? `Pipeline completed (layer=${data.chosen_layer ?? "?"}${data.export?.dst ? ", exported LoRA" : ""})` : (data.error || "Pipeline failed"), ok ? "ok" : "err");
-    await refreshTensors();
-    await refreshTimeline();
+    toast(ok ? `Pipeline completed (layer=${data.chosen_layer ?? "?"}${data.export?.dst ? `, exported ${expFmt}` : ""})` : (data.error || "Pipeline failed"), ok ? "ok" : "err");
+    await Promise.all([refreshTensors(), refreshTimeline(), refreshStacks(), refreshGgufLists()]);
   };
 
   async function doRestore(tensorName) {
@@ -765,12 +917,14 @@
       format: fmt,
       direction: dir,
     };
-    $("off-box").textContent = fmt === "lora" ? "Exporting rank-1 .lora.gguf in streaming CPU chunks…" : "Streaming offline GGUF orthogonalization on CPU (zero GPU VRAM)…";
+    $("off-box").textContent = fmt === "lora"
+      ? "Exporting rank-1 .lora.gguf in streaming CPU chunks…"
+      : (fmt === "cvec" ? "Writing .cvec.gguf Control Vector (zero GPU VRAM)…" : "Streaming offline GGUF orthogonalization on CPU (zero GPU VRAM)…");
     const { ok, data } = await api("POST", "/api/lab/gguf/offline-ablate", payload);
     $("off-box").textContent = JSON.stringify(data, null, 2);
     if (ok && data.dst) markPatchedPath(data.dst);
-    toast(ok ? `${fmt === "lora" ? "Tiny LoRA" : "Patched GGUF"} written to ${data.dst}` : (data.error || "Offline patch failed"), ok ? "ok" : "err");
-    await refreshTimeline();
+    toast(ok ? `${fmt.toUpperCase()} written to ${data.dst}` : (data.error || "Offline patch failed"), ok ? "ok" : "err");
+    await Promise.all([refreshTimeline(), refreshStacks(), refreshGgufLists()]);
   });
 
   $("btn-quick-probe")?.addEventListener("click", async () => {
@@ -946,6 +1100,6 @@
 
   (async () => {
     await refreshStatus();
-    await Promise.all([refreshTensors(), refreshLoras(), refreshTimeline(), refreshGgufLists(), refreshEstimate()]);
+    await Promise.all([refreshTensors(), refreshLoras(), refreshTimeline(), refreshGgufLists(), refreshStacks(), refreshEstimate()]);
   })();
 })();

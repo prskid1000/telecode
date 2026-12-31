@@ -715,6 +715,117 @@ def export_ablation_lora(
     return meta
 
 
+def write_control_vector_gguf(
+    dst_path: str,
+    *,
+    model_hint: str,
+    vectors: dict[int, list[float] | np.ndarray],
+    alignment: int = 32,
+) -> dict[str, Any]:
+    """Write a standard `llama.cpp` control vector GGUF (`direction.{layer}` F32 1D tensors).
+
+    Matches `tools/cvector-generator/cvector-generator.cpp` schema so `--control-vector`
+    and `--control-vector-scaled` load the exported artifact directly at runtime.
+    """
+    if not vectors:
+        raise ValueError("vectors must contain at least one {layer: vector} entry")
+
+    def _pstr(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    sorted_items = sorted((int(k), np.asarray(v, dtype="<f4").reshape(-1)) for k, v in vectors.items())
+    layer_count = max(k for k, _ in sorted_items) + 1
+    kv_items: list[tuple[str, int, bytes]] = [
+        ("general.architecture", 8, _pstr("controlvector")),
+        ("controlvector.model_hint", 8, _pstr(str(model_hint or "llama"))),
+        ("controlvector.layer_count", 4, struct.pack("<i", int(layer_count))),
+        ("general.alignment", 4, struct.pack("<I", alignment)),
+    ]
+
+    hdr = bytearray(b"GGUF")
+    hdr += struct.pack("<I", 3)
+    hdr += struct.pack("<Q", len(sorted_items))
+    hdr += struct.pack("<Q", len(kv_items))
+    for k, vtype, payload in kv_items:
+        hdr += _pstr(k) + struct.pack("<I", vtype) + payload
+
+    rel_offset = 0
+    data_chunks: list[bytes] = []
+    for il, arr in sorted_items:
+        name = f"direction.{il}"
+        hdr += _pstr(name)
+        hdr += struct.pack("<I", 1)  # 1D tensor
+        hdr += struct.pack("<Q", int(arr.size))
+        hdr += struct.pack("<I", 0)  # GGML_TYPE_F32
+        hdr += struct.pack("<Q", rel_offset)
+        raw = np.ascontiguousarray(arr, dtype="<f4").tobytes(order="C")
+        pad = (-len(raw)) % alignment
+        data_chunks.append(raw + (b"\x00" * pad))
+        rel_offset += len(raw) + pad
+
+    hdr_pad = (-len(hdr)) % alignment
+    dst = Path(dst_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    tmp.write_bytes(bytes(hdr) + (b"\x00" * hdr_pad) + b"".join(data_chunks))
+    os.replace(tmp, dst)
+    return {
+        "dst": str(dst),
+        "bytes": dst.stat().st_size,
+        "format": "cvec_gguf",
+        "model_hint": str(model_hint or "llama"),
+        "layers": [il for il, _ in sorted_items],
+    }
+
+
+def export_control_vector(
+    src_path: str,
+    dst_path: str,
+    direction: list[float] | dict[int | str, list[float]],
+    *,
+    layer_range: tuple[int, int] | None = None,
+    alpha: float = 1.0,
+) -> dict[str, Any]:
+    """Export a steering/control direction (single unit vector or per-layer dict) as `.cvec.gguf`."""
+    h = read_header(src_path)
+    kv = h.get("kv") or {}
+    arch = str(kv.get("general.architecture") or h.get("architecture") or "llama")
+    n_layers = int(kv.get(f"{arch}.block_count") or kv.get("llama.block_count") or 0)
+    if n_layers <= 0:
+        max_blk = -1
+        for t in h.get("tensors") or []:
+            m = re.match(r"blk\.(\d+)\.", str(t.get("name") or ""))
+            if m:
+                max_blk = max(max_blk, int(m.group(1)))
+        n_layers = max(1, max_blk + 1)
+
+    vectors: dict[int, np.ndarray] = {}
+    if isinstance(direction, dict):
+        for k, vals in direction.items():
+            il = int(k)
+            arr = np.asarray(vals, dtype=np.float32).reshape(-1)
+            n = float(np.linalg.norm(arr))
+            if n > 1e-12:
+                vectors[il] = (arr / n) * float(alpha)
+    else:
+        arr = np.asarray(direction, dtype=np.float32).reshape(-1)
+        n = float(np.linalg.norm(arr))
+        if n <= 1e-12:
+            raise ValueError("direction vector norm must be non-zero")
+        vec = (arr / n) * float(alpha)
+        lo, hi = layer_range if layer_range else (0, max(1, n_layers - 1))
+        lo = max(0, int(lo))
+        hi = min(max(1, n_layers - 1), int(hi))
+        for il in range(lo, hi + 1):
+            vectors[il] = vec
+
+    meta = write_control_vector_gguf(dst_path, model_hint=arch, vectors=vectors)
+    meta["src"] = src_path
+    meta["alpha"] = float(alpha)
+    return meta
+
+
 def extract_lora_from_gguf_diff(
     base_path: str,
     patched_path: str,

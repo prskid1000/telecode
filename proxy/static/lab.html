@@ -75,7 +75,8 @@
           <div class="runtime-bar-inner">
             <div class="row wrap grow">
               <span class="k-label">Runtime</span>
-              <select class="select" id="runtime-model" style="min-width:190px;max-width:280px"></select>
+              <select class="select" id="runtime-model" style="min-width:170px;max-width:250px"></select>
+              <select class="select" id="runtime-stack" style="min-width:170px;max-width:240px" title="Optional TeleLab Stack, Control Vector, or Exported GGUF preset"></select>
               <div class="seg" id="placement-seg" aria-label="Memory Placement Mode">
                 <button class="on" data-mode="ram" title="CPU System RAM only (--device none, -ngl 0, --no-kv-offload)">RAM (CPU)</button>
                 <button data-mode="vram" title="Full GPU VRAM offload (-ngl 999)">VRAM (GPU)</button>
@@ -202,6 +203,7 @@
                   <label class="field" style="width:200px"><span class="field-label">Output Format</span>
                     <select class="select" id="off-format">
                       <option value="lora">Tiny .lora.gguf (&lt;1% Disk)</option>
+                      <option value="cvec">Control Vector (.cvec.gguf)</option>
                       <option value="gguf">Standalone Full GGUF</option>
                     </select>
                   </label>
@@ -360,7 +362,7 @@
         <div class="dock-head">
           <div class="seg" id="dock-tab-seg" style="width:100%">
             <button class="on grow" data-dock="tweaks">Tweaks</button>
-            <button class="grow" data-dock="loras">LoRAs</button>
+            <button class="grow" data-dock="loras">Stacks</button>
             <button class="grow" data-dock="ablate">Ablate</button>
             <button class="grow" data-dock="restore">Restore</button>
           </div>
@@ -433,11 +435,57 @@
             </div>
           </div>
 
-          <!-- Dock 2: Runtime LoRA Adapter Mixer -->
+          <!-- Dock 2: TeleLab Stacks (LoRAs + Control Vectors + GGUFs) & Runtime Mixer -->
           <div class="dock-panel" id="dock-loras">
             <div class="tweak-group">
               <div class="tweak-title">
-                <span>Runtime LoRA Adapters</span>
+                <span>TeleLab Stacks &amp; Artifacts</span>
+                <button class="btn sm" id="btn-stack-new">+ New</button>
+              </div>
+              <div class="row">
+                <select class="select grow" id="stack-select"></select>
+                <button class="btn sm" id="btn-refresh-stacks" title="Refresh TeleLab catalog">↻</button>
+              </div>
+              <div class="row">
+                <label class="field" style="width:120px"><span class="field-label">Stack ID</span>
+                  <input class="input mono" id="stack-id" placeholder="stack_a" />
+                </label>
+                <label class="field grow"><span class="field-label">Description</span>
+                  <input class="input" id="stack-desc" placeholder="e.g. Uncensored coding stack" />
+                </label>
+              </div>
+              <label class="field"><span class="field-label">Patched / Pruned GGUF Override</span>
+                <select class="select" id="stack-gguf"></select>
+              </label>
+              <div class="field">
+                <span class="field-label">LoRA Adapters &amp; Scales</span>
+                <div id="stack-adapters" class="col" style="max-height:165px;overflow:auto;gap:4px"></div>
+              </div>
+              <div class="field">
+                <span class="field-label">Control Vectors &amp; Scales</span>
+                <div id="stack-cvecs" class="col" style="max-height:110px;overflow:auto;gap:4px"></div>
+              </div>
+              <div class="row">
+                <label class="field grow"><span class="field-label">Control Vector Layer Range</span>
+                  <input class="input mono" id="stack-cv-range" placeholder="optional START END e.g. 10 20" />
+                </label>
+                <label class="row" style="gap:6px;margin-top:14px" title="--lora-init-without-apply">
+                  <span class="switch"><input type="checkbox" id="stack-init-unapplied" /><span></span></span>
+                  <span style="font-size:11.5px">Unapplied</span>
+                </label>
+              </div>
+              <div class="row wrap">
+                <button class="btn sm primary grow" id="btn-stack-save">Save Stack</button>
+                <button class="btn sm grow" id="btn-stack-load">Load in Lab</button>
+                <button class="btn sm primary grow" id="btn-stack-enable" title="Set this Stack on selected model in Telecode Settings">Enable in Telecode</button>
+                <button class="btn sm danger" id="btn-stack-delete">Del</button>
+              </div>
+              <div class="faint mono" id="stack-assigned-note" style="font-size:10.5px">Telecode setting: (loading…)</div>
+            </div>
+
+            <div class="tweak-group">
+              <div class="tweak-title">
+                <span>Runtime LoRA Adapters (Live)</span>
                 <button class="btn sm" id="btn-refresh-loras">↻</button>
               </div>
               <div id="lora-list" class="col"></div>
@@ -480,10 +528,17 @@
                 <span class="switch"><input type="checkbox" id="ab-projected" checked /><span></span></span>
                 <span style="font-size:12px">Projected Abliteration (remove neutral baseline component)</span>
               </label>
-              <label class="row" style="gap:8px">
-                <span class="switch"><input type="checkbox" id="ab-export-lora" /><span></span></span>
-                <span style="font-size:12px">Auto-Export Tiny Rank-1 LoRA (.lora.gguf)</span>
-              </label>
+              <div class="row" style="gap:8px;align-items:center">
+                <label class="row grow" style="gap:8px">
+                  <span class="switch"><input type="checkbox" id="ab-export-lora" /><span></span></span>
+                  <span style="font-size:12px">Auto-Export Artifact</span>
+                </label>
+                <select class="select" id="ab-export-fmt" style="width:170px">
+                  <option value="lora">Tiny LoRA (.lora.gguf)</option>
+                  <option value="cvec">Control Vector (.cvec.gguf)</option>
+                  <option value="gguf">Patched GGUF (.gguf)</option>
+                </select>
+              </div>
               <div class="row">
                 <button class="btn grow" id="btn-extract-dir">Extract Vector</button>
                 <button class="btn grow" id="btn-layer-profile" title="Score per-layer separation energy &amp; neutral orthogonality">Layer Profile</button>

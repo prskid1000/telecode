@@ -534,7 +534,7 @@ _MODEL_FLAG_SPECS: list[tuple[str, object, str]] = [
     ("lookup_cache_dynamic", "--lookup-cache-dynamic", "path"),
 
     # LoRA
-    ("lora",          "--lora",            "path"),
+    ("lora",          "--lora",            "pathlist"),
     ("lora_scale",    "--lora-scaled",     "value"),
     ("lora_init_without_apply", "--lora-init-without-apply", "flag"),
 
@@ -705,6 +705,19 @@ def build_argv(model_name: str, overrides: Optional[dict] = None) -> list[str]:
     mcfg = cfg.model_cfg(resolved)
     if overrides:
         mcfg = {**mcfg, **overrides}
+
+    if not overrides or not any(
+        k in overrides for k in ("lora", "path", "control_vector", "control_vector_scaled", "telelab_stack")
+    ):
+        from . import telelab_catalog
+        stack_ov, _ = telelab_catalog.resolve_stack_overrides(mcfg)
+        if stack_ov:
+            mcfg = {**mcfg, **stack_ov}
+    elif overrides and overrides.get("telelab_stack"):
+        from . import telelab_catalog
+        stack_ov, _ = telelab_catalog.resolve_stack_overrides(mcfg)
+        if stack_ov:
+            mcfg = {**mcfg, **stack_ov}
 
     # MoE hybrid mode: every layer's experts stay in host memory, the GPU keeps the most used ones
     hybrid = bool(mcfg.get("moe_hybrid"))

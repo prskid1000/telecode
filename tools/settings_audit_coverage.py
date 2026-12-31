@@ -55,9 +55,27 @@ for f in missing:
 for f in absent:
     print("   NOT IN --help:", f)
 
+# These 5 low-level path/scale keys are consolidated into `telelab_stack`
+# in tray/qt_sections.py (single selector fed by TeleLab `/lab` so the Qt
+# Tray and HTML Web UI never duplicate LoRA / Control Vector editors).
+_TELELAB_DELEGATED_KEYS = {
+    "lora",
+    "lora_scale",
+    "control_vector",
+    "control_vector_scaled",
+    "control_vector_layer_range",
+}
+
 tray = open(os.path.join(ROOT, "tray", "qt_sections.py"), encoding="utf-8").read()
-no_row = [key for key, _flag, _kind in tables if not re.search(r"[.\"']" + re.escape(key) + r"[\"']", tray)]
-print(f"settings keys: {len(tables)}; without a tray row: {len(no_row)}")
+has_telelab_selector = "telelab_stack" in tray
+no_row = [
+    key for key, _flag, _kind in tables
+    if not (key in _TELELAB_DELEGATED_KEYS and has_telelab_selector)
+    and not re.search(r"[.\"']" + re.escape(key) + r"[\"']", tray)
+]
+if not has_telelab_selector:
+    no_row.append("telelab_stack")
+print(f"settings keys: {len(tables)}; without a tray row: {len(no_row)} (delegated to telelab_stack: {len(_TELELAB_DELEGATED_KEYS)})")
 for k in no_row:
     print("   NO TRAY ROW:", k)
 sys.exit(1 if (missing or absent or no_row) else 0)

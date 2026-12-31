@@ -6845,43 +6845,92 @@ def _models(window) -> QWidget:
             typed=True))
         yield
 
-        _sl = _sec("LoRA",
-                    "--lora — adapter applied on top of the base model", adv=True)
+        _sl = _sec("TeleLab Weights & Artifacts",
+                    "Single selector for LoRA stacks, Control Vectors (.cvec.gguf), and patched/tuned GGUFs "
+                    "authored in TeleLab (/lab) — zero duplicate editors.", adv=True)
         yield
-        _sl.addWidget(_line_row(f"{p}.lora",        "LoRA Adapter (path)",
-                                         "/path/to/adapter.gguf",
-                                         "--lora: GGUF LoRA adapter file."))
-        yield
-        _sl.addWidget(_dependent(
-            _number_row(f"{p}.lora_scale", "LoRA Scale",
-                         0.0, 4.0, 0.05, 2, "",
-                         "--lora-scaled: blend strength (1.0 = full)."),
-            [f"{p}.lora"], lambda l: bool(str(l or "").strip())))
+
+        def _telelab_stack_selector(stack_path: str) -> QWidget:
+            import webbrowser
+            from llamacpp import telelab_catalog
+            wrap = QWidget()
+            wl = QVBoxLayout(wrap)
+            wl.setContentsMargins(0, 0, 0, 0)
+            wl.setSpacing(6)
+            top = QHBoxLayout()
+            top.setContentsMargins(0, 0, 0, 0)
+            top.setSpacing(6)
+            cb = QComboBox()
+            cb.setMinimumWidth(320)
+            cb.setMaximumWidth(520)
+            ref_btn = QPushButton("↻ Refresh")
+            lab_btn = QPushButton("Open TeleLab")
+            lab_btn.setProperty("accent", True)
+            desc_lbl = QLabel()
+            desc_lbl.setWordWrap(True)
+            desc_lbl.setStyleSheet(f"color: {FG_MUTE}; font-size: 11px;")
+
+            def _populate(cur_val: str) -> None:
+                cb.blockSignals(True)
+                try:
+                    cb.clear()
+                    choices = telelab_catalog.list_tray_choices()
+                    found = False
+                    for disp, val in choices:
+                        cb.addItem(disp, val)
+                        if val == cur_val:
+                            found = True
+                    if cur_val and not found:
+                        cb.addItem(f"(Missing in catalog: {cur_val})", cur_val)
+                    idx = cb.findData(cur_val)
+                    cb.setCurrentIndex(idx if idx >= 0 else 0)
+                    desc_lbl.setText(telelab_catalog.describe_selection(cur_val))
+                finally:
+                    cb.blockSignals(False)
+
+            cur0 = str(get_path(read_settings(), stack_path, "") or "")
+            _populate(cur0)
+
+            def _on_pick(i: int) -> None:
+                val = str(cb.itemData(i) or "")
+                patch_settings(stack_path, val)
+                # Keep one source of truth: clear legacy manual LoRA/ControlVector keys on this model.
+                for legacy_k in ("lora", "lora_scale", "control_vector",
+                                 "control_vector_scaled", "control_vector_layer_range"):
+                    remove_path(f"{p}.{legacy_k}")
+                desc_lbl.setText(telelab_catalog.describe_selection(val))
+
+            cb.currentIndexChanged.connect(_on_pick)
+            ref_btn.clicked.connect(lambda: _populate(str(get_path(read_settings(), stack_path, "") or "")))
+
+            def _open_lab() -> None:
+                s = read_settings()
+                host = get_path(s, "proxy.host", "127.0.0.1")
+                if host == "0.0.0.0":
+                    host = "127.0.0.1"
+                port = int(get_path(s, "proxy.port", 1235) or 1235)
+                webbrowser.open(f"http://{host}:{port}/lab")
+
+            lab_btn.clicked.connect(_open_lab)
+            _follow_setting(stack_path, wrap, lambda v: _populate(str(v or "")))
+            top.addWidget(cb, 0, Qt.AlignmentFlag.AlignVCenter)
+            top.addWidget(ref_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            top.addWidget(lab_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            top.addStretch(1)
+            wl.addLayout(top)
+            wl.addWidget(desc_lbl)
+            return _row(row_label("TeleLab Stack / Weights",
+                                  "Select a saved multi-LoRA stack, Control Vector (.cvec.gguf), standalone LoRA, "
+                                  "or exported GGUF built in TeleLab (/lab).",
+                                  stack_path), wrap)
+
+        _sl.addWidget(_telelab_stack_selector(f"{p}.telelab_stack"))
         yield
         _sl.addWidget(_dependent(
             _toggle_row(f"{p}.lora_init_without_apply", "Load LoRA Unapplied",
-                        "--lora-init-without-apply: load LoRA adapters but do not apply them; scale them later through POST /lora-adapters."),
-            [f"{p}.lora"], lambda l: bool(str(l or "").strip())))
-        yield
-
-        _sl = _sec("Control Vectors",
-                    "--control-vector* - steer the model's activations with trained vectors", adv=True)
-        yield
-        _sl.addWidget(_line_row(f"{p}.control_vector", "Control Vector (path)",
-                                         "/path/a.gguf,/path/b.gguf",
-                                         "--control-vector: control vector GGUF file; comma-separate several to add them together."))
-        yield
-        _sl.addWidget(_line_row(f"{p}.control_vector_scaled", "Control Vector (scaled)",
-                                         "/path/a.gguf:0.8,/path/b.gguf:-0.5",
-                                         "--control-vector-scaled: path:scale pairs, comma-separated. Scale 1.0 = full strength; "
-                                         "negative flips the direction."))
-        yield
-        _cv_set = lambda a, b: bool(str(a or "").strip()) or bool(str(b or "").strip())
-        _sl.addWidget(_dependent(
-            _line_row(f"{p}.control_vector_layer_range", "Control Vector Layers", "START END, e.g. 10 20",
-                       "--control-vector-layer-range: first and last layer (inclusive) the vectors apply to. "
-                       "Empty = all layers."),
-            [f"{p}.control_vector", f"{p}.control_vector_scaled"], _cv_set))
+                        "--lora-init-without-apply: load stack/LoRA adapters but do not apply them; scale them later through POST /lora-adapters."),
+            [f"{p}.telelab_stack", f"{p}.lora"],
+            lambda st, l: bool(str(st or "").strip()) or bool(str(l or "").strip())))
         yield
 
         _sl = _sec("Grammar",

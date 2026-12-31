@@ -547,3 +547,161 @@ def test_qwen4exp_hybrid_kv_and_projected_lora_math(tmp_path):
     assert read_header(str(q4_l))["kv"].get("general.architecture") == "qwen4exp"
 
 
+@pytest.mark.asyncio
+async def test_telelab_stacks_multi_format_and_tray_dedup(tmp_path, monkeypatch):
+    """Verify multi-format TeleLab Stacks (LoRA + ControlVector + Patched GGUF), API, argv, and non-duplicated Tray UI."""
+    import json
+    import struct
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    import config as app_config
+    import process
+    from llamacpp import argv as llama_argv
+    from llamacpp import config as llama_cfg
+    from llamacpp import telelab_catalog
+    from llamacpp.gguf_info import read_header
+    from proxy import api_lab
+    from tools.gguf_patch_export import export_ablation_lora, export_control_vector
+
+    def _pstr(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    # Build a tiny valid base model GGUF
+    base_g = tmp_path / "base.gguf"
+    kvs = [("general.architecture", 8, _pstr("qwen4exp")), ("qwen4exp.block_count", 4, struct.pack("<I", 4))]
+    hdr = bytearray(b"GGUF") + struct.pack("<IQQ", 3, 1, len(kvs))
+    for k, vt, pl in kvs:
+        hdr += _pstr(k) + struct.pack("<I", vt) + pl
+    hdr += _pstr("blk.0.ffn_down.weight") + struct.pack("<IQQIQ", 2, 8, 6, 0, 0)
+    hdr += b"\x00" * ((-len(hdr)) % 32)
+    weights = (b"\x00\x00\x80\x3f" * (8 * 6))
+    base_g.write_bytes(bytes(hdr) + weights)
+
+    exports_dir = tmp_path / "exports"
+    exports_dir.mkdir()
+    lora1 = exports_dir / "steer1.lora.gguf"
+    lora2 = exports_dir / "steer2.lora.gguf"
+    cvec1 = exports_dir / "refusal.cvec.gguf"
+    patched_g = exports_dir / "base-tuned.gguf"
+    patched_g.write_bytes(base_g.read_bytes())
+
+    dvec = [1.0] + [0.0] * 7
+    export_ablation_lora(str(base_g), str(lora1), dvec, alpha=0.8)
+    export_ablation_lora(str(base_g), str(lora2), dvec, alpha=0.5)
+    cv_meta = export_control_vector(str(base_g), str(cvec1), dvec, layer_range=(1, 2), alpha=0.9)
+    assert cv_meta["format"] == "cvec_gguf"
+    assert cv_meta["layers"] == [1, 2]
+    cv_hdr = read_header(str(cvec1))
+    assert cv_hdr["kv"]["general.architecture"] == "controlvector"
+    assert cv_hdr["kv"]["controlvector.model_hint"] == "qwen4exp"
+
+    assert telelab_catalog.classify_gguf(lora1) == "lora"
+    assert telelab_catalog.classify_gguf(cvec1) == "cvec"
+    assert telelab_catalog.classify_gguf(patched_g) == "gguf"
+
+    # Point settings.json and exports dir into tmp_path cleanly
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps({
+        "paths": {"store_path": str(tmp_path / "data"), "logs_dir": str(tmp_path / "logs")},
+        "llamacpp": {
+            "binary": str(tmp_path / "llama-server.exe"),
+            "default_model": "qtest",
+            "models": {
+                "qtest": {
+                    "path": str(base_g),
+                    "ctx_size": 4096,
+                    "moe_hybrid": True,
+                    "moe_hybrid_dedup": True,
+                }
+            },
+        }
+    }), encoding="utf-8")
+    monkeypatch.setattr(app_config, "_raw", dict(app_config._raw))
+    monkeypatch.setattr(app_config, "_SETTINGS_PATH", settings_path)
+    monkeypatch.setattr(telelab_catalog, "export_dir", lambda: exports_dir)
+    monkeypatch.setattr(llama_cfg, "resolve_path", lambda p: str(Path(p)) if Path(p).is_absolute() else str(tmp_path / p))
+    app_config.reload()
+
+    # Save mixed stack (Patched GGUF + 2 scaled LoRAs + scaled ControlVector + layer range)
+    saved = telelab_catalog.save_stack(
+        "stack_a",
+        description="Uncensored + steering",
+        path_override="base-tuned.gguf",
+        adapters=[["steer1.lora.gguf", 0.75], ["steer2.lora.gguf", 0.4]],
+        control_vectors=[["refusal.cvec.gguf", 1.25]],
+        control_vector_layer_range="1 2",
+        model="qtest",
+    )
+    assert saved["id"] == "stack_a"
+
+    choices = dict(telelab_catalog.list_tray_choices())
+    assert "Stack: stack_a (2 LoRAs, 1 CVec, GGUF)" in choices
+    assert "export:refusal.cvec.gguf" in choices.values()
+    assert "export:steer1.lora.gguf" in choices.values()
+    assert "export:base-tuned.gguf" in choices.values()
+
+    # Assign via API and confirm argv + legacy key cleanup + single-source behavior
+    app = web.Application()
+    api_lab.register_routes(app)
+    monkeypatch.setattr(api_lab, "_export_dir", lambda: exports_dir)
+
+    async with TestClient(TestServer(app)) as cli:
+        r_list = await cli.get("/api/lab/stacks")
+        assert r_list.status == 200
+        d_list = await r_list.json()
+        assert "stack_a" in d_list["stacks"]
+
+        r_cvec = await cli.post("/api/lab/gguf/export-cvec", json={
+            "model": "qtest",
+            "direction": dvec,
+            "layer_range": "0 2",
+            "alpha": 0.6,
+            "dst": str(exports_dir / "api.cvec.gguf"),
+        })
+        assert r_cvec.status == 200
+        assert (await r_cvec.json())["format"] == "cvec_gguf"
+
+        r_assign = await cli.post("/api/lab/stacks/assign", json={"model": "qtest", "telelab_stack": "stack_a"})
+        assert r_assign.status == 200
+        assert (await r_assign.json())["telelab_stack"] == "stack_a"
+
+    built_argv = llama_argv.build_argv("qtest")
+    assert "--model" in built_argv and built_argv[built_argv.index("--model") + 1] == str(patched_g)
+    assert "--lora" in built_argv
+    lora_val = built_argv[built_argv.index("--lora") + 1]
+    assert str(lora1) in lora_val and str(lora2) in lora_val and "," in lora_val
+    assert "--moe-hybrid-dedup" not in built_argv
+    assert "--control-vector-scaled" in built_argv
+    assert built_argv[built_argv.index("--control-vector-scaled") + 1] == f"{cvec1}:1.25"
+    assert "--control-vector-layer-range" in built_argv
+    lr_idx = built_argv.index("--control-vector-layer-range")
+    assert built_argv[lr_idx + 1:lr_idx + 3] == ["1", "2"]
+
+    # Post-ready LoRA scaler sends exact per-adapter scales for stack_a
+    posted = []
+    class _FakeResp:
+        status = 200
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+    class _FakeSess:
+        def post(self, url, json=None, timeout=None):
+            posted.append((url, json))
+            return _FakeResp()
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+    monkeypatch.setattr(process.aiohttp, "ClientSession", lambda: _FakeSess())
+    sup = process.LlamaSupervisor()
+    await sup._apply_lora_scales_post_ready("qtest", None)
+    assert posted and posted[0][1] == [{"id": 0, "scale": 0.75}, {"id": 1, "scale": 0.4}]
+    await sup.stop()
+
+    # Tray section has ONLY telelab_stack selector and no duplicated lora_scale / control_vector_scaled inputs
+    qt_src = (Path(__file__).resolve().parents[1] / "tray" / "qt_sections.py").read_text(encoding="utf-8")
+    assert "telelab_stack" in qt_src
+    assert '_number_row(f"{p}.lora_scale"' not in qt_src
+    assert '_line_row(f"{p}.control_vector"' not in qt_src
+    assert '_line_row(f"{p}.control_vector_scaled"' not in qt_src
+
+
+
