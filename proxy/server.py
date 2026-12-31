@@ -5330,6 +5330,17 @@ async def start_proxy_background() -> web.AppRunner | None:
     except Exception:
         log.debug("design engines prewarm failed", exc_info=True)
 
+    async def _prewarm_lab() -> None:
+        try:
+            from llamacpp import config as llama_cfg
+            dm = llama_cfg.default_model()
+            if dm:
+                await asyncio.to_thread(api_lab.estimate_memory_for_op, model=dm, mode="ram", op="load", lean=True)
+        except Exception:
+            pass
+
+    asyncio.create_task(_prewarm_lab())
+
     return runner
 
 
