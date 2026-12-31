@@ -205,7 +205,96 @@ def _quantize_q6_k(mat: np.ndarray, *, precision: str = "fast") -> bytes:
 DEFAULT_ABLATE_PATTERN = r"(blk\.\d+\.|layers\.\d+\.)?(attn_output|ffn_down|ffn_down_exps|ffn_down_shexp|ssm_out|o_proj|down_proj|out_proj)"
 
 
-_SUPPORTED_PATCH_TYPES = (0, 1, 30, 8, 2, 12, 14)
+_SUPPORTED_PATCH_TYPES = (0, 1, 30, 8, 2, 12, 13, 14)
+
+
+def _dequantize_q5_k(raw: bytes, rows: int, width: int) -> np.ndarray:
+    n_blk = (rows * width) // 256
+    buf = np.frombuffer(raw, dtype=np.uint8).reshape(n_blk, 176)
+    d = np.nan_to_num(buf[:, 0:2].view("<f2").reshape(n_blk, 1).astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    dmin = np.nan_to_num(buf[:, 2:4].view("<f2").reshape(n_blk, 1).astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    sc_bytes = buf[:, 4:16]
+    qh = buf[:, 16:48]
+    qs = buf[:, 48:176]
+
+    sc = np.empty((n_blk, 8), dtype=np.float32)
+    mn = np.empty((n_blk, 8), dtype=np.float32)
+    sc[:, 0:4] = sc_bytes[:, 0:4] & 63
+    mn[:, 0:4] = sc_bytes[:, 4:8] & 63
+    sc[:, 4:8] = (sc_bytes[:, 8:12] & 0x0F) | ((sc_bytes[:, 0:4] >> 6) << 4)
+    mn[:, 4:8] = (sc_bytes[:, 8:12] >> 4) | ((sc_bytes[:, 4:8] >> 6) << 4)
+
+    out = np.empty((n_blk, 256), dtype=np.float32)
+    for grp in range(4):
+        q = qs[:, grp * 32:(grp + 1) * 32]
+        u1 = 1 << (2 * grp)
+        u2 = 2 << (2 * grp)
+        h1 = np.where((qh & u1) != 0, 16.0, 0.0).astype(np.float32)
+        h2 = np.where((qh & u2) != 0, 16.0, 0.0).astype(np.float32)
+        d1 = d * sc[:, 2 * grp:2 * grp + 1]
+        m1 = dmin * mn[:, 2 * grp:2 * grp + 1]
+        d2 = d * sc[:, 2 * grp + 1:2 * grp + 2]
+        m2 = dmin * mn[:, 2 * grp + 1:2 * grp + 2]
+        out[:, grp * 64:grp * 64 + 32] = d1 * ((q & 0x0F).astype(np.float32) + h1) - m1
+        out[:, grp * 64 + 32:(grp + 1) * 64] = d2 * (((q >> 4) & 0x0F).astype(np.float32) + h2) - m2
+    return out.reshape(rows, width)
+
+
+def _quantize_q5_k_once(sub: np.ndarray, scale_gain: float = 1.0) -> tuple[bytes, np.ndarray]:
+    n_blk = sub.shape[0]
+    s_min = np.minimum(0.0, np.min(sub, axis=2))
+    s_max = np.max(sub, axis=2)
+    scales = np.maximum(0.0, (s_max - s_min) / 31.0) * scale_gain
+    mins = -s_min
+
+    max_s = np.maximum(np.max(scales, axis=1, keepdims=True), 1e-12)
+    max_m = np.maximum(np.max(mins, axis=1, keepdims=True), 1e-12)
+    d = (max_s / 63.0).astype("<f2")
+    dmin = (max_m / 63.0).astype("<f2")
+    d_f = np.maximum(d.astype(np.float32), 1e-12)
+    dm_f = np.maximum(dmin.astype(np.float32), 1e-12)
+
+    ls = np.clip(np.round(scales / d_f), 0, 63).astype(np.uint8)
+    lm = np.clip(np.round(mins / dm_f), 0, 63).astype(np.uint8)
+    eff_d = d_f * ls.astype(np.float32)
+    eff_m = dm_f * lm.astype(np.float32)
+    inv_d = np.where(eff_d > 0, 1.0 / eff_d, 0.0)[:, :, None]
+    q5 = np.clip(np.round((sub + eff_m[:, :, None]) * inv_d), 0, 31).astype(np.uint8)
+
+    out = np.empty((n_blk, 176), dtype=np.uint8)
+    out[:, 0:2] = d.view(np.uint8)
+    out[:, 2:4] = dmin.view(np.uint8)
+    out[:, 4:8] = (ls[:, 0:4] & 63) | ((ls[:, 4:8] >> 4) << 6)
+    out[:, 8:12] = (lm[:, 0:4] & 63) | ((lm[:, 4:8] >> 4) << 6)
+    out[:, 12:16] = (ls[:, 4:8] & 0x0F) | ((lm[:, 4:8] & 0x0F) << 4)
+    qh = np.zeros((n_blk, 32), dtype=np.uint8)
+    for grp in range(4):
+        lo = q5[:, 2 * grp, :]
+        hi = q5[:, 2 * grp + 1, :]
+        out[:, 48 + grp * 32:48 + (grp + 1) * 32] = (lo & 0x0F) | ((hi & 0x0F) << 4)
+        qh |= ((lo >> 4) & 1) << (2 * grp)
+        qh |= ((hi >> 4) & 1) << (2 * grp + 1)
+    out[:, 16:48] = qh
+    recon = eff_d[:, :, None] * q5.astype(np.float32) - eff_m[:, :, None]
+    return out.tobytes(), recon
+
+
+def _quantize_q5_k(mat: np.ndarray, *, precision: str = "fast") -> bytes:
+    n_blk = mat.size // 256
+    sub = mat.reshape(n_blk, 8, 32).astype(np.float32)
+    raw, recon = _quantize_q5_k_once(sub, 1.0)
+    if precision != "refined":
+        return raw
+    best_arr = np.frombuffer(raw, dtype=np.uint8).reshape(n_blk, 176).copy()
+    best_err = np.mean((sub - recon) ** 2, axis=(1, 2))
+    for gain in (0.94, 0.97, 1.03, 1.06):
+        cand_raw, cand_recon = _quantize_q5_k_once(sub, gain)
+        cand_err = np.mean((sub - cand_recon) ** 2, axis=(1, 2))
+        better = cand_err < best_err
+        if np.any(better):
+            best_arr[better] = np.frombuffer(cand_raw, dtype=np.uint8).reshape(n_blk, 176)[better]
+            best_err[better] = cand_err[better]
+    return best_arr.tobytes()
 
 
 def _bytes_per_row(ttype: int, width: int) -> int:
@@ -219,6 +308,8 @@ def _bytes_per_row(ttype: int, width: int) -> int:
         return (width // 32) * 18
     if ttype == 12:
         return (width // 256) * 144
+    if ttype == 13:
+        return (width // 256) * 176
     if ttype == 14:
         return (width // 256) * 210
     raise ValueError(f"unsupported GGUF tensor type {ttype}")
@@ -245,6 +336,8 @@ def _dequantize_chunk(raw: bytes, ttype: int, rows: int, width: int) -> np.ndarr
         return (d * np.concatenate([lo, hi], axis=1)).reshape(rows, width)
     if ttype == 12:
         return _dequantize_q4_k(raw, rows, width)
+    if ttype == 13:
+        return _dequantize_q5_k(raw, rows, width)
     if ttype == 14:
         return _dequantize_q6_k(raw, rows, width)
     raise ValueError(f"unsupported GGUF tensor type {ttype}")
@@ -281,6 +374,8 @@ def _quantize_chunk(mat: np.ndarray, ttype: int, *, precision: str = "fast") -> 
         return out_buf.tobytes()
     if ttype == 12:
         return _quantize_q4_k(mat, precision=precision)
+    if ttype == 13:
+        return _quantize_q5_k(mat, precision=precision)
     if ttype == 14:
         return _quantize_q6_k(mat, precision=precision)
     raise ValueError(f"unsupported GGUF tensor type {ttype}")

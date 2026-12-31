@@ -434,6 +434,12 @@ def test_q4k_q6k_refined_precision_and_shard_estimate(tmp_path):
     mse6_ref = float(np.mean((_dequantize_q6_k(q6_ref, 8, 256) - mat) ** 2))
     assert mse6_ref <= mse6_fast + 1e-12
 
+    from tools.gguf_patch_export import _dequantize_q5_k, _quantize_q5_k
+    q5_fast = _quantize_q5_k(mat, precision="fast")
+    q5_ref = _quantize_q5_k(mat, precision="refined")
+    assert len(q5_fast) == len(q5_ref) == 8 * 176
+    assert float(np.mean((_dequantize_q5_k(q5_ref, 8, 256) - mat) ** 2)) <= float(np.mean((_dequantize_q5_k(q5_fast, 8, 256) - mat) ** 2)) + 1e-12
+
     s1 = tmp_path / "model-00001-of-00002.gguf"
     s2 = tmp_path / "model-00002-of-00002.gguf"
     s1.write_bytes(b"A" * 1024)
