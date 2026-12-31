@@ -1,8 +1,15 @@
 # Telecode
 
-Telegram bot that connects AI coding CLIs (Claude Code, Codex), screen image capture, and screen video recording to a Telegram group. Each session runs in its own forum topic.
+Local-first AI engineering, design, and model studio pairing a unified **Anthropic/OpenAI API proxy** (`:1235`), **Streamable HTTP MCP server** (`:1236`), **custom `llama.cpp` + `open-pencil` patch series**, **PySide6 system tray controller**, **Telegram group bot**, and **four web HTML UIs**:
 
-Developer docs (architecture, internals, extending) are in [CLAUDE.md](CLAUDE.md).
+| Web UI | Route | Purpose |
+|---|---|---|
+| **Team Mode** | [`/team`](http://127.0.0.1:1235/team) | Persistent agents (`SOUL.md`/`USER.md`/`AGENT.md`/`MEMORY.md`/`HEARTBEAT.md`), multi-step job pipelines (`agent`/`map`/`loop`/`gate`/`reduce`), approvals inbox, and triggers ([`telecode.html`](proxy/static/telecode.html)) |
+| **Task Mode** | [`/tasks`](http://127.0.0.1:1235/tasks) | Session-based background tasks, live tool/diff streams, and scheduled/webhook triggers ([`index.html`](proxy/static/index.html)) |
+| **TeleDesign** | [`/design`](http://127.0.0.1:1235/design) | Unified HTML prototype + embedded vector layer canvas powered by custom-patched `open-pencil`, multi-agent critique/variations, linting, and exports ([`teledesign.html`](proxy/static/teledesign.html)) |
+| **TeleLab** | [`/lab`](http://127.0.0.1:1235/lab) | Live weight surgery, RAM/VRAM/hybrid runtime loader, behavior Stacks (LoRAs + Control Vectors), contrast datasets & CSV test suites, zero-GPU GGUF patching, McNemar checks, and DGM prompt evolution ([`lab.html`](proxy/static/lab.html)) |
+
+Developer docs (architecture, internals, patch details) are in [CLAUDE.md](CLAUDE.md) and [`docs/`](docs/).
 
 ## Setup
 
@@ -138,6 +145,43 @@ The scheduler thread starts inside the proxy process, so **triggers only fire wh
 - **Agents** — run several at once (split the work, side-by-side alternatives, "let it cook" variations, or a critique jury), drive designs from any CLI through the telecode MCP server (`design_*` tools), or from Telegram with `/design <prompt>`.
 
 Settings live under `design.*` (all optional; e.g. `design.preview_port` = 1237 for the sandboxed preview origin, `design.default_engine`). Rebuild the canvas editor after an upgrade with `python tools/build_open_pencil.py` (needs Bun once, not at runtime).
+
+### TeleLab (`/lab` — Model Lab & Weight Studio)
+
+Accessible at `http://127.0.0.1:1235/lab` (or from the top bar switcher / tray menu), TeleLab brings live weight inspection, modular behavior Stacks, dataset-driven steering, and offline GGUF surgery into one workspace:
+
+- **Safe Runtime Loading & Live Memory Estimator**: Load any configured model, custom `.gguf`, or saved Stack in **CPU RAM Only** (`--device none -ngl 0`, zero GPU VRAM impact), **Fast GPU**, or **GPU + RAM** hybrid mode with optional **Memory Saver** lean defaults and real-time RAM / VRAM / Disk estimates (`/api/lab/estimate`).
+- **Live Weight Explorer & Heatmap Slice Inspector**: Filter tensors by layer (`L0..L31`) or type (`Attn`, `FFN/MoE`, `SSM`), inspect quantization precision & outlier statistics (`/weights/stats`), plot slice heatmaps, apply targeted operations (`scale`, `add`, `set`, `zero`, `noise`, `project_out`, `project_add`, `row_vector`, AlphaEdit nullspace), undo step-by-step, or reset all edits back to baseline.
+- **Behavior Steering & Zero-GPU Offline GGUF Patcher**: Extract contrast vectors, run per-layer separation profiling, and run projected rank-1 orthogonalization (`W' = W - α(W·u)uᵀ`) or streaming SVD delta extraction across 2D dense and 3D MoE tensors (`tools/ablate_gguf.py`, `tools/gguf_patch_export.py`) to produce tiny **`.lora.gguf`** packs, **`.cvec.gguf`** Control Vectors, or standalone patched **`.gguf`** files — zero GPU VRAM required offline. Includes a Super-Weight & Dead-Expert scanner and GGUF binary diff tool.
+- **TeleLab Stacks & Tray Integration**: Bundle multiple `.lora.gguf` adapters (with independent scales), `.cvec.gguf` vectors, optional layer drop ranges, and GGUF overrides into named **Stacks** (`llamacpp/telelab_catalog.py`), preview resolved `llama-server` CLI flags, and enable a stack on any model in Telecode via the single `telelab_stack` dropdown in the Tray Settings UI.
+- **Contrast Datasets, Verification Test Suites & Before/After Checks**: Build or import custom Contrast Datasets and Test Suites inline or via **CSV / TSV / JSONL / JSON**, verify outputs deterministically across 6 check types (`regex`, `not_regex`, `contains`, `not_contains`, `json_valid`, `python_ast`), and run paired McNemar **Before / After Checks** (`tools/damage_map.py`) comparing LoRA stacks on vs. `0.0` or live weight edits.
+- **Routing, Layer Skip Masks & Prompt Evolve (DGM)**: Live MoE/QSA routing telemetry, non-destructive layer skip masks (`LLAMA_PRUNE_LAYERS`), and Darwin-Gödel-style verifiable replay evolution (`services/self_improve/harness_evolve.py`) for `SKILL.md`, system instructions, and tool rules with archive rollback.
+
+### Custom Engine & Canvas Patch Series (`patches/`)
+
+Telecode maintains two reproducible patch series rather than unpinned vendor forks:
+
+#### 1. `llama.cpp` — 7 Independent Union-Merged Patches ([`patches/llama.cpp/`](patches/llama.cpp/series.json))
+
+Pinned onto upstream `571cefad8` using the 3-way `telecode-union` merge driver (`llamacpp/patch_union.py`). Every patch applies standalone (`python tools/patch_series.py independent`) and toggles independently in the Tray UI ([full benchmark notes](docs/llama-patch-series.md)):
+
+| Patch | What it adds |
+|---|---|
+| `0001-pruning.patch` | Output-head vocabulary subsetting, layer range skip/prune, MoE routing threshold tuning, and `--no-swa-full` truncation |
+| `0002-moe-hybrid.patch` | Adaptive hybrid MoE placement (hot experts in VRAM, cold in system RAM), cross-layer lending, hit-rate rebalance, and VMM slab decommit |
+| `0003-qwen4-attention-memory.patch` | Host-memory K/V offload (`--kv-host`), hybrid DeltaNet/SSM & Qwen4 attention/indexer memory optimizations |
+| `0004-cuda-graphs-and-kernels.patch` | Per-batch CUDA graph variant cache, stable scheduler layout, Blackwell MMVQ, GQA packing, fork kernels, and pool trimming |
+| `0005-server-cache-and-scheduling.patch` | **LMCache `LMC6`** (RAM + compressed LZ disk offload, trunk preservation, async save worker, boundary checkpoints), prompt-share coalescing, deferred tool schemas, async decode, and owner-token-guarded **Live Weights** HTTP endpoints (`/weights/*`, `/lora-adapters`, `/diag/routing`) |
+| `0006-speculative.patch` | N-gram suffix drafter (`spec-suffix`), block verification, HiDraft far pages, and DFlash conv/lattice tap |
+| `0007-fast-load-and-cpu-kernels.patch` | Fast parallel mmap model loader and AVX/CPU `MUL_MAT_ID` (`_x4`, `_xn`, `q8k`) kernels |
+
+#### 2. `open-pencil` — 24 Embedded Vector Canvas Patches ([`patches/open-pencil/`](patches/open-pencil/))
+
+Turns the embedded [open-pencil](https://github.com/open-pencil/open-pencil) vector editor inside TeleDesign (`/design`) into an AI-controllable design canvas:
+- Base-path router & bundled asset resolution without service-worker caching (`0001`–`0003`)
+- Live automation bridge (`design_*` MCP tools) and server-backed `.fig` persistence adapter (`0004`–`0007`)
+- Bidirectional HTML page ↔ native vector layer conversion (`0008`), design token/variable sync (`0009`), slide frame reordering & placeholders (`0010`–`0012`), multi-canvas project storage & deterministic JSON mirrors (`0013`–`0014`)
+- Script nodes, composable theme variable axes, component swap slots with in-place hatching, and GLSL shader / mesh gradient fills with time/mouse/backdrop inputs (`0015`–`0024`)
 
 ### System tray UI + settings window
 
@@ -753,25 +797,13 @@ Built-in keys: `claude`, `claude-local`, `codex`, `codex-local`, `shell`, `power
 
 | Key | Description |
 |---|---|
-| `api.base_url` | API endpoint (HTTP URL for `openai`/`anthropic`; sets `ANTHROPIC_BASE_URL` env var for `claude-code`) |
-| `api.api_key` | API key (or `ANTHROPIC_AUTH_TOKEN` for `claude-code`) |
-| `api.model` | Vision-capable model name |
-| `api.format` | `"openai"` (default), `"anthropic"`, or `"claude-code"` |
+| `api.base_url` | API endpoint (for `openai`/`anthropic`: HTTP URL; for `claude-code`: sets `ANTHROPIC_BASE_URL` env var, empty = use default) |
+| `api.api_key` | API key (for `claude-code`: sets `ANTHROPIC_AUTH_TOKEN` env var) |
+| `api.model` | Vision-capable model name (for `claude-code`: sets `ANTHROPIC_MODEL` env var) |
+| `api.format` | `"openai"` (default), `"anthropic"`, or `"claude-code"` — selects wire format |
 | `capture_interval` | Seconds between captures (default `3`) |
 | `max_history` | Conversation turns retained (default `20`) |
 | `system_prompt` | Override the built-in prompt (empty = default) |
-
-### `tools.computer`
-
-| Key | Type | Description |
-|-----|------|-------------|
-| `api.base_url` | string | API endpoint (for `openai`/`anthropic`: HTTP URL; for `claude-code`: sets `ANTHROPIC_BASE_URL` env var, empty = use default) |
-| `api.api_key` | string | API key (for `claude-code`: sets `ANTHROPIC_AUTH_TOKEN` env var) |
-| `api.model` | string | Vision-capable model name (for `claude-code`: sets `ANTHROPIC_MODEL` env var) |
-| `api.format` | string | `"openai"` (default), `"anthropic"`, or `"claude-code"` — selects wire format |
-| `capture_interval` | number | Seconds between captures (default 3) |
-| `max_history` | number | Max conversation turns to keep (default 20) |
-| `system_prompt` | string | Override the default system prompt (empty = use built-in) |
 
 ---
 
@@ -923,28 +955,54 @@ bot/                   Telegram layer
   settings_handler.py  /settings command parser
   rate.py              Stale session cleanup + topic probing
 
-proxy/                 Anthropic-API-compatible middleware (port 1235)
+proxy/                 Anthropic/OpenAI-compatible proxy, scheduler & web server (port 1235)
   __main__.py          Standalone entry: python -m proxy
-  server.py            aiohttp request handler + intercept loop
+  server.py            aiohttp request handler, SSE streaming & tool-intercept loop
+  api_lab.py           TeleLab REST API (`/api/lab/*`) for weights, LoRAs, stacks, datasets & tests
   config.py            Profile + global proxy settings accessors
   tool_registry.py     split_tools + proxy_system_instruction loader
   tool_search.py       BM25 + regex search engine
   managed_tools.py     Managed-tool registry + MCP→proxy auto-bridge
   web_search.py        Brave Search scraper
   llm.py               structured_call(prompt, schema) utility
-  instructions/        Profile system prompts
-    system.md          Default Claude Code path
-    office.md          Office add-in profile
+  instructions/        Profile system prompts (`system.md`, `office.md`)
+  static/              Web HTML UIs (`/team`, `/tasks`, `/design`, `/lab`) & shared assets
+    telecode.html      Team Mode UI
+    index.html         Task Mode UI
+    teledesign.html    TeleDesign canvas UI (+ embedded open-pencil editor)
+    lab.html           TeleLab model & weight studio UI
+
+llamacpp/              llama-server supervisor, argv/env builders, memory sizing & patch union
+  argv.py, config.py   Server-wide & per-model flag/env mapping (`PATCHED_ENV_KNOBS`)
+  gguf_info.py         GGUF header inspector & KV working-set sizing
+  telelab_catalog.py   Behavior Stacks, `.lora.gguf`/`.cvec.gguf`/GGUF manifest catalog
+  patcher.py, patch_union.py, flag_audit.py, updater.py
+
+patches/
+  llama.cpp/           7 independent patches (`0001..0007`) + `series.json`
+  open-pencil/         24 vector canvas patches (`0001..0024`)
+
+services/              Stateful services (`agent/`, `job/`, `run/`, `triggers/`, `design/`, `self_improve/`, `telemetry/`)
+  lab_datasets.py      Contrast dataset & test suite CRUD, CSV/TSV/JSONL/JSON import/export & verifiers
+
+tools/                 GGUF offline abliteration (`ablate_gguf.py`, `gguf_patch_export.py`), `damage_map.py`,
+                       `patch_series.py`, benchmarks, and `settings_audit_*.py`
+
+tray/                  PySide6 system tray icon, dark settings window, log/request viewers & matrices
+docgraph/              Optional DocGraph code/wiki graph supervisor & MCP bridge
 
 mcp_server/            Streamable-HTTP MCP server (port 1236)
   __main__.py          Standalone entry: python -m mcp_server
   app.py               FastMCP instance + CORS wrapper
   server.py            Background thread launcher
-  tools/               Drop-in tool modules (auto-discovered)
-    tts.py             speak — POST /v1/audio/speech (VoxType :6600 by default)
-    stt.py             transcribe — POST /v1/audio/transcriptions (VoxType :6600 by default)
-    web_search.py      web_search — Brave scraper
-    code_execution.py  code_execution — sandboxed Python subprocess
+  tools/               Drop-in tool modules (auto-discovered & bridged to proxy)
+    approvals.py       Gate approvals
+    code_execution.py  Sandboxed Python subprocess
+    design.py          `design_*` TeleDesign & canvas automation tools
+    stt.py             `transcribe` — POST /v1/audio/transcriptions (VoxType :6600 by default)
+    tts.py             `speak` — POST /v1/audio/speech (VoxType :6600 by default)
+    web_search.py      `web_search` — Brave scraper
+    weights_lab.py     `gguf_*`, `weights_*`, `lab_*` TeleLab tools
   resources/           Drop-in resource modules (auto-discovered)
   prompts/             Drop-in prompt modules (auto-discovered)
 
