@@ -716,6 +716,25 @@ table.tbl td input.input, table.tbl td select.select, table.tbl td textarea.inpu
 .tag-badge.pass { background: var(--ok-soft); color: var(--ok); }
 .tag-badge.fail { background: var(--err-soft); color: var(--err); }
 
+.drop-target { transition: box-shadow 0.15s, background-color 0.15s; }
+.drop-target.drag-over {
+  box-shadow: 0 0 0 2px var(--accent), var(--board-shadow);
+  background: var(--accent-soft);
+}
+.chip-btn {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.chip-btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--hover); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
 @media (max-width: 1240px) {
   .workspace { flex-direction: column; overflow: auto; }
   .rail, .dock { width: 100%; height: auto; border: 0; border-bottom: 1px solid var(--border); }

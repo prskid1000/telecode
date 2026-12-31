@@ -317,6 +317,8 @@ def test_no_hidden_expert_css_and_no_tray_duplication():
     assert "expert-only" not in html
     assert "simple-only" not in html
     assert "ds-file" in html and "ts-file" in html and "btn-batch-build" not in html
+    assert "probe-compare-chk" in html and "btn-ds-sample-csv" in html and "btn-ts-sample-csv" in html
+    assert "ds-drop-card" in html and "ts-drop-card" in html
     # Tray maintains strict separation: telelab_stack dropdown only (only clears legacy lora_scale when setting stack)
     assert "telelab_stack" in qt_sections
     assert "dataset_id" not in qt_sections

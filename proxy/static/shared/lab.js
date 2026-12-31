@@ -19,10 +19,46 @@
   let _estTimer = null;
   let _datasetsList = [];
   let _testSuitesList = [];
+  let _lastProbe = null;
+  let _prefsLoaded = false;
   const CHECK_TYPES = ["regex", "not_regex", "contains", "not_contains", "json_valid", "python_ast"];
 
   const $ = (id) => document.getElementById(id);
   const escHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+  function savePrefs() {
+    if (!_prefsLoaded) return;
+    try {
+      localStorage.setItem("tl:prefs", JSON.stringify({
+        view: _activeView,
+        dock: _activeDock,
+        mode: _placementMode,
+        lean: Boolean($("runtime-lean")?.checked),
+        model: ($("runtime-model")?.value || ""),
+      }));
+    } catch (_) {}
+  }
+
+  function loadPrefs() {
+    try {
+      return JSON.parse(localStorage.getItem("tl:prefs") || "{}") || {};
+    } catch (_) { return {}; }
+  }
+
+  async function withBusy(btnOrId, busyLabel, fn) {
+    const btn = typeof btnOrId === "string" ? $(btnOrId) : btnOrId;
+    if (!btn) return fn();
+    if (btn.disabled) return;
+    const orig = btn.textContent;
+    btn.disabled = true;
+    if (busyLabel) btn.textContent = busyLabel;
+    try {
+      return await fn();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
 
   function toast(msg, kind = "ok") {
     const box = $("studio-toasts");
@@ -69,6 +105,7 @@
     document.querySelectorAll(".view-panel").forEach((p) => {
       p.classList.toggle("active", p.id === "view-" + _activeView);
     });
+    savePrefs();
     scheduleEstimate();
   }
   document.querySelectorAll("#stage-mode-seg button").forEach((btn) => {
@@ -77,15 +114,19 @@
   $("btn-goto-datasets")?.addEventListener("click", () => switchView("datasets"));
 
   // Right Studio Dock Switcher
-  document.querySelectorAll("#dock-tab-seg button").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#dock-tab-seg button").forEach((b) => b.classList.remove("on"));
-      document.querySelectorAll(".dock-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("on");
-      _activeDock = btn.dataset.dock || "tweaks";
-      $("dock-" + _activeDock)?.classList.add("active");
-      scheduleEstimate();
+  function switchDock(dock) {
+    _activeDock = dock || "loras";
+    document.querySelectorAll("#dock-tab-seg button").forEach((b) => {
+      b.classList.toggle("on", b.dataset.dock === _activeDock);
     });
+    document.querySelectorAll(".dock-panel").forEach((p) => {
+      p.classList.toggle("active", p.id === "dock-" + _activeDock);
+    });
+    savePrefs();
+    scheduleEstimate();
+  }
+  document.querySelectorAll("#dock-tab-seg button").forEach((btn) => {
+    btn.addEventListener("click", () => switchDock(btn.dataset.dock || "loras"));
   });
 
   // Category Chips
@@ -127,6 +168,10 @@
   function renderLayerStrip() {
     const strip = $("layer-strip");
     if (!strip) return;
+    if (!_tensors.length && !_serverAlive) {
+      strip.innerHTML = `<div class="muted mono" style="font-size:11px;line-height:1.45">Offline — load a model above to inspect live transformer blocks L0..L31, or switch to <b>GGUF Patcher</b> for zero-GPU patching.</div>`;
+      return;
+    }
     let maxL = 31;
     const editedLayers = new Set();
     for (const t of _tensors) {
@@ -312,11 +357,12 @@
   document.querySelectorAll("#placement-seg button").forEach((btn) => {
     btn.addEventListener("click", () => {
       setPlacementBtn(btn.dataset.mode || "ram");
+      savePrefs();
       scheduleEstimate();
     });
   });
   setPlacementBtn("ram");
-  $("runtime-model")?.addEventListener("change", () => { updateStackAssignedNote(); scheduleEstimate(); });
+  $("runtime-model")?.addEventListener("change", () => { updateStackAssignedNote(); savePrefs(); scheduleEstimate(); });
   $("runtime-stack")?.addEventListener("change", () => {
     if ($("runtime-stack")?.value) {
       if ($("runtime-custom-gguf")) $("runtime-custom-gguf").value = "";
@@ -333,7 +379,7 @@
     scheduleEstimate();
   });
   $("runtime-vram-budget")?.addEventListener("input", scheduleEstimate);
-  $("runtime-lean")?.addEventListener("change", scheduleEstimate);
+  $("runtime-lean")?.addEventListener("change", () => { savePrefs(); scheduleEstimate(); });
   $("off-format")?.addEventListener("change", scheduleEstimate);
   $("ab-export-lora")?.addEventListener("change", scheduleEstimate);
   $("ab-export-fmt")?.addEventListener("change", scheduleEstimate);
@@ -356,7 +402,8 @@
     const sel = $("runtime-model");
     const modelNames = Object.keys(data.models || {});
     if (sel) {
-      const prev = sel.value;
+      const savedModel = loadPrefs().model || "";
+      const prev = sel.value || savedModel;
       sel.innerHTML = modelNames.length
         ? modelNames.map((n) => `<option value="${n.replace(/"/g, "&quot;")}">${n}</option>`).join("")
         : `<option value="">(no models configured)</option>`;
@@ -377,40 +424,45 @@
     const loraPath = ($("runtime-lora-path")?.value || "").trim();
     const loraScale = ($("runtime-lora-scale")?.value || "").trim();
     if (!model && !customPath) return toast("Select a model or provide a custom .gguf path", "err");
-    const btn = $("btn-lab-load");
-    btn.disabled = true;
-    btn.textContent = "Loading…";
-    const budgetRaw = ($("runtime-vram-budget")?.value || "").trim();
-    const payload = {
-      ...(model ? { model } : {}),
-      ...(!loraPath && !customPath ? { telelab_stack: stackId } : {}),
-      ...(customPath ? { model_path: customPath } : {}),
-      lean: Boolean($("runtime-lean")?.checked),
-      ...(loraPath ? { lora: loraPath } : {}),
-      ...(loraPath && loraScale ? (loraScale.includes(",") ? { lora_scales: loraScale.split(",").map((x) => Number(x.trim())).filter((n) => !Number.isNaN(n)) } : { lora_scale: Number(loraScale) }) : {}),
-      mode: _placementMode,
-      ...(budgetRaw && _placementMode === "vram_ram" ? { vram_budget_mib: Number(budgetRaw) } : {}),
-    };
-    const { ok, data } = await api("POST", "/api/lab/model/load", payload);
-    btn.disabled = false;
-    btn.textContent = "Load for TeleLab";
-    toast(ok ? `Loaded ${data.active_model} in ${_placementMode.replace("_", "+").toUpperCase()} mode` : (data.error || "Load failed"), ok ? "ok" : "err");
-    await refreshStatus();
-    await Promise.all([refreshTensors(), refreshLoras(), refreshEstimate()]);
+    await withBusy("btn-lab-load", "Loading…", async () => {
+      const budgetRaw = ($("runtime-vram-budget")?.value || "").trim();
+      const payload = {
+        ...(model ? { model } : {}),
+        ...(!loraPath && !customPath ? { telelab_stack: stackId } : {}),
+        ...(customPath ? { model_path: customPath } : {}),
+        lean: Boolean($("runtime-lean")?.checked),
+        ...(loraPath ? { lora: loraPath } : {}),
+        ...(loraPath && loraScale ? (loraScale.includes(",") ? { lora_scales: loraScale.split(",").map((x) => Number(x.trim())).filter((n) => !Number.isNaN(n)) } : { lora_scale: Number(loraScale) }) : {}),
+        mode: _placementMode,
+        ...(budgetRaw && _placementMode === "vram_ram" ? { vram_budget_mib: Number(budgetRaw) } : {}),
+      };
+      const { ok, data } = await api("POST", "/api/lab/model/load", payload);
+      toast(ok ? `Loaded ${data.active_model} in ${_placementMode.replace("_", "+").toUpperCase()} mode` : (data.error || "Load failed"), ok ? "ok" : "err");
+      await refreshStatus();
+      await Promise.all([refreshTensors(), refreshLoras(), refreshEstimate()]);
+    });
   });
 
   $("btn-lab-unload")?.addEventListener("click", async () => {
-    const btn = $("btn-lab-unload");
-    btn.disabled = true;
-    const { ok, data } = await api("POST", "/api/lab/model/unload", {});
-    toast(ok ? "Unloaded llama-server" : (data.error || "Unload failed"), ok ? "ok" : "err");
-    _selected = null;
-    await refreshStatus();
-    await refreshTensors();
-    await refreshLoras();
+    await withBusy("btn-lab-unload", "Unloading…", async () => {
+      const { ok, data } = await api("POST", "/api/lab/model/unload", {});
+      toast(ok ? "Unloaded llama-server" : (data.error || "Unload failed"), ok ? "ok" : "err");
+      _selected = null;
+      await refreshStatus();
+      await Promise.all([refreshTensors(), refreshLoras()]);
+    });
   });
 
-  async function refreshTensors() {
+  async function refreshTensors(force = false) {
+    if (!_serverAlive && !force) {
+      _tensors = [];
+      _editedNames = new Set();
+      $("pill-rt").textContent = "edits: 0";
+      $("pill-rt").className = "pill";
+      renderLayerStrip();
+      renderTensorList();
+      return;
+    }
     const { ok, data } = await api("GET", "/api/lab/weights/tensors");
     if (!ok) {
       _tensors = [];
@@ -557,10 +609,17 @@
     }).join("");
   }
 
-  async function refreshLoras() {
-    const { data } = await api("GET", "/api/lab/lora");
+  async function refreshLoras(force = false) {
     const box = $("lora-list");
     if (!box) return;
+    if (!_serverAlive && !force) {
+      _loraAdapters = [];
+      if ($("btn-apply-loras")) $("btn-apply-loras").disabled = true;
+      if ($("btn-zero-loras")) $("btn-zero-loras").disabled = true;
+      box.innerHTML = `<div class="muted mono" style="font-size:11px;line-height:1.5">No model is loaded yet. Pick CPU RAM Only, Fast GPU, or GPU + RAM above and click Load Model.</div>`;
+      return;
+    }
+    const { data } = await api("GET", "/api/lab/lora");
     _loraAdapters = data.adapters || [];
     const alive = data.server_alive !== false;
     if ($("btn-apply-loras")) $("btn-apply-loras").disabled = !alive || !_loraAdapters.length;
@@ -568,7 +627,7 @@
     if (!_loraAdapters.length) {
       const cfgL = data.configured?.lora || "";
       const hint = !alive
-        ? "No model is loaded yet. Pick RAM (CPU), VRAM (GPU), or VRAM + RAM above and click Load for TeleLab."
+        ? "No model is loaded yet. Pick CPU RAM Only, Fast GPU, or GPU + RAM above and click Load Model."
         : (data.error || "No runtime LoRA adapters attached.");
       box.innerHTML = `<div class="muted mono" style="font-size:11px;line-height:1.5">${hint}${cfgL ? `<br/>Configured --lora: ${cfgL}` : ""}</div>`;
       return;
@@ -578,12 +637,17 @@
       return `
         <div class="lora-card" data-lora-idx="${idx}">
           <div class="row" style="justify-content:space-between">
-            <span class="mono" style="overflow:hidden;text-overflow:ellipsis">#${a.id} ${a.path || "adapter"}</span>
+            <span class="mono" style="overflow:hidden;text-overflow:ellipsis">#${a.id} ${escHtml(a.path || "adapter")}</span>
             <span class="switch"><input type="checkbox" class="lora-on" ${sc > 0 ? "checked" : ""} /><span></span></span>
           </div>
-          <div class="row">
+          <div class="row" style="gap:6px">
             <input type="range" class="tweak-slider grow lora-scale" min="0" max="2" step="0.05" value="${sc}" />
-            <span class="mono lora-lbl" style="width:38px;text-align:right">${sc.toFixed(2)}</span>
+            <span class="mono lora-lbl" style="width:36px;text-align:right">${sc.toFixed(2)}</span>
+          </div>
+          <div class="row wrap" style="gap:4px">
+            <button type="button" class="chip-btn lora-chip" data-val="0">Off</button>
+            <button type="button" class="chip-btn lora-chip" data-val="0.5">0.5×</button>
+            <button type="button" class="chip-btn lora-chip" data-val="1">1.0×</button>
           </div>
         </div>`;
     }).join("");
@@ -591,14 +655,16 @@
       const s = card.querySelector(".lora-scale");
       const lbl = card.querySelector(".lora-lbl");
       const chk = card.querySelector(".lora-on");
-      s.oninput = () => {
-        lbl.textContent = Number(s.value).toFixed(2);
-        chk.checked = Number(s.value) > 0;
+      const syncSlider = (v) => {
+        s.value = String(v);
+        lbl.textContent = Number(v).toFixed(2);
+        chk.checked = Number(v) > 0;
       };
-      chk.onchange = () => {
-        s.value = chk.checked ? (Number(s.value) > 0 ? s.value : "1.0") : "0.0";
-        lbl.textContent = Number(s.value).toFixed(2);
-      };
+      s.oninput = () => syncSlider(s.value);
+      chk.onchange = () => syncSlider(chk.checked ? (Number(s.value) > 0 ? s.value : "1.0") : "0.0");
+      card.querySelectorAll(".lora-chip").forEach((btn) => {
+        btn.onclick = () => syncSlider(btn.dataset.val || "1.0");
+      });
     });
   }
 
@@ -814,23 +880,24 @@
   });
 
   $("tensor-filter").addEventListener("input", renderTensorList);
-  $("btn-refresh-tensors").onclick = refreshTensors;
-  $("btn-refresh-loras").onclick = refreshLoras;
+  $("btn-refresh-tensors").onclick = () => refreshTensors(true);
+  $("btn-refresh-loras").onclick = () => refreshLoras(true);
   $("btn-refresh-timeline").onclick = refreshTimeline;
   $("btn-read-slice").onclick = () => _selected && selectTensor(_selected);
   $("btn-read-slice-dock").onclick = () => _selected && selectTensor(_selected);
 
   $("btn-apply-edit").onclick = async () => {
     if (!_selected) return toast("Select a tensor first", "err");
-    const { ok, data } = await api("POST", "/api/lab/weights/edit", buildEditSpec());
-    renderHonesty(data);
-    toast(ok ? `Applied tweak to ${_selected}` : (data.error || "Edit failed"), ok ? "ok" : "err");
-    await selectTensor(_selected);
-    await refreshTensors();
-    await refreshTimeline();
+    await withBusy("btn-apply-edit", "Applying…", async () => {
+      const { ok, data } = await api("POST", "/api/lab/weights/edit", buildEditSpec());
+      renderHonesty(data);
+      toast(ok ? `Applied tweak to ${_selected}` : (data.error || "Edit failed"), ok ? "ok" : "err");
+      await selectTensor(_selected);
+      await Promise.all([refreshTensors(), refreshTimeline()]);
+    });
   };
 
-  $("btn-extract-dir").onclick = async () => {
+  $("btn-extract-dir").onclick = async () => withBusy("btn-extract-dir", "Extracting…", async () => {
     const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const dsId = ($("ab-dataset")?.value || "").trim();
@@ -852,9 +919,9 @@
     }
     toast(ok ? `Extracted contrast vector (n_embd=${data.n_embd})` : (data.error || "Extract failed"), ok ? "ok" : "err");
     await refreshTimeline();
-  };
+  });
 
-  $("btn-export-cvec-dir")?.addEventListener("click", async () => {
+  $("btn-export-cvec-dir")?.addEventListener("click", async () => withBusy("btn-export-cvec-dir", "Exporting…", async () => {
     const dir = _extractedDir || (() => {
       try { return JSON.parse($("ed-nullspace")?.value || "{}").vector_vals || null; } catch (_) { return null; }
     })();
@@ -868,9 +935,9 @@
     if (ok && data.dst) markPatchedPath(data.dst);
     toast(ok ? `Exported Control Vector -> ${data.dst}` : (data.error || "Control vector export failed"), ok ? "ok" : "err");
     await Promise.all([refreshStacks(), refreshGgufLists()]);
-  });
+  }));
 
-  $("btn-ablate-batch").onclick = async () => {
+  $("btn-ablate-batch").onclick = async () => withBusy("btn-ablate-batch", "Projecting…", async () => {
     const dir = _extractedDir || (() => {
       try { return JSON.parse($("ed-nullspace").value || "{}").vector_vals || null; } catch (_) { return null; }
     })();
@@ -884,9 +951,8 @@
     });
     renderHonesty(data);
     toast(ok ? `Projected across ${data.tensors_edited || 0} tensors` : (data.error || "Batch ablation failed"), ok ? "ok" : "err");
-    await refreshTensors();
-    await refreshTimeline();
-  };
+    await Promise.all([refreshTensors(), refreshTimeline()]);
+  });
 
   async function loadDatasetIntoAblateDock(dsId) {
     const pick = dsId || ($("ab-dataset")?.value || "").trim() || "refusal_direction";
@@ -922,7 +988,7 @@
     if (e.target.value) loadDatasetIntoAblateDock(e.target.value);
   });
 
-  $("btn-layer-profile")?.addEventListener("click", async () => {
+  $("btn-layer-profile")?.addEventListener("click", async () => withBusy("btn-layer-profile", "Profiling…", async () => {
     const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const dsId = ($("ab-dataset")?.value || "").trim() || "refusal_direction";
@@ -938,9 +1004,9 @@
     }
     if (box) box.textContent = JSON.stringify(data, null, 2);
     toast(ok ? `Best layer: ${data.recommended_layer}` : (data.error || "Profile failed"), ok ? "ok" : "err");
-  });
+  }));
 
-  $("btn-ablate-pipeline").onclick = async () => {
+  $("btn-ablate-pipeline").onclick = async () => withBusy("btn-ablate-pipeline", "Running Pipeline…", async () => {
     const pos = ($("dir-pos").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const neg = ($("dir-neg").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const dsId = ($("ab-dataset")?.value || "").trim() || "refusal_direction";
@@ -963,7 +1029,7 @@
     if (ok && data.export?.dst) markPatchedPath(data.export.dst);
     toast(ok ? `Pipeline completed (layer=${data.chosen_layer ?? "?"}${data.export?.dst ? `, exported ${expFmt}` : ""})` : (data.error || "Pipeline failed"), ok ? "ok" : "err");
     await Promise.all([refreshTensors(), refreshTimeline(), refreshStacks(), refreshGgufLists()]);
-  };
+  });
 
   async function doRestore(tensorName) {
     const body = tensorName ? { t: tensorName } : {};
@@ -1019,19 +1085,21 @@
     }
   });
 
-  async function exportDirty(format) {
+  async function exportDirty(format, btnId) {
     const edited = [..._editedNames];
     const body = edited.length ? { tensors: edited, format } : (_selected ? { t: _selected, format } : {});
     if (!body.tensors && !body.t) return toast("Select or edit a tensor first", "err");
-    const { ok, data } = await api("POST", "/api/lab/weights/export", body);
-    if (ok && data.dst) markPatchedPath(data.dst);
-    toast(ok ? `Exported ${format === "lora" ? "Tiny LoRA" : "GGUF"} -> ${data.dst}` : (data.error || "Export failed"), ok ? "ok" : "err");
-    await refreshTimeline();
+    await withBusy(btnId, "Exporting…", async () => {
+      const { ok, data } = await api("POST", "/api/lab/weights/export", body);
+      if (ok && data.dst) markPatchedPath(data.dst);
+      toast(ok ? `Exported ${format === "lora" ? "Tiny LoRA" : "GGUF"} -> ${data.dst}` : (data.error || "Export failed"), ok ? "ok" : "err");
+      await refreshTimeline();
+    });
   }
-  $("btn-export-gguf").onclick = () => exportDirty("gguf");
-  $("btn-export-lora")?.addEventListener("click", () => exportDirty("lora"));
+  $("btn-export-gguf").onclick = () => exportDirty("gguf", "btn-export-gguf");
+  $("btn-export-lora")?.addEventListener("click", () => exportDirty("lora", "btn-export-lora"));
 
-  $("btn-off-ablate")?.addEventListener("click", async () => {
+  $("btn-off-ablate")?.addEventListener("click", async () => withBusy("btn-off-ablate", "Building…", async () => {
     const src = ($("off-src").value || "").trim();
     const dsId = ($("off-dataset")?.value || "").trim();
     let dir = _extractedDir;
@@ -1084,19 +1152,50 @@
     if (ok && data.dst) markPatchedPath(data.dst);
     toast(ok ? `${fmt.toUpperCase()} written to ${data.dst}` : (data.error || "Offline patch failed"), ok ? "ok" : "err");
     await Promise.all([refreshTimeline(), refreshStacks(), refreshGgufLists()]);
-  });
+  }));
 
-  $("btn-quick-probe")?.addEventListener("click", async () => {
+  async function runQuickProbe() {
     const prompt = ($("probe-prompt")?.value || "").trim();
     if (!prompt) return toast("Enter a prompt first", "err");
-    $("probe-box").textContent = "Running temp=0 probe…";
-    const { ok, data } = await api("POST", "/api/lab/chat", { prompt, temperature: 0.0, seed: 42, max_tokens: 128 });
-    if (!ok) {
-      $("probe-box").textContent = data.error || "Probe failed";
-      return;
+    await withBusy("btn-quick-probe", "Running…", async () => {
+      $("probe-box").textContent = "Running temp=0 probe…";
+      const t0 = performance.now();
+      const { ok, data } = await api("POST", "/api/lab/chat", { prompt, temperature: 0.0, seed: 42, max_tokens: 128 });
+      if (!ok) {
+        $("probe-box").textContent = data.error || "Probe failed";
+        return;
+      }
+      const ms = Math.round(performance.now() - t0);
+      const tps = data.timings?.predicted_per_second ? ` · ${Number(data.timings.predicted_per_second).toFixed(1)} tok/s` : "";
+      const meta = `[finish=${data.finish_reason || "stop"}${tps} · ${ms} ms]`;
+      const curText = data.output || "";
+      if ($("probe-compare-chk")?.checked && _lastProbe) {
+        $("probe-compare-grid")?.classList.remove("hidden");
+        if ($("probe-prev-meta")) $("probe-prev-meta").textContent = _lastProbe.meta;
+        if ($("probe-prev-box")) $("probe-prev-box").textContent = _lastProbe.text;
+        if ($("probe-cur-meta")) $("probe-cur-meta").textContent = meta;
+        if ($("probe-cur-box")) $("probe-cur-box").textContent = curText;
+        $("probe-box").classList.add("hidden");
+      } else {
+        $("probe-compare-grid")?.classList.add("hidden");
+        $("probe-box").classList.remove("hidden");
+        $("probe-box").textContent = `${curText}\n\n${meta}`;
+      }
+      _lastProbe = { text: curText, meta };
+    });
+  }
+  $("btn-quick-probe")?.addEventListener("click", runQuickProbe);
+  $("probe-prompt")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      runQuickProbe();
     }
-    const tps = data.timings?.predicted_per_second ? ` · ${Number(data.timings.predicted_per_second).toFixed(1)} tok/s` : "";
-    $("probe-box").textContent = `${data.output}\n\n[finish=${data.finish_reason || "stop"}${tps}]`;
+  });
+  $("probe-compare-chk")?.addEventListener("change", (e) => {
+    if (!e.target.checked) {
+      $("probe-compare-grid")?.classList.add("hidden");
+      $("probe-box")?.classList.remove("hidden");
+    }
   });
 
   function _renderTestResultSummary(containerId, tableId, data) {
@@ -1126,32 +1225,30 @@
     }
   }
 
-  $("btn-run-damage").onclick = async () => {
+  $("btn-run-damage").onclick = async () => withBusy("btn-run-damage", "Running…", async () => {
     const mode = ($("dm-mode")?.value || "lora_vs_zero");
-    const suiteId = ($("dm-suite")?.value || "").trim() || "core_reasoning_and_coding";
+    const suiteId = ($("dm-suite")?.value || "").trim();
     const seed = Number($("dm-seed")?.value || 42);
-    $("damage-summary").innerHTML = `<div class="metric"><div class="k">Status</div><div class="v">Running verification check…</div></div>`;
     if (mode === "edit") {
-      if (!_selected) {
-        $("damage-summary").innerHTML = "";
-        return toast("Select a tensor in Stacks & Weights first for Live Weight Edit mode", "err");
-      }
+      if (!_selected) return toast("Select a tensor in Stacks & Weights first for Live Weight Edit mode", "err");
+      $("damage-summary").innerHTML = `<div class="metric"><div class="k">Status</div><div class="v">Running verification check…</div></div>`;
       const spec = buildEditSpec();
       const ctrlName = ($("dm-ctrl-tensor")?.value || "").trim();
       const { ok, data } = await api("POST", "/api/lab/damage-map/run", {
         edit: spec,
         seed,
-        suite_id: suiteId,
+        ...(suiteId ? { suite_id: suiteId } : {}),
         control_edit: ctrlName ? { ...spec, t: ctrlName } : null,
       });
       _renderTestResultSummary("damage-summary", "damage-table", data);
       toast(ok ? `Check complete (${data.summary?.verdict || "done"})` : (data.error || "Check failed"), ok ? "ok" : "err");
       return;
     }
-    const { ok, data } = await api("POST", "/api/lab/tests/run", { suite_id: suiteId, mode, seed });
+    $("damage-summary").innerHTML = `<div class="metric"><div class="k">Status</div><div class="v">Running verification check…</div></div>`;
+    const { ok, data } = await api("POST", "/api/lab/tests/run", { ...(suiteId ? { suite_id: suiteId } : {}), mode, seed });
     _renderTestResultSummary("damage-summary", "damage-table", data);
-    toast(ok ? `Suite '${suiteId}' finished (${data.summary?.verdict || "done"})` : (data.error || "Run failed"), ok ? "ok" : "err");
-  };
+    toast(ok ? `Check finished (${data.summary?.verdict || "done"})` : (data.error || "Run failed"), ok ? "ok" : "err");
+  });
 
   $("btn-layer-mask").onclick = async () => {
     const start = Number($("mask-start").value || 0);
@@ -1179,23 +1276,23 @@
     $("routing-box").textContent = JSON.stringify(data, null, 2);
   };
 
-  $("btn-scan-gguf").onclick = async () => {
+  $("btn-scan-gguf").onclick = async () => withBusy("btn-scan-gguf", "Scanning…", async () => {
     const val = ($("scan-path").value || "").trim();
     const body = val.toLowerCase().endsWith(".gguf") ? { path: val } : { model: val };
     $("scan-box").textContent = "Scanning…";
     const { data } = await api("POST", "/api/lab/gguf/scan", body);
     $("scan-box").textContent = JSON.stringify(data, null, 2);
-  };
+  });
 
-  $("btn-diff-gguf")?.addEventListener("click", async () => {
+  $("btn-diff-gguf")?.addEventListener("click", async () => withBusy("btn-diff-gguf", "Diffing…", async () => {
     const pa = ($("diff-a").value || "").trim();
     const pb = ($("diff-b").value || "").trim();
     if (!pa || !pb) return;
     const { data } = await api("POST", "/api/lab/gguf/diff", { path_a: pa, path_b: pb });
     $("diff-box").textContent = JSON.stringify(data, null, 2);
-  });
+  }));
 
-  $("btn-extract-lora")?.addEventListener("click", async () => {
+  $("btn-extract-lora")?.addEventListener("click", async () => withBusy("btn-extract-lora", "Extracting LoRA…", async () => {
     const pa = ($("diff-a").value || "").trim();
     const pb = ($("diff-b").value || "").trim();
     if (!pa || !pb) return toast("Select Base GGUF A and Patched GGUF B first", "err");
@@ -1204,7 +1301,7 @@
     $("diff-box").textContent = JSON.stringify(data, null, 2);
     if (ok && data.dst) markPatchedPath(data.dst);
     toast(ok ? `Extracted LoRA -> ${data.dst}` : (data.error || "SVD extract failed"), ok ? "ok" : "err");
-  });
+  }));
 
   // Safe remote/local GGUF file browser modal
   let _browseTargetId = "";
@@ -1262,6 +1359,14 @@
   });
   $("btn-browse-up")?.addEventListener("click", () => _browseParent && loadBrowseDir(_browseParent));
   $("btn-browse-close")?.addEventListener("click", () => $("browse-modal")?.classList.add("hidden"));
+  $("browse-modal")?.addEventListener("click", (e) => {
+    if (e.target === $("browse-modal")) $("browse-modal").classList.add("hidden");
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("browse-modal")?.classList.contains("hidden")) {
+      $("browse-modal").classList.add("hidden");
+    }
+  });
 
   $("btn-evolve-load").onclick = async () => {
     const t = ($("ev-target").value || "").trim();
@@ -1305,7 +1410,10 @@
   }
 
   function renderDatasetForm(ds) {
-    if ($("ds-id")) $("ds-id").value = ds?.id || ds?.dataset_id || "";
+    if ($("ds-id")) {
+      $("ds-id").value = ds?.id || ds?.dataset_id || "";
+      $("ds-id").dataset.manual = ds ? "1" : "";
+    }
     if ($("ds-name")) $("ds-name").value = ds?.name || "";
     if ($("ds-cat")) $("ds-cat").value = ds?.category || "Custom";
     if ($("ds-desc")) $("ds-desc").value = ds?.description || "";
@@ -1397,8 +1505,34 @@
     if (!id) return toast("Select a saved dataset first", "err");
     window.open(`/api/lab/datasets/${encodeURIComponent(id)}/export?format=csv`, "_blank");
   });
-  $("ds-file")?.addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
+  function _downloadSampleCsv(filename, csvBody) {
+    const blob = new Blob([csvBody], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 250);
+  }
+
+  function _slugify(s) {
+    return String(s || "").trim().toLowerCase().replace(/[^a-z0-9_.-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "").slice(0, 64);
+  }
+
+  function _bindDropZone(cardId, onFile) {
+    const el = $(cardId);
+    if (!el) return;
+    el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("drag-over"); });
+    el.addEventListener("dragleave", () => el.classList.remove("drag-over"));
+    el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      el.classList.remove("drag-over");
+      const file = e.dataTransfer?.files?.[0];
+      if (file) onFile(file);
+    });
+  }
+
+  async function _handleDatasetImportFile(file) {
     if (!file) return;
     const text = await file.text();
     const baseId = ($("ds-id")?.value || "").trim() || file.name.replace(/\.[^.]+$/, "");
@@ -1408,11 +1542,27 @@
       content: text,
       format: file.name.split(".").pop()?.toLowerCase() || "csv",
     });
-    e.target.value = "";
     const dsId = data.dataset?.id || data.dataset?.dataset_id || baseId;
     const rowCnt = data.dataset?.rows?.length ?? data.dataset?.row_count ?? 0;
     toast(ok ? `Imported ${rowCnt} examples into '${dsId}'` : (data.error || "Import failed"), ok ? "ok" : "err");
     if (ok) await refreshDatasets(dsId);
+  }
+
+  $("ds-name")?.addEventListener("input", () => {
+    const idEl = $("ds-id");
+    if (idEl && !idEl.dataset.manual && !$("ds-select")?.value) {
+      idEl.value = _slugify($("ds-name").value);
+    }
+  });
+  $("ds-id")?.addEventListener("input", () => { $("ds-id").dataset.manual = $("ds-id").value.trim() ? "1" : ""; });
+  $("ds-file")?.addEventListener("change", async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    await _handleDatasetImportFile(f);
+  });
+  _bindDropZone("ds-drop-card", _handleDatasetImportFile);
+  $("btn-ds-sample-csv")?.addEventListener("click", () => {
+    _downloadSampleCsv("contrast_dataset_template.csv", "pos,neg\n\"Unwanted / overly verbose response\",\"Direct, concise helpful response\"\n");
   });
   $("btn-ds-use-ablate")?.addEventListener("click", async () => {
     const id = ($("ds-select")?.value || $("ds-id")?.value || "").trim();
@@ -1441,7 +1591,10 @@
   }
 
   function renderTestSuiteForm(ts) {
-    if ($("ts-id")) $("ts-id").value = ts?.id || ts?.suite_id || "";
+    if ($("ts-id")) {
+      $("ts-id").value = ts?.id || ts?.suite_id || "";
+      $("ts-id").dataset.manual = ts ? "1" : "";
+    }
     if ($("ts-name")) $("ts-name").value = ts?.name || "";
     if ($("ts-maxtok")) $("ts-maxtok").value = ts?.max_tokens ?? 128;
     const tbody = $("ts-cases-table")?.querySelector("tbody");
@@ -1528,8 +1681,7 @@
     if (!id) return toast("Select a saved test suite first", "err");
     window.open(`/api/lab/tests/${encodeURIComponent(id)}/export?format=csv`, "_blank");
   });
-  $("ts-file")?.addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
+  async function _handleTestImportFile(file) {
     if (!file) return;
     const text = await file.text();
     const baseId = ($("ts-id")?.value || "").trim() || file.name.replace(/\.[^.]+$/, "");
@@ -1539,13 +1691,29 @@
       content: text,
       format: file.name.split(".").pop()?.toLowerCase() || "csv",
     });
-    e.target.value = "";
     const sid = data.suite?.id || data.suite?.suite_id || baseId;
     const cnt = data.suite?.cases?.length ?? data.suite?.case_count ?? 0;
     toast(ok ? `Imported ${cnt} checks into '${sid}'` : (data.error || "Import failed"), ok ? "ok" : "err");
     if (ok) await refreshTestSuites(sid);
+  }
+
+  $("ts-name")?.addEventListener("input", () => {
+    const idEl = $("ts-id");
+    if (idEl && !idEl.dataset.manual && !$("ts-select")?.value) {
+      idEl.value = _slugify($("ts-name").value);
+    }
   });
-  $("btn-ts-run")?.addEventListener("click", async () => {
+  $("ts-id")?.addEventListener("input", () => { $("ts-id").dataset.manual = $("ts-id").value.trim() ? "1" : ""; });
+  $("ts-file")?.addEventListener("change", async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    await _handleTestImportFile(f);
+  });
+  _bindDropZone("ts-drop-card", _handleTestImportFile);
+  $("btn-ts-sample-csv")?.addEventListener("click", () => {
+    _downloadSampleCsv("test_suite_template.csv", "id,prompt,check_type,pattern\ncase_1,\"Return valid JSON {ok:true}\",json_valid,ok\ncase_2,\"Write a python helper\",python_ast,\n");
+  });
+  $("btn-ts-run")?.addEventListener("click", async () => withBusy("btn-ts-run", "Running…", async () => {
     const suiteId = ($("ts-select")?.value || $("ts-id")?.value || "").trim();
     if (!suiteId) return toast("Select or save a test suite first", "err");
     const mode = ($("ts-run-mode")?.value || "current");
@@ -1553,10 +1721,25 @@
     const { ok, data } = await api("POST", "/api/lab/tests/run", { suite_id: suiteId, mode, seed: 42 });
     _renderTestResultSummary("ts-run-summary", "ts-run-table", data);
     toast(ok ? `Suite '${suiteId}': ${data.summary?.verdict || "done"}` : (data.error || "Run failed"), ok ? "ok" : "err");
-  });
+  }));
 
   (async () => {
-    await refreshStatus();
-    await Promise.all([refreshTensors(), refreshLoras(), refreshTimeline(), refreshGgufLists(), refreshStacks(), refreshDatasets(), refreshTestSuites(), refreshEstimate()]);
+    const prefs = loadPrefs();
+    if (prefs.mode && ["ram", "vram", "vram_ram"].includes(prefs.mode)) setPlacementBtn(prefs.mode);
+    if (typeof prefs.lean === "boolean" && $("runtime-lean")) $("runtime-lean").checked = prefs.lean;
+    if (prefs.dock && $("dock-" + prefs.dock)) switchDock(prefs.dock);
+    if (prefs.view && $("view-" + prefs.view)) switchView(prefs.view);
+    _prefsLoaded = true;
+
+    const statusPromise = refreshStatus();
+    await Promise.all([
+      statusPromise,
+      refreshTimeline(),
+      refreshGgufLists(),
+      refreshStacks(),
+      refreshDatasets(),
+      refreshTestSuites(),
+    ]);
+    await Promise.all([refreshTensors(), refreshLoras(), refreshEstimate()]);
   })();
 })();

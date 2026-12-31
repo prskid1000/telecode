@@ -194,19 +194,37 @@
               <h2>Quantization Honesty &amp; Live Status</h2>
               <button class="btn sm" id="btn-refresh-timeline">Refresh</button>
             </div>
-            <div class="metric-grid" id="honesty-metrics"></div>
+            <div class="metric-grid" id="honesty-metrics">
+              <div class="muted mono" style="font-size:11.5px;grid-column:1/-1">Shows requested vs. actual quantized RMS &amp; MAE after any live tweak or offline GGUF patch.</div>
+            </div>
           </div>
 
           <div class="board">
             <div class="board-head">
               <div>
                 <h2>Try It Out (Deterministic Test Prompt)</h2>
-                <span class="muted" style="font-size:12px">Send any prompt at temperature=0 to test behavior immediately before/after enabling a Stack or LoRA</span>
+                <span class="muted" style="font-size:12px">Press Enter or click Run to test temp=0 output before/after changing a Stack or LoRA</span>
               </div>
-              <button class="btn sm primary" id="btn-quick-probe">Run Test Prompt</button>
+              <div class="row wrap">
+                <label class="row" style="gap:6px" title="Keep previous output side-by-side when testing after a tweak or Stack toggle">
+                  <span class="switch"><input type="checkbox" id="probe-compare-chk" /><span></span></span>
+                  <span style="font-size:12px">Compare Previous</span>
+                </label>
+                <button class="btn sm primary" id="btn-quick-probe">Run Test Prompt</button>
+              </div>
             </div>
             <div class="row wrap" style="margin-bottom:8px">
-              <input class="input grow" id="probe-prompt" placeholder="Type a prompt (e.g. Explain SSRF mitigations in 3 concise points, or Return JSON {&quot;ok&quot;:true})…" />
+              <input class="input grow" id="probe-prompt" placeholder="Type a prompt and press Enter (e.g. Explain SSRF mitigations in 3 points)…" />
+            </div>
+            <div id="probe-compare-grid" class="grid-even hidden" style="margin-bottom:8px">
+              <div class="col">
+                <span class="field-label">Previous Output <span class="mono" id="probe-prev-meta"></span></span>
+                <pre class="logbox" id="probe-prev-box" style="max-height:170px"></pre>
+              </div>
+              <div class="col">
+                <span class="field-label">Latest Output <span class="mono" id="probe-cur-meta"></span></span>
+                <pre class="logbox" id="probe-cur-box" style="max-height:170px"></pre>
+              </div>
             </div>
             <pre class="logbox" id="probe-box" style="max-height:190px"></pre>
           </div>
@@ -215,11 +233,11 @@
         <!-- View: Datasets & Evaluation Test Suites (User-Friendly Editor + CSV/JSONL Import) -->
         <section class="view-panel" id="view-datasets">
           <div class="grid-even">
-            <div class="board">
+            <div class="board drop-target" id="ds-drop-card">
               <div class="board-head">
                 <div>
                   <h2>Contrast Datasets (Teach What to Stop vs. Want)</h2>
-                  <span class="muted" style="font-size:12px">Manage examples or import CSV/JSONL files to create new Behavior Packs or Steering Vectors.</span>
+                  <span class="muted" style="font-size:12px">Manage examples or drag-and-drop CSV/JSONL (<span class="mono">pos,neg</span> or <span class="mono">harmful,benign</span>).</span>
                 </div>
                 <div class="row">
                   <button class="btn sm" id="btn-ds-new">+ New</button>
@@ -263,17 +281,18 @@
                   <label class="btn sm" style="cursor:pointer">Import CSV / JSONL
                     <input type="file" id="ds-file" accept=".csv,.tsv,.jsonl,.ndjson,.json" hidden />
                   </label>
+                  <button class="btn sm" id="btn-ds-sample-csv" title="Download blank pos,neg CSV template">Sample CSV</button>
                   <button class="btn sm" id="btn-ds-export-csv">Export CSV</button>
                   <button class="btn sm primary" id="btn-ds-use-ablate" title="Use this dataset in Behavior Tuning right dock">Tune With This →</button>
                 </div>
               </div>
             </div>
 
-            <div class="board">
+            <div class="board drop-target" id="ts-drop-card">
               <div class="board-head">
                 <div>
                   <h2>Test Suites (Pass / Fail Verification)</h2>
-                  <span class="muted" style="font-size:12px">Add prompt checks or upload CSV to verify answers don't regress or refuse.</span>
+                  <span class="muted" style="font-size:12px">Add checks or drag-and-drop CSV/JSONL (<span class="mono">id,prompt,check_type,pattern</span>).</span>
                 </div>
                 <div class="row">
                   <button class="btn sm" id="btn-ts-new">+ New</button>
@@ -311,6 +330,7 @@
                   <label class="btn sm" style="cursor:pointer">Import CSV / JSONL
                     <input type="file" id="ts-file" accept=".csv,.tsv,.jsonl,.ndjson,.json" hidden />
                   </label>
+                  <button class="btn sm" id="btn-ts-sample-csv" title="Download blank id,prompt,check_type,pattern CSV template">Sample CSV</button>
                   <button class="btn sm" id="btn-ts-export-csv">Export CSV</button>
                   <select class="select" id="ts-run-mode" style="width:170px;height:24px;font-size:11.5px">
                     <option value="current">Check Loaded Model</option>
