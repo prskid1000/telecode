@@ -27,15 +27,6 @@
       </div>
       <div class="divider-v"></div>
       <tc-appnav active="lab" variant="switch"></tc-appnav>
-      <div class="divider-v"></div>
-
-      <div class="seg" id="stage-mode-seg" aria-label="Workspace View">
-        <button class="on" data-view="studio">Surgery &amp; LoRAs</button>
-        <button data-view="patcher">GGUF Patcher</button>
-        <button data-view="damage">Damage Map</button>
-        <button data-view="routing">Routing &amp; Mask</button>
-        <button data-view="evolve">Evolve (DGM)</button>
-      </div>
 
       <div class="topbar-right">
         <span class="pill" id="pill-model">model: —</span>
@@ -49,6 +40,17 @@
         <button class="btn sm" id="btn-theme" title="Toggle Dark / Light theme">Theme</button>
       </div>
     </header>
+
+    <div class="subbar">
+      <div class="seg" id="stage-mode-seg" aria-label="Workspace View">
+        <button class="on" data-view="studio">Surgery &amp; LoRAs</button>
+        <button data-view="patcher">GGUF Patcher</button>
+        <button data-view="damage">Damage Map</button>
+        <button data-view="routing">Routing &amp; Mask</button>
+        <button data-view="evolve">Evolve (DGM)</button>
+      </div>
+      <span class="faint mono" style="font-size:11px">Weights · LoRAs · Control Vectors · Evaluation</span>
+    </div>
 
     <!-- 3-Pane Studio Shell -->
     <div class="workspace">
@@ -95,19 +97,19 @@
             </div>
           </div>
           <div class="runtime-bar-sub row wrap">
-            <label class="row grow" style="min-width:220px;gap:6px">
+            <label class="row grow" style="min-width:280px;flex:1.2 1 280px;gap:8px">
               <span class="k-label">GGUF Override</span>
               <input class="input mono grow" id="runtime-custom-gguf" list="gguf-exports-datalist" placeholder="Optional: custom/exported .gguf path…" />
               <button class="btn sm" type="button" data-browse-for="runtime-custom-gguf">Browse…</button>
               <datalist id="gguf-exports-datalist"></datalist>
             </label>
-            <label class="row grow" style="min-width:200px;gap:6px">
+            <label class="row grow" style="min-width:280px;flex:1.2 1 280px;gap:8px">
               <span class="k-label">LoRA(s)</span>
               <input class="input mono grow" id="runtime-lora-path" list="gguf-loras-datalist" placeholder="Optional path1.lora.gguf, path2.lora.gguf…" />
               <button class="btn sm" type="button" data-browse-for="runtime-lora-path" data-browse-append="1">+ Browse…</button>
               <datalist id="gguf-loras-datalist"></datalist>
             </label>
-            <label class="row" style="gap:5px" title="Initial LoRA scale(s): e.g. 1.0 or 0.8, 0.5">
+            <label class="row" style="gap:6px;flex:0 0 auto" title="Initial LoRA scale(s): e.g. 1.0 or 0.8, 0.5">
               <span class="k-label">Scale</span>
               <input class="input mono" id="runtime-lora-scale" type="text" value="1.0" style="width:76px" />
             </label>

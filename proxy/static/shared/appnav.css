@@ -8,7 +8,7 @@ tc-appnav[variant="bar"], tc-appnav:not([variant]) {
   height: var(--topbar-h, 46px); flex-shrink: 0; padding: 0 10px 0 12px; position: relative; z-index: 20;
   background: var(--panel, #141614); border-bottom: 1px solid var(--border, #2a302a);
 }
-tc-appnav[variant="switch"] { display: inline-flex; }
+tc-appnav[variant="switch"] { display: inline-flex; flex-shrink: 0; }
 
 tc-appnav .tc-brand { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 13.5px; letter-spacing: -.01em;
   color: var(--text, #dde3dc); text-decoration: none; padding: 4px 6px 4px 2px; border-radius: 6px; white-space: nowrap; }

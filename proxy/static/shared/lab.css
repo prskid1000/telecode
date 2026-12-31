@@ -100,15 +100,26 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 
 .topbar {
-  height: var(--topbar-h);
+  min-height: var(--topbar-h);
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 12px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 6px 14px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
   z-index: 20;
+}
+.subbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 14px;
+  background: var(--panel2);
+  border-bottom: 1px solid var(--border);
   overflow-x: auto;
 }
 
@@ -322,13 +333,16 @@ input[type="range"].tweak-slider::-webkit-slider-thumb {
   min-width: 0;
   min-height: 0;
   overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
   background-color: var(--canvas);
   background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
   background-size: 16px 16px;
   padding: 18px 22px 48px;
 }
 
-.view-panel { display: none; max-width: 1220px; margin: 0 auto; }
+.view-panel { display: none; width: 100%; max-width: 1220px; margin: 0 auto; }
 .view-panel.active { display: flex; flex-direction: column; gap: 14px; }
 
 .board {
@@ -516,23 +530,30 @@ table.tbl th { color: var(--muted); font-weight: 600; font-size: 11px; }
 .toast.err { border-color: var(--err); color: var(--err); }
 
 .runtime-bar {
-  padding: 10px 14px;
-  gap: 6px;
+  width: 100%;
+  max-width: 1220px;
+  margin: 0 auto;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 .runtime-bar-inner {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 10px 14px;
   flex-wrap: wrap;
 }
 .runtime-bar-sub {
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px dashed var(--border);
-  gap: 10px;
+  gap: 10px 14px;
 }
 .mem-bar {
-  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  gap: 8px;
   align-items: center;
 }
 .pill.err {
@@ -546,6 +567,7 @@ table.tbl th { color: var(--muted); font-weight: 600; font-size: 11px; }
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .modal-backdrop {
