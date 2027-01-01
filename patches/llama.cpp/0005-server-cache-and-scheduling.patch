@@ -2452,7 +2452,7 @@ index 146beba21c71f386d5f7b38922632f6fa17c1db4..58174a14fb57a72f30d82d06b234dc11
      llama_tokens get_text_tokens() const;
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef53496a9cac94 100644
+index e04a99a95f64c622f735977512d0ebbf61eca3f1..01df99604e50e67fee7ad81263f167347c728ccd 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -6,6 +6,9 @@
@@ -4483,7 +4483,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
                          if (wait_shared && slot.prompt.n_tokens() == slot.task->n_tokens_shared) {
                              break;
                          }
-@@ -4556,16 +6020,30 @@ private:
+@@ -4556,16 +6020,31 @@ private:
                              }
                          }
  
@@ -4503,8 +4503,9 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
 -                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 +                        if (do_checkpoint && slot.task->params.cache_save) {
 +                            const bool skip_micro_tail = params_base.n_ctx_checkpoints <= 6 && slot.task->n_tokens() >= 2048;
++                            const bool skip_coarse_tail = params_base.n_ctx_checkpoints <= 6 && slot.task->n_tokens() >= 49152;
 +                            const int checkpoint_offsets[] = {
-+                                4 + n_ubatch,
++                                skip_coarse_tail ? 0 : (4 + n_ubatch),
 +                                slot.task->n_tokens() >= 2048 ? std::min<int>(n_ubatch, 256) : 0,
 +                                skip_micro_tail ? 0 : 4,
 +                            };
@@ -4517,7 +4518,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
                                  const int n_last = std::min(n_batch, offset);
                                  if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                      should_break = true;
-@@ -4588,6 +6066,9 @@ private:
+@@ -4588,6 +6067,9 @@ private:
                      const bool is_user_start = spans.is_user_start(n_tokens_start);
                      const bool is_last_user_message = n_tokens_start == last_user_pos;
  
@@ -4527,7 +4528,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
                      // entire prompt has been processed
                      if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                          slot.state = SLOT_STATE_DONE_PROMPT;
-@@ -4608,8 +6089,8 @@ private:
+@@ -4608,8 +6090,8 @@ private:
                          slot.init_sampler();
                      } else {
                          // skip ordinary mid-prompt checkpoints, unless the batch starts a user
@@ -4538,15 +4539,12 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
                              do_checkpoint = false;
                          }
                      }
-@@ -4626,11 +6107,26 @@ private:
+@@ -4626,11 +6108,30 @@ private:
                      // do not checkpoint after mtmd chunks
                      do_checkpoint = do_checkpoint && !has_mtmd;
  
 -                    // no need to create checkpoints that are too close together, unless it's the last user message
 -                    do_checkpoint = do_checkpoint && (
--                            slot.prompt.checkpoints.empty() ||
--                            is_last_user_message || near_prompt_end ||
--                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
 +                    if (!slot.task->params.cache_save) {
 +                        // ephemeral read-only call: pre-fork state is preserved in slot.ephemeral_ckpt and restored on release()
 +                        do_checkpoint = false;
@@ -4557,9 +4555,15 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
 +                        const int32_t eff_ckpt_step = (params_base.n_ctx_checkpoints <= 6 && slot.prompt.n_tokens() >= 49152)
 +                            ? std::max<int32_t>(params_base.checkpoint_min_step, 16384)
 +                            : params_base.checkpoint_min_step;
++                        // Avoid creating two redundant tail checkpoints back-to-back within 2k tokens at prompt end.
++                        const bool need_tail_ckpt = near_prompt_end && (
+                             slot.prompt.checkpoints.empty() ||
+-                            is_last_user_message || near_prompt_end ||
+-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
++                            slot.prompt.checkpoints.back()->n_tokens + 2048 <= n_tokens_start);
 +                        do_checkpoint = do_checkpoint && (
 +                                slot.prompt.checkpoints.empty() ||
-+                                is_last_user_message || near_prompt_end || need_early_anchor ||
++                                is_last_user_message || need_tail_ckpt || need_early_anchor ||
 +                                n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + eff_ckpt_step);
 +                        // --ctx-checkpoint-place: a checkpoint where the next prompt is likely to resume
 +                        if (!do_checkpoint && place_ckpt_ok && pos_min >= 0 && !has_mtmd && prefix_track &&
@@ -4570,7 +4574,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
                      SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
  
                      // note: we create the checkpoint before calling llama_decode(), so the current batch is not
-@@ -4638,12 +6134,34 @@ private:
+@@ -4638,12 +6139,34 @@ private:
                      if (do_checkpoint) {
                          create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                      }
@@ -4609,7 +4613,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
          }
      }
  
-@@ -4736,12 +6254,45 @@ private:
+@@ -4736,12 +6259,45 @@ private:
              has_output |= batch.tokens[i].output;
          }
  
@@ -4655,7 +4659,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
                  llama_synchronize(ctx_tgt);
              }
          });
-@@ -4773,11 +6324,11 @@ private:
+@@ -4773,11 +6329,11 @@ private:
                      for (auto & slot : slots) {
                          if (slot.is_processing()) {
                              send_error(slot, err);
@@ -4669,7 +4673,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
                          }
                      }
  
-@@ -4802,11 +6353,35 @@ private:
+@@ -4802,11 +6358,35 @@ private:
          // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
          //       for now, always re-evaluate for simplicity
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
@@ -4705,7 +4709,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
  
              if (!ok) {
                  SRV_ERR("%s", "failed to process speculative batch\n");
-@@ -4845,6 +6420,14 @@ private:
+@@ -4845,6 +6425,14 @@ private:
      }
  
      void post_decode(int32_t n_batch_tokens, int32_t off) {
@@ -4720,7 +4724,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
          // for checking if a given batch index is inside the current sub-batch
          auto is_inside_view = [&](int32_t idx) {
              return idx >= off && idx < off + n_batch_tokens;
-@@ -5047,7 +6630,11 @@ private:
+@@ -5047,7 +6635,11 @@ private:
                      SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                  }
  
@@ -4733,7 +4737,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
  
                  slot.spec_draft = std::move(accepted);
              }
-@@ -5065,6 +6652,11 @@ private:
+@@ -5065,6 +6657,11 @@ private:
              // update how many tokens out of those tested were accepted
              slot.stats.n_draft_accepted += n_accepted;
              slot.stats.n_draft_verif_steps += 1;
@@ -4745,7 +4749,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
  
              auto & n_accepted_per_pos = slot.n_accepted_per_pos;
              if (n_accepted_per_pos.empty()) {
-@@ -5110,6 +6702,8 @@ private:
+@@ -5110,6 +6707,8 @@ private:
  
              SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
          });
@@ -4754,7 +4758,7 @@ index e04a99a95f64c622f735977512d0ebbf61eca3f1..89c66a4e8eb8e698b0977a7501ef5349
      }
  
      // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
-@@ -6561,6 +8155,69 @@ void server_routes::init_routes() {
+@@ -6561,6 +8160,69 @@ void server_routes::init_routes() {
          return res;
      };
  
@@ -4839,10 +4843,10 @@ index 25b8e23df3502a915808b69c1c38ffdb2d16b998..5d89f36807fa9a878c05d287dbc3cbfb
      server_http_context::handler_t post_rerank;
 diff --git a/tools/server/server-lmcache.cpp b/tools/server/server-lmcache.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..986d7d162ca36d9196f521427065ff82bd2f7e03
+index 0000000000000000000000000000000000000000..bd33a81d47c48eac8adce87c5d981da16da88422
 --- /dev/null
 +++ b/tools/server/server-lmcache.cpp
-@@ -0,0 +1,2764 @@
+@@ -0,0 +1,2798 @@
 +#include "server-lmcache.h"
 +
 +#include "log.h"
@@ -6125,10 +6129,15 @@ index 0000000000000000000000000000000000000000..986d7d162ca36d9196f521427065ff82
 +        return n;
 +    };
 +    // S3-FIFO Huge-Tail Gate: an unseen non-trunk tail >= 64k under >= 85% RAM pressure enters disk/probation directly
-+    // instead of evicting warm shared trunks out of RAM.
-+    const bool tail_spill_direct = !e.is_trunk && !e.slot_keeps && eff_hits == 0 && e.tokens.size() >= 65536 &&
++    // instead of evicting warm shared trunks out of RAM — unless a compact trunk already covers its shared prefix
++    // (avoiding 1+ GiB single-shot disk spills on parallel fan-outs) and keeping at most 1 heavy spill buffer pinned.
++    const bool has_trunk = !e.is_trunk && has_trunk_cover(e.tokens, e.media);
++    const bool tail_spill_direct = !e.is_trunk && !e.slot_keeps && eff_hits == 0 && e.ghost_promoted == false &&
++        !has_trunk && e.tokens.size() >= 65536 &&
 +        max_bytes > 0 && (ram_bytes + e.bytes) > (max_bytes * 85) / 100;
-+    if (tail_spill_direct && std::find(ram_ghost.begin(), ram_ghost.end(), e.hash) == ram_ghost.end()) {
++    if (!e.is_trunk && !e.slot_keeps && eff_hits == 0 && e.tokens.size() >= 65536 &&
++        max_bytes > 0 && (ram_bytes + e.bytes) > (max_bytes * 85) / 100 &&
++        std::find(ram_ghost.begin(), ram_ghost.end(), e.hash) == ram_ghost.end()) {
 +        ram_ghost.push_back(e.hash);
 +        while (ram_ghost.size() > 512) {
 +            ram_ghost.pop_front();
@@ -6137,7 +6146,7 @@ index 0000000000000000000000000000000000000000..986d7d162ca36d9196f521427065ff82
 +    entries.push_front(std::move(e));
 +    trie_insert(entries.begin());
 +    if (tail_spill_direct && disk_eligible(entries.front().tokens.size()) && params.disk_spill &&
-+        !has_disk_cover(entries.front().tokens, entries.front().media) && count_heavy_spills() < 2 && spill_queue.size() < 8) {
++        !has_disk_cover(entries.front().tokens, entries.front().media) && count_heavy_spills() < 1 && spill_queue.size() < 8) {
 +        spill_queue.push_back({entries.front().hash, entries.front().tokens, entries.front().media,
 +                               entries.front().fork_pos, entries.front().is_trunk, entries.front().data});
 +        entries.front().spilling = true;
@@ -6575,6 +6584,18 @@ index 0000000000000000000000000000000000000000..986d7d162ca36d9196f521427065ff82
 +    return false;
 +}
 +
++bool server_lmcache::has_trunk_cover(const llama_tokens & tokens, const std::vector<media_span> & media) const {
++    for (const auto & e : entries) {
++        if (!e.is_trunk || (!e.data && !e.on_disk)) {
++            continue;
++        }
++        if (is_prefix(e.tokens, e.media, tokens, media)) {
++            return true;
++        }
++    }
++    return false;
++}
++
 +void server_lmcache::drop_earlier_turns(entry_it newest) {
 +    // Earlier / near-prefix turns of this conversation in RAM (not yet on disk): keep at most 1 if keep_previous.
 +    // On-disk siblings stay until newest is actually written to disk (so disk_min_delta can safely skip rewriting small deltas).
@@ -6769,21 +6790,36 @@ index 0000000000000000000000000000000000000000..986d7d162ca36d9196f521427065ff82
 +                }
 +                return n;
 +            };
-+            const bool spill_busy = count_heavy_spills() >= 2 || spill_queue.size() >= 8;
++            const bool spill_busy = count_heavy_spills() >= 1 || spill_queue.size() >= 8;
++            bool has_cold_nontrunk = false;
++            for (const auto & cand : entries) {
++                if (!cand.data || cand.spilling || cand.on_disk) {
++                    continue;
++                }
++                const uint32_t ceff = cand.hits + (cand.ghost_promoted ? 1u : 0u);
++                if (!cand.is_trunk && ceff == 0 && (!cand.slot_keeps || allow_slot_spill)) {
++                    has_cold_nontrunk = true;
++                    break;
++                }
++            }
 +            for (auto it = entries.end(); it != entries.begin(); ) {
 +                --it;
 +                if (!it->data || it->spilling || it->on_disk) {
 +                    continue;
 +                }
++                if (it->is_trunk && has_cold_nontrunk) {
++                    continue; // never evict a compact shared trunk while cold single-hit tails sit in RAM
++                }
 +                const uint32_t eff_hits = it->hits + (it->ghost_promoted ? 1u : 0u);
 +                const double base_value = it->score > 0.0 ? it->score : gdsf_score(inflation_l, eff_hits, it->tokens.size(), it->bytes, it->is_trunk);
-+                // S3-FIFO probation + trunk preservation: unseen huge tails (>=64k, !is_trunk) take heavy 0.15x probation penalty;
++                // S3-FIFO probation + trunk preservation: unseen huge tails (>=64k, !is_trunk) take heavy 0.10x probation penalty;
 +                // compact shared trunks keep full priority ahead of single-use huge tails.
 +                const double value = (!it->is_trunk && eff_hits == 0 && it->tokens.size() >= 65536)
-+                    ? (base_value * 0.15)
++                    ? (base_value * 0.10)
 +                    : (eff_hits == 0 && !it->is_trunk ? base_value * 0.25 : base_value);
 +                const bool ghost_hit = std::find(disk_ghost.begin(), disk_ghost.end(), it->hash) != disk_ghost.end();
-+                const bool spill_admit = it->is_trunk || it->hits >= 1 || it->tokens.size() >= 49152 || ghost_hit;
++                const bool has_trunk = !it->is_trunk && has_trunk_cover(it->tokens, it->media);
++                const bool spill_admit = it->is_trunk || eff_hits >= 1 || ghost_hit || (!has_trunk && it->tokens.size() >= 49152);
 +                const bool spillable = spill_admit && disk_eligible(it->tokens.size()) && params.disk_spill && !has_disk_cover(it->tokens, it->media);
 +                if (it->slot_keeps) {
 +                    if (!allow_slot_spill || !spillable || spill_busy) {
@@ -6804,12 +6840,14 @@ index 0000000000000000000000000000000000000000..986d7d162ca36d9196f521427065ff82
 +            }
 +            inflation_l = std::max(inflation_l, worst);
 +            const uint32_t hits = victim->hits;
-+            const bool     was_probation = (victim->hits == 0 && !victim->ghost_promoted);
++            const uint32_t eff_hits_v = hits + (victim->ghost_promoted ? 1u : 0u);
++            const bool     was_probation = (hits == 0 && !victim->ghost_promoted);
 +            const size_t   n_tok = victim->tokens.size();
 +            const uint64_t vhash = victim->hash;
 +            const double   value = worst;
 +            const bool     ghost_hit = std::find(disk_ghost.begin(), disk_ghost.end(), vhash) != disk_ghost.end();
-+            const bool     spill_admit = victim->is_trunk || hits >= 1 || n_tok >= 49152 || ghost_hit;
++            const bool     has_trunk = !victim->is_trunk && has_trunk_cover(victim->tokens, victim->media);
++            const bool     spill_admit = victim->is_trunk || eff_hits_v >= 1 || ghost_hit || (!has_trunk && n_tok >= 49152);
 +            if (spill_admit && disk_eligible(n_tok) && params.disk_spill && !has_disk_cover(victim->tokens, victim->media) && !spill_busy) {
 +                // keep victim->data readable in RAM while writer_loop writes it so returning prompts never miss mid-spill
 +                spill_queue.push_back({victim->hash, victim->tokens, victim->media, victim->fork_pos, victim->is_trunk, victim->data});
@@ -7609,10 +7647,10 @@ index 0000000000000000000000000000000000000000..986d7d162ca36d9196f521427065ff82
 +}
 diff --git a/tools/server/server-lmcache.h b/tools/server/server-lmcache.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..0979dffb18ae7ada775314b63865234a94ef45a8
+index 0000000000000000000000000000000000000000..c9a45c2260e7b927d603dd2468453b75b2fa4c47
 --- /dev/null
 +++ b/tools/server/server-lmcache.h
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,364 @@
 +#pragma once
 +
 +#include "common.h"
@@ -7876,7 +7914,7 @@ index 0000000000000000000000000000000000000000..0979dffb18ae7ada775314b63865234a
 +
 +    static double gdsf_score(double l, uint32_t hits, size_t n_tokens, size_t bytes, bool is_trunk = false) {
 +        const double mib = std::max<size_t>(1, bytes) / (1024.0 * 1024.0);
-+        const double trunk_mult = is_trunk ? 4.0 : 1.0;
++        const double trunk_mult = is_trunk ? 8.0 : 1.0;
 +        return l + trunk_mult * (double) (hits + 1) * (double) n_tokens / mib;
 +    }
 +
@@ -7957,6 +7995,7 @@ index 0000000000000000000000000000000000000000..0979dffb18ae7ada775314b63865234a
 +                          size_t & n_have_inout, entry & best_out, size_t & best_common_out, bool touch_lru, bool touch_activity = true);
 +    bool disk_eligible(size_t n_tokens) const;
 +    bool has_disk_cover(const llama_tokens & tokens, const std::vector<media_span> & media) const;
++    bool has_trunk_cover(const llama_tokens & tokens, const std::vector<media_span> & media) const;
 +    void erase(entry_it it, bool remove_file);
 +    void drop_unreadable(const entry & e);
 +    void note_restore(const entry & e, bool ok);
@@ -7978,7 +8017,7 @@ index 0000000000000000000000000000000000000000..0979dffb18ae7ada775314b63865234a
 +};
 diff --git a/tools/server/server-prefix-track.cpp b/tools/server/server-prefix-track.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..424cd6f7380761acf136552e092ac20461e9df0c
+index 0000000000000000000000000000000000000000..4eb578f1b8277875d52085a09bc083d41c5a075b
 --- /dev/null
 +++ b/tools/server/server-prefix-track.cpp
 @@ -0,0 +1,608 @@
@@ -8538,7 +8577,7 @@ index 0000000000000000000000000000000000000000..424cd6f7380761acf136552e092ac204
 +        // Protect up to 2 most recent well-spaced (>= 256 tok apart) near-tail checkpoints within the last 16k tokens
 +        // so creating a tail checkpoint at n_tokens_new never scores them ~0.0 and wipes all recent rollback anchors.
 +        constexpr int64_t TAIL_WIN = 16384;
-+        constexpr int64_t TAIL_SEP = 256;
++        constexpr int64_t TAIL_SEP = 192;
 +        constexpr size_t  TAIL_KEEP = 2;
 +        std::vector<bool> tail_prot(es.size(), false);
 +        size_t n_tail_kept = 0;
