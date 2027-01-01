@@ -50,7 +50,7 @@ combinations (`mlock+dio`, `mmap+mlock+dio`) are rejected by the parser, so it i
      with 2 fast-reserve / 6 heavy lanes in `_UpstreamGate`), ubatch 4096, slots auto ceiling 6,144 MiB (gate picks
      5,824–6,144 MiB), `cache_ram` 0 with tiered LMCache (`lmcache`, 6,144 MiB RAM + `lmcache_disk` 24,576 MiB spill/idle flush
      with `disk_ghost`, `lmcache_disk_min_tokens` 32768, `lmcache_disk_min_delta` 8192, `lmcache_disk_preload_pct` 50,
-     `lmcache_disk_strip_checkpoints` true keeping 1 trailing ckpt on disk, `idle_flush_sec` 60) + `ctx_checkpoints` 4
+     `lmcache_disk_strip_checkpoints` true keeping 1 trailing ckpt on disk, `idle_flush_sec` 60) + `ctx_checkpoints` 3–4 (4 profile default; `qwen4-35b-a3b` tuned to `ctx_checkpoints` 3 + `lmcache_ram_mb` 4096 after `par10_190k_s5_v2` cut tail checkpoint evictions `10 -> 0`, `190k` disk spills `2 -> 0`, and peak server RAM `30,137 -> 29,300 MiB`)
      (`lmcache_checkpoints` 2, SplitZip `CKZ1` ~38.7 MiB / StateTier checkpoints, deduplicated RAM billing), `slot_tool_ttl_sec` 20,
      `poll = 0`, `prio = 1`, `cuda_sync_mode = "blocking"`, `async_decode = true`, `thermal_pace = true`, lend + kv_host, prompt seed 64, swap 4 / 48,
      prompt-all, DFlash2 (Inco Q8_0) + ngram-mod with `draft_n` 3 (since 2026-12-12; was MTP depth 2 + ngram-mod), `kv_index_unshared`, `kv_rows_per_token` 258, `cuda_pool_trim_mib` 32,
